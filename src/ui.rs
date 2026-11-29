@@ -387,8 +387,9 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     if ctx.input(|i| i.viewport().close_requested())
         && !state.allow_close_now
         && state.daemon_connected
-        && state.snapshot.replay_on
+        && (state.snapshot.replay_on || state.snapshot.recording_active)
         && !state.snapshot.config.suppress_recording_close_prompt
+        && rewind::ipc::send_request(&IpcRequest::GetSnapshot).is_ok()
     {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         state.show_close_recording_notice = true;
@@ -679,6 +680,11 @@ fn handle_ui_key_rebind(ctx: &egui::Context, state: &mut RewindUiState, now_secs
     if state.rebind_target == RebindTarget::None {
         return;
     }
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    if let Some(combo) = rewind::win_ffi::poll_pressed_hotkey_combo() {
+        state.apply_rebind(combo, now_secs);
+        return;
+    }
     let mut captured: Option<String> = None;
     let mut disable_hotkey = false;
     ctx.input(|i| {
@@ -919,7 +925,8 @@ fn render_top_bar(
                 }
 
                 let clip_label = state.snapshot.config.clip_length.short_label();
-                let hotkey_str = state.snapshot.config.hotkey_save_clip.clone();
+                let hotkey_str =
+                    rewind::win_ffi::hotkey_display_label(&state.snapshot.config.hotkey_save_clip);
                 let (save_clicked, len_clicked, split_rect) = split_clip_pill(
                     ui,
                     clip_label,
@@ -956,8 +963,11 @@ fn render_top_bar(
                     pop.anchor = Some(qual_resp.rect);
                 }
 
-                let right_cluster_w = if state.search_open { 448.0 } else { 308.0 };
-                let drag_w = (ui.available_width() - right_cluster_w).max(20.0);
+                let rec_active =
+                    state.restarting_from_pid.is_none() && state.snapshot.recording_active;
+                let rec_w_est = if rec_active { 92.0 } else { 58.0 };
+                let right_cluster_w = if state.search_open { 456.0 } else { 316.0 } + rec_w_est;
+                let drag_w = (ui.available_width() - right_cluster_w).max(0.0);
                 let drag_resp = ui.allocate_response(Vec2::new(drag_w, 32.0), Sense::click_and_drag());
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -972,7 +982,7 @@ fn render_top_bar(
                     let close_resp = window_ctrl_button(ui, UiIcon::Close, true);
                     if close_resp.clicked() {
                         if state.daemon_connected
-                            && state.snapshot.replay_on
+                            && (state.snapshot.replay_on || state.snapshot.recording_active)
                             && !state.snapshot.config.suppress_recording_close_prompt
                         {
                             state.show_close_recording_notice = true;
@@ -1067,6 +1077,66 @@ fn render_top_bar(
                     );
                     if r_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         state.send_sync(IpcRequest::SetReplay(!replay_on), now_secs);
+                    }
+
+                    let rec_active =
+                        state.restarting_from_pid.is_none() && state.snapshot.recording_active;
+                    let rec_secs = state.snapshot.recording_elapsed_secs;
+                    let rec_text = if rec_active {
+                        format!("Stop {:02}:{:02}", rec_secs / 60, rec_secs % 60)
+                    } else {
+                        "Rec".to_owned()
+                    };
+                    let rec_w = if rec_active { 92.0 } else { 58.0 };
+                    let (rec_rect, rec_resp) =
+                        ui.allocate_exact_size(Vec2::new(rec_w, 28.0), Sense::click());
+                    let (rec_bg, rec_border, rec_dot, rec_fg) = if rec_active {
+                        (
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 38),
+                            Color32::from_rgb(153, 45, 45),
+                            Color32::from_rgb(248, 113, 113),
+                            Color32::from_rgb(254, 202, 202),
+                        )
+                    } else {
+                        (
+                            if rec_resp.hovered() {
+                                card_hover()
+                            } else {
+                                pill_bg()
+                            },
+                            border_col(),
+                            Color32::from_rgb(239, 68, 68),
+                            TEXT_PRIMARY,
+                        )
+                    };
+                    ui.painter().rect_filled(rec_rect, Rounding::same(7.0), rec_bg);
+                    ui.painter().rect_stroke(
+                        rec_rect,
+                        Rounding::same(7.0),
+                        Stroke::new(1.0_f32, rec_border),
+                    );
+                    ui.painter().circle_filled(
+                        Pos2::new(rec_rect.left() + 12.0, rec_rect.center().y),
+                        3.5,
+                        rec_dot,
+                    );
+                    ui.painter().text(
+                        Pos2::new(rec_rect.left() + 21.0, rec_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &rec_text,
+                        FontId::proportional(12.0),
+                        rec_fg,
+                    );
+                    if rec_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if rec_active {
+                            "Stop manual recording and save to library"
+                        } else {
+                            "Start manual recording (game or screen)"
+                        })
+                        .clicked()
+                    {
+                        state.send_sync(IpcRequest::ToggleRecording, now_secs);
                     }
 
                     if state.search_open {
@@ -1333,7 +1403,32 @@ fn render_home(
             }
 
             if !games.is_empty() {
-                ui.label(RichText::new("Your Games").size(16.5).strong().color(TEXT_PRIMARY));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Your Games").size(16.5).strong().color(TEXT_PRIMARY));
+                    ui.add_space(6.0);
+                    let (info_rect, info_resp) =
+                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    let info_col = if info_resp.hovered() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.painter().circle_stroke(
+                        info_rect.center(),
+                        7.0,
+                        Stroke::new(1.1_f32, info_col),
+                    );
+                    ui.painter().text(
+                        info_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "i",
+                        FontId::proportional(10.5),
+                        info_col,
+                    );
+                    info_resp.on_hover_text(
+                        "Click the pen icon or right-click a card to customize covers.\nRecommended: 16:9 (e.g. 640×360 or 1280×720) • PNG, JPG, WebP, BMP, GIF.\nOther sizes like 400×400 are center-cropped cleanly.",
+                    );
+                });
                 ui.add_space(12.0);
 
                 let avail_w = ui.available_width();
@@ -1345,9 +1440,19 @@ fn render_home(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for game in games.iter().take(4) {
+                        ui.push_id(&game.name, |ui| {
                         let (slot_rect, resp) =
                             ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                        let hovered = resp.hovered();
+                        let cover_btn_rect = Rect::from_min_size(
+                            Pos2::new(slot_rect.left() + 8.0, slot_rect.top() + 8.0),
+                            Vec2::splat(22.0),
+                        );
+                        let cover_btn_resp = ui.interact(
+                            cover_btn_rect,
+                            ui.id().with(("game_cover_btn", &game.name)),
+                            Sense::click(),
+                        );
+                        let hovered = resp.hovered() || cover_btn_resp.hovered();
                         let active_game =
                             state.filter_pill == FilterPill::Game(game.name.clone());
 
@@ -1368,8 +1473,32 @@ fn render_home(
                             slot_rect.left_top(),
                             Pos2::new(slot_rect.right(), slot_rect.top() + banner_h),
                         );
-                        let thumb_tex =
-                            state.get_or_load_thumbnail(ui.ctx(), &game.latest_thumb_path);
+                        let cover_hidden = state
+                            .snapshot
+                            .config
+                            .hidden_game_covers
+                            .iter()
+                            .any(|g| g.eq_ignore_ascii_case(&game.name));
+                        let custom_cover = state
+                            .snapshot
+                            .config
+                            .custom_game_covers
+                            .get(&game.name)
+                            .filter(|p| {
+                                !p.trim().is_empty() && std::path::Path::new(p.as_str()).exists()
+                            })
+                            .cloned();
+                        let thumb_tex = if cover_hidden {
+                            state.get_or_load_thumbnail(ui.ctx(), &game.latest_thumb_path)
+                        } else if let Some(path) = custom_cover.as_deref() {
+                            state.get_or_load_thumbnail(ui.ctx(), path)
+                        } else {
+                            state
+                                .get_or_fetch_game_cover(ui.ctx(), &game.name)
+                                .or_else(|| {
+                                    state.get_or_load_thumbnail(ui.ctx(), &game.latest_thumb_path)
+                                })
+                        };
                         let top_round = Rounding {
                             nw: 10.0,
                             ne: 10.0,
@@ -1377,12 +1506,30 @@ fn render_home(
                             se: 0.0,
                         };
                         if let Some(tex) = thumb_tex {
+                            let ts = tex.size_vec2();
+                            let uv = if ts.x > 0.0 && ts.y > 0.0 && banner_rect.height() > 0.0 {
+                                let src_aspect = ts.x / ts.y;
+                                let dst_aspect = banner_rect.width() / banner_rect.height();
+                                if (src_aspect - dst_aspect).abs() < 0.01 {
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                                } else if src_aspect > dst_aspect {
+                                    let w = dst_aspect / src_aspect;
+                                    let pad = (1.0 - w) * 0.5;
+                                    Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+                                } else {
+                                    let h = src_aspect / dst_aspect;
+                                    let pad = (1.0 - h) * 0.5;
+                                    Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+                                }
+                            } else {
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                            };
                             paint_rounded_image(
                                 ui.painter(),
                                 tex.id(),
                                 banner_rect,
                                 top_round,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                uv,
                                 Color32::WHITE,
                             );
                         } else {
@@ -1457,13 +1604,148 @@ fn render_home(
                             TEXT_MUTED,
                         );
 
-                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        let show_cover_btn = hovered;
+                        if show_cover_btn {
+                            let pill_bg = if cover_btn_resp.hovered() {
+                                Color32::from_rgba_unmultiplied(24, 28, 38, 240)
+                            } else {
+                                Color32::from_rgba_unmultiplied(10, 13, 18, 210)
+                            };
+                            ui.painter()
+                                .circle_filled(cover_btn_rect.center(), 11.0, pill_bg);
+                            ui.painter().circle_stroke(
+                                cover_btn_rect.center(),
+                                11.0,
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 35)),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                cover_btn_rect.shrink(5.0),
+                                UiIcon::Edit,
+                                TEXT_PRIMARY,
+                            );
+                        }
+                        let mut cover_changed = false;
+                        if cover_btn_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Upload custom cover (16:9 recommended, e.g. 640×360)")
+                            .clicked()
+                        {
+                            if let Some(chosen) = pick_image_file_dialog() {
+                                state.thumb_cache.remove(&chosen);
+                                state
+                                    .snapshot
+                                    .config
+                                    .custom_game_covers
+                                    .insert(game.name.clone(), chosen);
+                                state
+                                    .snapshot
+                                    .config
+                                    .hidden_game_covers
+                                    .retain(|g| !g.eq_ignore_ascii_case(&game.name));
+                                cover_changed = true;
+                            }
+                        }
+
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(210.0);
+                            if ui.button("Set Custom Cover...").clicked() {
+                                if let Some(chosen) = pick_image_file_dialog() {
+                                    state.thumb_cache.remove(&chosen);
+                                    state
+                                        .snapshot
+                                        .config
+                                        .custom_game_covers
+                                        .insert(game.name.clone(), chosen);
+                                    state
+                                        .snapshot
+                                        .config
+                                        .hidden_game_covers
+                                        .retain(|g| !g.eq_ignore_ascii_case(&game.name));
+                                    cover_changed = true;
+                                }
+                                ui.close_menu();
+                            }
+                            if !state.snapshot.config.steamgriddb_api_key.trim().is_empty() {
+                                if ui.button("Refresh SteamGridDB Cover").clicked() {
+                                    let cache_file =
+                                        rewind::game_icons::cover_cache_path_for_game(&game.name);
+                                    let _ = std::fs::remove_file(cache_file);
+                                    state.game_cover_cache.remove(&game.name);
+                                    state
+                                        .snapshot
+                                        .config
+                                        .hidden_game_covers
+                                        .retain(|g| !g.eq_ignore_ascii_case(&game.name));
+                                    state
+                                        .snapshot
+                                        .config
+                                        .custom_game_covers
+                                        .remove(&game.name);
+                                    cover_changed = true;
+                                    ui.close_menu();
+                                }
+                            } else if ui.button("Use SteamGridDB Covers...").clicked() {
+                                state.navigate(NavTab::Settings);
+                                state.settings_category = SettingsCategory::Personalization;
+                                ui.close_menu();
+                            }
+                            if !cover_hidden {
+                                if ui.button("Remove Cover (Use Latest Clip)").clicked() {
+                                    state
+                                        .snapshot
+                                        .config
+                                        .custom_game_covers
+                                        .remove(&game.name);
+                                    state
+                                        .snapshot
+                                        .config
+                                        .hidden_game_covers
+                                        .push(game.name.clone());
+                                    cover_changed = true;
+                                    ui.close_menu();
+                                }
+                            } else if !state.snapshot.config.steamgriddb_api_key.trim().is_empty()
+                                && ui.button("Restore SteamGridDB Cover").clicked()
+                            {
+                                state
+                                    .snapshot
+                                    .config
+                                    .hidden_game_covers
+                                    .retain(|g| !g.eq_ignore_ascii_case(&game.name));
+                                cover_changed = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Recommended: 16:9 (640×360 or 1280×720)")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.label(
+                                RichText::new("Supports PNG, JPG, WebP, BMP, GIF")
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+
+                        if cover_changed {
+                            state.send_sync(
+                                IpcRequest::UpdateConfig(state.snapshot.config.clone()),
+                                now_secs,
+                            );
+                        }
+
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                            && !cover_changed
+                        {
                             if state.filter_pill == FilterPill::Game(game.name.clone()) {
                                 state.filter_pill = FilterPill::AllClips;
                             } else {
                                 state.filter_pill = FilterPill::Game(game.name.clone());
                             }
                         }
+                        });
                     }
                 });
 
@@ -1479,7 +1761,7 @@ fn render_home(
 fn render_empty_library_state(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
     let accent = ThemeAccent::from_config(&state.snapshot.config);
     let hw = state.snapshot.hardware.clone();
-    let hk = state.snapshot.config.hotkey_save_clip.clone();
+    let hk = rewind::win_ffi::hotkey_display_label(&state.snapshot.config.hotkey_save_clip);
 
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
@@ -3137,6 +3419,16 @@ fn render_settings(
                             accent.color(),
                             || state.rebind_target = RebindTarget::AddBookmark,
                         );
+                        settings_divider(ui);
+                        hotkey_row(
+                            ui,
+                            "Toggle Recording",
+                            "Start or stop continuous manual game/screen recording",
+                            &state.snapshot.config.hotkey_toggle_recording,
+                            state.rebind_target == RebindTarget::ToggleRecording,
+                            accent.color(),
+                            || state.rebind_target = RebindTarget::ToggleRecording,
+                        );
                     });
 
                     ui.add_space(18.0);
@@ -3723,6 +4015,7 @@ fn render_settings(
                                         "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download real game cover icons for Home, Folders, and filter pills. Leave blank for default letter badges.",
                                     );
                                     if key_resp.changed() {
+                                        state.clear_game_icon_cache();
                                         cfg_changed = true;
                                     }
                                     if key_resp.lost_focus() {
@@ -3750,7 +4043,7 @@ fn render_settings(
                                         accent.color(),
                                         rf_fg,
                                     ) {
-                                        state.clear_game_icon_cache();
+                                        state.refresh_all_game_assets();
                                         cfg_changed = true;
                                     }
                                 });
@@ -6175,12 +6468,17 @@ fn hotkey_row(
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let is_disabled = keycap.trim().is_empty() || keycap.eq_ignore_ascii_case("None");
+            let display_owned = if rebinding || is_disabled {
+                String::new()
+            } else {
+                rewind::win_ffi::hotkey_display_label(keycap)
+            };
             let label = if rebinding {
                 "Press key..."
             } else if is_disabled {
                 "None"
             } else {
-                keycap
+                &display_owned
             };
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(98.0, 30.0), Sense::click());
             let bg = if rebinding {
@@ -7036,19 +7334,28 @@ fn render_close_notice_modal(ctx: &egui::Context, state: &mut RewindUiState) {
                 egui::UiBuilder::new().max_rect(modal_rect.shrink2(Vec2::new(22.0, 18.0))),
                 |ui| {
                     ui.vertical(|ui| {
+                        let (notice_title, notice_body) = if state.snapshot.recording_active {
+                            (
+                                "Manual recording is active",
+                                "Closing this window keeps Rewind recording in your system tray until you stop it via hotkey or tray menu.",
+                            )
+                        } else {
+                            (
+                                "Rewind is still running",
+                                "Closing this window keeps Rewind running in your system tray so your hotkeys stay active. Open it anytime from the tray icon.",
+                            )
+                        };
                         ui.label(
-                            RichText::new("Rewind is still recording")
+                            RichText::new(notice_title)
                                 .size(16.5)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(
-                                "Closing this window keeps Rewind running in your system tray so your replay hotkey stays active. Open it anytime from the tray icon.",
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
+                            RichText::new(notice_body)
+                                .size(12.5)
+                                .color(TEXT_MUTED),
                         );
                         ui.add_space(16.0);
                         let chk_id = Id::new("dont_remind_close_chk");
@@ -8237,7 +8544,9 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                     let hk_lbl = if is_rebinding {
                                         "Press any key...".to_owned()
                                     } else {
-                                        state.snapshot.config.hotkey_save_clip.clone()
+                                        rewind::win_ffi::hotkey_display_label(
+                                            &state.snapshot.config.hotkey_save_clip,
+                                        )
                                     };
                                     if onboarding_pill(ui, &hk_lbl, is_rebinding, ac) {
                                         state.rebind_target = if is_rebinding {

@@ -59,6 +59,12 @@ pub struct DaemonSnapshot {
     pub auto_close_ui_counter: u64,
     #[serde(default)]
     pub daemon_pid: u32,
+    #[serde(default)]
+    pub recording_active: bool,
+    #[serde(default)]
+    pub recording_elapsed_secs: u64,
+    #[serde(default)]
+    pub recording_target_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +74,7 @@ pub enum IpcRequest {
     SetReplay(bool),
     SetCaptureSource(Option<String>),
     SaveClipNow,
+    ToggleRecording,
     UpdateConfig(AppConfig),
     ToggleFavorite { id: i64 },
     RenameClip { id: i64, title: String },
@@ -170,7 +177,7 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
         return (true, resp.snapshot);
     }
 
-    let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleInstance");
+    let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
     let already_running = unsafe {
         match OpenMutexW(
             SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),

@@ -361,6 +361,8 @@ pub struct AppConfig {
     pub hotkey_save_clip: String,
     pub hotkey_toggle_mic: String,
     pub hotkey_add_bookmark: String,
+    #[serde(default = "default_hotkey_toggle_recording")]
+    pub hotkey_toggle_recording: String,
 
     pub clips_folder: String,
     pub max_storage_gb: u32,
@@ -394,6 +396,10 @@ pub struct AppConfig {
     pub profile_name: String,
     #[serde(default)]
     pub profile_avatar_path: String,
+    #[serde(default)]
+    pub custom_game_covers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub hidden_game_covers: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -419,6 +425,7 @@ impl Default for AppConfig {
             hotkey_save_clip: "F8".to_owned(),
             hotkey_toggle_mic: "Ctrl+M".to_owned(),
             hotkey_add_bookmark: "F9".to_owned(),
+            hotkey_toggle_recording: default_hotkey_toggle_recording(),
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
             max_storage_gb: 100,
             auto_delete_oldest: true,
@@ -444,11 +451,17 @@ impl Default for AppConfig {
             auto_switch_to_game: false,
             profile_name: String::new(),
             profile_avatar_path: String::new(),
+            custom_game_covers: std::collections::BTreeMap::new(),
+            hidden_game_covers: Vec::new(),
         }
     }
 }
 
 pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
+
+fn default_hotkey_toggle_recording() -> String {
+    "F10".to_owned()
+}
 
 fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if cfg.discord_app_id.trim().is_empty() {

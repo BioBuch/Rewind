@@ -146,7 +146,11 @@ unsafe fn resolve_wavein_endpoint_id(device_hint: &str) -> Option<Vec<u16>> {
         }
     }
 
-    let chosen = best_idx.or(mic_fallback_idx)?;
+    let chosen = if hint.is_empty() || hint == "default input device" {
+        mic_fallback_idx?
+    } else {
+        best_idx?
+    };
     let mut cb_bytes: u32 = 0;
     if waveInMessage(
         chosen as usize,
@@ -625,7 +629,7 @@ impl WasapiTrackStream {
                             self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
                         }
                     }
-                    let dur_100ns = (((out_frames as i64) * 10_000_000) / 48_000).max(1);
+                    let dur_100ns = (((out_frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
                     raw_chunks.push((pcm, dur_100ns));
                 }
             }
@@ -654,7 +658,7 @@ impl WasapiTrackStream {
             let now = qpc_now_100ns();
             let ideal_start = (now - total_dur_100ns).max(0);
             if self.last_packet_qpc == 0
-                || (ideal_start - self.last_packet_qpc).abs() > 400_000
+                || ideal_start > self.last_packet_qpc + 400_000
             {
                 self.last_packet_qpc = ideal_start;
             }
@@ -767,7 +771,21 @@ impl Drop for WasapiTrackStream {
 
 pub fn play_clip_chime() {
     static CHIME_WAV: OnceLock<Vec<u8>> = OnceLock::new();
-    let wav = CHIME_WAV.get_or_init(build_clip_chime_wav);
+    play_cached_wav(&CHIME_WAV, build_clip_chime_wav);
+}
+
+pub fn play_record_start_chime() {
+    static REC_START_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    play_cached_wav(&REC_START_WAV, || build_two_tone_wav(523.25, 783.99));
+}
+
+pub fn play_record_stop_chime() {
+    static REC_STOP_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    play_cached_wav(&REC_STOP_WAV, || build_two_tone_wav(783.99, 523.25));
+}
+
+fn play_cached_wav(cell: &OnceLock<Vec<u8>>, build: fn() -> Vec<u8>) {
+    let wav = cell.get_or_init(build);
     unsafe {
         let _ = PlaySoundW(
             PCWSTR(wav.as_ptr().cast()),
@@ -778,6 +796,10 @@ pub fn play_clip_chime() {
 }
 
 fn build_clip_chime_wav() -> Vec<u8> {
+    build_two_tone_wav(587.33, 880.0)
+}
+
+fn build_two_tone_wav(f1: f32, f2: f32) -> Vec<u8> {
     let sample_rate = 48_000_usize;
     let total_samples = (sample_rate * 230) / 1000;
     let data_bytes = (total_samples * 4) as u32;
@@ -808,11 +830,14 @@ fn build_clip_chime_wav() -> Vec<u8> {
             let t2 = (i - split) as f32 / sample_rate as f32;
             let env_a = (t2 / 0.008).min(1.0);
             let env_d = (-t2 * 14.0).exp();
-            ((TAU * 880.0 * t2).sin() * 0.72 + (TAU * 1318.5 * t2).sin() * 0.28) * env_a * env_d
+            ((TAU * f2 * t2).sin() * 0.72 + (TAU * (f2 * 1.5) * t2).sin() * 0.28)
+                * env_a
+                * env_d
         } else {
             0.0
         };
-        let note1 = ((TAU * 587.33 * t).sin() * 0.75 + (TAU * 1174.66 * t).sin() * 0.25) * note1_env;
+        let note1 = ((TAU * f1 * t).sin() * 0.75 + (TAU * (f1 * 2.0) * t).sin() * 0.25)
+            * note1_env;
         let mixed = ((note1 * 0.45 + note2 * 0.65) * 0.34).clamp(-0.95, 0.95);
         let s = (mixed * 32767.0) as i16;
         let bytes = s.to_le_bytes();

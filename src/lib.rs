@@ -9,6 +9,7 @@ pub mod game_icons;
 pub mod ipc;
 pub mod library;
 pub mod player;
+pub mod recorder;
 pub mod remuxer;
 pub mod ring_buffer;
 pub mod transcoder;

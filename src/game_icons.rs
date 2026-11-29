@@ -1,6 +1,6 @@
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use image::imageops::FilterType;
@@ -19,9 +19,13 @@ pub fn is_fetchable_game(game_name: &str) -> bool {
     !matches!(lower.as_str(), "desktop" | "unknown" | "general")
 }
 
-pub fn cache_path_for_game(game_name: &str) -> PathBuf {
+fn game_slug(game_name: &str) -> String {
     let mut slug = String::with_capacity(game_name.len());
+    let mut has_non_ascii = false;
     for ch in game_name.trim().chars() {
+        if !ch.is_ascii() {
+            has_non_ascii = true;
+        }
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
         } else if !slug.ends_with('_') {
@@ -29,10 +33,48 @@ pub fn cache_path_for_game(game_name: &str) -> PathBuf {
         }
     }
     let trimmed = slug.trim_matches('_');
-    let fname = if trimmed.is_empty() { "game" } else { trimmed };
+    if trimmed.is_empty() || has_non_ascii {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in game_name.trim().to_lowercase().as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        let base = if trimmed.is_empty() { "game" } else { trimmed };
+        format!("{base}_{h:08x}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn save_png_atomic(img: &image::DynamicImage, cache_path: &Path) -> Option<PathBuf> {
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = cache_path.with_extension(format!("png.tmp.{}", std::process::id()));
+    if img.save_with_format(&tmp, image::ImageFormat::Png).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    if fs::rename(&tmp, cache_path).is_err() {
+        let _ = fs::remove_file(cache_path);
+        if fs::rename(&tmp, cache_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(cache_path.to_path_buf())
+}
+
+pub fn cache_path_for_game(game_name: &str) -> PathBuf {
     AppConfig::app_data_dir()
         .join("game_icons")
-        .join(format!("{fname}.png"))
+        .join(format!("{}.png", game_slug(game_name)))
+}
+
+pub fn cover_cache_path_for_game(game_name: &str) -> PathBuf {
+    AppConfig::app_data_dir()
+        .join("game_covers")
+        .join(format!("{}.png", game_slug(game_name)))
 }
 
 pub fn url_encode(s: &str) -> String {
@@ -179,13 +221,59 @@ pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathB
     };
     let resized = image::imageops::resize(&cropped, 64, 64, FilterType::CatmullRom);
 
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    save_png_atomic(&image::DynamicImage::ImageRgba8(resized), &cache_path)
+}
+
+pub fn fetch_and_cache_game_cover(game_name: &str, api_key: &str) -> Option<PathBuf> {
+    if !is_fetchable_game(game_name) {
+        return None;
     }
-    resized
-        .save_with_format(&cache_path, image::ImageFormat::Png)
-        .ok()?;
-    Some(cache_path)
+    let cache_path = cover_cache_path_for_game(game_name);
+    if cache_path.exists() {
+        return Some(cache_path);
+    }
+    let key = api_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+
+    let encoded = url_encode(game_name);
+    let search_url = format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}");
+    let search_bytes = curl_get_bytes(&search_url, Some(key), "8")?;
+    let search_json: serde_json::Value = serde_json::from_slice(&search_bytes).ok()?;
+    let candidate_ids = pick_best_game_ids(&search_json, game_name);
+
+    let mut img_url = None;
+    for game_id in candidate_ids {
+        let wide_grid_url = format!(
+            "https://www.steamgriddb.com/api/v2/grids/game/{game_id}?dimensions=920x430,460x215&types=static"
+        );
+        img_url = curl_get_bytes(&wide_grid_url, Some(key), "8")
+            .and_then(|b| pick_icon_url(&b))
+            .or_else(|| {
+                let hero_url = format!(
+                    "https://www.steamgriddb.com/api/v2/heroes/game/{game_id}?types=static"
+                );
+                curl_get_bytes(&hero_url, Some(key), "8").and_then(|b| pick_icon_url(&b))
+            })
+            .or_else(|| {
+                let any_grid_url = format!(
+                    "https://www.steamgriddb.com/api/v2/grids/game/{game_id}?types=static"
+                );
+                curl_get_bytes(&any_grid_url, Some(key), "8").and_then(|b| pick_icon_url(&b))
+            });
+        if img_url.is_some() {
+            break;
+        }
+    }
+    let img_url = img_url?;
+
+    let img_bytes = curl_get_bytes(&img_url, None, "10")?;
+    let mut dyn_img = image::load_from_memory(&img_bytes).ok()?;
+    if dyn_img.width() > 960 || dyn_img.height() > 540 {
+        dyn_img = dyn_img.resize(960, 540, FilterType::CatmullRom);
+    }
+    save_png_atomic(&dyn_img, &cache_path)
 }
 
 #[cfg(test)]
@@ -200,6 +288,10 @@ mod tests {
         assert!(!is_fetchable_game(""));
         let p = cache_path_for_game("Counter-Strike 2");
         assert!(p.to_string_lossy().ends_with("counter_strike_2.png"));
+        assert_ne!(
+            cover_cache_path_for_game("原神"),
+            cover_cache_path_for_game("崩壊")
+        );
 
         let sample = serde_json::json!({
             "data": [

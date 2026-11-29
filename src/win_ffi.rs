@@ -31,12 +31,16 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_F1,
-    VK_F10, VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2,
-    VK_F20, VK_F21, VK_F22, VK_F23, VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
-    VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
-    VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyNameTextW, MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL,
+    VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F13,
+    VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23,
+    VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT,
+    VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3,
+    VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_102,
+    VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SCROLL,
+    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -401,12 +405,12 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<(u32, u32)> {
     let mut mods = MOD_NOREPEAT.0;
     let mut main_vk: Option<u16> = None;
 
-    for part in combo.split('+').map(str::trim) {
+    for part in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
         match part.to_ascii_uppercase().as_str() {
             "CTRL" | "CONTROL" => mods |= MOD_CONTROL.0,
             "ALT" => mods |= MOD_ALT.0,
             "SHIFT" => mods |= MOD_SHIFT.0,
-            other => main_vk = parse_vk(other),
+            other => main_vk = Some(parse_vk(other)?),
         }
     }
 
@@ -670,6 +674,213 @@ pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
     }
 }
 
+fn vk_from_layout_char(ch: char, fallback: u16) -> u16 {
+    let res = unsafe { VkKeyScanW(ch as u16) };
+    if res != -1 && ((res >> 8) & 0xFF) == 0 {
+        (res as u16) & 0xFF
+    } else {
+        fallback
+    }
+}
+
+fn vk_to_token(vk: u16) -> Option<String> {
+    let s = match vk {
+        x if x == VK_F1.0 => "F1",
+        x if x == VK_F2.0 => "F2",
+        x if x == VK_F3.0 => "F3",
+        x if x == VK_F4.0 => "F4",
+        x if x == VK_F5.0 => "F5",
+        x if x == VK_F6.0 => "F6",
+        x if x == VK_F7.0 => "F7",
+        x if x == VK_F8.0 => "F8",
+        x if x == VK_F9.0 => "F9",
+        x if x == VK_F10.0 => "F10",
+        x if x == VK_F11.0 => "F11",
+        x if x == VK_F12.0 => "F12",
+        x if x == VK_F13.0 => "F13",
+        x if x == VK_F14.0 => "F14",
+        x if x == VK_F15.0 => "F15",
+        x if x == VK_F16.0 => "F16",
+        x if x == VK_F17.0 => "F17",
+        x if x == VK_F18.0 => "F18",
+        x if x == VK_F19.0 => "F19",
+        x if x == VK_F20.0 => "F20",
+        x if x == VK_F21.0 => "F21",
+        x if x == VK_F22.0 => "F22",
+        x if x == VK_F23.0 => "F23",
+        x if x == VK_F24.0 => "F24",
+        x if x == VK_SPACE.0 => "Space",
+        x if x == VK_TAB.0 => "Tab",
+        x if x == VK_RETURN.0 => "Enter",
+        x if x == VK_BACK.0 => "Backspace",
+        x if x == VK_INSERT.0 => "Insert",
+        x if x == VK_DELETE.0 => "Delete",
+        x if x == VK_HOME.0 => "Home",
+        x if x == VK_END.0 => "End",
+        x if x == VK_PRIOR.0 => "PageUp",
+        x if x == VK_NEXT.0 => "PageDown",
+        x if x == VK_UP.0 => "Up",
+        x if x == VK_DOWN.0 => "Down",
+        x if x == VK_LEFT.0 => "Left",
+        x if x == VK_RIGHT.0 => "Right",
+        x if x == VK_NUMPAD0.0 => "Numpad0",
+        x if x == VK_NUMPAD1.0 => "Numpad1",
+        x if x == VK_NUMPAD2.0 => "Numpad2",
+        x if x == VK_NUMPAD3.0 => "Numpad3",
+        x if x == VK_NUMPAD4.0 => "Numpad4",
+        x if x == VK_NUMPAD5.0 => "Numpad5",
+        x if x == VK_NUMPAD6.0 => "Numpad6",
+        x if x == VK_NUMPAD7.0 => "Numpad7",
+        x if x == VK_NUMPAD8.0 => "Numpad8",
+        x if x == VK_NUMPAD9.0 => "Numpad9",
+        x if x == VK_MULTIPLY.0 => "Numpad*",
+        x if x == VK_ADD.0 => "NumpadAdd",
+        x if x == VK_SUBTRACT.0 => "Numpad-",
+        x if x == VK_DECIMAL.0 => "Numpad.",
+        x if x == VK_DIVIDE.0 => "Numpad/",
+        x if x == VK_SNAPSHOT.0 => "PrintScreen",
+        x if x == VK_PAUSE.0 => "Pause",
+        x if x == VK_SCROLL.0 => "ScrollLock",
+        x if x == VK_CAPITAL.0 => "CapsLock",
+        x if x == VK_NUMLOCK.0 => "NumLock",
+        x if x == VK_OEM_1.0 => "OEM_1",
+        x if x == VK_OEM_PLUS.0 => "OEM_PLUS",
+        x if x == VK_OEM_COMMA.0 => "OEM_COMMA",
+        x if x == VK_OEM_MINUS.0 => "OEM_MINUS",
+        x if x == VK_OEM_PERIOD.0 => "OEM_PERIOD",
+        x if x == VK_OEM_2.0 => "OEM_2",
+        x if x == VK_OEM_3.0 => "OEM_3",
+        x if x == VK_OEM_4.0 => "OEM_4",
+        x if x == VK_OEM_5.0 => "OEM_5",
+        x if x == VK_OEM_6.0 => "OEM_6",
+        x if x == VK_OEM_7.0 => "OEM_7",
+        x if x == VK_OEM_8.0 => "OEM_8",
+        x if x == VK_OEM_102.0 => "OEM_102",
+        0x30..=0x39 | 0x41..=0x5A => return Some((vk as u8 as char).to_string()),
+        _ => return Some(format!("VK_0x{vk:02X}")),
+    };
+    Some(s.to_owned())
+}
+
+pub fn poll_pressed_hotkey_combo() -> Option<String> {
+    unsafe {
+        if find_own_main_hwnd()
+            != Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow())
+        {
+            return None;
+        }
+        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+        let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        if !ctrl_down
+            && !alt_down
+            && !shift_down
+            && (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0
+        {
+            return Some("None".to_owned());
+        }
+        for vk in 0x08_u16..=0xFE {
+            if matches!(
+                vk,
+                0x0A..=0x0B
+                    | 0x0E..=0x0F
+                    | 0x10..=0x12
+                    | 0x15..=0x1A
+                    | 0x1B..=0x1F
+                    | 0x3A..=0x40
+                    | 0x5B..=0x5F
+                    | 0x88..=0x8F
+                    | 0x92..=0x9F
+                    | 0xA0..=0xA5
+                    | 0xB8..=0xB9
+                    | 0xC1..=0xDA
+                    | 0xE0..=0xE1
+                    | 0xE3..=0xE4
+                    | 0xE6..=0xFF
+            ) {
+                continue;
+            }
+            if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                let token = vk_to_token(vk)?;
+                let mut parts: Vec<String> = Vec::new();
+                if ctrl_down {
+                    parts.push("Ctrl".to_owned());
+                }
+                if alt_down {
+                    parts.push("Alt".to_owned());
+                }
+                if shift_down {
+                    parts.push("Shift".to_owned());
+                }
+                parts.push(token);
+                return Some(parts.join("+"));
+            }
+        }
+        None
+    }
+}
+
+fn friendly_media_vk_label(vk: u16) -> Option<&'static str> {
+    match vk {
+        0xAD => Some("Mute"),
+        0xAE => Some("Vol-"),
+        0xAF => Some("Vol+"),
+        0xB0 => Some("Next"),
+        0xB1 => Some("Prev"),
+        0xB2 => Some("Stop"),
+        0xB3 => Some("Play/Pause"),
+        _ => None,
+    }
+}
+
+pub fn hotkey_display_label(combo: &str) -> String {
+    let parts: Vec<String> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let up = part.to_ascii_uppercase();
+            if up == "NUMPADADD" {
+                return "Numpad+".to_owned();
+            }
+            if up.starts_with("OEM_") || up.starts_with("VK_0X") {
+                if let Some(vk) = parse_vk(&up) {
+                    if let Some(media) = friendly_media_vk_label(vk) {
+                        return media.to_owned();
+                    }
+                    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+                    if scan != 0 {
+                        let ext = if matches!(
+                            vk,
+                            0x21..=0x28 | 0x2D..=0x2E | 0x6F | 0x90 | 0xE2
+                        ) {
+                            0x0100_0000_i32
+                        } else {
+                            0
+                        };
+                        let mut buf = [0_u16; 32];
+                        let len = unsafe {
+                            GetKeyNameTextW(((scan as i32) << 16) | ext, &mut buf)
+                        };
+                        if len > 0 {
+                            let label = String::from_utf16_lossy(&buf[..len as usize]);
+                            if !label.trim().is_empty() {
+                                return label;
+                            }
+                        }
+                    }
+                }
+            }
+            part.to_owned()
+        })
+        .collect();
+    if parts.is_empty() {
+        "None".to_owned()
+    } else {
+        parts.join("+")
+    }
+}
+
 fn parse_vk(name: &str) -> Option<u16> {
     match name {
         "F1" => Some(VK_F1.0),
@@ -710,17 +921,54 @@ fn parse_vk(name: &str) -> Option<u16> {
         "DOWN" => Some(VK_DOWN.0),
         "LEFT" => Some(VK_LEFT.0),
         "RIGHT" => Some(VK_RIGHT.0),
-        "-" => Some(VK_OEM_MINUS.0),
-        "=" | "PLUS" => Some(VK_OEM_PLUS.0),
-        "[" => Some(VK_OEM_4.0),
-        "]" => Some(VK_OEM_6.0),
-        "\\" => Some(VK_OEM_5.0),
-        ";" => Some(VK_OEM_1.0),
-        "'" => Some(VK_OEM_7.0),
-        "," => Some(VK_OEM_COMMA.0),
-        "." => Some(VK_OEM_PERIOD.0),
-        "/" => Some(VK_OEM_2.0),
-        "`" => Some(VK_OEM_3.0),
+        "NUMPAD0" => Some(VK_NUMPAD0.0),
+        "NUMPAD1" => Some(VK_NUMPAD1.0),
+        "NUMPAD2" => Some(VK_NUMPAD2.0),
+        "NUMPAD3" => Some(VK_NUMPAD3.0),
+        "NUMPAD4" => Some(VK_NUMPAD4.0),
+        "NUMPAD5" => Some(VK_NUMPAD5.0),
+        "NUMPAD6" => Some(VK_NUMPAD6.0),
+        "NUMPAD7" => Some(VK_NUMPAD7.0),
+        "NUMPAD8" => Some(VK_NUMPAD8.0),
+        "NUMPAD9" => Some(VK_NUMPAD9.0),
+        "NUMPAD*" => Some(VK_MULTIPLY.0),
+        "NUMPADADD" | "NUMPAD+" => Some(VK_ADD.0),
+        "NUMPAD-" => Some(VK_SUBTRACT.0),
+        "NUMPAD." => Some(VK_DECIMAL.0),
+        "NUMPAD/" => Some(VK_DIVIDE.0),
+        "PRINTSCREEN" => Some(VK_SNAPSHOT.0),
+        "PAUSE" => Some(VK_PAUSE.0),
+        "SCROLLLOCK" => Some(VK_SCROLL.0),
+        "CAPSLOCK" => Some(VK_CAPITAL.0),
+        "NUMLOCK" => Some(VK_NUMLOCK.0),
+        "OEM_1" => Some(VK_OEM_1.0),
+        "OEM_PLUS" => Some(VK_OEM_PLUS.0),
+        "OEM_COMMA" => Some(VK_OEM_COMMA.0),
+        "OEM_MINUS" => Some(VK_OEM_MINUS.0),
+        "OEM_PERIOD" => Some(VK_OEM_PERIOD.0),
+        "OEM_2" => Some(VK_OEM_2.0),
+        "OEM_3" => Some(VK_OEM_3.0),
+        "OEM_4" => Some(VK_OEM_4.0),
+        "OEM_5" => Some(VK_OEM_5.0),
+        "OEM_6" => Some(VK_OEM_6.0),
+        "OEM_7" => Some(VK_OEM_7.0),
+        "OEM_8" => Some(VK_OEM_8.0),
+        "OEM_102" => Some(VK_OEM_102.0),
+        "-" => Some(vk_from_layout_char('-', VK_OEM_MINUS.0)),
+        "=" => Some(vk_from_layout_char('=', VK_OEM_PLUS.0)),
+        "PLUS" => Some(vk_from_layout_char('+', VK_OEM_PLUS.0)),
+        "[" => Some(vk_from_layout_char('[', VK_OEM_4.0)),
+        "]" => Some(vk_from_layout_char(']', VK_OEM_6.0)),
+        "\\" => Some(vk_from_layout_char('\\', VK_OEM_5.0)),
+        ";" => Some(vk_from_layout_char(';', VK_OEM_1.0)),
+        "'" => Some(vk_from_layout_char('\'', VK_OEM_7.0)),
+        "," => Some(vk_from_layout_char(',', VK_OEM_COMMA.0)),
+        "." => Some(vk_from_layout_char('.', VK_OEM_PERIOD.0)),
+        "/" => Some(vk_from_layout_char('/', VK_OEM_2.0)),
+        "`" => Some(vk_from_layout_char('`', VK_OEM_3.0)),
+        s if s.starts_with("VK_0X") => u16::from_str_radix(&s[5..], 16)
+            .ok()
+            .filter(|&v| (0x08..=0xFE).contains(&v) && !matches!(v, 0x10..=0x12 | 0xA0..=0xA5)),
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphanumeric() {
@@ -730,6 +978,26 @@ fn parse_vk(name: &str) -> Option<u16> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_hotkey_combos() {
+        assert_eq!(parse_hotkey_combo("F8").map(|(_, vk)| vk), Some(VK_F8.0 as u32));
+        assert_eq!(parse_hotkey_combo("F13").map(|(_, vk)| vk), Some(VK_F13.0 as u32));
+        assert_eq!(parse_hotkey_combo("Numpad0").map(|(_, vk)| vk), Some(VK_NUMPAD0.0 as u32));
+        assert_eq!(parse_hotkey_combo("NumpadAdd").map(|(_, vk)| vk), Some(VK_ADD.0 as u32));
+        assert_eq!(parse_hotkey_combo("OEM_2").map(|(_, vk)| vk), Some(VK_OEM_2.0 as u32));
+        assert_eq!(parse_hotkey_combo("OEM_102").map(|(_, vk)| vk), Some(VK_OEM_102.0 as u32));
+        assert_eq!(parse_hotkey_combo("VK_0xB3").map(|(_, vk)| vk), Some(0xB3));
+        assert_eq!(parse_hotkey_combo("Ctrl+F8+").map(|(_, vk)| vk), Some(VK_F8.0 as u32));
+        assert!(parse_hotkey_combo("VK_0x10").is_none());
+        assert!(parse_hotkey_combo("Ctrl+M").is_some());
+        assert!(parse_hotkey_combo("None").is_none());
     }
 }
 

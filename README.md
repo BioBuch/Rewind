@@ -15,7 +15,7 @@
 
 ---
 
-Rewind captures your gameplay in the background using a rolling RAM buffer and saves crisp, synchronized MP4 clips on a single keypress — without cloud accounts, telemetry, or heavy overlays.
+Rewind captures your gameplay in the background using a rolling RAM buffer — and lets you toggle manual game or screen recording anytime — saving crisp, synchronized MP4/MKV clips without cloud accounts, telemetry, or heavy overlays.
 
 ## Screenshots
 
@@ -51,6 +51,7 @@ OBS Studio                     ████████████████�
 - **Zero-Lag RAM Ring Buffer** — Keeps the last `15s`–`5m` in system RAM (`64–768 MB` budget) so your SSD isn't constantly worn down by temp writes.
 - **Zero-Copy GPU Capture & Encoding** — Captures via **Windows Graphics Capture (`WGC`)** and **DXGI Desktop Duplication** with automatic alt-tab/display recovery, keeping frames on the GPU (`D3D11` → `Media Foundation`, zero CPU readback) for **NVIDIA (`NVENC`)**, **AMD (`AMF`)**, and **Intel (`QuickSync`)** in `HEVC`, `AV1`, or `H.264` up to `4K 120fps`.
 - **GPU CAS Sharpening** — Optional Direct3D 11 Contrast-Adaptive Sharpening compute shader (`Light` / `Medium`) applied directly on the GPU before encoding.
+- **Toggle Manual Game & Screen Recording** — Start/stop continuous recording anytime from the top bar (`Rec`), global hotkey (`F10`), or tray menu with rising/falling start/stop audio chimes. Packets spool directly to disk so long recordings keep RAM usage flat.
 - **Post-Clip Reaction Buffer** — Add `+5s`, `+10s`, or `+15s` after pressing your save hotkey so you never cut off your friends' reactions.
 - **Hook-Free Game Detection** — Detects active games via foreground window titles and classes (`SetWinEventHook`) only. Never opens game process handles, reads memory, or injects overlay DLLs. Supports custom/ignored game lists and manual `Desktop` capture.
 
@@ -62,7 +63,7 @@ OBS Studio                     ████████████████�
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.
 - **SQLite Clip Library & Auto-Cleanup** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, an 8-second **Undo Delete**, and automatic cleanup of oldest non-favorite clips at your storage limit.
-- **Custom Looks, SteamGridDB & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, pull game icons via SteamGridDB, show live status on Discord Rich Presence, and update in one click from GitHub Releases.
+- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (international layouts, Numpad, media keys), show live status on Discord Rich Presence, and update in one click from GitHub Releases.
 
 ## How Rewind Compares
 
@@ -73,7 +74,7 @@ OBS Studio                     ████████████████�
 | **Zero-Copy GPU Capture Pipeline** | ✅ `D3D11` → `MFT` | ⚠️ | ✅ | ✅ |
 | **Multi-Track Audio (Game + Mic)** | ✅ Separate tracks | ⚠️ | ✅ | ✅ |
 | **No Electron / Overwolf Bloat** | ✅ Native Rust | ❌ | ✅ | ✅ |
-| **RAM Ring Buffer (SSD-friendly)** | ✅ | ❌ Disk | ❌ Disk | ✅ |
+| **RAM Ring Buffer + Manual Recording** | ✅ | ⚠️ Disk-only | ✅ | ✅ |
 | **1-Click Discord `< 10 MB` Export** | ✅ | ❌ Paid / Cloud | ❌ | ❌ |
 | **Built-in Library & Lossless Trim** | ✅ | ✅ | ⚠️ Basic | ❌ |
 | **No DLL / Overlay Injection** | ✅ | ❌ | ⚠️ Overlay | ⚠️ Game Capture |

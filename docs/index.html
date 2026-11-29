@@ -32,7 +32,7 @@
       "license": "https://www.gnu.org/licenses/gpl-3.0.html",
       "url": "https://biobuch.github.io/Rewind/",
       "downloadUrl": "https://github.com/BioBuch/Rewind/releases/latest/download/Rewind-Setup-x64.exe",
-      "softwareVersion": "1.2.1",
+      "softwareVersion": "1.3.0",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     }
   ]
@@ -109,7 +109,7 @@
     <section class="pt-16 pb-10 text-center">
       <div class="badge badge-outline border-zinc-800 bg-zinc-900/70 text-zinc-300 gap-2 py-3 px-3.5 text-xs font-medium">
         <span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]"></span>
-        <span id="version-badge">v1.2.1 • Windows 11 x64 • GPL-3.0</span>
+        <span id="version-badge">v1.3.0 • Windows 11 x64 • GPL-3.0</span>
       </div>
 
       <h1 class="mt-6 text-4xl sm:text-5xl md:text-6xl font-bold tracking-tight leading-[1.07] max-w-3xl mx-auto bg-gradient-to-b from-white via-zinc-100 to-zinc-400 bg-clip-text text-transparent">
@@ -117,7 +117,7 @@
       </h1>
 
       <p class="mt-5 text-base sm:text-lg text-zinc-400 max-w-2xl mx-auto leading-relaxed">
-        A fast, local-only Windows 11 clipper written in pure Rust. Keep a rolling buffer in RAM, capture on any GPU, trim losslessly, and export under 10 MB for Discord.
+        A fast, local-only Windows 11 clipper and recorder written in pure Rust. Keep a rolling replay buffer in RAM or toggle manual game/screen recording, trim losslessly, and export under 10 MB for Discord.
       </p>
 
       <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
@@ -194,7 +194,7 @@
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">SSD Friendly</span>
             </div>
             <h3 class="font-semibold text-zinc-100">Zero-Lag RAM Ring Buffer</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Holds the last 15s to 5m in compressed RAM (64–768 MB budget) instead of wearing out your SSD with constant temp writes.</p>
+            <p class="text-sm text-zinc-400 leading-relaxed">Holds the last 15s to 5m in compressed RAM (64–768 MB) with optional +5s to +15s post-clip reaction buffer — no constant SSD temp writes.</p>
           </div>
         </div>
 
@@ -230,10 +230,10 @@
               <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
               </span>
-              <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">+5s to +15s</span>
+              <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Toggle Rec • F10</span>
             </div>
-            <h3 class="font-semibold text-zinc-100">Post-Clip Reaction Buffer</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Hit your save hotkey the moment a play happens and keep recording 5, 10, or 15 extra seconds so reactions stay in.</p>
+            <h3 class="font-semibold text-zinc-100">Manual Game &amp; Screen Recording</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed">Toggle continuous game or desktop recording from the top bar, <code class="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 text-xs">F10</code> hotkey, or tray with start/stop chimes and disk spooling.</p>
           </div>
         </div>
 
@@ -326,8 +326,8 @@
               </span>
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Personalize</span>
             </div>
-            <h3 class="font-semibold text-zinc-100">Profile, Themes &amp; SteamGridDB</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Set your Display Name and Profile Picture (PNG/JPG/WebP/BMP/GIF), add wallpapers with blur and accent extraction, and pull game icons via SteamGridDB.</p>
+            <h3 class="font-semibold text-zinc-100">Profile, Covers &amp; SteamGridDB</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed">Set your Display Name and Profile Picture, upload custom game covers (auto center-cropped) or pull official SteamGridDB covers + icons, and extract accent colors from wallpapers.</p>
           </div>
         </div>
 
@@ -339,8 +339,8 @@
               </span>
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Quality of Life</span>
             </div>
-            <h3 class="font-semibold text-zinc-100">Modern Installer, Discord RPC &amp; Updates</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Shadcn installer with Standard, Portable &amp; Clean Install modes, Esc hotkey unbinding, Discord Rich Presence, and 1-click GitHub updates.</p>
+            <h3 class="font-semibold text-zinc-100">Installer, Hotkeys &amp; Updates</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed">Shadcn installer (Standard, Portable &amp; Clean Install), layout-independent Win32 hotkeys (non-US, Numpad, media keys, Esc unbind), Discord RPC, and 1-click updates.</p>
           </div>
         </div>
       </div>

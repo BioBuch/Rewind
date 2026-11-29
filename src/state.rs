@@ -11,7 +11,10 @@ use image::imageops::FilterType;
 use rewind::app_icon::{export_ico_to_install_dir, render_icon_rgba};
 use rewind::capture::HardwareInfo;
 use rewind::config::AppConfig;
-use rewind::game_icons::{cache_path_for_game, fetch_and_cache_game_icon, is_fetchable_game};
+use rewind::game_icons::{
+    cache_path_for_game, cover_cache_path_for_game, fetch_and_cache_game_cover,
+    fetch_and_cache_game_icon, is_fetchable_game,
+};
 use rewind::ipc::{
     ensure_daemon_running_with_snapshot, send_request, DaemonSnapshot, IpcRequest, IpcResponse,
 };
@@ -90,6 +93,7 @@ pub enum RebindTarget {
     SaveClip,
     ToggleMic,
     AddBookmark,
+    ToggleRecording,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +237,10 @@ pub struct RewindUiState {
     game_icon_inflight: HashSet<String>,
     game_icon_rx: Receiver<(String, Option<PathBuf>)>,
     game_icon_tx: Sender<(String, Option<PathBuf>)>,
+    pub game_cover_cache: HashMap<String, Option<TextureHandle>>,
+    game_cover_inflight: HashSet<String>,
+    game_cover_rx: Receiver<(String, Option<PathBuf>)>,
+    game_cover_tx: Sender<(String, Option<PathBuf>)>,
 
     pub restarting_from_pid: Option<u32>,
     pub daemon_restart_started_at: f64,
@@ -276,6 +284,7 @@ impl RewindUiState {
         let (req_tx, req_rx) = mpsc::channel::<IpcRequest>();
         let (res_tx, res_rx) = mpsc::channel::<Result<IpcResponse, String>>();
         let (game_icon_tx, game_icon_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
+        let (game_cover_tx, game_cover_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
         let snapshot_inflight = Arc::new(AtomicBool::new(false));
         let inflight_bg = Arc::clone(&snapshot_inflight);
         thread::spawn(move || {
@@ -359,6 +368,10 @@ impl RewindUiState {
             game_icon_inflight: HashSet::new(),
             game_icon_rx,
             game_icon_tx,
+            game_cover_cache: HashMap::new(),
+            game_cover_inflight: HashSet::new(),
+            game_cover_rx,
+            game_cover_tx,
 
             restarting_from_pid: None,
             daemon_restart_started_at: 0.0,
@@ -423,6 +436,13 @@ impl RewindUiState {
     }
 
     pub fn send_sync(&mut self, req: IpcRequest, now_secs: f64) {
+        if matches!(req, IpcRequest::UpdateConfig(_)) {
+            self.pending_config_update = None;
+        } else if matches!(req, IpcRequest::PickFolder | IpcRequest::SetReplay(_)) {
+            if let Some(pending) = self.pending_config_update.take() {
+                let _ = send_request(&IpcRequest::UpdateConfig(pending));
+            }
+        }
         let is_save_clip = matches!(req, IpcRequest::SaveClipNow);
         match send_request(&req) {
             Ok(resp) => {
@@ -497,6 +517,13 @@ impl RewindUiState {
                 load_image_texture(ctx, &p, &format!("game_icon_{game_name}"))
             });
             self.game_icon_cache.insert(game_name, tex);
+        }
+        while let Ok((game_name, path_opt)) = self.game_cover_rx.try_recv() {
+            self.game_cover_inflight.remove(&game_name);
+            let tex = path_opt.and_then(|p| {
+                load_image_texture(ctx, &p, &format!("game_cover_{game_name}"))
+            });
+            self.game_cover_cache.insert(game_name, tex);
         }
 
         while let Ok(res) = self.ipc_rx.try_recv() {
@@ -636,7 +663,11 @@ impl RewindUiState {
                 }
             }
         }
-        let poll_interval = if self.restarting_from_pid.is_some() { 0.25 } else { 1.2 };
+        let poll_interval = if self.restarting_from_pid.is_some() || self.snapshot.recording_active {
+            0.25
+        } else {
+            1.2
+        };
         if now_secs - self.last_poll_secs >= poll_interval
             && !self.snapshot_inflight.swap(true, Ordering::AcqRel)
         {
@@ -645,6 +676,8 @@ impl RewindUiState {
         }
         let repaint_ms = if !self.daemon_connected || self.restarting_from_pid.is_some() {
             80
+        } else if self.snapshot.recording_active {
+            200
         } else {
             400
         };
@@ -704,6 +737,7 @@ impl RewindUiState {
             self.pending_config_update = Some(cfg);
             return;
         }
+        self.pending_config_update = None;
         self.send_sync(IpcRequest::UpdateConfig(cfg), now_secs);
     }
 
@@ -1102,9 +1136,51 @@ impl RewindUiState {
         None
     }
 
+    pub fn get_or_fetch_game_cover(
+        &mut self,
+        ctx: &egui::Context,
+        game_name: &str,
+    ) -> Option<TextureHandle> {
+        if let Some(cached) = self.game_cover_cache.get(game_name) {
+            return cached.clone();
+        }
+        if !is_fetchable_game(game_name) {
+            self.game_cover_cache.insert(game_name.to_owned(), None);
+            return None;
+        }
+        let disk_path = cover_cache_path_for_game(game_name);
+        if disk_path.exists() {
+            let tex = load_image_texture(ctx, &disk_path, &format!("game_cover_{game_name}"));
+            self.game_cover_cache
+                .insert(game_name.to_owned(), tex.clone());
+            return tex;
+        }
+        let api_key = self.snapshot.config.steamgriddb_api_key.trim().to_owned();
+        if api_key.is_empty() || self.game_cover_inflight.contains(game_name) {
+            return None;
+        }
+        self.game_cover_inflight.insert(game_name.to_owned());
+        let name_owned = game_name.to_owned();
+        let tx = self.game_cover_tx.clone();
+        thread::spawn(move || {
+            let res = fetch_and_cache_game_cover(&name_owned, &api_key);
+            let _ = tx.send((name_owned, res));
+        });
+        None
+    }
+
     pub fn clear_game_icon_cache(&mut self) {
         self.game_icon_cache.clear();
         self.game_icon_inflight.clear();
+        self.game_cover_cache.clear();
+        self.game_cover_inflight.clear();
+    }
+
+    pub fn refresh_all_game_assets(&mut self) {
+        let app_dir = AppConfig::app_data_dir();
+        let _ = std::fs::remove_dir_all(app_dir.join("game_icons"));
+        let _ = std::fs::remove_dir_all(app_dir.join("game_covers"));
+        self.clear_game_icon_cache();
     }
 
     pub fn apply_rebind(&mut self, combo: String, now_secs: f64) {
@@ -1112,6 +1188,7 @@ impl RewindUiState {
             RebindTarget::SaveClip => self.snapshot.config.hotkey_save_clip = combo,
             RebindTarget::ToggleMic => self.snapshot.config.hotkey_toggle_mic = combo,
             RebindTarget::AddBookmark => self.snapshot.config.hotkey_add_bookmark = combo,
+            RebindTarget::ToggleRecording => self.snapshot.config.hotkey_toggle_recording = combo,
             RebindTarget::None => return,
         }
         self.rebind_target = RebindTarget::None;
@@ -1235,6 +1312,9 @@ fn empty_snapshot() -> DaemonSnapshot {
         clip_flash_counter: 0,
         auto_close_ui_counter: 0,
         daemon_pid: 0,
+        recording_active: false,
+        recording_elapsed_secs: 0,
+        recording_target_name: None,
     }
 }
 

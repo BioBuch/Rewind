@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use rewind::app_icon::render_icon_rgba;
 use rewind::audio::{
-    enumerate_input_devices, enumerate_output_devices, play_clip_chime, WasapiTrackStream,
+    enumerate_input_devices, enumerate_output_devices, play_clip_chime, play_record_start_chime,
+    play_record_stop_chime, WasapiTrackStream,
 };
 use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo};
 use rewind::config::{AppConfig, BufferMode, VideoCodec};
@@ -45,6 +46,7 @@ use rewind::ipc::{
 use rewind::library::{
     import_external_clips, scan_external_clip_sources, total_disk_usage_bytes, ClipLibrary,
 };
+use rewind::recorder::RecordingSpooler;
 use rewind::remuxer::{mux_packets_to_file, probe_mp4_metadata, trim_mp4_lossless};
 
 fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
@@ -93,10 +95,12 @@ unsafe fn build_tray_nid(
 const HK_ID_SAVE: i32 = 1;
 const HK_ID_MIC: i32 = 2;
 const HK_ID_BOOKMARK: i32 = 3;
+const HK_ID_TOGGLE_RECORDING: i32 = 4;
 const MENU_OPEN_UI: usize = 1001;
 const MENU_SAVE_CLIP: usize = 1002;
 const MENU_TOGGLE_REPLAY: usize = 1003;
 const MENU_EXIT_DAEMON: usize = 1004;
+const MENU_TOGGLE_RECORDING: usize = 1005;
 
 struct DaemonCore {
     config: AppConfig,
@@ -113,6 +117,10 @@ struct DaemonCore {
     pending_undo: Option<(i64, i64)>,
     clip_flash_counter: u64,
     auto_close_ui_counter: u64,
+    recording_spooler: Option<RecordingSpooler>,
+    recording_target_name: Option<String>,
+    recording_forced_desktop: bool,
+    pending_finalizers: Vec<thread::JoinHandle<()>>,
 }
 
 impl DaemonCore {
@@ -170,6 +178,10 @@ impl DaemonCore {
             pending_undo: None,
             clip_flash_counter: 0,
             auto_close_ui_counter: 0,
+            recording_spooler: None,
+            recording_target_name: None,
+            recording_forced_desktop: false,
+            pending_finalizers: Vec::new(),
         }
     }
 
@@ -213,6 +225,12 @@ impl DaemonCore {
             clip_flash_counter: self.clip_flash_counter,
             auto_close_ui_counter: self.auto_close_ui_counter,
             daemon_pid: std::process::id(),
+            recording_active: self.recording_spooler.is_some(),
+            recording_elapsed_secs: self
+                .recording_spooler
+                .as_ref()
+                .map_or(0, RecordingSpooler::elapsed_secs),
+            recording_target_name: self.recording_target_name.clone(),
         }
     }
 }
@@ -394,62 +412,206 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
     ));
 
     thread::spawn(move || {
-        let res = mux_packets_to_file(
-            &out_clone,
+        let res = finalize_packets_to_library(
+            &core_bg,
             &packets,
+            &out_clone,
+            &title_clone,
+            &game_clone,
             w,
             h,
             fps,
             codec,
             container,
             sep_audio,
+            now,
         );
-        let probed_dur = if res.is_ok() {
-            let span_secs = match (
-                packets.iter().find(|p| p.track == PacketTrack::Video),
-                packets.iter().rfind(|p| p.track == PacketTrack::Video),
-            ) {
-                (Some(first), Some(last)) => {
-                    ((last.pts_100ns + last.duration_100ns - first.pts_100ns) as f32) / 10_000_000.0
-                }
-                _ => 0.5,
-            };
-            probe_mp4_metadata(&out_clone)
-                .map(|m| m.duration_secs)
-                .unwrap_or(span_secs)
-                .max(0.5)
-        } else {
-            0.5
-        };
         if let Ok(mut g) = core_bg.lock() {
             match res {
-                Ok(()) => {
-                    let _ = g.library.register_clip(
-                        &out_clone,
-                        Path::new(&g.config.clips_folder),
-                        &title_clone,
-                        &game_clone,
-                        probed_dur,
-                        w,
-                        h,
-                        fps,
-                        codec.short_name(),
-                        now,
-                    );
-                    let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
-                    let clips_root = PathBuf::from(&g.config.clips_folder);
-                    let auto_del = g.config.auto_delete_oldest;
-                    let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del);
-                    g.push_event(format!("Saved clip: {title_clone}"));
-                }
-                Err(e) => {
-                    g.push_event(format!("Clip save failed: {e}"));
-                }
+                Ok(()) => g.push_event(format!("Saved clip: {title_clone}")),
+                Err(e) => g.push_event(format!("Clip save failed: {e}")),
             }
         }
     });
 
     Ok(format!("Saving {title}..."))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_packets_to_library(
+    core_bg: &Arc<Mutex<DaemonCore>>,
+    packets: &[rewind::ring_buffer::EncodedPacket],
+    out_path: &Path,
+    title: &str,
+    game_name: &str,
+    w: u32,
+    h: u32,
+    fps: u32,
+    codec: VideoCodec,
+    container: rewind::config::ContainerFormat,
+    sep_audio: bool,
+    now: i64,
+) -> Result<(), String> {
+    mux_packets_to_file(
+        out_path,
+        packets,
+        w,
+        h,
+        fps,
+        codec,
+        container,
+        sep_audio,
+    )?;
+    let span_secs = match (
+        packets.iter().find(|p| p.track == PacketTrack::Video),
+        packets.iter().rfind(|p| p.track == PacketTrack::Video),
+    ) {
+        (Some(first), Some(last)) => {
+            ((last.pts_100ns + last.duration_100ns - first.pts_100ns) as f32) / 10_000_000.0
+        }
+        _ => 0.5,
+    };
+    let probed_dur = probe_mp4_metadata(out_path)
+        .map(|m| m.duration_secs)
+        .unwrap_or(span_secs)
+        .max(0.5);
+    if let Ok(g) = core_bg.lock() {
+        let _ = g.library.register_clip(
+            out_path,
+            Path::new(&g.config.clips_folder),
+            title,
+            game_name,
+            probed_dur,
+            w,
+            h,
+            fps,
+            codec.short_name(),
+            now,
+        );
+        let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
+        let clips_root = PathBuf::from(&g.config.clips_folder);
+        let auto_del = g.config.auto_delete_oldest;
+        let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del);
+    }
+    Ok(())
+}
+
+static SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
+static RECORDING_TOGGLE_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn stop_recording_locked(
+    g: &mut DaemonCore,
+) -> Option<(RecordingSpooler, String, AppConfig)> {
+    let spooler = g.recording_spooler.take()?;
+    let target = g
+        .recording_target_name
+        .take()
+        .unwrap_or_else(|| "Desktop".to_owned());
+    if g.recording_forced_desktop {
+        g.recording_forced_desktop = false;
+        if g.manual_source.as_deref() == Some("Desktop") {
+            g.manual_source = None;
+        }
+    }
+    let cfg = g.config.clone();
+    g.push_event(format!("Stopping recording ({target})..."));
+    Some((spooler, target, cfg))
+}
+
+fn spawn_finalize_recording(
+    core: &Arc<Mutex<DaemonCore>>,
+    spooler: RecordingSpooler,
+    target: String,
+    cfg: AppConfig,
+) {
+    let now = unix_now_secs();
+    let safe_game = rewind::library::sanitize_filename(&target);
+    let out_path = PathBuf::from(&cfg.clips_folder)
+        .join(&safe_game)
+        .join(format!("{safe_game}_Rec_{now}.{}", cfg.container.ext()));
+    let title = format!("{target} Recording {now}");
+    let (w, h) = cfg.resolution.dimensions();
+    let fps = cfg.fps.as_u32();
+    let codec = cfg.codec;
+    let container = cfg.container;
+    let sep_audio = cfg.separate_audio_tracks;
+    let core_bg = core.clone();
+
+    let handle = thread::spawn(move || {
+        let res = spooler.finish().and_then(|(_, packets)| {
+            finalize_packets_to_library(
+                &core_bg,
+                &packets,
+                &out_path,
+                &title,
+                &target,
+                w,
+                h,
+                fps,
+                codec,
+                container,
+                sep_audio,
+                now,
+            )
+        });
+        if let Ok(mut g) = core_bg.lock() {
+            match res {
+                Ok(()) => {
+                    g.clip_flash_counter += 1;
+                    g.push_event(format!("Recording saved: {title}"));
+                }
+                Err(e) => g.push_event(format!("Recording failed: {e}")),
+            }
+        }
+    });
+    if let Ok(mut g) = core.lock() {
+        g.pending_finalizers.retain(|h| !h.is_finished());
+        g.pending_finalizers.push(handle);
+    }
+}
+
+fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
+    if RECORDING_TOGGLE_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok("Recording toggle already in progress".to_owned());
+    }
+    struct ToggleGuard;
+    impl Drop for ToggleGuard {
+        fn drop(&mut self) {
+            RECORDING_TOGGLE_BUSY.store(false, Ordering::Release);
+        }
+    }
+    let _guard = ToggleGuard;
+
+    let mut g = core.lock().map_err(|_| "Daemon lock failed".to_owned())?;
+    if let Some((spooler, target, cfg)) = stop_recording_locked(&mut g) {
+        drop(g);
+        play_record_stop_chime();
+        spawn_finalize_recording(core, spooler, target, cfg);
+        return Ok("Stopping recording...".to_owned());
+    }
+
+    let target = if let Some(game) = &g.active_game {
+        game.clone()
+    } else if let Some(src) = &g.manual_source {
+        src.clone()
+    } else {
+        g.manual_source = Some("Desktop".to_owned());
+        g.recording_forced_desktop = true;
+        "Desktop".to_owned()
+    };
+
+    let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let spool_path = PathBuf::from(&g.config.clips_folder)
+        .join(format!(".recording_{}_{seq}.spool", unix_now_secs()));
+    let spooler = RecordingSpooler::start(spool_path)?;
+    g.recording_spooler = Some(spooler);
+    g.recording_target_name = Some(target.clone());
+    g.push_event(format!("Recording started: {target}"));
+    play_record_start_chime();
+    Ok(format!("Recording started ({target})"))
 }
 
 fn handle_ipc_request(
@@ -478,18 +640,40 @@ fn handle_ipc_request(
             IpcResponse::ok_snapshot(g.snapshot(), None)
         }
         IpcRequest::SetCaptureSource(src) => {
+            let mut stop_rec = None;
+            {
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                if g.manual_source == src {
+                    return IpcResponse::ok_snapshot(g.snapshot(), None);
+                }
+                if g.recording_spooler.is_some() {
+                    stop_rec = stop_recording_locked(&mut g);
+                }
+                g.manual_source = src;
+            }
+            if let Some((spooler, target, cfg)) = stop_rec {
+                play_record_stop_chime();
+                spawn_finalize_recording(core, spooler, target, cfg);
+            }
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
             };
-            if g.manual_source == src {
-                return IpcResponse::ok_snapshot(g.snapshot(), None);
-            }
-            g.manual_source = src;
             IpcResponse::ok_snapshot(g.snapshot(), Some("Capture source updated".to_owned()))
         }
         IpcRequest::SaveClipNow => match trigger_save_clip(core) {
             Ok(msg) => {
                 thread::sleep(Duration::from_millis(80));
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                IpcResponse::ok_snapshot(g.snapshot(), Some(msg))
+            }
+            Err(e) => IpcResponse::err(e),
+        },
+        IpcRequest::ToggleRecording => match toggle_recording(core) {
+            Ok(msg) => {
                 let Ok(mut g) = core.lock() else {
                     return IpcResponse::err("Daemon lock failed");
                 };
@@ -507,7 +691,8 @@ fn handle_ipc_request(
             sanitize_config_for_hardware(&mut new_cfg, &g.hardware);
             let hotkeys_changed = g.config.hotkey_save_clip != new_cfg.hotkey_save_clip
                 || g.config.hotkey_toggle_mic != new_cfg.hotkey_toggle_mic
-                || g.config.hotkey_add_bookmark != new_cfg.hotkey_add_bookmark;
+                || g.config.hotkey_add_bookmark != new_cfg.hotkey_add_bookmark
+                || g.config.hotkey_toggle_recording != new_cfg.hotkey_toggle_recording;
 
             if new_cfg.auto_start_capture && !prev_auto && g.manual_source.is_none() {
                 g.manual_source = Some("Desktop".to_owned());
@@ -522,6 +707,11 @@ fn handle_ipc_request(
             let video_stream_changed = g.config.resolution != new_cfg.resolution
                 || g.config.fps != new_cfg.fps
                 || g.config.codec != new_cfg.codec;
+            let stop_rec = if video_stream_changed && g.recording_spooler.is_some() {
+                stop_recording_locked(&mut g)
+            } else {
+                None
+            };
             g.ring_buffer
                 .set_budget(new_cfg.clip_length.seconds(), new_cfg.ring_buffer_budget_bytes());
             if video_stream_changed {
@@ -570,7 +760,13 @@ fn handle_ipc_request(
                     }
                 }
             }
-            IpcResponse::ok_snapshot(g.snapshot(), Some("Settings applied".to_owned()))
+            let snap = g.snapshot();
+            drop(g);
+            if let Some((spooler, target, cfg)) = stop_rec {
+                play_record_stop_chime();
+                spawn_finalize_recording(core, spooler, target, cfg);
+            }
+            IpcResponse::ok_snapshot(snap, Some("Settings applied".to_owned()))
         }
         IpcRequest::ToggleFavorite { id } => {
             let Ok(mut g) = core.lock() else {
@@ -884,6 +1080,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                     g.last_detected_game = Some(dg.display_name);
                     if newly_detected
                         && g.config.auto_switch_to_game
+                        && !g.recording_forced_desktop
                         && g.manual_source.as_deref() == Some("Desktop")
                     {
                         g.manual_source = None;
@@ -914,7 +1111,8 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             if let Ok(mut g) = core.lock() {
                 let has_capture_source =
                     g.active_game.is_some() || g.manual_source.as_deref() == Some("Desktop");
-                let active = g.config.replay_on && has_capture_source;
+                let active = (g.config.replay_on || g.recording_spooler.is_some())
+                    && has_capture_source;
                 g.capture_active = active;
                 cached_should_capture = active;
                 cached_cfg = Some(g.config.clone());
@@ -1030,8 +1228,14 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 
         if !new_packets.is_empty() {
             if let Ok(mut g) = core.lock() {
+                let keep_replay = g.config.replay_on;
                 for pkt in new_packets {
-                    g.ring_buffer.push(pkt);
+                    if let Some(spooler) = &g.recording_spooler {
+                        spooler.push(pkt.clone());
+                    }
+                    if keep_replay {
+                        g.ring_buffer.push(pkt);
+                    }
                 }
             }
         }
@@ -1065,16 +1269,23 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 }
 
 unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
-    for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK] {
+    for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING] {
         let _ = UnregisterHotKey(hwnd, id);
     }
     for (id, combo) in [
         (HK_ID_SAVE, cfg.hotkey_save_clip.as_str()),
         (HK_ID_MIC, cfg.hotkey_toggle_mic.as_str()),
         (HK_ID_BOOKMARK, cfg.hotkey_add_bookmark.as_str()),
+        (HK_ID_TOGGLE_RECORDING, cfg.hotkey_toggle_recording.as_str()),
     ] {
         if let Some((mods, vk)) = parse_hotkey_combo(combo) {
-            let _ = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk);
+            if let Err(e) = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk) {
+                if let Some(core) = TRAY_CORE.get() {
+                    if let Ok(mut g) = core.lock() {
+                        g.push_event(format!("Hotkey \"{combo}\" failed to register: {e}"));
+                    }
+                }
+            }
         }
     }
 }
@@ -1099,12 +1310,27 @@ unsafe extern "system" fn tray_wnd_proc(
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             if let Ok(menu) = CreatePopupMenu() {
+                let is_rec = TRAY_CORE
+                    .get()
+                    .and_then(|c| c.lock().ok())
+                    .is_some_and(|g| g.recording_spooler.is_some());
                 let open_w = to_wide_null("Open Rewind");
                 let save_w = to_wide_null("Save Clip Now");
+                let rec_w = to_wide_null(if is_rec {
+                    "Stop Recording"
+                } else {
+                    "Start Recording"
+                });
                 let toggle_w = to_wide_null("Toggle Replay On/Off");
                 let exit_w = to_wide_null("Exit Rewind Daemon");
                 let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_UI, PCWSTR(open_w.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_SAVE_CLIP, PCWSTR(save_w.as_ptr()));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_TOGGLE_RECORDING,
+                    PCWSTR(rec_w.as_ptr()),
+                );
                 let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_REPLAY, PCWSTR(toggle_w.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT_DAEMON, PCWSTR(exit_w.as_ptr()));
 
@@ -1126,6 +1352,13 @@ unsafe extern "system" fn tray_wnd_proc(
                         if let Some(core) = TRAY_CORE.get() {
                             std::thread::spawn(move || {
                                 let _ = trigger_save_clip(core);
+                            });
+                        }
+                    }
+                    MENU_TOGGLE_RECORDING => {
+                        if let Some(core) = TRAY_CORE.get() {
+                            std::thread::spawn(move || {
+                                let _ = toggle_recording(core);
                             });
                         }
                     }
@@ -1222,13 +1455,21 @@ unsafe extern "system" fn tray_wnd_proc(
                     }
                 }
             }
+            HK_ID_TOGGLE_RECORDING => {
+                if let Some(core) = TRAY_CORE.get() {
+                    std::thread::spawn(move || {
+                        let _ = toggle_recording(core);
+                    });
+                }
+            }
             _ => {}
         }
         return LRESULT(0);
     } else if msg == WM_REBIND_HOTKEYS {
         if let Some(core) = TRAY_CORE.get() {
-            if let Ok(g) = core.lock() {
-                register_all_hotkeys(hwnd, &g.config);
+            let cfg = core.lock().ok().map(|g| g.config.clone());
+            if let Some(cfg) = cfg {
+                register_all_hotkeys(hwnd, &cfg);
             }
         }
         return LRESULT(0);
@@ -1347,7 +1588,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK] {
+        for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING] {
             let _ = UnregisterHotKey(hwnd, id);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -1362,8 +1603,21 @@ fn main() {
     stop.store(true, Ordering::Release);
     let _ = send_request(&IpcRequest::GetSnapshot);
     let _ = cap_thread.join();
+    if let Ok(mut g) = core.lock() {
+        if let Some((spooler, target, cfg)) = stop_recording_locked(&mut g) {
+            drop(g);
+            spawn_finalize_recording(&core, spooler, target, cfg);
+        }
+    }
     let _ = ipc_thread.join();
     let _ = rpc_thread.join();
+    let pending: Vec<thread::JoinHandle<()>> = core
+        .lock()
+        .map(|mut g| std::mem::take(&mut g.pending_finalizers))
+        .unwrap_or_default();
+    for h in pending {
+        let _ = h.join();
+    }
     unsafe {
         let _ = CloseHandle(mutex_handle);
     }

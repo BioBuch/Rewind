@@ -609,10 +609,56 @@ pub struct ExternalClipSource {
     pub clips: Vec<ExternalClipPreview>,
 }
 
+fn is_generic_import_folder(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "videos"
+                | "clips"
+                | "captures"
+                | "recordings"
+                | "nvidia"
+                | "medal"
+                | "outplayed"
+                | "steelseries"
+                | "obs"
+                | "obs studio"
+                | "rewind"
+                | "rewindclips"
+                | "games"
+                | "temp"
+                | "export"
+                | "exports"
+                | "imported"
+        )
+    {
+        return true;
+    }
+    lower
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '-' || c == '_' || c == '.')
+}
+
 pub fn infer_import_game(file: &Path, src_root: &Path) -> String {
-    let inferred = infer_game_from_path(file, src_root);
-    if inferred != "Desktop" {
-        return inferred;
+    if let Ok(rel) = file.strip_prefix(src_root) {
+        let parents: Vec<String> = rel
+            .parent()
+            .into_iter()
+            .flat_map(|p| p.components())
+            .filter_map(|c| c.as_os_str().to_str())
+            .map(|s| s.trim().to_owned())
+            .collect();
+        for folder in parents.into_iter().rev() {
+            if !is_generic_import_folder(&folder) {
+                return folder;
+            }
+        }
+    }
+    if let Some(root_name) = src_root.file_name().and_then(|s| s.to_str()) {
+        if !is_generic_import_folder(root_name) {
+            return root_name.trim().to_owned();
+        }
     }
     let stem = file
         .file_stem()

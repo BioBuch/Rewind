@@ -163,6 +163,12 @@ fn write_with_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 fn graceful_stop_rewind() {
     let _ = rewind::ipc::send_request(&rewind::ipc::IpcRequest::ShutdownDaemon);
+    for _ in 0..15 {
+        if rewind::ipc::send_request(&rewind::ipc::IpcRequest::GetSnapshot).is_err() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     unsafe {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -1105,25 +1111,37 @@ fn wipe_existing_rewind_data(target: &Path) {
             let _ = fs::remove_dir_all(&clips_dir);
         } else {
             let _ = fs::remove_dir_all(clips_dir.join(".thumbnails"));
-            if let Ok(entries) = fs::read_dir(&clips_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        let is_clip = p
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv"))
-                            .unwrap_or(false);
-                        if is_clip {
-                            let _ = fs::remove_file(p);
-                        }
-                    }
-                }
-            }
+            remove_clips_recursive(&clips_dir);
         }
     }
 
     remove_shortcuts_and_registry();
+}
+
+fn remove_clips_recursive(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            remove_clips_recursive(&p);
+            let _ = fs::remove_dir(&p);
+        } else if p.is_file() {
+            let is_clip = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| {
+                    e.eq_ignore_ascii_case("mp4")
+                        || e.eq_ignore_ascii_case("mkv")
+                        || e.eq_ignore_ascii_case("spool")
+                })
+                .unwrap_or(false);
+            if is_clip {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
 }
 
 fn run_uninstall() {

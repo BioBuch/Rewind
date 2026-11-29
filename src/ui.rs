@@ -733,6 +733,18 @@ fn key_display_name(key: Key) -> Option<&'static str> {
         Key::F10 => "F10",
         Key::F11 => "F11",
         Key::F12 => "F12",
+        Key::F13 => "F13",
+        Key::F14 => "F14",
+        Key::F15 => "F15",
+        Key::F16 => "F16",
+        Key::F17 => "F17",
+        Key::F18 => "F18",
+        Key::F19 => "F19",
+        Key::F20 => "F20",
+        Key::F21 => "F21",
+        Key::F22 => "F22",
+        Key::F23 => "F23",
+        Key::F24 => "F24",
         Key::A => "A",
         Key::B => "B",
         Key::C => "C",
@@ -770,6 +782,31 @@ fn key_display_name(key: Key) -> Option<&'static str> {
         Key::Num8 => "8",
         Key::Num9 => "9",
         Key::Space => "Space",
+        Key::Tab => "Tab",
+        Key::Enter => "Enter",
+        Key::Backspace => "Backspace",
+        Key::Insert => "Insert",
+        Key::Delete => "Delete",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::Minus => "-",
+        Key::Equals => "=",
+        Key::Plus => "Plus",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Backslash => "\\",
+        Key::Semicolon => ";",
+        Key::Quote => "'",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Backtick => "`",
         _ => return None,
     })
 }
@@ -3026,6 +3063,33 @@ fn render_settings(
                                     accent.color(),
                                 ) {
                                     cfg_changed = true;
+                                }
+                            },
+                        );
+                        settings_divider(ui);
+                        settings_row(
+                            ui,
+                            UiIcon::Folder,
+                            TEXT_MUTED,
+                            "Audio Diagnostics Log",
+                            "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log",
+                            |ui| {
+                                let (b_rect, b_resp) =
+                                    ui.allocate_exact_size(Vec2::new(112.0, 28.0), Sense::click());
+                                paint_swept_pill_box(ui.painter(), b_rect, 6.0, b_resp.hovered(), false);
+                                ui.painter().text(
+                                    b_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Open Audio Log",
+                                    FontId::proportional(11.5),
+                                    TEXT_PRIMARY,
+                                );
+                                if b_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    let log_p = rewind::audio::audio_diag_log_path();
+                                    if !log_p.exists() {
+                                        rewind::audio::log_audio_diag("audio_diag.log opened from Settings");
+                                    }
+                                    rewind::win_ffi::reveal_in_explorer(&log_p.to_string_lossy());
                                 }
                             },
                         );

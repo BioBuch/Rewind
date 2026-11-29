@@ -64,8 +64,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.2.0' }}
-          name: "Rewind ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.2.0' }}"
+          tag_name: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.2.1' }}
+          name: "Rewind ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.2.1' }}"
           body_path: RELEASE_NOTES.md
           files: |
             dist/Rewind-Setup-x64.exe
@@ -80,7 +80,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if ([string]::IsNullOrEmpty($env:WEBHOOK_URL)) { Write-Host "No Discord webhook configured, skipping."; exit 0 }
-          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_NAME -like 'v*') { $env:REF_NAME } else { 'v1.2.0' }
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_NAME -like 'v*') { $env:REF_NAME } else { 'v1.2.1' }
           $notes = (Get-Content -Raw RELEASE_NOTES.md).Trim()
           if ($notes.Length -gt 3800) { $notes = $notes.Substring(0, 3800) + "`n..." }
           $payload = @{

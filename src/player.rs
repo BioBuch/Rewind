@@ -894,83 +894,136 @@ fn commit_u8_pages(buf: &mut [u8]) {
     }
 }
 
+fn decode_single_audio_stream(
+    path: &Path,
+    stream_idx: u32,
+    dur_hint: f32,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
+    unsafe {
+        let wide = to_wide_null(&path.to_string_lossy());
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader.SetStreamSelection(stream_idx, true).ok()?;
+
+        if !configure_audio_pcm_stream_idx(&reader, stream_idx) {
+            return None;
+        }
+
+        let max_pcm_bytes: usize = 128 * 1024 * 1024;
+        let est_bytes = (((dur_hint.max(1.0) + 1.0) * 48_000.0 * 4.0) as usize)
+            .clamp(48_000 * 4, max_pcm_bytes);
+        let mut out = Vec::new();
+        if out.try_reserve_exact(est_bytes).is_ok() {
+            out.resize(est_bytes, 0);
+            commit_u8_pages(&mut out);
+            out.clear();
+        }
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Some(out);
+            }
+            let mut flags = 0_u32;
+            let mut ts = 0_i64;
+            let mut sample: Option<IMFSample> = None;
+            if reader
+                .ReadSample(
+                    stream_idx,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample),
+                )
+                .is_err()
+            {
+                break;
+            }
+            if (flags & 0x02) != 0 {
+                break;
+            }
+            let Some(s) = sample else {
+                continue;
+            };
+            let Ok(buf) = s.ConvertToContiguousBuffer() else {
+                continue;
+            };
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len = 0_u32;
+            if buf.Lock(&mut ptr, None, Some(&mut len)).is_err() {
+                continue;
+            }
+            if !ptr.is_null() && len > 0 {
+                let take = (len as usize).min(max_pcm_bytes.saturating_sub(out.len()));
+                if take > 0 {
+                    out.extend_from_slice(std::slice::from_raw_parts(ptr, take));
+                }
+            }
+            let _ = buf.Unlock();
+            if out.len() >= max_pcm_bytes {
+                break;
+            }
+        }
+        Some(out)
+    }
+}
+
 fn preload_audio_pcm(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<u8> {
     if !path.exists() || cancel.load(Ordering::Acquire) {
         return Vec::new();
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+            if com_ok {
+                windows::Win32::System::Com::CoUninitialize();
+            }
             return Vec::new();
         }
-        let pcm = (|| -> Option<Vec<u8>> {
+        let mut audio_indices: Vec<u32> = Vec::new();
+        {
             let wide = to_wide_null(&path.to_string_lossy());
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
-            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
-            let audio_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
-            reader.SetStreamSelection(audio_idx, true).ok()?;
-            if !configure_audio_pcm_stream(&reader) {
-                return None;
-            }
-            let max_pcm_bytes: usize = 128 * 1024 * 1024;
-            let est_bytes = (((dur_hint.max(1.0) + 1.0) * 48_000.0 * 4.0) as usize)
-                .clamp(48_000 * 4, max_pcm_bytes);
-            let mut out = Vec::new();
-            if out.try_reserve_exact(est_bytes).is_ok() {
-                out.resize(est_bytes, 0);
-                commit_u8_pages(&mut out);
-                out.clear();
-            }
-            loop {
-                if cancel.load(Ordering::Acquire) {
-                    return Some(out);
-                }
-                let mut flags = 0_u32;
-                let mut ts = 0_i64;
-                let mut sample: Option<IMFSample> = None;
-                if reader
-                    .ReadSample(
-                        audio_idx,
-                        0,
-                        None,
-                        Some(&mut flags),
-                        Some(&mut ts),
-                        Some(&mut sample),
-                    )
-                    .is_err()
-                {
-                    break;
-                }
-                if (flags & 0x02) != 0 {
-                    break;
-                }
-                let Some(s) = sample else {
-                    continue;
-                };
-                let Ok(buf) = s.ConvertToContiguousBuffer() else {
-                    continue;
-                };
-                let mut ptr: *mut u8 = std::ptr::null_mut();
-                let mut len = 0_u32;
-                if buf.Lock(&mut ptr, None, Some(&mut len)).is_err() {
-                    continue;
-                }
-                if !ptr.is_null() && len > 0 {
-                    let take = (len as usize).min(max_pcm_bytes.saturating_sub(out.len()));
-                    if take > 0 {
-                        out.extend_from_slice(std::slice::from_raw_parts(ptr, take));
+            if let Ok(reader) = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) {
+                for idx in 0..8_u32 {
+                    if let Ok(mt) = reader.GetNativeMediaType(idx, 0) {
+                        if mt.GetGUID(&MF_MT_MAJOR_TYPE).ok() == Some(MF_MEDIATYPE_AUDIO) {
+                            audio_indices.push(idx);
+                        }
                     }
                 }
-                let _ = buf.Unlock();
-                if out.len() >= max_pcm_bytes {
-                    break;
+            }
+        }
+        if audio_indices.is_empty() {
+            audio_indices.push(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32);
+        }
+
+        let mut mixed: Option<Vec<u8>> = None;
+        for aud_idx in audio_indices {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(track_pcm) = decode_single_audio_stream(path, aud_idx, dur_hint, cancel) {
+                if let Some(base) = &mut mixed {
+                    if track_pcm.len() > base.len() {
+                        base.resize(track_pcm.len(), 0);
+                    }
+                    for (dst, src) in base.chunks_exact_mut(2).zip(track_pcm.chunks_exact(2)) {
+                        let a = i16::from_le_bytes([dst[0], dst[1]]);
+                        let b = i16::from_le_bytes([src[0], src[1]]);
+                        let sum = a.saturating_add(b).to_le_bytes();
+                        dst[0] = sum[0];
+                        dst[1] = sum[1];
+                    }
+                } else {
+                    mixed = Some(track_pcm);
                 }
             }
-            Some(out)
-        })()
-        .unwrap_or_default();
+        }
         let _ = MFShutdown();
-        pcm
+        if com_ok {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        mixed.unwrap_or_default()
     }
 }
 
@@ -2120,7 +2173,7 @@ pub fn probe_first_av_sync(path: &Path) -> Result<(bool, bool, bool), String> {
     Ok((has_audio, has_video_frame, has_audio_sample))
 }
 
-unsafe fn configure_audio_pcm_stream(reader: &IMFSourceReader) -> bool {
+unsafe fn configure_audio_pcm_stream_idx(reader: &IMFSourceReader, audio_idx: u32) -> bool {
     let Ok(pcm_mt) = MFCreateMediaType() else {
         return false;
     };
@@ -2129,8 +2182,11 @@ unsafe fn configure_audio_pcm_stream(reader: &IMFSourceReader) -> bool {
     let _ = pcm_mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
     let _ = pcm_mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000);
     let _ = pcm_mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
-    let audio_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
     reader.SetCurrentMediaType(audio_idx, None, &pcm_mt).is_ok()
+}
+
+unsafe fn configure_audio_pcm_stream(reader: &IMFSourceReader) -> bool {
+    configure_audio_pcm_stream_idx(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
 }
 
 pub fn probe_audio_stream_pcm(path: &Path) -> Result<Vec<u8>, String> {

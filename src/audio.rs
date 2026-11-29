@@ -27,7 +27,33 @@ const DRV_QUERYFUNCTIONINSTANCEID: u32 = 0x0811;
 const DRV_QUERYFUNCTIONINSTANCEIDSIZE: u32 = 0x0812;
 
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
-use crate::win_ffi::{from_wide_slice, qpc_now_100ns};
+use crate::win_ffi::{from_wide_slice, qpc_now_100ns, unix_now_secs};
+
+pub fn audio_diag_log_path() -> std::path::PathBuf {
+    crate::config::AppConfig::app_data_dir().join("audio_diag.log")
+}
+
+pub fn log_audio_diag(msg: &str) {
+    use std::io::Write;
+    let path = audio_diag_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 128 * 1024 {
+            let old = path.with_extension("log.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{}] {}", unix_now_secs(), msg);
+    }
+}
 
 pub fn enumerate_output_devices() -> Vec<String> {
     let mut out = vec!["Default System Output".to_owned()];
@@ -271,6 +297,10 @@ pub struct WasapiTrackStream {
     last_packet_qpc: i64,
     pub device_lost: bool,
     com_initialized: bool,
+    diag_frames_total: u64,
+    diag_frames_silent: u64,
+    diag_peak_pcm: i32,
+    diag_last_log: std::time::Instant,
 }
 
 impl WasapiTrackStream {
@@ -278,7 +308,21 @@ impl WasapiTrackStream {
         Self::open_loopback("Default System Output")
     }
 
-    unsafe fn try_init_loopback_device(dev: &IMMDevice) -> Option<Self> {
+    unsafe fn try_init_loopback_device(dev: &IMMDevice, role_label: &str) -> Option<Self> {
+        let dev_id = dev
+            .GetId()
+            .ok()
+            .map(|pw| {
+                let mut len = 0;
+                while *pw.0.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(pw.0, len));
+                CoTaskMemFree(Some(pw.0.cast()));
+                s
+            })
+            .unwrap_or_else(|| "<unknown>".to_owned());
+
         // 1) Primary: native endpoint mix format without AUTOCONVERTPCM.
         //    Many Win11 24H2/26H2, spatial, and headset drivers accept AUTOCONVERTPCM
         //    on Initialize() but emit only silent loopback buffers.
@@ -294,6 +338,9 @@ impl WasapiTrackStream {
                     None,
                 );
                 CoTaskMemFree(Some(mix_fmt.cast()));
+                log_audio_diag(&format!(
+                    "loopback native init role={role_label} id={dev_id} fmt={parsed:?} res={init_res:?}"
+                ));
                 if init_res.is_ok() {
                     if let Some(cap_fmt) = parsed {
                         if let Ok(capture_client) = client.GetService::<IAudioCaptureClient>() {
@@ -306,6 +353,10 @@ impl WasapiTrackStream {
                                     last_packet_qpc: 0,
                                     device_lost: false,
                                     com_initialized: false,
+                                    diag_frames_total: 0,
+                                    diag_frames_silent: 0,
+                                    diag_peak_pcm: 0,
+                                    diag_last_log: std::time::Instant::now(),
                                 });
                             }
                         }
@@ -320,9 +371,11 @@ impl WasapiTrackStream {
         let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        client
-            .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)
-            .ok()?;
+        let fb_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None);
+        log_audio_diag(&format!(
+            "loopback autoconvert init role={role_label} id={dev_id} res={fb_res:?}"
+        ));
+        fb_res.ok()?;
         let capture_client: IAudioCaptureClient = client.GetService().ok()?;
         client.Start().ok()?;
 
@@ -334,6 +387,10 @@ impl WasapiTrackStream {
             last_packet_qpc: 0,
             device_lost: false,
             com_initialized: false,
+            diag_frames_total: 0,
+            diag_frames_silent: 0,
+            diag_peak_pcm: 0,
+            diag_last_log: std::time::Instant::now(),
         })
     }
 
@@ -343,20 +400,30 @@ impl WasapiTrackStream {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let trimmed = device_hint.trim();
+            log_audio_diag(&format!(
+                "open_loopback hint=\"{trimmed}\" outputs={:?}",
+                enumerate_output_devices()
+            ));
             if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Default System Output") {
                 if let Some(dev) = resolve_waveout_endpoint_id(trimmed)
                     .and_then(|id| enumerator.GetDevice(PCWSTR(id.as_ptr())).ok())
                 {
-                    if let Some(mut stream) = Self::try_init_loopback_device(&dev) {
+                    if let Some(mut stream) = Self::try_init_loopback_device(&dev, "hint") {
                         stream.com_initialized = com_guard.0;
                         com_guard.0 = false;
                         return Some(stream);
                     }
+                } else {
+                    log_audio_diag(&format!("open_loopback hint \"{trimmed}\" failed waveOut resolution"));
                 }
             }
-            for role in [eConsole, eMultimedia, eCommunications] {
+            for (role, label) in [
+                (eConsole, "eConsole"),
+                (eMultimedia, "eMultimedia"),
+                (eCommunications, "eCommunications"),
+            ] {
                 if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
-                    if let Some(mut stream) = Self::try_init_loopback_device(&dev) {
+                    if let Some(mut stream) = Self::try_init_loopback_device(&dev, label) {
                         stream.com_initialized = com_guard.0;
                         com_guard.0 = false;
                         return Some(stream);
@@ -446,6 +513,10 @@ impl WasapiTrackStream {
                     com_guard.0 = false;
                     v
                 },
+                diag_frames_total: 0,
+                diag_frames_silent: 0,
+                diag_peak_pcm: 0,
+                diag_last_log: std::time::Instant::now(),
             })
         }
     }
@@ -545,10 +616,36 @@ impl WasapiTrackStream {
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
 
                 if !pcm.is_empty() && out_frames > 0 {
+                    self.diag_frames_total += out_frames as u64;
+                    if silent {
+                        self.diag_frames_silent += out_frames as u64;
+                    } else {
+                        for pair in pcm.chunks_exact(2) {
+                            let s = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+                            self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
+                        }
+                    }
                     let dur_100ns = (((out_frames as i64) * 10_000_000) / 48_000).max(1);
                     raw_chunks.push((pcm, dur_100ns));
                 }
             }
+        }
+
+        if self.device_lost || self.diag_last_log.elapsed() >= std::time::Duration::from_secs(10) {
+            if self.diag_frames_total > 0 || self.device_lost {
+                log_audio_diag(&format!(
+                    "stream {:?}: frames={} silent_flag={} peak_i16={} device_lost={}",
+                    self.track,
+                    self.diag_frames_total,
+                    self.diag_frames_silent,
+                    self.diag_peak_pcm,
+                    self.device_lost
+                ));
+            }
+            self.diag_frames_total = 0;
+            self.diag_frames_silent = 0;
+            self.diag_peak_pcm = 0;
+            self.diag_last_log = std::time::Instant::now();
         }
 
         let mut packets = Vec::with_capacity(raw_chunks.len());

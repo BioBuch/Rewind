@@ -376,6 +376,23 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
     let title_clone = title.clone();
     let game_clone = game_name.clone();
 
+    let vid_cnt = packets.iter().filter(|p| p.track == PacketTrack::Video).count();
+    let game_aud_cnt = packets
+        .iter()
+        .filter(|p| p.track == PacketTrack::GameAudio)
+        .count();
+    let mic_aud_cnt = packets
+        .iter()
+        .filter(|p| p.track == PacketTrack::MicAudio)
+        .count();
+    rewind::audio::log_audio_diag(&format!(
+        "save_clip game=\"{game_name}\" dev=\"{}\" vol={} sep_tracks={} ext={} pkts(vid={vid_cnt}, game_aud={game_aud_cnt}, mic_aud={mic_aud_cnt})",
+        cfg.game_audio_device,
+        cfg.game_audio_volume,
+        sep_audio,
+        cfg.container.ext()
+    ));
+
     thread::spawn(move || {
         let res = mux_packets_to_file(
             &out_clone,

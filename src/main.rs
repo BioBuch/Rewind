@@ -64,18 +64,18 @@ fn setup_fonts(ctx: &egui::Context) {
 
 fn apply_dark_fluent_visuals(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(11, 14, 20);
-    visuals.window_fill = Color32::from_rgb(19, 24, 33);
-    visuals.extreme_bg_color = Color32::from_rgb(15, 19, 27);
+    visuals.panel_fill = Color32::from_rgb(12, 12, 14);
+    visuals.window_fill = Color32::from_rgb(24, 24, 28);
+    visuals.extreme_bg_color = Color32::from_rgb(18, 18, 21);
     visuals.window_rounding = Rounding::same(10.0);
-    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(34, 41, 56));
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(19, 24, 33);
+    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 44, 50));
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 24, 28);
     visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0_f32, Color32::from_rgb(34, 41, 56));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(23, 29, 40);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 62));
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 40, 56);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(64, 78, 104));
+        Stroke::new(1.0_f32, Color32::from_rgb(44, 44, 50));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 30, 34);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(50, 50, 56));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 40, 46);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(72, 72, 80));
     ctx.set_visuals(visuals);
 }
 
@@ -84,7 +84,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
     std::panic::set_hook(Box::new(|info| {
-        let log_path = rewind::config::AppConfig::app_data_dir().join("ui_panic.log");
+        let dir = rewind::config::AppConfig::app_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("ui_panic.log");
         let _ = std::fs::write(&log_path, format!("{info}\n"));
     }));
     let cfg = rewind::config::AppConfig::load_from_dir(&rewind::config::AppConfig::app_data_dir());

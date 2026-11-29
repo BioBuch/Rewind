@@ -41,6 +41,10 @@ jobs:
           Copy-Item target/release/rewind-daemon.exe dist/rewind-daemon.exe -Force
           cargo build --release --locked --bin Rewind-Setup
           Copy-Item target/release/Rewind-Setup.exe dist/Rewind-Setup-x64.exe -Force
+          $hash = (Get-FileHash -Algorithm SHA256 dist/Rewind-Setup-x64.exe).Hash.ToLower()
+          "$hash  Rewind-Setup-x64.exe" | Set-Content -Encoding Ascii dist/Rewind-Setup-x64.exe.sha256
+          $md5 = (Get-FileHash -Algorithm MD5 dist/Rewind-Setup-x64.exe).Hash.ToLower()
+          "$md5  Rewind-Setup-x64.exe" | Set-Content -Encoding Ascii dist/Rewind-Setup-x64.exe.md5
 
       - name: Sign binaries (optional)
         shell: pwsh
@@ -60,11 +64,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.1.3' }}
-          name: "Rewind ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.1.3' }}"
+          tag_name: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.2.0' }}
+          name: "Rewind ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v1.2.0' }}"
           body_path: RELEASE_NOTES.md
           files: |
             dist/Rewind-Setup-x64.exe
+            dist/Rewind-Setup-x64.exe.sha256
+            dist/Rewind-Setup-x64.exe.md5
 
       - name: Notify Discord (#updates)
         shell: pwsh
@@ -74,7 +80,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if ([string]::IsNullOrEmpty($env:WEBHOOK_URL)) { Write-Host "No Discord webhook configured, skipping."; exit 0 }
-          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_NAME -like 'v*') { $env:REF_NAME } else { 'v1.1.3' }
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_NAME -like 'v*') { $env:REF_NAME } else { 'v1.2.0' }
           $notes = (Get-Content -Raw RELEASE_NOTES.md).Trim()
           if ($notes.Length -gt 3800) { $notes = $notes.Substring(0, 3800) + "`n..." }
           $payload = @{

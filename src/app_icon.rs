@@ -291,12 +291,17 @@ pub fn default_ico_bytes() -> Vec<u8> {
 }
 
 fn write_ico_atomic(path: &Path, bytes: &[u8]) {
-    let tmp = path.with_extension("ico.tmp");
+    let tmp_name = format!(
+        "{}.tmp.{}.{:?}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("rewind.ico"),
+        std::process::id(),
+        std::thread::current().id()
+    )
+    .replace(['(', ')', ' '], "");
+    let tmp = path.with_file_name(tmp_name);
     if fs::write(&tmp, bytes).is_ok() {
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            let _ = fs::write(path, bytes);
-        }
+        let _ = crate::config::write_atomic(path, bytes);
+        let _ = fs::remove_file(&tmp);
     } else {
         let _ = fs::write(path, bytes);
     }

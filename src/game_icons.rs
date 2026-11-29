@@ -53,7 +53,7 @@ pub fn url_encode(s: &str) -> String {
 
 fn curl_get_bytes(url: &str, api_key: Option<&str>, timeout_secs: &str) -> Option<Vec<u8>> {
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["-sS", "-L", "--max-time", timeout_secs]);
+    cmd.args(["-fsS", "-L", "--max-time", timeout_secs]);
     if let Some(key) = api_key {
         cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
     }

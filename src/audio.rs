@@ -251,12 +251,26 @@ unsafe fn parse_wave_format(fmt: *const WAVEFORMATEX) -> Option<CaptureFormat> {
     })
 }
 
+struct ComInitGuard(bool);
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 pub struct WasapiTrackStream {
     audio_client: IAudioClient,
     capture_client: IAudioCaptureClient,
     track: PacketTrack,
     fmt: CaptureFormat,
     last_packet_qpc: i64,
+    pub device_lost: bool,
+    com_initialized: bool,
 }
 
 impl WasapiTrackStream {
@@ -265,46 +279,50 @@ impl WasapiTrackStream {
     }
 
     unsafe fn try_init_loopback_device(dev: &IMMDevice) -> Option<Self> {
-        // 1) Fast path: 48kHz stereo PCM16 with WASAPI autoconvert
+        // 1) Primary: native endpoint mix format without AUTOCONVERTPCM.
+        //    Many Win11 24H2/26H2, spatial, and headset drivers accept AUTOCONVERTPCM
+        //    on Initialize() but emit only silent loopback buffers.
         if let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-            let fmt = pcm_48k_format(2);
-            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            if client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)
-                .is_ok()
-            {
-                if let Ok(capture_client) = client.GetService::<IAudioCaptureClient>() {
-                    if client.Start().is_ok() {
-                        return Some(Self {
-                            audio_client: client,
-                            capture_client,
-                            track: PacketTrack::GameAudio,
-                            fmt: CaptureFormat::pcm_48k(2),
-                            last_packet_qpc: 0,
-                        });
+            if let Ok(mix_fmt) = client.GetMixFormat() {
+                let parsed = parse_wave_format(mix_fmt);
+                let init_res = client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    2_000_000,
+                    0,
+                    mix_fmt,
+                    None,
+                );
+                CoTaskMemFree(Some(mix_fmt.cast()));
+                if init_res.is_ok() {
+                    if let Some(cap_fmt) = parsed {
+                        if let Ok(capture_client) = client.GetService::<IAudioCaptureClient>() {
+                            if client.Start().is_ok() {
+                                return Some(Self {
+                                    audio_client: client,
+                                    capture_client,
+                                    track: PacketTrack::GameAudio,
+                                    fmt: cap_fmt,
+                                    last_packet_qpc: 0,
+                                    device_lost: false,
+                                    com_initialized: false,
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 2) Fallback: native endpoint mix format without AUTOCONVERTPCM
-        //    (required by many spatial/7.1/44.1kHz/96kHz/Win11 24H2-26H2 drivers)
+        // 2) Fallback: 48kHz stereo PCM16 with WASAPI autoconvert
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
-        let mix_fmt = client.GetMixFormat().ok()?;
-        let parsed = parse_wave_format(mix_fmt);
-        let init_res = client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            2_000_000,
-            0,
-            mix_fmt,
-            None,
-        );
-        CoTaskMemFree(Some(mix_fmt.cast()));
-        init_res.ok()?;
-        let cap_fmt = parsed?;
+        let fmt = pcm_48k_format(2);
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)
+            .ok()?;
         let capture_client: IAudioCaptureClient = client.GetService().ok()?;
         client.Start().ok()?;
 
@@ -312,14 +330,16 @@ impl WasapiTrackStream {
             audio_client: client,
             capture_client,
             track: PacketTrack::GameAudio,
-            fmt: cap_fmt,
+            fmt: CaptureFormat::pcm_48k(2),
             last_packet_qpc: 0,
+            device_lost: false,
+            com_initialized: false,
         })
     }
 
     pub fn open_loopback(device_hint: &str) -> Option<Self> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut com_guard = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let trimmed = device_hint.trim();
@@ -327,14 +347,18 @@ impl WasapiTrackStream {
                 if let Some(dev) = resolve_waveout_endpoint_id(trimmed)
                     .and_then(|id| enumerator.GetDevice(PCWSTR(id.as_ptr())).ok())
                 {
-                    if let Some(stream) = Self::try_init_loopback_device(&dev) {
+                    if let Some(mut stream) = Self::try_init_loopback_device(&dev) {
+                        stream.com_initialized = com_guard.0;
+                        com_guard.0 = false;
                         return Some(stream);
                     }
                 }
             }
-            for role in [eMultimedia, eConsole] {
+            for role in [eConsole, eMultimedia, eCommunications] {
                 if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
-                    if let Some(stream) = Self::try_init_loopback_device(&dev) {
+                    if let Some(mut stream) = Self::try_init_loopback_device(&dev) {
+                        stream.com_initialized = com_guard.0;
+                        com_guard.0 = false;
                         return Some(stream);
                     }
                 }
@@ -345,7 +369,7 @@ impl WasapiTrackStream {
 
     pub fn open_microphone(device_hint: &str) -> Option<Self> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut com_guard = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let trimmed = device_hint.trim();
@@ -416,6 +440,12 @@ impl WasapiTrackStream {
                 track: PacketTrack::MicAudio,
                 fmt: CaptureFormat::pcm_48k(chosen_ch),
                 last_packet_qpc: 0,
+                device_lost: false,
+                com_initialized: {
+                    let v = com_guard.0;
+                    com_guard.0 = false;
+                    v
+                },
             })
         }
     }
@@ -429,6 +459,7 @@ impl WasapiTrackStream {
         unsafe {
             loop {
                 let Ok(pkt_frames) = self.capture_client.GetNextPacketSize() else {
+                    self.device_lost = true;
                     break;
                 };
                 if pkt_frames == 0 {
@@ -442,6 +473,7 @@ impl WasapiTrackStream {
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                     .is_err()
                 {
+                    self.device_lost = true;
                     break;
                 }
 
@@ -513,7 +545,7 @@ impl WasapiTrackStream {
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
 
                 if !pcm.is_empty() && out_frames > 0 {
-                    let dur_100ns = (((out_frames as i64) * 10_000_000) / 48_000).max(10_000);
+                    let dur_100ns = (((out_frames as i64) * 10_000_000) / 48_000).max(1);
                     raw_chunks.push((pcm, dur_100ns));
                 }
             }
@@ -526,7 +558,6 @@ impl WasapiTrackStream {
             let ideal_start = (now - total_dur_100ns).max(0);
             if self.last_packet_qpc == 0
                 || (ideal_start - self.last_packet_qpc).abs() > 400_000
-                || self.last_packet_qpc > now
             {
                 self.last_packet_qpc = ideal_start;
             }
@@ -630,7 +661,9 @@ impl Drop for WasapiTrackStream {
     fn drop(&mut self) {
         unsafe {
             let _ = self.audio_client.Stop();
-            CoUninitialize();
+            if self.com_initialized {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -739,8 +772,11 @@ impl PcmWaveOutPlayer {
         unsafe {
             let sz = std::mem::size_of::<WAVEHDR>() as u32;
             if waveOutPrepareHeader(self.hwo, hdr.as_mut(), sz) == 0 {
-                let _ = waveOutWrite(self.hwo, hdr.as_mut(), sz);
-                self.queue.push_back(QueuedWaveChunk { _data: data, hdr });
+                if waveOutWrite(self.hwo, hdr.as_mut(), sz) == 0 {
+                    self.queue.push_back(QueuedWaveChunk { _data: data, hdr });
+                } else {
+                    let _ = waveOutUnprepareHeader(self.hwo, hdr.as_mut(), sz);
+                }
             }
         }
     }

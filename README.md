@@ -118,6 +118,9 @@ Free code signing is provided by [SignPath.io](https://signpath.io), using a cer
 
 Rewind only captures the desktop display using standard Windows APIs (`WGC` / `DXGI Desktop Duplication`) and never reads game memory, injects DLLs, or hooks DirectX. However, because third-party kernel anti-cheats (such as Riot Vanguard or Easy Anti-Cheat) operate at their own discretion and release binaries are currently unsigned, **use Rewind at your own risk — Rewind and its contributors are not responsible for any game or account bans.**
 
+> [!TIP]
+> For games protected by Riot Vanguard or BattlEye, use **Borderless Windowed** mode if Exclusive Fullscreen records a black screen.
+
 All product names, logos, and brands are property of their respective owners.
 
 ## AI Assistance

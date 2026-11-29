@@ -47,6 +47,8 @@ unsafe extern "system" fn foreground_win_event_proc(
     FOREGROUND_CHANGED.store(true, Ordering::Release);
 }
 
+/// Installs an out-of-context WinEvent foreground hook (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`)
+/// with no DLL module, so Rewind never injects into or opens handles to any game process.
 pub fn install_foreground_hook() -> Option<ForegroundHookGuard> {
     let hook = unsafe {
         SetWinEventHook(
@@ -122,6 +124,11 @@ unsafe fn read_window_class(hwnd: HWND) -> String {
 }
 
 unsafe fn is_window_fullscreen(hwnd: HWND) -> bool {
+    if !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool()
+        || windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+    {
+        return false;
+    }
     let mut w_rect = RECT::default();
     if GetWindowRect(hwnd, &mut w_rect).is_err() {
         return false;
@@ -236,7 +243,7 @@ pub fn classify_game_window(
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
     ];
-    if SHELL_CLASSES.contains(&class_name) || lower_title.contains("rewind") {
+    if SHELL_CLASSES.contains(&class_name) {
         return None;
     }
 
@@ -260,6 +267,13 @@ pub fn classify_game_window(
         });
     }
 
+    if lower_title == "rewind"
+        || lower_title == "rewind setup"
+        || lower_title == "rewind capture daemon"
+    {
+        return None;
+    }
+
     const NON_GAME_CLASSES: [&str; 12] = [
         "Progman",
         "WorkerW",
@@ -278,17 +292,16 @@ pub fn classify_game_window(
         return None;
     }
 
-    const NON_GAME_TITLES: [&str; 8] = [
-        "rewind",
+    const NON_GAME_TITLES: [&str; 7] = [
         "visual studio",
         "antigravity",
         "discord",
         "spotify",
-        "steam",
         "epic games launcher",
         "riot client",
+        "obs studio",
     ];
-    if NON_GAME_TITLES.iter().any(|t| lower_title.contains(t)) {
+    if lower_title == "steam" || NON_GAME_TITLES.iter().any(|t| lower_title.contains(t)) {
         return None;
     }
 

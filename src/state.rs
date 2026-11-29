@@ -15,7 +15,7 @@ use rewind::game_icons::{cache_path_for_game, fetch_and_cache_game_icon, is_fetc
 use rewind::ipc::{
     ensure_daemon_running_with_snapshot, send_request, DaemonSnapshot, IpcRequest, IpcResponse,
 };
-use rewind::library::ClipRecord;
+use rewind::library::{ClipRecord, ExternalClipSource};
 use rewind::player::VideoDecoder;
 use rewind::updater::{check_latest_release, download_and_launch_installer, ReleaseInfo};
 use rewind::win_ffi::{
@@ -227,6 +227,8 @@ pub struct RewindUiState {
     pub app_icon_color: Option<Color32>,
     pub app_icon_win_color: Option<Color32>,
     pub app_icon_texture: Option<TextureHandle>,
+    pub profile_avatar_path: Option<String>,
+    pub profile_avatar_texture: Option<TextureHandle>,
     pub game_icon_cache: HashMap<String, Option<TextureHandle>>,
     game_icon_inflight: HashSet<String>,
     game_icon_rx: Receiver<(String, Option<PathBuf>)>,
@@ -252,9 +254,16 @@ pub struct RewindUiState {
     pub tour_step: Option<usize>,
     pub settings_category: SettingsCategory,
     pub settings_search: String,
+    pub external_sources: Vec<ExternalClipSource>,
+    pub external_selected: Vec<bool>,
+    pub external_move_files: bool,
+    pub external_scan_done: bool,
+    pub show_import_modal: bool,
+    pub external_preview_idx: Option<usize>,
 
     ipc_tx: Sender<IpcRequest>,
     ipc_rx: Receiver<Result<IpcResponse, String>>,
+    pub snapshot_inflight: Arc<AtomicBool>,
 }
 
 impl RewindUiState {
@@ -267,9 +276,15 @@ impl RewindUiState {
         let (req_tx, req_rx) = mpsc::channel::<IpcRequest>();
         let (res_tx, res_rx) = mpsc::channel::<Result<IpcResponse, String>>();
         let (game_icon_tx, game_icon_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
+        let snapshot_inflight = Arc::new(AtomicBool::new(false));
+        let inflight_bg = Arc::clone(&snapshot_inflight);
         thread::spawn(move || {
             while let Ok(req) = req_rx.recv() {
+                let is_snap = matches!(req, IpcRequest::GetSnapshot);
                 let res = send_request(&req);
+                if is_snap {
+                    inflight_bg.store(false, Ordering::Release);
+                }
                 if res_tx.send(res).is_err() {
                     break;
                 }
@@ -280,6 +295,7 @@ impl RewindUiState {
             snapshot,
             daemon_connected: connected,
             last_poll_secs: 0.0,
+            snapshot_inflight,
 
             active_tab: NavTab::Home,
             history: vec![NavTab::Home],
@@ -337,6 +353,8 @@ impl RewindUiState {
             app_icon_color: None,
             app_icon_win_color: None,
             app_icon_texture: None,
+            profile_avatar_path: None,
+            profile_avatar_texture: None,
             game_icon_cache: HashMap::new(),
             game_icon_inflight: HashSet::new(),
             game_icon_rx,
@@ -361,6 +379,12 @@ impl RewindUiState {
             tour_step: None,
             settings_category: SettingsCategory::Capture,
             settings_search: String::new(),
+            external_sources: Vec::new(),
+            external_selected: Vec::new(),
+            external_move_files: false,
+            external_scan_done: false,
+            show_import_modal: false,
+            external_preview_idx: None,
             ipc_tx: req_tx,
             ipc_rx: res_rx,
         };
@@ -462,6 +486,11 @@ impl RewindUiState {
     }
 
     pub fn poll_background_ipc(&mut self, ctx: &egui::Context, now_secs: f64) {
+        if self.restarting_from_pid.is_some()
+            && now_secs - self.daemon_restart_started_at > 12.0
+        {
+            self.restarting_from_pid = None;
+        }
         while let Ok((game_name, path_opt)) = self.game_icon_rx.try_recv() {
             self.game_icon_inflight.remove(&game_name);
             let tex = path_opt.and_then(|p| {
@@ -496,7 +525,16 @@ impl RewindUiState {
                             self.apply_snapshot(snap, now_secs);
                         }
                     }
+                    if let Some(sources) = resp.external_sources {
+                        self.external_selected = vec![true; sources.len()];
+                        self.external_sources = sources;
+                        self.external_scan_done = true;
+                        self.external_preview_idx = None;
+                    }
                     if let Some(msg) = resp.message {
+                        if msg.contains("Trimmed") {
+                            self.thumb_cache.clear();
+                        }
                         self.status_banner = Some((msg, now_secs));
                     }
                 }
@@ -599,7 +637,9 @@ impl RewindUiState {
             }
         }
         let poll_interval = if self.restarting_from_pid.is_some() { 0.25 } else { 1.2 };
-        if now_secs - self.last_poll_secs >= poll_interval {
+        if now_secs - self.last_poll_secs >= poll_interval
+            && !self.snapshot_inflight.swap(true, Ordering::AcqRel)
+        {
             self.last_poll_secs = now_secs;
             self.send_async(IpcRequest::GetSnapshot);
         }
@@ -800,6 +840,9 @@ impl RewindUiState {
         if let Some(cached) = self.thumb_cache.get(thumb_path) {
             return cached.clone();
         }
+        if !Path::new(thumb_path).exists() {
+            return None;
+        }
         let tex = load_image_texture(ctx, Path::new(thumb_path), thumb_path);
         self.thumb_cache.insert(thumb_path.to_owned(), tex.clone());
         tex
@@ -916,7 +959,16 @@ impl RewindUiState {
             return None;
         }
 
-        let dyn_img = image::open(Path::new(&path)).ok()?;
+        let Some(dyn_img) = image::ImageReader::open(Path::new(&path))
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.decode().ok())
+        else {
+            self.bg_cache_key = Some((path, blur));
+            self.bg_texture = None;
+            self.bg_ambient_tint = None;
+            return None;
+        };
         let sample_rgba = dyn_img.resize_exact(256, 144, FilterType::Triangle).to_rgba8();
         let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&sample_rgba);
 
@@ -939,6 +991,50 @@ impl RewindUiState {
         self.bg_texture = Some(tex);
         self.bg_ambient_tint = Some(ambient);
         Some(accent_rgb)
+    }
+
+    pub fn ensure_profile_avatar_loaded(&mut self, ctx: &egui::Context) {
+        let path = self.snapshot.config.profile_avatar_path.trim().to_owned();
+        if path.is_empty() || !Path::new(&path).exists() {
+            self.profile_avatar_path = None;
+            self.profile_avatar_texture = None;
+            return;
+        }
+        if self.profile_avatar_path.as_deref() == Some(path.as_str())
+            && self.profile_avatar_texture.is_some()
+        {
+            return;
+        }
+        let Some(dyn_img) = image::ImageReader::open(Path::new(&path))
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.decode().ok())
+        else {
+            self.profile_avatar_path = Some(path);
+            self.profile_avatar_texture = None;
+            return;
+        };
+        let (w, h) = (dyn_img.width(), dyn_img.height());
+        let side = w.min(h).max(1);
+        let cropped = dyn_img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+        let mut rgba = cropped.resize_exact(128, 128, FilterType::Lanczos3).to_rgba8();
+        let center = 63.5_f32;
+        let radius = 63.0_f32;
+        for (y, row) in rgba.rows_mut().enumerate() {
+            for (x, px) in row.enumerate() {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > radius {
+                    let aa = (1.0 - (dist - radius)).clamp(0.0, 1.0);
+                    px[3] = ((px[3] as f32) * aa) as u8;
+                }
+            }
+        }
+        let color_img = ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
+        self.profile_avatar_texture =
+            Some(ctx.load_texture("user_profile_avatar", color_img, TextureOptions::LINEAR));
+        self.profile_avatar_path = Some(path);
     }
 
     pub fn ensure_app_icon_synced(&mut self, ctx: &egui::Context, accent: Color32) {
@@ -1044,7 +1140,10 @@ fn load_image_texture(ctx: &egui::Context, path: &Path, name: &str) -> Option<Te
     if !path.exists() {
         return None;
     }
-    let dyn_img = image::open(path).ok()?;
+    let mut dyn_img = image::open(path).ok()?;
+    if dyn_img.width() > 2560 || dyn_img.height() > 1440 {
+        dyn_img = dyn_img.resize(2560, 1440, FilterType::Triangle);
+    }
     let rgba = dyn_img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());

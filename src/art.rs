@@ -256,14 +256,24 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
             painter.add(Shape::closed_line(pts, stroke));
         }
         UiIcon::Gear => {
-            painter.circle_stroke(c, s * 0.36, stroke);
-            painter.circle_stroke(c, s * 0.68, Stroke::new(stroke.width * 0.9, color));
-            for i in 0..8 {
-                let ang = (i as f32) * (PI / 4.0);
-                let p1 = Pos2::new(c.x + ang.cos() * s * 0.65, c.y + ang.sin() * s * 0.65);
-                let p2 = Pos2::new(c.x + ang.cos() * s * 0.92, c.y + ang.sin() * s * 0.92);
-                painter.line_segment([p1, p2], Stroke::new(stroke.width * 1.15, color));
+            let teeth = 8_usize;
+            let mut pts = Vec::with_capacity(teeth * 4);
+            let outer_r = s * 0.94;
+            let root_r = s * 0.68;
+            let step = TAU / (teeth as f32);
+            for i in 0..teeth {
+                let base = (i as f32) * step - FRAC_PI_2;
+                let a0 = base - step * 0.24;
+                let a1 = base - step * 0.14;
+                let a2 = base + step * 0.14;
+                let a3 = base + step * 0.24;
+                pts.push(Pos2::new(c.x + a0.cos() * root_r, c.y + a0.sin() * root_r));
+                pts.push(Pos2::new(c.x + a1.cos() * outer_r, c.y + a1.sin() * outer_r));
+                pts.push(Pos2::new(c.x + a2.cos() * outer_r, c.y + a2.sin() * outer_r));
+                pts.push(Pos2::new(c.x + a3.cos() * root_r, c.y + a3.sin() * root_r));
             }
+            painter.add(Shape::closed_line(pts, Stroke::new(stroke.width * 0.95, color)));
+            painter.circle_stroke(c, s * 0.34, stroke);
         }
         UiIcon::Search => {
             let center = Pos2::new(c.x - s * 0.14, c.y - s * 0.14);
@@ -506,9 +516,11 @@ pub fn paint_rounded_image(
 
     let mut mesh = Mesh::with_texture(tex_id);
     let to_uv = |p: Pos2| -> Pos2 {
+        let safe_w = w.max(1e-4);
+        let safe_h = h.max(1e-4);
         Pos2::new(
-            uv.left() + ((p.x - rect.left()) / w) * uv.width(),
-            uv.top() + ((p.y - rect.top()) / h) * uv.height(),
+            uv.left() + ((p.x - rect.left()) / safe_w) * uv.width(),
+            uv.top() + ((p.y - rect.top()) / safe_h) * uv.height(),
         )
     };
     let push_v = |mesh: &mut Mesh, pos: Pos2| {

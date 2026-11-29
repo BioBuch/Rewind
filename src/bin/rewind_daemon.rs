@@ -25,9 +25,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+    IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use rewind::app_icon::render_icon_rgba;
@@ -42,7 +42,9 @@ use rewind::game_detector::{
 use rewind::ipc::{
     run_pipe_server, send_request, DaemonEvent, DaemonSnapshot, IpcRequest, IpcResponse, PIPE_NAME,
 };
-use rewind::library::{total_disk_usage_bytes, ClipLibrary};
+use rewind::library::{
+    import_external_clips, scan_external_clip_sources, total_disk_usage_bytes, ClipLibrary,
+};
 use rewind::remuxer::{mux_packets_to_file, probe_mp4_metadata, trim_mp4_lossless};
 
 fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
@@ -67,6 +69,27 @@ use rewind::win_ffi::{
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_UPDATE_TRAY_ICON: u32 = WM_APP + 2;
 const WM_REBIND_HOTKEYS: u32 = WM_APP + 3;
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe fn build_tray_nid(
+    hwnd: HWND,
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    let tip = "Rewind Instant Replay (Running in Tray)";
+    for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    nid
+}
 const HK_ID_SAVE: i32 = 1;
 const HK_ID_MIC: i32 = 2;
 const HK_ID_BOOKMARK: i32 = 3;
@@ -103,7 +126,17 @@ impl DaemonCore {
         let hardware = detect_hardware();
         sanitize_config_for_hardware(&mut config, &hardware);
         let db_path = app_dir.join("clips.db");
-        let library = ClipLibrary::open(&db_path).expect("Failed to open SQLite clips database");
+        let library = match ClipLibrary::open(&db_path) {
+            Ok(lib) => lib,
+            Err(_) => {
+                let bak = app_dir.join("clips.db.corrupt");
+                let _ = std::fs::remove_file(&bak);
+                let _ = std::fs::rename(&db_path, &bak);
+                ClipLibrary::open(&db_path)
+                    .or_else(|_| ClipLibrary::open(Path::new(":memory:")))
+                    .expect("SQLite in-memory fallback failed")
+            }
+        };
         let _ = library.sync_folder(Path::new(&config.clips_folder));
 
         let ring_cap_bytes = config.ring_buffer_budget_bytes();
@@ -193,7 +226,23 @@ fn spawn_ui_host() {
     }
 }
 
+static SAVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct SaveInFlightGuard;
+impl Drop for SaveInFlightGuard {
+    fn drop(&mut self) {
+        SAVE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 fn trigger_save_clip(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
+    if SAVE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("Save already in progress".to_owned());
+    }
+    let save_guard = SaveInFlightGuard;
     let post_secs = {
         let mut guard = core.lock().map_err(|_| "Mutex poisoned".to_owned())?;
         let has_capture_source =
@@ -217,6 +266,7 @@ fn trigger_save_clip(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
         play_clip_chime();
         let core_bg = core.clone();
         thread::spawn(move || {
+            let _guard = save_guard;
             thread::sleep(Duration::from_secs(post_secs as u64));
             if let Err(err) = save_clip_immediate(&core_bg, false) {
                 if let Ok(mut g) = core_bg.lock() {
@@ -227,7 +277,9 @@ fn trigger_save_clip(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
         return Ok(format!("Saving clip in {post_secs}s..."));
     }
 
-    save_clip_immediate(core, true)
+    let res = save_clip_immediate(core, true);
+    drop(save_guard);
+    res
 }
 
 fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Result<String, String> {
@@ -681,6 +733,47 @@ fn handle_ipc_request(
             g.audio_inputs = enumerate_input_devices();
             IpcResponse::ok_snapshot(g.snapshot(), None)
         }
+        IpcRequest::ScanExternalClips => {
+            let clips_root = core
+                .lock()
+                .map(|g| PathBuf::from(&g.config.clips_folder))
+                .unwrap_or_else(|_| rewind::config::default_clips_folder());
+            let sources = scan_external_clip_sources(&clips_root);
+            let mut resp = if let Ok(mut g) = core.lock() {
+                IpcResponse::ok_snapshot(g.snapshot(), None)
+            } else {
+                IpcResponse::err("Daemon lock failed")
+            };
+            resp.external_sources = Some(sources);
+            resp
+        }
+        IpcRequest::ImportExternalClips {
+            folders,
+            move_files,
+        } => {
+            let clips_root = {
+                let Ok(g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                PathBuf::from(&g.config.clips_folder)
+            };
+            let paths: Vec<PathBuf> = folders.into_iter().map(PathBuf::from).collect();
+            match import_external_clips(&paths, &clips_root, move_files) {
+                Ok((imported, skipped)) => {
+                    let Ok(mut g) = core.lock() else {
+                        return IpcResponse::err("Daemon lock failed");
+                    };
+                    let _ = g.library.sync_folder(&clips_root);
+                    let msg = if skipped > 0 {
+                        format!("Imported {imported} clip(s) ({skipped} already present)")
+                    } else {
+                        format!("Imported {imported} clip(s) into Rewind")
+                    };
+                    IpcResponse::ok_snapshot(g.snapshot(), Some(msg))
+                }
+                Err(e) => IpcResponse::err(e),
+            }
+        }
         IpcRequest::ShutdownDaemon => {
             stop.store(true, Ordering::Release);
             let hwnd_val = TRAY_HWND.load(Ordering::Acquire);
@@ -695,6 +788,7 @@ fn handle_ipc_request(
                 picked_folder: None,
                 snapshot: None,
                 restarting: false,
+                external_sources: None,
             }
         }
     }
@@ -719,6 +813,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut active_game_audio_device = String::new();
     let mut active_mic_device = String::new();
     let mut last_audio_retry = Instant::now() - Duration::from_secs(5);
+    let mut last_video_retry = Instant::now() - Duration::from_secs(5);
     let mut tracked_game_hwnd: Option<isize> = None;
     let mut ui_closed_for_game = false;
 
@@ -730,15 +825,23 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let pace_timer = HighResTimer::new();
     let mut pace_origin_qpc: i64 = 0;
     let mut pace_frame_count: u64 = 0;
+    let mut empty_video_ticks: u32 = 0;
+    let mut switched_from_desktop = false;
+    let mut last_game_exit_at: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
         if take_foreground_changed() || last_fg_poll.elapsed() >= Duration::from_millis(350) {
             last_fg_poll = Instant::now();
             if let Some(ghwnd) = tracked_game_hwnd {
                 if !is_window_alive(ghwnd) {
                     tracked_game_hwnd = None;
+                    last_game_exit_at = Some(Instant::now());
                     if let Ok(mut g) = core.lock() {
                         g.active_game = None;
                         g.last_detected_game = None;
+                        if switched_from_desktop {
+                            g.manual_source = Some("Desktop".to_owned());
+                            switched_from_desktop = false;
+                        }
                     }
                     if ui_closed_for_game {
                         ui_closed_for_game = false;
@@ -754,11 +857,24 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 .unwrap_or_default();
             let detected = detect_foreground_game(&custom_games, &ignored_games);
             if let Some(dg) = detected {
+                let newly_detected = tracked_game_hwnd != Some(dg.hwnd);
                 tracked_game_hwnd = Some(dg.hwnd);
+                let in_exit_cooldown = last_game_exit_at
+                    .map(|t| t.elapsed() < Duration::from_secs(2))
+                    .unwrap_or(false);
                 if let Ok(mut g) = core.lock() {
                     g.active_game = Some(dg.display_name.clone());
                     g.last_detected_game = Some(dg.display_name);
-                    if g.config.close_ui_on_game_launch
+                    if newly_detected
+                        && g.config.auto_switch_to_game
+                        && g.manual_source.as_deref() == Some("Desktop")
+                    {
+                        g.manual_source = None;
+                        switched_from_desktop = true;
+                    }
+                    if newly_detected
+                        && !in_exit_cooldown
+                        && g.config.close_ui_on_game_launch
                         && !ui_closed_for_game
                         && is_rewind_ui_open()
                     {
@@ -833,7 +949,8 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             cfg.encoder_preference,
             cfg.capture_sharpen,
         );
-        if pipeline.is_none() || active_video_cfg != Some(vid_cfg) {
+        let vid_retry_due = last_video_retry.elapsed() >= Duration::from_millis(1500);
+        if (pipeline.is_none() && vid_retry_due) || active_video_cfg != Some(vid_cfg) {
             drop(pipeline.take());
             if let Ok(mut g) = core.lock() {
                 if active_video_cfg != Some(vid_cfg) {
@@ -844,11 +961,20 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 g.ring_buffer.preallocate();
             }
             pipeline = GpuCapturePipeline::open(cfg, hw);
+            if pipeline.is_none() {
+                last_video_retry = Instant::now();
+            }
             active_video_cfg = Some(vid_cfg);
             pace_origin_qpc = 0;
             pace_frame_count = 0;
         }
 
+        if game_audio.as_ref().is_some_and(|s| s.device_lost) {
+            game_audio = None;
+        }
+        if mic_audio.as_ref().is_some_and(|s| s.device_lost) {
+            mic_audio = None;
+        }
         let retry_due = last_audio_retry.elapsed() >= Duration::from_secs(2);
         let ga_changed = active_game_audio_device != cfg.game_audio_device;
         let mic_changed = active_mic_device != cfg.mic_device;
@@ -865,7 +991,18 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 
         let mut new_packets = Vec::new();
         if let Some(pipe) = &mut pipeline {
-            new_packets.extend(pipe.capture_and_encode_frame());
+            let vpkts = pipe.capture_and_encode_frame();
+            if vpkts.iter().any(|p| p.track == PacketTrack::Video) {
+                empty_video_ticks = 0;
+            } else {
+                empty_video_ticks = empty_video_ticks.saturating_add(1);
+            }
+            new_packets.extend(vpkts);
+        }
+        if empty_video_ticks >= 300 {
+            pipeline = None;
+            active_video_cfg = None;
+            empty_video_ticks = 0;
         }
         if let Some(ga) = &mut game_audio {
             new_packets.extend(ga.drain_packets(cfg.game_audio_volume, false));
@@ -970,7 +1107,9 @@ unsafe extern "system" fn tray_wnd_proc(
                     MENU_OPEN_UI => spawn_ui_host(),
                     MENU_SAVE_CLIP => {
                         if let Some(core) = TRAY_CORE.get() {
-                            let _ = trigger_save_clip(core);
+                            std::thread::spawn(move || {
+                                let _ = trigger_save_clip(core);
+                            });
                         }
                     }
                     MENU_TOGGLE_REPLAY => {
@@ -1002,6 +1141,18 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             return LRESULT(0);
         }
+    }
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        let raw = TRAY_HICON.load(Ordering::Acquire);
+        let hicon = if raw != 0 {
+            windows::Win32::UI::WindowsAndMessaging::HICON(raw as *mut _)
+        } else {
+            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+        };
+        let nid = build_tray_nid(hwnd, hicon);
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        return LRESULT(0);
     } else if msg == WM_UPDATE_TRAY_ICON {
         if let Some(core) = TRAY_CORE.get() {
             let accent = core.lock().ok().map(|g| g.config.effective_accent_color());
@@ -1166,23 +1317,15 @@ fn main() {
             None => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
         };
 
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAY_ICON,
-            hIcon: init_hicon,
-            ..Default::default()
-        };
-        let tip = "Rewind Instant Replay (Running in Tray)";
-        for (i, ch) in tip.encode_utf16().take(127).enumerate() {
-            nid.szTip[i] = ch;
-        }
+        let tb_w = to_wide_null("TaskbarCreated");
+        let tb_msg = RegisterWindowMessageW(PCWSTR(tb_w.as_ptr()));
+        TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Release);
+
+        let nid = build_tray_nid(hwnd, init_hicon);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
         let mut msg = MSG::default();
-        while !stop.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !stop.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

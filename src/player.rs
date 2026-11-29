@@ -823,7 +823,7 @@ impl HwVideoReader {
         let mut last_sample: Option<(f32, IMFSample)> = None;
 
         unsafe {
-            for _ in 0..180 {
+            for _ in 0..1200 {
                 if cancel.load(Ordering::Acquire) {
                     return None;
                 }
@@ -1112,6 +1112,19 @@ impl SyncMfReader {
                     .is_err()
                 {
                     return Err(());
+                }
+                if (flags & 0x10) != 0 {
+                    if let Ok(cur_mt) = self.reader.GetCurrentMediaType(stream_idx) {
+                        if let Ok(packed) = cur_mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                            let (w, h) = unpack_u32_pair(packed);
+                            self.width = w.max(1);
+                            self.height = h.max(1);
+                        }
+                        if let Ok(st) = cur_mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+                            let signed = st as i32;
+                            self.stride = signed.unsigned_abs().max(self.width);
+                        }
+                    }
                 }
                 if (flags & 0x02) != 0 {
                     return Ok(None);
@@ -1523,17 +1536,25 @@ fn run_player_worker(
     let mut audio_gain = 0.85_f32;
     let mut pending_seek: Option<f32> = None;
 
+    let mut abort_early = false;
     for i in 0..buffer_cap {
         if cancel.load(Ordering::Acquire) {
-            return;
+            abort_early = true;
+            break;
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                PlayerCmd::Stop => return,
+                PlayerCmd::Stop => {
+                    abort_early = true;
+                    break;
+                }
                 PlayerCmd::SetPlaying(p) => playing = p,
                 PlayerCmd::Seek(s) => pending_seek = Some(s),
                 PlayerCmd::SetGain(g) => audio_gain = g,
             }
+        }
+        if abort_early {
+            break;
         }
         match video.read_next_frame(&pool) {
             Ok(Some((pts, image))) => {
@@ -1549,6 +1570,13 @@ fn run_player_worker(
                 break;
             }
         }
+    }
+
+    if abort_early {
+        drain_queue_to_pool(&mut queue, &pool);
+        drop(video);
+        let _ = audio_thread.join();
+        return;
     }
 
     let mut pcm_buf = Vec::new();
@@ -1765,9 +1793,11 @@ fn run_player_worker(
             play_anchor = Some((Instant::now(), cur));
         }
 
-        let (origin_inst, origin_pts) = play_anchor.unwrap();
+        let Some((origin_inst, origin_pts)) = play_anchor else {
+            continue;
+        };
         let target_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
-        if target_pts >= total_dur || (eof && queue.is_empty() && target_pts >= total_dur - 0.05) {
+        if target_pts >= total_dur || (eof && queue.is_empty()) {
             if let Some(wo) = &mut wave_out {
                 wo.reset();
             }
@@ -1786,7 +1816,10 @@ fn run_player_worker(
         let mut presented: Option<DecodedFrame> = None;
         while let Some(front) = queue.front() {
             if front.pts <= target_pts {
-                if let Some(prev) = presented.replace(queue.pop_front().unwrap()) {
+                let Some(next_frame) = queue.pop_front() else {
+                    break;
+                };
+                if let Some(prev) = presented.replace(next_frame) {
                     pool.recycle_image(prev.image);
                 }
             } else {
@@ -1805,15 +1838,18 @@ fn run_player_worker(
                     ((((target_pts + 0.120) * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
                 let chunk_bytes: usize = 7680;
                 while audio_cursor + chunk_bytes <= want_bytes {
-                    let slice = &pcm_buf[audio_cursor..(audio_cursor + chunk_bytes)];
+                    let Some(slice) = pcm_buf.get(audio_cursor..(audio_cursor + chunk_bytes)) else {
+                        break;
+                    };
                     let chunk = scale_pcm_chunk(slice, audio_gain);
                     wo.push_pcm(chunk);
                     audio_cursor += chunk_bytes;
                 }
                 if want_bytes == pcm_buf.len() && audio_cursor < want_bytes {
-                    let slice = &pcm_buf[audio_cursor..want_bytes];
-                    let chunk = scale_pcm_chunk(slice, audio_gain);
-                    wo.push_pcm(chunk);
+                    if let Some(slice) = pcm_buf.get(audio_cursor..want_bytes) {
+                        let chunk = scale_pcm_chunk(slice, audio_gain);
+                        wo.push_pcm(chunk);
+                    }
                     audio_cursor = want_bytes;
                 }
             }
@@ -1844,7 +1880,10 @@ fn run_player_worker(
                 let mut popped: Option<DecodedFrame> = None;
                 while let Some(f) = queue.front() {
                     if f.pts <= now_pts {
-                        if let Some(prev) = popped.replace(queue.pop_front().unwrap()) {
+                        let Some(next_frame) = queue.pop_front() else {
+                            break;
+                        };
+                        if let Some(prev) = popped.replace(next_frame) {
                             pool.recycle_image(prev.image);
                         }
                     } else {

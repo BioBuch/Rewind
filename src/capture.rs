@@ -297,7 +297,7 @@ pub struct GpuCapturePipeline {
     pub fps: u32,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    _dxgi_manager: IMFDXGIDeviceManager,
+    _dxgi_manager: Option<IMFDXGIDeviceManager>,
     wgc: Option<WgcMonitorCapture>,
     duplication: Option<IDXGIOutputDuplication>,
     encoder: Option<IMFTransform>,
@@ -326,12 +326,24 @@ pub struct GpuCapturePipeline {
     sharpener: Option<GpuSharpener>,
 }
 
+struct MfStartupGuard(bool);
+
+impl Drop for MfStartupGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
+
 impl GpuCapturePipeline {
     pub fn open(cfg: &AppConfig, hw: &HardwareInfo) -> Option<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            let mut mf_guard = MfStartupGuard(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok());
 
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device: Option<ID3D11Device> = None;
@@ -476,7 +488,10 @@ impl GpuCapturePipeline {
                 fps,
                 device,
                 context,
-                _dxgi_manager: dxgi_manager,
+                _dxgi_manager: {
+                    mf_guard.0 = false;
+                    Some(dxgi_manager)
+                },
                 wgc,
                 duplication,
                 encoder,
@@ -900,6 +915,12 @@ impl GpuCapturePipeline {
         if self.encoder.is_none() {
             return;
         }
+        if self.vp_device.is_none() {
+            self.vp_device = self.device.cast::<ID3D11VideoDevice>().ok();
+        }
+        if self.vp_context.is_none() {
+            self.vp_context = self.context.cast::<ID3D11VideoContext>().ok();
+        }
         if let (Some(vdev), Some(vctx)) = (&self.vp_device, &self.vp_context) {
             if let Ok((en, proc_inst, pool)) = create_nv12_video_processor(
                 &self.device,
@@ -951,10 +972,17 @@ impl Drop for GpuCapturePipeline {
         unsafe {
             self.wgc = None;
             self.encoder = None;
+            self.ev_gen = None;
             self.duplication = None;
             self.vp_in_view = None;
             self.nv12_pool.clear();
             self.last_bgra_tex = None;
+            self.vp_enum = None;
+            self.vp = None;
+            self.vp_context = None;
+            self.vp_device = None;
+            self.sharpener = None;
+            self._dxgi_manager = None;
             let _ = MFShutdown();
         }
     }
@@ -1059,10 +1087,15 @@ unsafe fn create_nv12_video_processor(
     for _ in 0..6 {
         let mut nv12_tex = None;
         device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex))?;
-        let tex = nv12_tex.unwrap();
+        let tex = nv12_tex.ok_or_else(|| {
+            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+        })?;
         let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
         vdev.CreateVideoProcessorOutputView(&tex, &enumerator, &out_desc, Some(&mut out_view))?;
-        pool.push((tex, out_view.unwrap()));
+        let view = out_view.ok_or_else(|| {
+            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+        })?;
+        pool.push((tex, view));
     }
     Ok((enumerator, processor, pool))
 }
@@ -1127,19 +1160,44 @@ unsafe fn create_hardware_encoder_mft(
     }
 
     let mut chosen_mft: Option<IMFTransform> = None;
+    let mut fallback_mft: Option<IMFTransform> = None;
     for i in 0..count as usize {
-        if chosen_mft.is_none() {
-            if let Some(act) = &*activates.add(i) {
-                let want_filter = match cfg.encoder_preference {
-                    EncoderPreference::Auto => true,
-                    EncoderPreference::Nvenc => true,
-                    EncoderPreference::Amf => true,
-                    EncoderPreference::Qsv => true,
-                };
-                if want_filter {
-                    if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
-                        chosen_mft = Some(mft);
-                    }
+        if let Some(act) = &*activates.add(i) {
+            let mut friendly = String::new();
+            let mut name_ptr = windows::core::PWSTR::null();
+            let mut name_len = 0_u32;
+            if act
+                .GetAllocatedString(
+                    &windows::Win32::Media::MediaFoundation::MFT_FRIENDLY_NAME_Attribute,
+                    &mut name_ptr,
+                    &mut name_len,
+                )
+                .is_ok()
+                && !name_ptr.is_null()
+            {
+                let slice = std::slice::from_raw_parts(name_ptr.0, name_len as usize);
+                friendly = String::from_utf16_lossy(slice).to_ascii_lowercase();
+                CoTaskMemFree(Some(name_ptr.0.cast()));
+            }
+            let matches_pref = match cfg.encoder_preference {
+                EncoderPreference::Auto => true,
+                EncoderPreference::Nvenc => {
+                    friendly.contains("nvidia") || friendly.contains("nvenc")
+                }
+                EncoderPreference::Amf => friendly.contains("amd") || friendly.contains("amf"),
+                EncoderPreference::Qsv => {
+                    friendly.contains("intel")
+                        || friendly.contains("quick sync")
+                        || friendly.contains("qsv")
+                }
+            };
+            if chosen_mft.is_none() && matches_pref {
+                if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
+                    chosen_mft = Some(mft);
+                }
+            } else if fallback_mft.is_none() {
+                if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
+                    fallback_mft = Some(mft);
                 }
             }
         }
@@ -1147,7 +1205,7 @@ unsafe fn create_hardware_encoder_mft(
     }
     CoTaskMemFree(Some(activates.cast()));
 
-    let mft = chosen_mft?;
+    let mft = chosen_mft.or(fallback_mft)?;
     let mut is_async = false;
     if let Ok(attrs) = mft.GetAttributes() {
         if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
@@ -1237,7 +1295,7 @@ unsafe fn apply_codec_api_settings(mft: &IMFTransform, fps: u32, cfg: &AppConfig
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bps));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(bps / 2));
         }
-        let gop_frames = fps.max(15);
+        let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
         let low_lat = cfg.rate_control == RateControl::Cqp && cfg.codec != VideoCodec::H264;
         let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(low_lat));
@@ -1262,6 +1320,7 @@ unsafe fn drain_encoder_outputs(
     };
     let mft_allocates = (stream_info.dwFlags & 0x0000_0100) != 0;
 
+    let mut stream_change_retries = 0_u32;
     loop {
         if let Some(cnt) = async_have_output.as_ref() {
             if **cnt == 0 {
@@ -1311,6 +1370,31 @@ unsafe fn drain_encoder_outputs(
 
         match res {
             Ok(()) => continue,
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && stream_change_retries < 4 => {
+                stream_change_retries += 1;
+                if let Ok(out_mt) = mft.GetOutputAvailableType(0, 0) {
+                    let _ = mft.SetOutputType(0, &out_mt, 0);
+                    if let Ok(cur_out_mt) = mft.GetOutputCurrentType(0) {
+                        let mut blob_ptr: *mut u8 = std::ptr::null_mut();
+                        let mut blob_sz = 0_u32;
+                        if cur_out_mt
+                            .GetAllocatedBlob(
+                                &MF_MT_MPEG_SEQUENCE_HEADER,
+                                &mut blob_ptr,
+                                &mut blob_sz,
+                            )
+                            .is_ok()
+                            && !blob_ptr.is_null()
+                            && blob_sz > 0
+                        {
+                            *seq_header =
+                                std::slice::from_raw_parts(blob_ptr, blob_sz as usize).to_vec();
+                            CoTaskMemFree(Some(blob_ptr.cast()));
+                        }
+                    }
+                }
+                continue;
+            }
             Err(e)
                 if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT
                     || e.code() == MF_E_TRANSFORM_STREAM_CHANGE =>

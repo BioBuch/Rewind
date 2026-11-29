@@ -388,6 +388,12 @@ pub struct AppConfig {
     pub suppress_recording_close_prompt: bool,
     #[serde(default)]
     pub capture_sharpen: SharpenLevel,
+    #[serde(default)]
+    pub auto_switch_to_game: bool,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub profile_avatar_path: String,
 }
 
 impl Default for AppConfig {
@@ -435,6 +441,9 @@ impl Default for AppConfig {
             clip_post_buffer_secs: 0,
             suppress_recording_close_prompt: false,
             capture_sharpen: SharpenLevel::Off,
+            auto_switch_to_game: false,
+            profile_name: String::new(),
+            profile_avatar_path: String::new(),
         }
     }
 }
@@ -442,14 +451,17 @@ impl Default for AppConfig {
 pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
 
 fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
-    if cfg.background_brightness == 0 {
-        cfg.background_brightness = 55;
-    }
     if cfg.discord_app_id.trim().is_empty() {
         cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
     }
     if cfg.codec == VideoCodec::H264 && cfg.fps == FrameRate::Fps120 {
         cfg.fps = FrameRate::Fps60;
+    }
+    if cfg.clips_folder.trim().is_empty() {
+        cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
+    }
+    if cfg.max_storage_gb < 10 {
+        cfg.max_storage_gb = 10;
     }
     cfg.clip_post_buffer_secs = match cfg.clip_post_buffer_secs {
         5 | 10 | 15 => cfg.clip_post_buffer_secs,
@@ -503,10 +515,10 @@ impl AppConfig {
         fs::create_dir_all(dir)?;
         let _ = fs::create_dir_all(&self.clips_folder);
         if let Ok(toml_txt) = toml::to_string_pretty(self) {
-            fs::write(dir.join("config.toml"), toml_txt)?;
+            write_atomic(&dir.join("config.toml"), toml_txt.as_bytes())?;
         }
         if let Ok(json_txt) = serde_json::to_string_pretty(self) {
-            fs::write(dir.join("config.json"), json_txt)?;
+            write_atomic(&dir.join("config.json"), json_txt.as_bytes())?;
         }
         Ok(())
     }
@@ -559,6 +571,43 @@ impl AppConfig {
     }
 }
 
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp_name = format!(
+        "{}.tmp.{}.{:?}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("config"),
+        std::process::id(),
+        std::thread::current().id()
+    )
+    .replace(['(', ')', ' '], "");
+    let tmp = path.with_file_name(tmp_name);
+    fs::write(&tmp, data)?;
+
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut last_err = None;
+    for _ in 0..4 {
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(std::io::Error::other(e.to_string()));
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
+}
+
 pub fn default_clips_folder() -> PathBuf {
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         PathBuf::from(profile).join("Videos").join("Rewind")
@@ -583,6 +632,13 @@ mod tests {
 
         let loaded = AppConfig::load_from_dir(&tmp);
         assert_eq!(loaded, cfg);
+        assert!(!tmp.join("config.tmp").exists());
+
+        cfg.clips_folder = "   ".to_owned();
+        cfg.max_storage_gb = 1;
+        let norm = normalize_loaded_config(cfg);
+        assert!(!norm.clips_folder.trim().is_empty());
+        assert_eq!(norm.max_storage_gb, 10);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -71,8 +71,37 @@ impl CompressedRingBuffer {
         self.max_duration_100ns = (max_duration_secs.max(1) as i64) * 10_000_000;
         if self.max_bytes_cap != max_bytes_cap {
             self.max_bytes_cap = max_bytes_cap;
-            if !self.slab.is_empty() {
+            if max_bytes_cap == 0 {
+                self.clear();
+            } else if self.slab.is_empty() {
+                // Lazily allocated on next preallocate/push.
+            } else if self.packets.is_empty() {
                 self.preallocate();
+            } else {
+                // Preserve existing packets when resizing the slab.
+                while self.used_bytes > max_bytes_cap && !self.packets.is_empty() {
+                    self.evict_front();
+                }
+                let mut new_slab = vec![0_u8; max_bytes_cap];
+                let mut new_head = 0_usize;
+                let mut new_used = 0_usize;
+                let mut kept = VecDeque::with_capacity(self.packets.len());
+                for mut pkt in self.packets.drain(..) {
+                    if new_head + pkt.len > max_bytes_cap {
+                        continue;
+                    }
+                    let src = &self.slab[pkt.offset..pkt.offset + pkt.len];
+                    new_slab[new_head..new_head + pkt.len].copy_from_slice(src);
+                    pkt.offset = new_head;
+                    new_head += pkt.len;
+                    new_used += pkt.len;
+                    kept.push_back(pkt);
+                }
+                self.slab = new_slab;
+                self.packets = kept;
+                self.write_head = if new_head == max_bytes_cap { 0 } else { new_head };
+                self.used_bytes = new_used;
+                self.evict_by_time();
             }
         } else {
             self.evict_by_time();

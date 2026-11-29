@@ -8,17 +8,24 @@ use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
-use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{
+    FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenMutexW, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
+};
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
 use crate::capture::HardwareInfo;
 use crate::config::AppConfig;
-use crate::library::ClipRecord;
+use crate::library::{ClipRecord, ExternalClipSource};
 use crate::win_ffi::to_wide_null;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\RewindCaptureDaemonPipe";
@@ -76,6 +83,8 @@ pub enum IpcRequest {
     PickFolder,
     RevealClip { id: i64 },
     SyncLibrary,
+    ScanExternalClips,
+    ImportExternalClips { folders: Vec<String>, move_files: bool },
     ShutdownDaemon,
 }
 
@@ -87,6 +96,8 @@ pub struct IpcResponse {
     pub snapshot: Option<DaemonSnapshot>,
     #[serde(default)]
     pub restarting: bool,
+    #[serde(default)]
+    pub external_sources: Option<Vec<ExternalClipSource>>,
 }
 
 impl IpcResponse {
@@ -97,6 +108,7 @@ impl IpcResponse {
             picked_folder: None,
             snapshot: Some(snapshot),
             restarting: false,
+            external_sources: None,
         }
     }
 
@@ -107,6 +119,7 @@ impl IpcResponse {
             picked_folder: None,
             snapshot: None,
             restarting: false,
+            external_sources: None,
         }
     }
 }
@@ -157,10 +170,27 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
         return (true, resp.snapshot);
     }
 
-    if let Ok(cur_exe) = std::env::current_exe() {
-        let daemon_exe = cur_exe.with_file_name("rewind-daemon.exe");
-        if Path::new(&daemon_exe).exists() {
-            let _ = Command::new(daemon_exe).spawn();
+    let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleInstance");
+    let already_running = unsafe {
+        match OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(mutex_name.as_ptr()),
+        ) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+
+    if !already_running {
+        if let Ok(cur_exe) = std::env::current_exe() {
+            let daemon_exe = cur_exe.with_file_name("rewind-daemon.exe");
+            if Path::new(&daemon_exe).exists() {
+                let _ = Command::new(daemon_exe).spawn();
+            }
         }
     }
 
@@ -178,54 +208,90 @@ where
     F: Fn(IpcRequest) -> IpcResponse + Send + Sync,
 {
     let wide = to_wide_null(pipe_name);
-    while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-        let handle: HANDLE = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                256 * 1024,
-                64 * 1024,
-                0,
-                None,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-
-        let connected = unsafe {
-            match ConnectNamedPipe(handle, None) {
-                Ok(()) => true,
-                Err(_) => GetLastError() == ERROR_PIPE_CONNECTED,
-            }
-        };
-
-        if connected && !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-            let line = read_pipe_line(handle);
-            let resp = if line.trim().is_empty() {
-                IpcResponse::err("Empty IPC request")
-            } else {
-                match serde_json::from_str::<IpcRequest>(line.trim()) {
-                    Ok(req) => handler(req),
-                    Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
-                }
+    let ev = unsafe { CreateEventW(None, true, false, None).ok() };
+    std::thread::scope(|scope| {
+        while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+            let handle: HANDLE = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide.as_ptr()),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    256 * 1024,
+                    64 * 1024,
+                    0,
+                    None,
+                )
             };
-
-            if let Ok(mut json) = serde_json::to_string(&resp) {
-                json.push('\n');
-                write_pipe_all(handle, json.as_bytes());
+            if handle == INVALID_HANDLE_VALUE {
+                thread::sleep(Duration::from_millis(50));
+                continue;
             }
-            unsafe {
-                let _ = FlushFileBuffers(handle);
-                let _ = DisconnectNamedPipe(handle);
+
+            let mut connected = false;
+            if let Some(ev_h) = ev {
+                unsafe {
+                    let mut ov = OVERLAPPED {
+                        hEvent: ev_h,
+                        ..Default::default()
+                    };
+                    match ConnectNamedPipe(handle, Some(&mut ov)) {
+                        Ok(()) => connected = true,
+                        Err(_) => {
+                            let err = GetLastError();
+                            if err == ERROR_PIPE_CONNECTED {
+                                connected = true;
+                            } else if err == ERROR_IO_PENDING {
+                                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    if WaitForSingleObject(ev_h, 100) == WAIT_OBJECT_0 {
+                                        let mut unused = 0_u32;
+                                        connected =
+                                            GetOverlappedResult(handle, &ov, &mut unused, false)
+                                                .is_ok();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if connected && !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let h_raw = handle.0 as isize;
+                let h_ref = &handler;
+                scope.spawn(move || {
+                    let h = HANDLE(h_raw as *mut std::ffi::c_void);
+                    let line = read_pipe_line(h);
+                    let resp = if line.trim().is_empty() {
+                        IpcResponse::err("Empty IPC request")
+                    } else {
+                        match serde_json::from_str::<IpcRequest>(line.trim()) {
+                            Ok(req) => h_ref(req),
+                            Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
+                        }
+                    };
+
+                    if let Ok(mut json) = serde_json::to_string(&resp) {
+                        json.push('\n');
+                        write_pipe_all(h, json.as_bytes());
+                    }
+                    unsafe {
+                        let _ = FlushFileBuffers(h);
+                        let _ = DisconnectNamedPipe(h);
+                        let _ = CloseHandle(h);
+                    }
+                });
+            } else {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
             }
         }
-
+    });
+    if let Some(ev_h) = ev {
         unsafe {
-            let _ = CloseHandle(handle);
+            let _ = CloseHandle(ev_h);
         }
     }
 }
@@ -284,6 +350,7 @@ mod tests {
                     picked_folder: None,
                     snapshot: None,
                     restarting: false,
+                    external_sources: None,
                 },
                 _ => IpcResponse::err("unexpected"),
             });

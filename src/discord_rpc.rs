@@ -80,11 +80,17 @@ impl DiscordRpcClient {
             self.disconnect();
             return false;
         }
-        if !matches!(read_frame(f), Some((1, _))) {
-            self.disconnect();
-            return false;
+        match read_frame(f) {
+            Some((1, val))
+                if val.get("evt").and_then(|v| v.as_str()) != Some("ERROR") =>
+            {
+                true
+            }
+            _ => {
+                self.disconnect();
+                false
+            }
         }
-        true
     }
 
     pub fn clear_activity(&mut self) {
@@ -176,12 +182,40 @@ fn write_frame(f: &mut File, opcode: u32, payload: &[u8]) -> std::io::Result<()>
     f.flush()
 }
 
+fn wait_pipe_readable(f: &File, min_bytes: u32, timeout_ms: u64) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+    let handle = HANDLE(f.as_raw_handle());
+    let start = std::time::Instant::now();
+    loop {
+        let mut avail = 0_u32;
+        let ok = unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None).is_ok() };
+        if !ok {
+            return false;
+        }
+        if avail >= min_bytes {
+            return true;
+        }
+        if start.elapsed().as_millis() as u64 >= timeout_ms {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn read_frame(f: &mut File) -> Option<(u32, Value)> {
+    if !wait_pipe_readable(f, 8, 600) {
+        return None;
+    }
     let mut hdr = [0_u8; 8];
     f.read_exact(&mut hdr).ok()?;
     let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
     if len > 256 * 1024 {
+        return None;
+    }
+    if len > 0 && !wait_pipe_readable(f, len as u32, 600) {
         return None;
     }
     let mut body = vec![0_u8; len];

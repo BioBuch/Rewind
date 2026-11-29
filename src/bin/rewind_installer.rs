@@ -17,11 +17,17 @@ const PAYLOAD_REWIND_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/paylo
 const PAYLOAD_REWIND_DAEMON: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/payload_rewind_daemon.exe"));
 
-const ACCENT: Color32 = Color32::from_rgb(56, 189, 248);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 247, 250);
-const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
-const CARD_BG: Color32 = Color32::from_rgb(19, 24, 33);
-const BORDER_COL: Color32 = Color32::from_rgb(38, 46, 62);
+const BG_BASE: Color32 = Color32::from_rgb(9, 9, 11);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(250, 250, 250);
+const TEXT_MUTED: Color32 = Color32::from_rgb(161, 161, 170);
+const CARD_BG: Color32 = Color32::from_rgb(17, 17, 19);
+const SURFACE_MUTED: Color32 = Color32::from_rgb(24, 24, 27);
+const BORDER_COL: Color32 = Color32::from_rgb(39, 39, 42);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246);
+const ACCENT_BLUE_HOVER: Color32 = Color32::from_rgb(96, 165, 250);
+const DESTRUCTIVE: Color32 = Color32::from_rgb(220, 38, 38);
+const DESTRUCTIVE_HOVER: Color32 = Color32::from_rgb(239, 68, 68);
+const EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
 
 enum SetupPhase {
     Ready,
@@ -38,38 +44,99 @@ enum SetupPhase {
 struct InstallerApp {
     install_dir: String,
     portable: bool,
+    fresh_install: bool,
     phase: SetupPhase,
     corners_applied: bool,
     opened_at: Option<f64>,
+    logo_blue_tex: egui::TextureHandle,
+    logo_red_tex: egui::TextureHandle,
+    glow_tex: egui::TextureHandle,
+}
+
+fn detect_existing_install() -> Option<(String, bool)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            candidates.push(dir.to_path_buf());
+        }
+    }
+    if let Ok(out) = Command::new("reg")
+        .args(["query", UNINSTALL_KEY, "/v", "InstallLocation"])
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some(idx) = line.find("REG_SZ") {
+                let val = line[idx + 6..].trim();
+                if !val.is_empty() {
+                    candidates.push(PathBuf::from(val));
+                }
+            }
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Programs").join("Rewind"));
+    }
+    for dir in candidates {
+        if dir.join("rewind.exe").exists() {
+            let portable = dir.join("portable.flag").exists();
+            return Some((dir.to_string_lossy().into_owned(), portable));
+        }
+    }
+    None
 }
 
 impl InstallerApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         apply_visuals(&cc.egui_ctx);
-        let default_dir = std::env::var("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join("Programs").join("Rewind"))
-            .unwrap_or_else(|_| PathBuf::from(r"C:\Rewind"))
-            .to_string_lossy()
-            .into_owned();
+        let (default_dir, portable) = detect_existing_install().unwrap_or_else(|| {
+            let dir = std::env::var("LOCALAPPDATA")
+                .map(|p| PathBuf::from(p).join("Programs").join("Rewind"))
+                .unwrap_or_else(|_| PathBuf::from(r"C:\Rewind"))
+                .to_string_lossy()
+                .into_owned();
+            (dir, false)
+        });
+        let logo_blue_rgba =
+            rewind::app_icon::render_icon_rgba(rewind::config::AccentColor::Blue.color(), 128);
+        let logo_blue_tex = cc.egui_ctx.load_texture(
+            "rewind_setup_logo_blue",
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo_blue_rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        let logo_red_rgba =
+            rewind::app_icon::render_icon_rgba(DESTRUCTIVE_HOVER, 128);
+        let logo_red_tex = cc.egui_ctx.load_texture(
+            "rewind_setup_logo_red",
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo_red_rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        let glow_tex = build_radial_glow_texture(&cc.egui_ctx);
         Self {
             install_dir: default_dir,
-            portable: false,
+            portable,
+            fresh_install: false,
             phase: SetupPhase::Ready,
             corners_applied: false,
             opened_at: None,
+            logo_blue_tex,
+            logo_red_tex,
+            glow_tex,
         }
     }
 
     fn start_install(&mut self) {
         let dir = self.install_dir.clone();
         let portable = self.portable;
+        let fresh_install = self.fresh_install;
         let progress = Arc::new(AtomicU32::new(10));
         let result = Arc::new(Mutex::new(None));
         let p_bg = Arc::clone(&progress);
         let r_bg = Arc::clone(&result);
         std::thread::spawn(move || {
-            let res = perform_install(&dir, portable, &p_bg);
+            let res = perform_install(&dir, portable, fresh_install, &p_bg);
             if let Ok(mut guard) = r_bg.lock() {
                 *guard = Some(res);
             }
@@ -78,12 +145,65 @@ impl InstallerApp {
     }
 }
 
+fn write_with_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::write(path, data) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("write failed")))
+}
+
+fn graceful_stop_rewind() {
+    let _ = rewind::ipc::send_request(&rewind::ipc::IpcRequest::ShutdownDaemon);
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+        };
+        let title = rewind::win_ffi::to_wide_null("Rewind");
+        if let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                let mut pid = 0_u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0
+                    && pid != std::process::id()
+                    && rewind::win_ffi::is_hwnd_process_exe(hwnd, "rewind.exe")
+                {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(450));
+}
+
+fn force_stop_rewind_fallback() {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-daemon.exe"])
+        .creation_flags(0x0800_0000)
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
 fn perform_install(
     install_dir: &str,
     portable: bool,
+    fresh_install: bool,
     progress: &AtomicU32,
 ) -> Result<String, String> {
-    let trimmed = install_dir.trim();
+    if PAYLOAD_REWIND_UI.len() < 1024 || PAYLOAD_REWIND_DAEMON.len() < 1024 {
+        return Err("Installer payloads are missing or incomplete".to_owned());
+    }
+    let trimmed = install_dir.trim().trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return Err("Please choose an install folder".to_owned());
     }
@@ -91,21 +211,28 @@ fn perform_install(
     fs::create_dir_all(&target).map_err(|e| format!("Failed to create folder: {e}"))?;
     progress.store(22, Ordering::Release);
 
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-daemon.exe"])
-        .output();
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    graceful_stop_rewind();
+    if fresh_install {
+        force_stop_rewind_fallback();
+        wipe_existing_rewind_data(&target);
+    }
     progress.store(42, Ordering::Release);
 
     let ui_exe = target.join("rewind.exe");
     let daemon_exe = target.join("rewind-daemon.exe");
 
-    fs::write(&ui_exe, PAYLOAD_REWIND_UI)
-        .map_err(|e| format!("Failed to write rewind.exe: {e}"))?;
+    if write_with_retry(&ui_exe, PAYLOAD_REWIND_UI).is_err() {
+        force_stop_rewind_fallback();
+        write_with_retry(&ui_exe, PAYLOAD_REWIND_UI)
+            .map_err(|e| format!("Failed to write rewind.exe: {e}"))?;
+    }
     progress.store(64, Ordering::Release);
 
-    fs::write(&daemon_exe, PAYLOAD_REWIND_DAEMON)
-        .map_err(|e| format!("Failed to write rewind-daemon.exe: {e}"))?;
+    if write_with_retry(&daemon_exe, PAYLOAD_REWIND_DAEMON).is_err() {
+        force_stop_rewind_fallback();
+        write_with_retry(&daemon_exe, PAYLOAD_REWIND_DAEMON)
+            .map_err(|e| format!("Failed to write rewind-daemon.exe: {e}"))?;
+    }
     progress.store(78, Ordering::Release);
 
     let ico_path = target.join("rewind.ico");
@@ -140,7 +267,10 @@ fn perform_install(
 
         let uninstaller = target.join("Rewind-Uninstall.exe");
         if let Ok(me) = std::env::current_exe() {
-            let _ = fs::copy(me, &uninstaller);
+            let same = fs::canonicalize(&me).ok() == fs::canonicalize(&uninstaller).ok();
+            if !same {
+                let _ = fs::copy(me, &uninstaller);
+            }
         }
         reg_add(UNINSTALL_KEY, "DisplayName", "Rewind");
         reg_add(UNINSTALL_KEY, "DisplayVersion", env!("CARGO_PKG_VERSION"));
@@ -179,6 +309,7 @@ fn create_shortcut(target_exe: &Path, lnk_path: &Path, work_dir: &Path, icon_pat
     );
     let _ = Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(0x0800_0000)
         .output();
 }
 
@@ -222,18 +353,21 @@ impl eframe::App for InstallerApp {
             }
         }
 
+        let fresh_t = ctx.animate_bool_with_time(Id::new("fresh_theme_t"), self.fresh_install, 0.28);
+        let theme = ThemePalette::lerped(fresh_t);
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(10, 13, 20))
+                    .fill(theme.bg_base)
                     .inner_margin(Margin::same(0.0)),
             )
             .show(ctx, |ui| {
                 let win_rect = ctx.screen_rect();
                 ui.painter().rect_stroke(
-                    win_rect,
-                    Rounding::same(14.0),
-                    Stroke::new(1.0_f32, BORDER_COL),
+                    win_rect.shrink(0.5),
+                    Rounding::same(8.0),
+                    Stroke::new(1.0_f32, theme.border_col),
                 );
 
                 let title_rect =
@@ -250,210 +384,347 @@ impl eframe::App for InstallerApp {
                 ui.allocate_new_ui(
                     egui::UiBuilder::new().max_rect(title_rect.shrink2(Vec2::new(18.0, 8.0))),
                     |ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (cr, cresp) =
-                                ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
-                            let hover_t =
-                                ctx.animate_bool_with_time(Id::new("setup_close_h"), cresp.hovered(), 0.14);
-                            if hover_t > 0.01 {
-                                ui.painter().circle_filled(
-                                    cr.center(),
-                                    13.0,
-                                    Color32::from_rgba_unmultiplied(
-                                        239,
-                                        68,
-                                        68,
-                                        (hover_t * 210.0) as u8,
-                                    ),
-                                );
-                            }
-                            ui.painter().text(
-                                cr.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "✕",
-                                FontId::proportional(11.5),
-                                TEXT_MUTED.lerp_to_gamma(TEXT_PRIMARY, hover_t),
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Rewind Setup")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
                             );
-                            if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (cr, cresp) =
+                                    ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+                                let hover_t = ctx.animate_bool_with_time(
+                                    Id::new("setup_close_h"),
+                                    cresp.hovered(),
+                                    0.12,
+                                );
+                                if hover_t > 0.01 {
+                                    ui.painter().rect_filled(
+                                        cr,
+                                        Rounding::same(8.0),
+                                        Color32::from_rgba_unmultiplied(
+                                            36,
+                                            44,
+                                            62,
+                                            (hover_t * 255.0) as u8,
+                                        ),
+                                    );
+                                }
+                                ui.painter().text(
+                                    cr.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "✕",
+                                    FontId::proportional(11.5),
+                                    TEXT_MUTED.lerp_to_gamma(TEXT_PRIMARY, hover_t),
+                                );
+                                if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
+                            });
                         });
                     },
                 );
 
-                let y_shift = (1.0 - intro_t) * 14.0;
+                let y_shift = (1.0 - intro_t) * 12.0;
                 let alpha = (intro_t * 255.0) as u8;
                 let body_rect = Rect::from_min_max(
-                    Pos2::new(win_rect.left() + 36.0, title_rect.bottom() + 10.0 + y_shift),
-                    Pos2::new(win_rect.right() - 36.0, win_rect.bottom() - 28.0),
+                    Pos2::new(win_rect.left() + 40.0, title_rect.bottom() + 4.0 + y_shift),
+                    Pos2::new(win_rect.right() - 40.0, win_rect.bottom() - 20.0),
                 );
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(18.0);
-                        let pulse = ((now * 2.2).sin() * 0.5 + 0.5) as f32;
+                        ui.add_space(22.0);
                         let is_installing = matches!(self.phase, SetupPhase::Installing { .. });
-                        let is_done = matches!(self.phase, SetupPhase::Done { .. });
-
-                        let badge_center = Pos2::new(ui.available_rect_before_wrap().center().x, ui.cursor().top() + 38.0);
-                        let _ = ui.allocate_exact_size(Vec2::new(80.0, 76.0), Sense::hover());
-
-                        let glow_r = if is_installing { 46.0 + pulse * 6.0 } else { 42.0 + pulse * 2.0 };
-                        let glow_col = if is_done {
-                            Color32::from_rgba_unmultiplied(52, 211, 153, (30.0 * intro_t) as u8)
+                        let pulse = if is_installing {
+                            ((now * 2.4).sin() * 0.5 + 0.5) as f32
                         } else {
-                            Color32::from_rgba_unmultiplied(56, 189, 248, ((22.0 + pulse * 14.0) * intro_t) as u8)
+                            0.0
                         };
-                        ui.painter().circle_filled(badge_center, glow_r, glow_col);
 
-                        let badge_rect = Rect::from_center_size(badge_center, Vec2::splat(64.0));
-                        ui.painter().rect_filled(
-                            badge_rect,
-                            Rounding::same(18.0),
-                            Color32::from_rgba_unmultiplied(20, 27, 40, alpha),
+                        let badge_center = Pos2::new(
+                            ui.available_rect_before_wrap().center().x,
+                            ui.cursor().top() + 34.0,
                         );
-                        ui.painter().rect_stroke(
-                            badge_rect,
-                            Rounding::same(18.0),
-                            Stroke::new(
-                                1.2_f32,
-                                if is_done {
-                                    Color32::from_rgba_unmultiplied(52, 211, 153, alpha)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(56, 189, 248, (intro_t * 160.0) as u8)
-                                },
+                        let _ = ui.allocate_exact_size(Vec2::new(72.0, 68.0), Sense::hover());
+
+                        let (glow_r, glow_g, glow_b, base_a) =
+                            if matches!(self.phase, SetupPhase::Done { .. }) {
+                                (16, 185, 129, 115.0 * intro_t)
+                            } else {
+                                let r = (59.0 + (239.0 - 59.0) * fresh_t) as u8;
+                                let g = (130.0 + (68.0 - 130.0) * fresh_t) as u8;
+                                let b = (246.0 + (68.0 - 246.0) * fresh_t) as u8;
+                                (r, g, b, (95.0 + pulse * 35.0) * intro_t)
+                            };
+                        let glow_rect = Rect::from_center_size(
+                            badge_center,
+                            Vec2::splat(168.0 + pulse * 10.0),
+                        );
+                        ui.painter().image(
+                            self.glow_tex.id(),
+                            glow_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::from_rgba_unmultiplied(
+                                glow_r,
+                                glow_g,
+                                glow_b,
+                                base_a.round().clamp(0.0, 255.0) as u8,
                             ),
                         );
 
+                        let logo_rect = Rect::from_center_size(badge_center, Vec2::splat(64.0));
+                        let blue_a = ((alpha as f32) * (1.0 - fresh_t)).round() as u8;
+                        let red_a = ((alpha as f32) * fresh_t).round() as u8;
+                        if blue_a > 0 {
+                            ui.painter().image(
+                                self.logo_blue_tex.id(),
+                                logo_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, blue_a),
+                            );
+                        }
+                        if red_a > 0 {
+                            ui.painter().image(
+                                self.logo_red_tex.id(),
+                                logo_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, red_a),
+                            );
+                        }
+
                         if let SetupPhase::Done { done_at } = self.phase {
                             let chk_t = ease_out_cubic(((now - done_at) / 0.36) as f32);
-                            let p1 = badge_center + Vec2::new(-12.0, 1.0);
-                            let p2 = badge_center + Vec2::new(-3.0, 10.0);
-                            let p3 = badge_center + Vec2::new(13.0, -9.0);
-                            let col = Color32::from_rgb(52, 211, 153);
+                            let check_center = badge_center + Vec2::new(22.0, 22.0);
+                            ui.painter().circle_filled(check_center, 11.0, EMERALD);
+                            ui.painter().circle_stroke(check_center, 11.0, Stroke::new(2.0_f32, theme.bg_base));
+                            let p1 = check_center + Vec2::new(-4.5, 0.5);
+                            let p2 = check_center + Vec2::new(-1.0, 4.0);
+                            let p3 = check_center + Vec2::new(5.0, -3.5);
                             let s1 = (chk_t * 2.0).min(1.0);
                             if s1 > 0.0 {
-                                ui.painter().line_segment([p1, p1.lerp(p2, s1)], Stroke::new(3.0_f32, col));
+                                ui.painter().line_segment([p1, p1.lerp(p2, s1)], Stroke::new(2.0_f32, theme.bg_base));
                             }
                             if chk_t > 0.5 {
                                 let s2 = ((chk_t - 0.5) * 2.0).min(1.0);
-                                ui.painter().line_segment([p2, p2.lerp(p3, s2)], Stroke::new(3.0_f32, col));
+                                ui.painter().line_segment([p2, p2.lerp(p3, s2)], Stroke::new(2.0_f32, theme.bg_base));
                             }
-                        } else {
-                            let ring_col = Color32::from_rgba_unmultiplied(56, 189, 248, alpha);
-                            ui.painter().circle_stroke(badge_center, 15.0, Stroke::new(2.2_f32, ring_col));
-                            let tri = vec![
-                                badge_center + Vec2::new(-4.0, -7.0),
-                                badge_center + Vec2::new(-4.0, 7.0),
-                                badge_center + Vec2::new(8.0, 0.0),
-                            ];
-                            ui.painter().add(egui::Shape::convex_polygon(tri, ring_col, Stroke::NONE));
                         }
 
-                        ui.add_space(22.0);
+                        ui.add_space(14.0);
                         ui.label(
                             egui::RichText::new("Rewind")
-                                .size(26.0)
+                                .size(24.0)
                                 .strong()
-                                .color(Color32::from_rgba_unmultiplied(245, 247, 250, alpha)),
+                                .color(Color32::from_rgba_unmultiplied(248, 250, 252, alpha)),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new("A clipping software")
-                                .size(13.5)
+                                .size(13.0)
                                 .color(Color32::from_rgba_unmultiplied(148, 163, 184, alpha)),
                         );
                         ui.add_space(20.0);
 
                         match &self.phase {
                             SetupPhase::Ready => {
-                                egui::Frame::none()
-                                    .fill(Color32::from_rgb(16, 20, 30))
-                                    .stroke(Stroke::new(1.0_f32, BORDER_COL))
-                                    .rounding(Rounding::same(10.0))
-                                    .inner_margin(Margin::symmetric(12.0, 10.0))
-                                    .show(ui, |ui| {
-                                        ui.set_width(430.0);
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.install_dir)
-                                                    .desired_width(332.0)
-                                                    .frame(false)
-                                                    .font(FontId::proportional(12.0)),
-                                            );
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if pill_button(ui, "Browse", false, Vec2::new(76.0, 28.0)) {
-                                                    if let Some(chosen) = pick_install_folder_dialog() {
-                                                        let p = PathBuf::from(&chosen);
-                                                        self.install_dir = if p.file_name().and_then(|n| n.to_str()).map(|n| n.eq_ignore_ascii_case("Rewind")).unwrap_or(false) {
-                                                            chosen
-                                                        } else {
-                                                            p.join("Rewind").to_string_lossy().into_owned()
-                                                        };
-                                                    }
-                                                }
-                                            });
-                                        });
-                                    });
-
-                                ui.add_space(10.0);
-                                let mode_t = ctx.animate_bool_with_time(
-                                    Id::new("inst_mode_t"),
-                                    self.portable,
-                                    0.24,
-                                );
-                                let row_w = 142.0 + 8.0 + 108.0;
+                                let row_w = 440.0;
+                                let btn_w = 78.0;
+                                let gap = 8.0;
+                                let input_w = row_w - btn_w - gap;
+                                let row_h = 38.0;
                                 let row_rect = Rect::from_center_size(
                                     Pos2::new(
                                         ui.available_rect_before_wrap().center().x,
-                                        ui.cursor().top() + 15.0,
+                                        ui.cursor().top() + row_h * 0.5,
                                     ),
-                                    Vec2::new(row_w, 30.0),
+                                    Vec2::new(row_w, row_h),
                                 );
-                                let _ = ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::hover());
+                                let _ = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
                                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if pill_button_t(
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        let (in_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(input_w, row_h),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            in_rect,
+                                            Rounding::same(10.0),
+                                            theme.card_bg,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            in_rect,
+                                            Rounding::same(10.0),
+                                            Stroke::new(1.0_f32, theme.border_col),
+                                        );
+                                        let text_rect = Rect::from_center_size(
+                                            in_rect.center(),
+                                            Vec2::new(input_w - 24.0, 20.0),
+                                        );
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(text_rect),
+                                            |ui| {
+                                                ui.centered_and_justified(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.install_dir,
+                                                        )
+                                                        .desired_width(input_w - 24.0)
+                                                        .frame(false)
+                                                        .text_color(TEXT_PRIMARY)
+                                                        .font(FontId::proportional(12.0)),
+                                                    );
+                                                });
+                                            },
+                                        );
+                                        if shadcn_button(
                                             ui,
-                                            "Standard Install",
-                                            1.0 - mode_t,
+                                            "Browse",
+                                            BtnStyle::Secondary,
+                                            &theme,
                                             1.0,
-                                            Vec2::new(142.0, 30.0),
+                                            Vec2::new(btn_w, row_h),
                                         ) {
-                                            self.portable = false;
-                                        }
-                                        if pill_button_t(
-                                            ui,
-                                            "Portable",
-                                            mode_t,
-                                            1.0,
-                                            Vec2::new(108.0, 30.0),
-                                        ) {
-                                            self.portable = true;
+                                            if let Some(chosen) = pick_install_folder_dialog() {
+                                                let p = PathBuf::from(&chosen);
+                                                self.install_dir = if p
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .map(|n| n.eq_ignore_ascii_case("Rewind"))
+                                                    .unwrap_or(false)
+                                                {
+                                                    chosen
+                                                } else {
+                                                    p.join("Rewind").to_string_lossy().into_owned()
+                                                };
+                                            }
                                         }
                                     });
                                 });
-                                ui.add_space(6.0);
-                                let text_fade = (mode_t * 2.0 - 1.0).abs();
-                                let show_portable_copy = mode_t >= 0.5;
-                                let mode_hint = if show_portable_copy {
-                                    "Self-contained folder (data/ + portable.flag), no shortcuts or registry"
-                                } else {
-                                    "Creates Start Menu & Desktop shortcuts + Add/Remove Programs entry"
-                                };
-                                ui.label(
-                                    egui::RichText::new(mode_hint)
-                                        .size(11.0)
-                                        .color(TEXT_MUTED.linear_multiply(text_fade)),
-                                );
 
-                                ui.add_space(16.0);
-                                let btn_lbl = if show_portable_copy { "Extract Portable" } else { "Install" };
-                                if pill_button_t(ui, btn_lbl, 1.0, text_fade, Vec2::new(186.0, 40.0)) {
-                                    self.start_install();
+                                let existing_dir = Path::new(self.install_dir.trim());
+                                let is_installed = existing_dir.join("rewind.exe").exists();
+                                if is_installed {
+                                    self.portable = existing_dir.join("portable.flag").exists();
+                                    ui.add_space(12.0);
+                                    let msg = if self.portable {
+                                        "Existing portable installation detected"
+                                    } else {
+                                        "Existing installation detected"
+                                    };
+                                    let badge_w = if self.portable { 228.0 } else { 184.0 };
+                                    let (badge_r, _) = ui.allocate_exact_size(Vec2::new(badge_w, 24.0), Sense::hover());
+                                    ui.painter().rect_filled(badge_r, Rounding::same(999.0), theme.surface_muted);
+                                    ui.painter().rect_stroke(badge_r, Rounding::same(999.0), Stroke::new(1.0_f32, theme.border_col));
+                                    ui.painter().text(
+                                        badge_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        msg,
+                                        FontId::proportional(11.0),
+                                        TEXT_MUTED,
+                                    );
+                                    ui.add_space(14.0);
+                                    fresh_install_checkbox_ui(ui, &mut self.fresh_install, &theme, fresh_t);
+                                    ui.add_space(14.0);
+                                    let btn_alpha = ((fresh_t * 2.0 - 1.0).abs()).max(0.15);
+                                    let btn_lbl = if fresh_t >= 0.5 { "Clean Install" } else { "Update" };
+                                    if shadcn_button(ui, btn_lbl, BtnStyle::Primary, &theme, btn_alpha, Vec2::new(440.0, 40.0)) {
+                                        self.start_install();
+                                    }
+                                    ui.add_space(12.0);
+                                    fresh_install_disclaimer_ui(ui, fresh_t);
+                                } else {
+                                    ui.add_space(12.0);
+                                    let mode_t = ctx.animate_bool_with_time(
+                                        Id::new("inst_mode_t"),
+                                        self.portable,
+                                        0.2,
+                                    );
+                                    let tabs_w = 244.0;
+                                    let tabs_rect = Rect::from_center_size(
+                                        Pos2::new(
+                                            ui.available_rect_before_wrap().center().x,
+                                            ui.cursor().top() + 18.0,
+                                        ),
+                                        Vec2::new(tabs_w, 36.0),
+                                    );
+                                    let _ = ui.allocate_exact_size(Vec2::new(tabs_w, 36.0), Sense::hover());
+                                    ui.painter().rect_filled(tabs_rect, Rounding::same(10.0), theme.surface_muted);
+                                    ui.painter().rect_stroke(tabs_rect, Rounding::same(10.0), Stroke::new(1.0_f32, theme.border_col));
+
+                                    let tab_w = (tabs_w - 8.0) * 0.5;
+                                    let pill_x = tabs_rect.left() + 4.0 + mode_t * tab_w;
+                                    let active_pill = Rect::from_min_size(
+                                        Pos2::new(pill_x, tabs_rect.top() + 4.0),
+                                        Vec2::new(tab_w, 28.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        active_pill,
+                                        Rounding::same(7.0),
+                                        theme.border_col,
+                                    );
+
+                                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tabs_rect.shrink(4.0)), |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let r1 = ui.allocate_exact_size(Vec2::new(tab_w, 28.0), Sense::click()).1;
+                                            ui.painter().text(
+                                                r1.rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "Standard",
+                                                FontId::proportional(12.0),
+                                                TEXT_MUTED.lerp_to_gamma(TEXT_PRIMARY, 1.0 - mode_t),
+                                            );
+                                            if r1.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                self.portable = false;
+                                            }
+                                            let r2 = ui.allocate_exact_size(Vec2::new(tab_w, 28.0), Sense::click()).1;
+                                            ui.painter().text(
+                                                r2.rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "Portable",
+                                                FontId::proportional(12.0),
+                                                TEXT_MUTED.lerp_to_gamma(TEXT_PRIMARY, mode_t),
+                                            );
+                                            if r2.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                self.portable = true;
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(8.0);
+                                    let text_fade = (mode_t * 2.0 - 1.0).abs();
+                                    let show_portable_copy = mode_t >= 0.5;
+                                    let mode_hint = if show_portable_copy {
+                                        "Self-contained folder (data/ + portable.flag), no shortcuts or registry"
+                                    } else {
+                                        "Creates Start Menu & Desktop shortcuts + Add/Remove Programs entry"
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(mode_hint)
+                                            .size(11.0)
+                                            .color(TEXT_MUTED.linear_multiply(text_fade)),
+                                    );
+
+                                    ui.add_space(10.0);
+                                    fresh_install_checkbox_ui(ui, &mut self.fresh_install, &theme, fresh_t);
+                                    ui.add_space(12.0);
+                                    let btn_lbl = if fresh_t >= 0.5 {
+                                        "Clean Install"
+                                    } else if show_portable_copy {
+                                        "Extract Portable"
+                                    } else {
+                                        "Install"
+                                    };
+                                    if shadcn_button(ui, btn_lbl, BtnStyle::Primary, &theme, text_fade, Vec2::new(440.0, 40.0)) {
+                                        self.start_install();
+                                    }
+                                    ui.add_space(12.0);
+                                    fresh_install_disclaimer_ui(ui, fresh_t);
                                 }
                             }
                             SetupPhase::Installing { progress, .. } => {
+                                ui.add_space(16.0);
                                 let target_p = progress.load(Ordering::Acquire) as f32 / 100.0;
                                 let anim_p = ctx.animate_value_with_time(
                                     Id::new("install_prog_anim"),
@@ -461,17 +732,17 @@ impl eframe::App for InstallerApp {
                                     0.24,
                                 );
                                 let (bar_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(260.0, 8.0), Sense::hover());
+                                    ui.allocate_exact_size(Vec2::new(320.0, 8.0), Sense::hover());
                                 ui.painter().rect_filled(
                                     bar_rect,
                                     Rounding::same(4.0),
-                                    Color32::from_rgb(24, 30, 44),
+                                    theme.surface_muted,
                                 );
                                 let fill_w = (bar_rect.width() * anim_p).max(8.0);
                                 let fill_rect =
                                     Rect::from_min_size(bar_rect.left_top(), Vec2::new(fill_w, 8.0));
                                 ui.painter()
-                                    .rect_filled(fill_rect, Rounding::same(4.0), ACCENT);
+                                    .rect_filled(fill_rect, Rounding::same(4.0), theme.accent);
                                 ui.add_space(12.0);
                                 let status = if target_p < 0.45 {
                                     "Preparing..."
@@ -487,13 +758,14 @@ impl eframe::App for InstallerApp {
                                 );
                             }
                             SetupPhase::Done { .. } => {
+                                ui.add_space(12.0);
                                 ui.label(
                                     egui::RichText::new("Installed. Opening Rewind...")
                                         .size(13.0)
-                                        .color(Color32::from_rgb(52, 211, 153)),
+                                        .color(EMERALD),
                                 );
-                                ui.add_space(14.0);
-                                if pill_button(ui, "Done", true, Vec2::new(140.0, 36.0)) {
+                                ui.add_space(16.0);
+                                if shadcn_button(ui, "Done", BtnStyle::Primary, &theme, 1.0, Vec2::new(160.0, 38.0)) {
                                     ctx.send_viewport_cmd(ViewportCommand::Close);
                                 }
                             }
@@ -501,12 +773,29 @@ impl eframe::App for InstallerApp {
                                 ui.label(
                                     egui::RichText::new(err)
                                         .size(12.0)
-                                        .color(Color32::from_rgb(244, 63, 94)),
+                                        .color(DESTRUCTIVE_HOVER),
                                 );
-                                ui.add_space(12.0);
-                                if pill_button(ui, "Try Again", true, Vec2::new(150.0, 36.0)) {
-                                    self.start_install();
-                                }
+                                ui.add_space(14.0);
+                                let row_w = 136.0 + 10.0 + 160.0;
+                                let row_rect = Rect::from_center_size(
+                                    Pos2::new(
+                                        ui.available_rect_before_wrap().center().x,
+                                        ui.cursor().top() + 19.0,
+                                    ),
+                                    Vec2::new(row_w, 38.0),
+                                );
+                                let _ = ui.allocate_exact_size(Vec2::new(row_w, 38.0), Sense::hover());
+                                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        if shadcn_button(ui, "Back", BtnStyle::Secondary, &theme, 1.0, Vec2::new(136.0, 38.0)) {
+                                            self.phase = SetupPhase::Ready;
+                                        }
+                                        if shadcn_button(ui, "Try Again", BtnStyle::Primary, &theme, 1.0, Vec2::new(160.0, 38.0)) {
+                                            self.start_install();
+                                        }
+                                    });
+                                });
                             }
                         }
                     });
@@ -515,40 +804,108 @@ impl eframe::App for InstallerApp {
     }
 }
 
-fn pill_button(ui: &mut Ui, label: &str, primary: bool, size: Vec2) -> bool {
-    pill_button_t(ui, label, if primary { 1.0 } else { 0.0 }, 1.0, size)
+struct ThemePalette {
+    bg_base: Color32,
+    card_bg: Color32,
+    surface_muted: Color32,
+    border_col: Color32,
+    accent: Color32,
+    accent_hover: Color32,
 }
 
-fn pill_button_t(ui: &mut Ui, label: &str, active_t: f32, text_alpha: f32, size: Vec2) -> bool {
+impl ThemePalette {
+    fn lerped(t: f32) -> Self {
+        Self {
+            bg_base: BG_BASE,
+            card_bg: CARD_BG,
+            surface_muted: SURFACE_MUTED,
+            border_col: BORDER_COL.lerp_to_gamma(Color32::from_rgb(68, 30, 34), t * 0.65),
+            accent: ACCENT_BLUE.lerp_to_gamma(DESTRUCTIVE, t),
+            accent_hover: ACCENT_BLUE_HOVER.lerp_to_gamma(DESTRUCTIVE_HOVER, t),
+        }
+    }
+}
+
+fn build_radial_glow_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let size = 160usize;
+    let half = (size as f32 - 1.0) * 0.5;
+    let mut pixels = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 - half) / half;
+            let dy = (y as f32 - half) / half;
+            let r = (dx * dx + dy * dy).sqrt();
+            let falloff = if r >= 1.0 {
+                0.0
+            } else {
+                let g = (-r * r * 5.2).exp();
+                let edge = (1.0 - r).powf(1.6);
+                (g * edge).clamp(0.0, 1.0)
+            };
+            let idx = (y * size + x) * 4;
+            pixels[idx] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = (falloff * 255.0).round() as u8;
+        }
+    }
+    ctx.load_texture(
+        "rewind_setup_glow",
+        egui::ColorImage::from_rgba_unmultiplied([size, size], &pixels),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum BtnStyle {
+    Primary,
+    Secondary,
+}
+
+fn shadcn_button(
+    ui: &mut Ui,
+    label: &str,
+    style: BtnStyle,
+    theme: &ThemePalette,
+    text_alpha: f32,
+    size: Vec2,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(
-        Id::new(("inst_pill_h", label)),
+        Id::new(("inst_btn_h", label)),
         resp.hovered(),
-        0.14,
+        0.12,
     );
-    let inactive_fill = Color32::from_rgb(23, 29, 40).lerp_to_gamma(Color32::from_rgb(34, 42, 58), hover_t);
-    let active_fill = ACCENT.lerp_to_gamma(Color32::from_rgb(98, 211, 253), hover_t);
-    let fill = inactive_fill.lerp_to_gamma(active_fill, active_t);
-    let fg = TEXT_PRIMARY
-        .lerp_to_gamma(Color32::from_rgb(10, 14, 20), active_t)
-        .linear_multiply(text_alpha);
-    let expand = if resp.is_pointer_button_down_on() { -1.0 } else { hover_t * 1.0 };
-    let draw_rect = rect.expand(expand);
-    ui.painter()
-        .rect_filled(draw_rect, Rounding::same(size.y * 0.5), fill);
-    if active_t < 0.99 {
-        ui.painter().rect_stroke(
-            draw_rect,
-            Rounding::same(size.y * 0.5),
-            Stroke::new(1.0_f32, BORDER_COL.linear_multiply(1.0 - active_t)),
-        );
+    let (fill, fg, border, radius) = match style {
+        BtnStyle::Primary => (
+            theme.accent.lerp_to_gamma(theme.accent_hover, hover_t),
+            TEXT_PRIMARY,
+            Color32::TRANSPARENT,
+            10.0,
+        ),
+        BtnStyle::Secondary => (
+            theme.surface_muted.lerp_to_gamma(theme.border_col, hover_t),
+            TEXT_PRIMARY,
+            theme.border_col.lerp_to_gamma(Color32::from_rgb(100, 116, 139), hover_t),
+            8.0,
+        ),
+    };
+    let draw_rect = if resp.is_pointer_button_down_on() {
+        rect.shrink(0.5)
+    } else {
+        rect
+    };
+    ui.painter().rect_filled(draw_rect, Rounding::same(radius), fill);
+    if border != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_stroke(draw_rect, Rounding::same(radius), Stroke::new(1.0_f32, border));
     }
     ui.painter().text(
         draw_rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
         FontId::proportional(12.5),
-        fg,
+        fg.linear_multiply(text_alpha),
     );
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
@@ -580,9 +937,9 @@ fn setup_fonts(ctx: &egui::Context) {
 
 fn apply_visuals(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(11, 14, 20);
+    visuals.panel_fill = BG_BASE;
     visuals.window_fill = CARD_BG;
-    visuals.extreme_bg_color = Color32::from_rgb(15, 19, 27);
+    visuals.extreme_bg_color = BG_BASE;
     ctx.set_visuals(visuals);
 }
 
@@ -592,19 +949,102 @@ const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uni
 fn reg_add(key: &str, name: &str, value: &str) {
     let _ = Command::new("reg")
         .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"])
+        .creation_flags(0x0800_0000)
         .output();
 }
 
 fn reg_add_dword(key: &str, name: &str, value: u32) {
     let _ = Command::new("reg")
         .args(["add", key, "/v", name, "/t", "REG_DWORD", "/d", &value.to_string(), "/f"])
+        .creation_flags(0x0800_0000)
         .output();
 }
 
-fn run_uninstall() {
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-daemon.exe"])
-        .output();
+fn fresh_install_checkbox_ui(
+    ui: &mut Ui,
+    fresh_install: &mut bool,
+    theme: &ThemePalette,
+    fresh_t: f32,
+) {
+    let row_w = 196.0;
+    let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
+    let box_rect = Rect::from_min_size(
+        Pos2::new(row_rect.left() + 4.0, row_rect.center().y - 8.0),
+        Vec2::splat(16.0),
+    );
+    let hover_t = ui.ctx().animate_bool_with_time(
+        Id::new("fresh_chk_h"),
+        resp.hovered(),
+        0.12,
+    );
+    let box_fill = theme.surface_muted.lerp_to_gamma(DESTRUCTIVE, fresh_t);
+    ui.painter().rect_filled(box_rect, Rounding::same(5.0), box_fill);
+    if fresh_t < 0.99 {
+        ui.painter().rect_stroke(
+            box_rect,
+            Rounding::same(5.0),
+            Stroke::new(
+                1.0_f32,
+                theme
+                    .border_col
+                    .lerp_to_gamma(Color32::from_rgb(100, 116, 139), hover_t)
+                    .linear_multiply(1.0 - fresh_t),
+            ),
+        );
+    }
+    if fresh_t > 0.05 {
+        let chk_col = Color32::from_rgba_unmultiplied(
+            TEXT_PRIMARY.r(),
+            TEXT_PRIMARY.g(),
+            TEXT_PRIMARY.b(),
+            (255.0 * fresh_t) as u8,
+        );
+        let p1 = box_rect.center() + Vec2::new(-3.5, 0.5);
+        let p2 = box_rect.center() + Vec2::new(-0.8, 3.2);
+        let p3 = box_rect.center() + Vec2::new(4.0, -2.8);
+        ui.painter().line_segment([p1, p2], Stroke::new(1.8_f32, chk_col));
+        ui.painter().line_segment([p2, p3], Stroke::new(1.8_f32, chk_col));
+    }
+    ui.painter().text(
+        Pos2::new(box_rect.right() + 9.0, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Perform a clean (fresh) install",
+        FontId::proportional(12.0),
+        TEXT_MUTED.lerp_to_gamma(TEXT_PRIMARY, fresh_t.max(hover_t * 0.8)),
+    );
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        *fresh_install = !*fresh_install;
+    }
+}
+
+fn fresh_install_disclaimer_ui(ui: &mut Ui, fresh_t: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(440.0, 34.0), Sense::hover());
+    if fresh_t <= 0.01 {
+        return;
+    }
+    ui.painter().rect_filled(
+        rect,
+        Rounding::same(10.0),
+        Color32::from_rgba_unmultiplied(127, 29, 29, (52.0 * fresh_t) as u8),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(10.0),
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(239, 68, 68, (105.0 * fresh_t) as u8),
+        ),
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "All Rewind files, settings, and saved clips will be wiped.",
+        FontId::proportional(11.5),
+        Color32::from_rgba_unmultiplied(248, 113, 113, (255.0 * fresh_t) as u8),
+    );
+}
+
+fn remove_shortcuts_and_registry() {
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let _ = fs::remove_file(PathBuf::from(profile).join("Desktop").join("Rewind.lnk"));
     }
@@ -620,17 +1060,97 @@ fn run_uninstall() {
     }
     let _ = Command::new("reg")
         .args(["delete", RUN_KEY, "/v", "RewindCaptureDaemon", "/f"])
+        .creation_flags(0x0800_0000)
         .output();
     let _ = Command::new("reg")
         .args(["delete", UNINSTALL_KEY, "/f"])
+        .creation_flags(0x0800_0000)
         .output();
+}
+
+fn wipe_existing_rewind_data(target: &Path) {
+    let mut clip_dirs = vec![rewind::config::default_clips_folder()];
+    let mut data_dirs = vec![target.join("data")];
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        data_dirs.push(PathBuf::from(appdata).join("Rewind"));
+    }
+
+    for dir in &data_dirs {
+        if dir.join("config.toml").exists() || dir.join("config.json").exists() {
+            let cfg = rewind::config::AppConfig::load_from_dir(dir);
+            let p = PathBuf::from(cfg.clips_folder);
+            if !clip_dirs.iter().any(|existing| existing == &p) {
+                clip_dirs.push(p);
+            }
+        }
+    }
+
+    for dir in &data_dirs {
+        if dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    for clips_dir in clip_dirs {
+        if !clips_dir.exists() {
+            continue;
+        }
+        let is_dedicated_clips_dir = clips_dir.parent().is_some()
+            && clips_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("Rewind") || n.eq_ignore_ascii_case("RewindClips"))
+                .unwrap_or(false);
+        if is_dedicated_clips_dir {
+            let _ = fs::remove_dir_all(&clips_dir);
+        } else {
+            let _ = fs::remove_dir_all(clips_dir.join(".thumbnails"));
+            if let Ok(entries) = fs::read_dir(&clips_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let is_clip = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv"))
+                            .unwrap_or(false);
+                        if is_clip {
+                            let _ = fs::remove_file(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    remove_shortcuts_and_registry();
+}
+
+fn run_uninstall() {
+    graceful_stop_rewind();
+    force_stop_rewind_fallback();
+    remove_shortcuts_and_registry();
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        let cmd = format!(
-            "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"",
-            dir.to_string_lossy()
-        );
+        let is_dedicated_rewind_dir = dir.parent().is_some()
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("Rewind"))
+                .unwrap_or(false);
+        let cmd = if is_dedicated_rewind_dir {
+            format!(
+                "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"",
+                dir.to_string_lossy()
+            )
+        } else {
+            let d = dir.to_string_lossy();
+            format!(
+                "ping -n 3 127.0.0.1 >nul & del /f /q \"{d}\\rewind.exe\" \"{d}\\rewind-daemon.exe\" \"{d}\\rewind.ico\" \"{d}\\portable.flag\" \"{d}\\Rewind-Uninstall.exe\" & rmdir /s /q \"{d}\\data\" 2>nul"
+            )
+        };
         let _ = Command::new("cmd")
             .args(["/C", &cmd])
+            .current_dir(std::env::temp_dir())
             .creation_flags(0x0800_0000)
             .spawn();
     }
@@ -645,8 +1165,8 @@ fn main() -> eframe::Result<()> {
         rewind::app_icon::render_icon_rgba(rewind::config::AccentColor::Blue.color(), 256);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Rewind")
-            .with_inner_size([540.0, 480.0])
+            .with_title("Rewind Setup")
+            .with_inner_size([520.0, 500.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_icon(std::sync::Arc::new(egui::IconData {

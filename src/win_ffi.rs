@@ -411,13 +411,55 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<(u32, u32)> {
 
 pub fn is_rewind_ui_open() -> bool {
     unsafe {
-        let title = to_wide_null("Rewind");
-        let hwnd = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-            PCWSTR::null(),
-            PCWSTR(title.as_ptr()),
+        let name = to_wide_null("Local\\RewindUiSingleInstance");
+        match windows::Win32::System::Threading::OpenMutexW(
+            windows::Win32::System::Threading::SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(name.as_ptr()),
+        ) {
+            Ok(h) => {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+pub fn is_hwnd_process_exe(hwnd: HWND, exe_name: &str) -> bool {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0_u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0_u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
         )
-        .unwrap_or_default();
-        !hwnd.0.is_null()
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case(exe_name))
+            .unwrap_or(false)
     }
 }
 
@@ -440,7 +482,7 @@ pub fn acquire_ui_single_instance_or_focus() -> Option<isize> {
                 PCWSTR(title.as_ptr()),
             )
             .unwrap_or_default();
-            if !hwnd.0.is_null() {
+            if !hwnd.0.is_null() && is_hwnd_process_exe(hwnd, "rewind.exe") {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                     hwnd,
                     windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
@@ -509,6 +551,7 @@ pub fn copy_file_to_clipboard(file_path: &str) -> bool {
         };
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = windows::Win32::Foundation::GlobalFree(hmem);
             let _ = CloseClipboard();
             return false;
         }
@@ -520,6 +563,9 @@ pub fn copy_file_to_clipboard(file_path: &str) -> bool {
         );
         let _ = GlobalUnlock(hmem);
         let ok = SetClipboardData(15, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            let _ = windows::Win32::Foundation::GlobalFree(hmem);
+        }
         let _ = CloseClipboard();
         ok
     }

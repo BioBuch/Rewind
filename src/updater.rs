@@ -18,8 +18,9 @@ pub struct ReleaseInfo {
     pub notes: String,
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let has_prerelease = trimmed.contains('-');
     let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
@@ -32,7 +33,7 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
             p.unwrap_or("0").parse::<u64>().ok()?,
         ),
     };
-    Some((major, minor, patch))
+    Some((major, minor, patch, !has_prerelease))
 }
 
 pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
@@ -45,7 +46,7 @@ pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
     let output = Command::new("curl.exe")
         .args([
-            "-sSL",
+            "-fsSL",
             "--max-time",
             "8",
             "-H",
@@ -121,7 +122,18 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
         return Err("No installer .exe found on release; opened Releases page.".to_owned());
     };
 
-    let dst = std::env::temp_dir().join(format!("Rewind-Setup-{}.exe", info.version));
+    let safe_ver: String = info
+        .version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dst = std::env::temp_dir().join(format!("Rewind-Setup-{safe_ver}.exe"));
     let _ = std::fs::remove_file(&dst);
 
     let dst_str = dst.to_string_lossy().into_owned();
@@ -146,7 +158,17 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
 
     let meta = std::fs::metadata(&dst).map_err(|e| format!("Downloaded file missing: {e}"))?;
     if meta.len() < 100_000 {
+        let _ = std::fs::remove_file(&dst);
         return Err("Downloaded installer is incomplete".to_owned());
+    }
+    let mut hdr = [0_u8; 2];
+    if std::fs::File::open(&dst)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut hdr))
+        .is_err()
+        || &hdr != b"MZ"
+    {
+        let _ = std::fs::remove_file(&dst);
+        return Err("Downloaded file is not a valid Windows executable".to_owned());
     }
 
     Command::new(&dst)
@@ -157,10 +179,29 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
 }
 
 pub fn open_url(url: &str) {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 #[cfg(test)]

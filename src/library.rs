@@ -130,12 +130,16 @@ impl ClipLibrary {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL, NULL)
                 ON CONFLICT(file_path) DO UPDATE SET
                     thumb_path = excluded.thumb_path,
+                    title = excluded.title,
+                    game = excluded.game,
                     duration_secs = excluded.duration_secs,
                     width = excluded.width,
                     height = excluded.height,
                     fps = excluded.fps,
                     codec = excluded.codec,
-                    size_bytes = excluded.size_bytes",
+                    size_bytes = excluded.size_bytes,
+                    created_at_unix = excluded.created_at_unix,
+                    deleted_at_unix = NULL",
                 params![
                     fp_str,
                     tp_str,
@@ -158,6 +162,9 @@ impl ClipLibrary {
 
     pub fn sync_folder(&self, clips_root: &Path) -> Result<(), String> {
         let _ = fs::create_dir_all(clips_root);
+        if !clips_root.is_dir() {
+            return Ok(());
+        }
         let thumb_dir = clips_root.join(".thumbnails");
         if thumb_dir.exists() {
             crate::win_ffi::hide_path(&thumb_dir);
@@ -315,6 +322,9 @@ impl ClipLibrary {
         }
         let rec = self.get_by_id(id)?.ok_or_else(|| "Clip not found".to_owned())?;
         let old_path = Path::new(&rec.file_path);
+        if !old_path.exists() {
+            return Err("Clip file is missing on disk".to_owned());
+        }
         let ext = old_path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
         let safe_stem = sanitize_filename(clean_title);
         let mut new_path = old_path
@@ -332,16 +342,26 @@ impl ClipLibrary {
                     .unwrap_or_else(|| Path::new("."))
                     .join(format!("{safe_stem}_{id}.{ext}"));
             }
-            if old_path.exists() {
-                fs::rename(old_path, &new_path).map_err(|e| format!("rename file: {e}"))?;
+            fs::rename(old_path, &new_path).map_err(|e| format!("rename file: {e}"))?;
+        }
+
+        let mut new_thumb_str = rec.thumb_path.clone();
+        if new_path != old_path && !rec.thumb_path.is_empty() {
+            let old_thumb = Path::new(&rec.thumb_path);
+            if let Some(root) = old_thumb.parent().and_then(|p| p.parent()) {
+                let candidate = thumb_path_for(root, &new_path);
+                if old_thumb.exists() && candidate != old_thumb {
+                    let _ = fs::rename(old_thumb, &candidate);
+                }
+                new_thumb_str = candidate.to_string_lossy().into_owned();
             }
         }
 
         let new_fp_str = new_path.to_string_lossy().into_owned();
         self.conn
             .execute(
-                "UPDATE clips SET title = ?1, file_path = ?2 WHERE id = ?3",
-                params![clean_title, new_fp_str, id],
+                "UPDATE clips SET title = ?1, file_path = ?2, thumb_path = ?3 WHERE id = ?4",
+                params![clean_title, new_fp_str, new_thumb_str, id],
             )
             .map_err(|e| e.to_string())?;
         self.get_by_id(id)?.ok_or_else(|| "Clip missing after rename".to_owned())
@@ -394,7 +414,11 @@ impl ClipLibrary {
 
         let count = targets.len();
         for (id, fp, tp) in targets {
-            let _ = fs::remove_file(&fp);
+            if let Err(_) = fs::remove_file(&fp) {
+                if Path::new(&fp).exists() {
+                    break;
+                }
+            }
             if !tp.is_empty() {
                 let _ = fs::remove_file(&tp);
             }
@@ -438,7 +462,11 @@ impl ClipLibrary {
             let Some((id, fp, tp)) = oldest else {
                 break;
             };
-            let _ = fs::remove_file(&fp);
+            if let Err(_) = fs::remove_file(&fp) {
+                if Path::new(&fp).exists() {
+                    break;
+                }
+            }
             if !tp.is_empty() {
                 let _ = fs::remove_file(&tp);
             }
@@ -524,7 +552,14 @@ pub fn thumb_path_for(clips_root: &Path, video_path: &Path) -> PathBuf {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
-    clips_root.join(".thumbnails").join(format!("{stem}.jpg"))
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in video_path.to_string_lossy().to_ascii_lowercase().as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    clips_root
+        .join(".thumbnails")
+        .join(format!("{stem}_{hash:08x}.jpg"))
 }
 
 pub fn sanitize_filename(name: &str) -> String {
@@ -555,6 +590,272 @@ pub fn sanitize_filename(name: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalClipPreview {
+    pub file_name: String,
+    pub target_game: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalClipSource {
+    pub app_name: String,
+    pub folder: PathBuf,
+    pub clip_count: usize,
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub clips: Vec<ExternalClipPreview>,
+}
+
+pub fn infer_import_game(file: &Path, src_root: &Path) -> String {
+    let inferred = infer_game_from_path(file, src_root);
+    if inferred != "Desktop" {
+        return inferred;
+    }
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const KNOWN_GAMES: &[(&[&str], &str)] = &[
+        (&["fortnite"], "Fortnite"),
+        (&["valorant"], "Valorant"),
+        (&["counter-strike 2", "counter strike 2", "cs2", "csgo"], "Counter-Strike 2"),
+        (&["minecraft"], "Minecraft"),
+        (&["roblox"], "Roblox"),
+        (&["apex legends", "apex"], "Apex Legends"),
+        (&["league of legends"], "League of Legends"),
+        (&["overwatch"], "Overwatch 2"),
+        (&["rocket league"], "Rocket League"),
+        (&["warzone", "call of duty", "mw3", "bo6"], "Call of Duty"),
+        (&["grand theft auto", "gtav", "gta v", "gta5"], "Grand Theft Auto V"),
+        (&["rainbow six", "r6siege"], "Rainbow Six Siege"),
+        (&["tarkov"], "Escape from Tarkov"),
+        (&["marvel rivals"], "Marvel Rivals"),
+        (&["deadlock"], "Deadlock"),
+        (&["elden ring"], "Elden Ring"),
+        (&["pubg"], "PUBG"),
+        (&["rust"], "Rust"),
+        (&["rob run"], "ROB RUN"),
+    ];
+    for (needles, canonical) in KNOWN_GAMES {
+        if needles.iter().any(|n| stem.contains(n)) {
+            return (*canonical).to_owned();
+        }
+    }
+    "Imported".to_owned()
+}
+
+pub fn inspect_clip_folder(app_name: &str, folder: &Path) -> Option<ExternalClipSource> {
+    if !folder.is_dir() {
+        return None;
+    }
+    let files = scan_media_files(folder);
+    if files.is_empty() {
+        return None;
+    }
+    let mut total_bytes = 0_u64;
+    let mut clips = Vec::with_capacity(files.len());
+    for p in &files {
+        let size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(size_bytes);
+        let file_name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip")
+            .to_owned();
+        let target_game = infer_import_game(p, folder);
+        clips.push(ExternalClipPreview {
+            file_name,
+            target_game,
+            size_bytes,
+        });
+    }
+    Some(ExternalClipSource {
+        app_name: app_name.to_owned(),
+        folder: folder.to_path_buf(),
+        clip_count: files.len(),
+        total_bytes,
+        clips,
+    })
+}
+
+fn read_shadowplay_folder() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\NVIDIA Corporation\Global\ShadowPlay\NVSPCAPS",
+            "/v",
+            "DefaultPathW",
+        ])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(idx) = line.find("REG_SZ") {
+            let val = line[idx + 6..].trim();
+            if !val.is_empty() {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    None
+}
+
+fn read_obs_record_folders() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return out;
+    };
+    let profiles_dir = PathBuf::from(appdata).join("obs-studio").join("basic").join("profiles");
+    let Ok(entries) = fs::read_dir(profiles_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let ini = entry.path().join("basic.ini");
+        if let Ok(text) = fs::read_to_string(&ini) {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("RecFilePath=") {
+                    let trimmed = rest.trim();
+                    if !trimmed.is_empty() {
+                        out.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn scan_external_clip_sources(rewind_clips_root: &Path) -> Vec<ExternalClipSource> {
+    let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let vids = PathBuf::from(profile).join("Videos");
+        candidates.push(("Medal.tv", vids.join("Medal")));
+        candidates.push(("NVIDIA ShadowPlay", vids.join("NVIDIA")));
+        candidates.push(("SteelSeries Moments", vids.join("SteelSeries")));
+        candidates.push(("Outplayed", vids.join("Overwolf").join("Outplayed")));
+        candidates.push(("Xbox Game Bar", vids.join("Captures")));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(("Medal.tv", PathBuf::from(local).join("Medal").join("Clips")));
+    }
+    if let Some(sp) = read_shadowplay_folder() {
+        candidates.push(("NVIDIA ShadowPlay", sp));
+    }
+    for obs_dir in read_obs_record_folders() {
+        candidates.push(("OBS Studio", obs_dir));
+    }
+
+    let rewind_norm = fs::canonicalize(rewind_clips_root)
+        .unwrap_or_else(|_| rewind_clips_root.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for (app, path) in candidates {
+        let norm = fs::canonicalize(&path)
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if norm == rewind_norm || !seen.insert(norm) {
+            continue;
+        }
+        if let Some(src) = inspect_clip_folder(app, &path) {
+            found.push(src);
+        }
+    }
+    found
+}
+
+pub fn import_external_clips(
+    sources: &[PathBuf],
+    clips_root: &Path,
+    move_files: bool,
+) -> Result<(usize, usize), String> {
+    fs::create_dir_all(clips_root).map_err(|e| format!("Failed to create clips folder: {e}"))?;
+    let clips_norm = fs::canonicalize(clips_root)
+        .unwrap_or_else(|_| clips_root.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let mut imported = 0_usize;
+    let mut skipped = 0_usize;
+
+    for src_root in sources {
+        if !src_root.is_dir() {
+            continue;
+        }
+        let src_norm = fs::canonicalize(src_root)
+            .unwrap_or_else(|_| src_root.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if src_norm == clips_norm
+            || src_norm.starts_with(&format!("{clips_norm}\\"))
+            || src_norm.starts_with(&format!("{clips_norm}/"))
+        {
+            continue;
+        }
+        let files = scan_media_files(src_root);
+        for file in files {
+            let Some(file_name) = file.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let src_len = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+            if src_len == 0 {
+                skipped += 1;
+                continue;
+            }
+            let game = infer_import_game(&file, src_root);
+            let dest_dir = clips_root.join(sanitize_filename(&game));
+            if fs::create_dir_all(&dest_dir).is_err() {
+                skipped += 1;
+                continue;
+            }
+
+            let mut dest = dest_dir.join(file_name);
+            if dest.exists() {
+                let dst_len = fs::metadata(&dest).map(|m| m.len()).unwrap_or(u64::MAX);
+                if dst_len == src_len {
+                    skipped += 1;
+                    continue;
+                }
+                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+                let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+                let mut n = 1_u32;
+                loop {
+                    let cand = dest_dir.join(format!("{stem}_imported_{n}.{ext}"));
+                    if !cand.exists() {
+                        dest = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+
+            let ok = if move_files {
+                if fs::rename(&file, &dest).is_ok() {
+                    true
+                } else if fs::copy(&file, &dest).is_ok() {
+                    let _ = fs::remove_file(&file);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                fs::copy(&file, &dest).is_ok()
+            };
+            if ok {
+                imported += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    Ok((imported, skipped))
 }
 
 #[cfg(test)]
@@ -609,5 +910,85 @@ mod tests {
         drop(db);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
+    fn imports_external_clips_copy_move_and_skips_duplicates() {
+        let root = std::env::temp_dir().join("rewind_ext_import_test");
+        let _ = fs::remove_dir_all(&root);
+        let src_medal = root.join("Medal").join("Valorant");
+        let dst_clips = root.join("RewindClips");
+        fs::create_dir_all(&src_medal).unwrap();
+
+        let clip = src_medal.join("ace.mp4");
+        fs::write(&clip, vec![1_u8; 2048]).unwrap();
+
+        let (imp1, skip1) =
+            import_external_clips(&[root.join("Medal")], &dst_clips, false).unwrap();
+        assert_eq!((imp1, skip1), (1, 0));
+        assert!(clip.exists());
+        assert!(dst_clips.join("Valorant").join("ace.mp4").exists());
+
+        let (imp2, skip2) =
+            import_external_clips(&[root.join("Medal")], &dst_clips, false).unwrap();
+        assert_eq!((imp2, skip2), (0, 1));
+
+        let clip2 = src_medal.join("clutch.mkv");
+        fs::write(&clip2, vec![2_u8; 1024]).unwrap();
+        let (imp3, skip3) =
+            import_external_clips(&[root.join("Medal")], &dst_clips, true).unwrap();
+        assert_eq!((imp3, skip3), (1, 1));
+        assert!(!clip2.exists());
+        assert!(dst_clips.join("Valorant").join("clutch.mkv").exists());
+
+        let flat_obs = root.join("OBS");
+        fs::create_dir_all(&flat_obs).unwrap();
+        let fn_clip = flat_obs.join("Fortnite 2026-11-28 clutch.mp4");
+        fs::write(&fn_clip, vec![3_u8; 512]).unwrap();
+        let (imp4, skip4) = import_external_clips(&[flat_obs], &dst_clips, false).unwrap();
+        assert_eq!((imp4, skip4), (1, 0));
+        assert!(dst_clips
+            .join("Fortnite")
+            .join("Fortnite 2026-11-28 clutch.mp4")
+            .exists());
+
+        let zero_clip = root.join("Medal").join("empty.mp4");
+        fs::write(&zero_clip, b"").unwrap();
+        let (imp5, skip5) = import_external_clips(
+            &[dst_clips.clone(), dst_clips.join("Fortnite"), root.join("Medal")],
+            &dst_clips,
+            false,
+        )
+        .unwrap();
+        assert_eq!(imp5, 0);
+        assert!(skip5 >= 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_folder_preserves_db_when_clips_root_unreachable() {
+        let root = std::env::temp_dir().join("rewind_sync_unreachable_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = ClipLibrary::open(&root.join("clips.db")).unwrap();
+
+        let clip = root.join("sample.mp4");
+        fs::write(&clip, vec![0_u8; 1024]).unwrap();
+        db.register_clip(&clip, &root, "Sample", "Fortnite", 10.0, 1920, 1080, 60, "HEVC", 100)
+            .unwrap();
+        assert_eq!(db.list_active_clips().unwrap().len(), 1);
+
+        let blocking_file = root.join("not_a_dir");
+        fs::write(&blocking_file, b"x").unwrap();
+        db.sync_folder(&blocking_file).unwrap();
+        assert_eq!(
+            db.list_active_clips().unwrap().len(),
+            1,
+            "sync_folder must not wipe DB rows when clips_root is unreachable"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
     }
 }

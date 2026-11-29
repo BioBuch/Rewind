@@ -195,7 +195,11 @@ pub fn encode_for_discord_cancellable(
         probe_source_video(src_path, duration_hint_secs)?;
     let full_dur = probed_dur.max(duration_hint_secs).max(0.5);
     let (start_s, end_s) = match trim_range {
-        Some((s, e)) if e - s >= 0.3 => (s.clamp(0.0, full_dur), e.clamp(0.3, full_dur)),
+        Some((s, e)) if e - s >= 0.3 => {
+            let st = s.clamp(0.0, (full_dur - 0.3).max(0.0));
+            let en = e.clamp((st + 0.3).min(full_dur), full_dur);
+            (st, en)
+        }
         _ => (0.0, full_dur),
     };
     let seg_dur = (end_s - start_s).max(0.5);
@@ -212,6 +216,15 @@ pub fn encode_for_discord_cancellable(
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let tmp_seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = out_path.with_extension(format!("discord.{tmp_seq}.tmp.mp4"));
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
     run_with_fallbacks(
         src_path,
         &tmp_path,
@@ -269,6 +282,7 @@ pub fn encode_for_discord_cancellable(
         let _ = fs::remove_file(out_path);
     }
     fs::rename(&tmp_path, out_path).map_err(|e| format!("finalize export file: {e}"))?;
+    tmp_guard.0 = None;
     progress_pct.store(100, Ordering::Release);
     Ok((out_path.to_path_buf(), actual_size))
 }
@@ -278,7 +292,17 @@ fn probe_source_video(
     dur_hint: f32,
 ) -> Result<(u32, u32, u32, f32, bool), String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))?;
         let res = (|| -> Result<(u32, u32, u32, f32, bool), String> {
             let wide = to_wide_null(&src_path.to_string_lossy());
@@ -308,7 +332,6 @@ fn probe_source_video(
             Ok((w.max(16), h.max(16), fps, dur_secs, aud_idx.is_some()))
         })();
         let _ = MFShutdown();
-        CoUninitialize();
         res
     }
 }
@@ -441,7 +464,17 @@ fn transcode_pass(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))?;
 
         let result = (|| -> Result<(), String> {
@@ -771,16 +804,17 @@ fn transcode_pass(
                     continue;
                 }
 
-                let base = *base_100ns.get_or_insert(ts_100ns);
+                let base = *base_100ns.get_or_insert_with(|| ts_100ns.min(start_100ns));
                 let rel_ts = (ts_100ns - base).max(0);
 
                 if actual_stream == vid_idx && !vid_done {
                     if rel_ts + (frame_dur_100ns / 4) < next_vid_pts {
                         continue;
                     }
+                    let safe_fdur = frame_dur_100ns.max(1);
                     let out_ts = rel_ts.max(next_vid_pts);
-                    let next_step = (out_ts / frame_dur_100ns) + 1;
-                    next_vid_pts = next_step * frame_dur_100ns;
+                    let next_step = (out_ts / safe_fdur) + 1;
+                    next_vid_pts = next_step * safe_fdur;
 
                     let buf: IMFMediaBuffer = sample
                         .ConvertToContiguousBuffer()
@@ -789,6 +823,17 @@ fn transcode_pass(
                     let mut cur_len = 0_u32;
                     buf.Lock(&mut ptr, None, Some(&mut cur_len))
                         .map_err(|e| format!("lock vid: {e}"))?;
+                    struct BufUnlockGuard<'a>(&'a IMFMediaBuffer, bool);
+                    impl Drop for BufUnlockGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.1 {
+                                unsafe {
+                                    let _ = self.0.Unlock();
+                                }
+                            }
+                        }
+                    }
+                    let mut unlock_guard = BufUnlockGuard(&buf, true);
 
                     let write_res = if !ptr.is_null() && cur_len > 0 {
                         let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
@@ -798,6 +843,7 @@ fn transcode_pass(
                             && raw.len() == out_nv12_bytes;
 
                         if exact_match {
+                            unlock_guard.1 = false;
                             let _ = buf.Unlock();
                             let _ = sample.SetSampleTime(out_ts);
                             let _ = sample.SetSampleDuration(frame_dur_100ns);
@@ -825,6 +871,7 @@ fn transcode_pass(
                             }
                             let _ = out_buf.Unlock();
                             let _ = out_buf.SetCurrentLength(out_nv12_bytes as u32);
+                            unlock_guard.1 = false;
                             let _ = buf.Unlock();
                             let _ = out_sample.AddBuffer(&out_buf);
                             let _ = out_sample.SetSampleTime(out_ts);
@@ -832,6 +879,7 @@ fn transcode_pass(
                             writer.WriteSample(sink_vid_idx, &out_sample)
                         }
                     } else {
+                        unlock_guard.1 = false;
                         let _ = buf.Unlock();
                         Ok(())
                     };
@@ -864,7 +912,6 @@ fn transcode_pass(
         })();
 
         let _ = MFShutdown();
-        CoUninitialize();
         result
     }
 }

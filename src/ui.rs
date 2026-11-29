@@ -86,18 +86,18 @@ struct UiPalette {
 impl UiPalette {
     const fn default_dark() -> Self {
         Self {
-            bar_bg: Color32::from_rgb(13, 17, 24),
-            sidebar_bg: Color32::from_rgb(12, 15, 22),
-            card_bg: Color32::from_rgb(20, 22, 28),
-            card_hover: Color32::from_rgb(28, 31, 39),
-            pill_bg: Color32::from_rgb(24, 27, 34),
-            popover_bg: Color32::from_rgb(20, 22, 28),
-            border: Color32::from_rgba_premultiplied(20, 20, 20, 20),
-            border_bright: Color32::from_rgba_premultiplied(32, 32, 32, 32),
-            icon_box_bg: Color32::from_rgb(26, 33, 47),
-            divider_col: Color32::from_rgb(28, 34, 46),
-            track_bg: Color32::from_rgb(38, 45, 59),
-            nav_hover_bg: Color32::from_rgb(24, 30, 42),
+            bar_bg: Color32::from_rgb(14, 14, 17),
+            sidebar_bg: Color32::from_rgb(13, 13, 16),
+            card_bg: Color32::from_rgb(20, 20, 24),
+            card_hover: Color32::from_rgb(28, 28, 33),
+            pill_bg: Color32::from_rgb(24, 24, 28),
+            popover_bg: Color32::from_rgb(20, 20, 24),
+            border: Color32::from_rgba_premultiplied(24, 24, 26, 24),
+            border_bright: Color32::from_rgba_premultiplied(40, 40, 44, 40),
+            icon_box_bg: Color32::from_rgb(36, 36, 40),
+            divider_col: Color32::from_rgb(34, 34, 38),
+            track_bg: Color32::from_rgb(42, 42, 46),
+            nav_hover_bg: Color32::from_rgb(32, 32, 36),
         }
     }
 
@@ -443,8 +443,8 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
                 .map(|(origin, r, old_ac, _, _)| (*origin, *r, *old_ac, accent.color())),
         );
     });
-    let logo_ac = sweep_color(Pos2::new(27.0, 23.0), accent.color());
-    state.ensure_app_icon_synced(ctx, logo_ac);
+    state.ensure_app_icon_synced(ctx, accent.color());
+    state.ensure_profile_avatar_loaded(ctx);
     paint_fluent_background_reveal(
         ctx,
         accent.color(),
@@ -467,6 +467,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     let modal_blocking = state.selected_clip_id.is_some()
         || state.rename_modal_clip.is_some()
         || state.show_close_recording_notice
+        || state.show_import_modal
         || !state.snapshot.config.onboarding_completed
         || state.tour_step.is_some();
 
@@ -480,12 +481,24 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
             if modal_blocking {
                 ui.disable();
             }
-            match state.active_tab {
-                NavTab::Home => render_home(ui, state, &mut pop, now_secs),
-                NavTab::AllClips | NavTab::Favorites => render_library(ui, state, &mut pop, now_secs),
-                NavTab::Folders => render_folders(ui, state),
-                NavTab::Settings => render_settings(ui, state, &mut pop, now_secs),
-            }
+            let tab_t = anim_open_progress(
+                ctx,
+                Id::new("main_tab_anim"),
+                state.active_tab as u64,
+                now_secs,
+                0.13,
+            );
+            let avail_r = ui.available_rect_before_wrap();
+            let anim_r = avail_r.translate(Vec2::new(0.0, (1.0 - tab_t) * 6.0));
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(anim_r), |ui| {
+                ui.set_opacity(tab_t);
+                match state.active_tab {
+                    NavTab::Home => render_home(ui, state, &mut pop, now_secs),
+                    NavTab::AllClips | NavTab::Favorites => render_library(ui, state, &mut pop, now_secs),
+                    NavTab::Folders => render_folders(ui, state),
+                    NavTab::Settings => render_settings(ui, state, &mut pop, now_secs),
+                }
+            });
         });
 
     let popover_rect = render_active_popover(ctx, state, pop.anchor, now_secs);
@@ -499,6 +512,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     render_close_notice_modal(ctx, state);
     render_undo_or_status_toast(ctx, state, now_secs);
     render_mandatory_update_modal(ctx, state);
+    render_import_modal(ctx, state, now_secs);
     render_onboarding_and_tour(ctx, state, now_secs);
 
     if !pop.toggled_this_frame && state.active_popup != ActivePopup::None {
@@ -666,10 +680,10 @@ fn handle_ui_key_rebind(ctx: &egui::Context, state: &mut RewindUiState, now_secs
         return;
     }
     let mut captured: Option<String> = None;
-    let mut cancel = false;
+    let mut disable_hotkey = false;
     ctx.input(|i| {
         if i.key_pressed(Key::Escape) {
-            cancel = true;
+            disable_hotkey = true;
             return;
         }
         for ev in &i.events {
@@ -698,8 +712,8 @@ fn handle_ui_key_rebind(ctx: &egui::Context, state: &mut RewindUiState, now_secs
             }
         }
     });
-    if cancel {
-        state.rebind_target = RebindTarget::None;
+    if disable_hotkey {
+        state.apply_rebind("None".to_owned(), now_secs);
     } else if let Some(combo) = captured {
         state.apply_rebind(combo, now_secs);
     }
@@ -941,10 +955,9 @@ fn render_top_bar(
 
                     ui.add_space(2.0);
 
-                    let initials = user_initials();
                     let av_resp = avatar_button(
                         ui,
-                        &initials,
+                        state.profile_avatar_texture.as_ref(),
                         state.active_popup == ActivePopup::Profile,
                         accent,
                     );
@@ -1736,11 +1749,11 @@ fn render_filter_bar(ui: &mut Ui, state: &mut RewindUiState, pop: &mut PopoverLa
 
             if state.view_mode == ViewMode::Grid {
                 ui.painter()
-                    .rect_filled(grid_r, Rounding::same(5.0), Color32::from_rgb(38, 46, 62));
+                    .rect_filled(grid_r, Rounding::same(5.0), Color32::from_rgb(38, 38, 42));
             }
             if state.view_mode == ViewMode::List {
                 ui.painter()
-                    .rect_filled(list_r, Rounding::same(5.0), Color32::from_rgb(38, 46, 62));
+                    .rect_filled(list_r, Rounding::same(5.0), Color32::from_rgb(38, 38, 42));
             }
 
             paint_icon(
@@ -2058,7 +2071,7 @@ fn render_clips_collection(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64
                     Vec2::new(res_w, 18.0),
                 );
                 ui.painter()
-                    .rect_filled(res_r, Rounding::same(4.0), Color32::from_rgb(28, 35, 48));
+                    .rect_filled(res_r, Rounding::same(4.0), Color32::from_rgb(34, 34, 38));
                 ui.painter().text(
                     res_r.center(),
                     egui::Align2::CENTER_CENTER,
@@ -2251,6 +2264,14 @@ fn render_settings(
             Layout::top_down(Align::Min),
             |ui| {
                 ui.set_min_height(full_h);
+                let cat_t = anim_open_progress(
+                    ui.ctx(),
+                    Id::new("settings_cat_anim"),
+                    state.settings_category as u64,
+                    now_secs,
+                    0.13,
+                );
+                ui.set_opacity(cat_t);
                 smooth_bounce_scroll(ui, "settings_scroll", |ui| {
             let max_w = 740.0_f32.min(ui.available_width());
             ui.vertical(|ui| {
@@ -2357,6 +2378,26 @@ fn render_settings(
                                     ui,
                                     "autostart_cap_switch",
                                     &mut state.snapshot.config.auto_start_capture,
+                                    accent.color(),
+                                ) {
+                                    cfg_changed = true;
+                                }
+                            },
+                        );
+
+                        settings_divider(ui);
+
+                        settings_row(
+                            ui,
+                            UiIcon::Play,
+                            accent.color(),
+                            "Auto-Switch to Game Capture",
+                            "Automatically switch from Desktop capture to game capture when a game launches",
+                            |ui| {
+                                if toggle_switch(
+                                    ui,
+                                    "autoswitch_game_switch",
+                                    &mut state.snapshot.config.auto_switch_to_game,
                                     accent.color(),
                                 ) {
                                     cfg_changed = true;
@@ -2475,11 +2516,7 @@ fn render_settings(
                             |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
-                                    let enc_label = if hw.vendor_id != 0 {
-                                        hw.native_encoder().label()
-                                    } else {
-                                        state.snapshot.config.encoder_preference.label()
-                                    };
+                                    let enc_label = state.snapshot.config.encoder_preference.label();
                                     let enc_resp = dropdown_pill(
                                         ui,
                                         enc_label,
@@ -3004,7 +3041,7 @@ fn render_settings(
                     settings_section_header(
                         ui,
                         "Hotkeys",
-                        Some("Click a keycap to rebind  •  Esc to cancel"),
+                        Some("Click a keycap to rebind  •  Esc to disable"),
                     );
                     settings_card(ui, |ui| {
                         hotkey_row(
@@ -3082,6 +3119,42 @@ fn render_settings(
 
                         settings_divider(ui);
 
+                        settings_row(
+                            ui,
+                            UiIcon::Play,
+                            accent.color(),
+                            "Import from Another Clipper",
+                            "Detect Medal, ShadowPlay, OBS, SteelSeries, Outplayed, or Xbox Game Bar clips",
+                            |ui| {
+                                let (b_rect, b_resp) =
+                                    ui.allocate_exact_size(Vec2::new(104.0, 28.0), Sense::click());
+                                ui.painter().rect_filled(
+                                    b_rect,
+                                    Rounding::same(6.0),
+                                    if b_resp.hovered() { card_hover() } else { pill_bg() },
+                                );
+                                ui.painter().rect_stroke(
+                                    b_rect,
+                                    Rounding::same(6.0),
+                                    Stroke::new(1.0_f32, border_col()),
+                                );
+                                ui.painter().text(
+                                    b_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Scan & Import",
+                                    FontId::proportional(11.5),
+                                    TEXT_PRIMARY,
+                                );
+                                if b_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    state.show_import_modal = true;
+                                    state.external_scan_done = false;
+                                    state.send_async(IpcRequest::ScanExternalClips);
+                                }
+                            },
+                        );
+
+                        settings_divider(ui);
+
                         let sub_storage = format!(
                             "{:.2} GB used of {} GB",
                             state.used_storage_gb(),
@@ -3148,9 +3221,145 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Personalization,
-                    "personalization theme accent color background blur brightness steamgriddb",
+                    "personalization profile name avatar pfp theme accent color background blur brightness steamgriddb",
                 ) {
                     settings_section_header(ui, "Personalization", None);
+                    settings_card(ui, |ui| {
+                        // Profile Picture row (shadcn style)
+                        ui.horizontal(|ui| {
+                            let (av_r, av_click) =
+                                ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                            paint_user_avatar(
+                                ui.painter(),
+                                av_r,
+                                state.profile_avatar_texture.as_ref(),
+                                accent.color(),
+                                av_click.hovered(),
+                            );
+                            if av_click
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Change profile picture")
+                                .clicked()
+                            {
+                                if let Some(chosen) = pick_image_file_dialog() {
+                                    state.snapshot.config.profile_avatar_path = chosen;
+                                    cfg_changed = true;
+                                }
+                            }
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Profile Picture")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                let pfp_sub = if state.snapshot.config.profile_avatar_path.trim().is_empty() {
+                                    "Using default user icon".to_owned()
+                                } else {
+                                    truncate_text(state.snapshot.config.profile_avatar_path.trim(), 46)
+                                };
+                                ui.label(RichText::new(pfp_sub).size(11.5).color(TEXT_MUTED));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (c_rect, c_resp) =
+                                    ui.allocate_exact_size(Vec2::new(112.0, 30.0), Sense::click());
+                                let c_fill = if c_resp.hovered() {
+                                    Color32::from_rgb(39, 39, 42)
+                                } else {
+                                    Color32::from_rgb(24, 24, 27)
+                                };
+                                ui.painter().rect_filled(c_rect, Rounding::same(8.0), c_fill);
+                                ui.painter().rect_stroke(
+                                    c_rect,
+                                    Rounding::same(8.0),
+                                    Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 58)),
+                                );
+                                ui.painter().text(
+                                    c_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Change Picture",
+                                    FontId::proportional(11.5),
+                                    TEXT_PRIMARY,
+                                );
+                                if c_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    if let Some(chosen) = pick_image_file_dialog() {
+                                        state.snapshot.config.profile_avatar_path = chosen;
+                                        cfg_changed = true;
+                                    }
+                                }
+
+                                if !state.snapshot.config.profile_avatar_path.trim().is_empty() {
+                                    let (r_rect, r_resp) =
+                                        ui.allocate_exact_size(Vec2::new(60.0, 30.0), Sense::click());
+                                    let r_fill = if r_resp.hovered() {
+                                        Color32::from_rgb(39, 39, 42)
+                                    } else {
+                                        Color32::from_rgb(17, 17, 19)
+                                    };
+                                    ui.painter().rect_filled(r_rect, Rounding::same(8.0), r_fill);
+                                    ui.painter().rect_stroke(
+                                        r_rect,
+                                        Rounding::same(8.0),
+                                        Stroke::new(1.0_f32, Color32::from_rgb(45, 45, 50)),
+                                    );
+                                    ui.painter().text(
+                                        r_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Reset",
+                                        FontId::proportional(11.5),
+                                        TEXT_MUTED,
+                                    );
+                                    if r_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        state.snapshot.config.profile_avatar_path.clear();
+                                        cfg_changed = true;
+                                    }
+                                }
+                            });
+                        });
+                        settings_divider(ui);
+
+                        // Display Name row (shadcn input)
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Display Name")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new("How would you like to be called?")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(9, 9, 11))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 45, 52)))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::symmetric(10.0, 7.0))
+                                    .show(ui, |ui| {
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut state.snapshot.config.profile_name,
+                                            )
+                                            .desired_width(200.0)
+                                            .frame(false)
+                                            .hint_text("Enter your name...")
+                                            .font(FontId::proportional(12.0))
+                                            .text_color(TEXT_PRIMARY),
+                                        );
+                                        if resp.changed() {
+                                            cfg_changed = true;
+                                        }
+                                    });
+                            });
+                        });
+                    });
+                    ui.add_space(10.0);
                     settings_card(ui, |ui| {
                         let bg_path = state.snapshot.config.background_image_path.clone();
                         let bg_sub = if bg_path.is_empty() {
@@ -3449,6 +3658,9 @@ fn render_settings(
                                     let key_resp = key_frame.inner.on_hover_text(
                                         "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download real game cover icons for Home, Folders, and filter pills. Leave blank for default letter badges.",
                                     );
+                                    if key_resp.changed() {
+                                        cfg_changed = true;
+                                    }
                                     if key_resp.lost_focus() {
                                         state.clear_game_icon_cache();
                                         cfg_changed = true;
@@ -3597,7 +3809,7 @@ fn render_active_popover(
     let accent = ThemeAccent::from_config(&state.snapshot.config);
 
     let (width, right_align) = match state.active_popup {
-        ActivePopup::CaptureSource => (220.0, false),
+        ActivePopup::CaptureSource => (256.0, false),
         ActivePopup::ClipLength => (216.0, false),
         ActivePopup::VideoQuality => (216.0, false),
         ActivePopup::Notifications => (296.0, true),
@@ -3675,6 +3887,35 @@ fn render_active_popover(
                                 );
                                 state.active_popup = ActivePopup::None;
                             }
+                            ui.add_space(4.0);
+                            settings_divider(ui);
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Auto-Switch to Game")
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new("Switch from Desktop on launch")
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(4.0);
+                                    if toggle_switch(
+                                        ui,
+                                        "auto_switch_game_pop",
+                                        &mut state.snapshot.config.auto_switch_to_game,
+                                        accent.color(),
+                                    ) {
+                                        state.push_config_update(now_secs);
+                                    }
+                                });
+                            });
                         }
                         ActivePopup::ClipLength => {
                             popover_section_title(ui, "CLIP LENGTH");
@@ -3757,24 +3998,49 @@ fn render_active_popover(
                         }
                         ActivePopup::Profile => {
                             ui.add_space(4.0);
-                            let user = std::env::var("USERNAME").unwrap_or_else(|_| "Local User".to_owned());
-                            ui.label(RichText::new(user).size(13.5).strong().color(TEXT_PRIMARY));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} • Daemon {:.1} MB",
-                                    state.snapshot.hardware.encoder_backend,
-                                    state.snapshot.daemon_ram_mb
-                                ))
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                            );
+                            let fallback_user = std::env::var("USERNAME")
+                                .unwrap_or_else(|_| "Local User".to_owned());
+                            let display_name = if state.snapshot.config.profile_name.trim().is_empty() {
+                                fallback_user
+                            } else {
+                                state.snapshot.config.profile_name.trim().to_owned()
+                            };
+                            ui.horizontal(|ui| {
+                                let (av_r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                                paint_user_avatar(
+                                    ui.painter(),
+                                    av_r,
+                                    state.profile_avatar_texture.as_ref(),
+                                    accent.color(),
+                                    false,
+                                );
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&display_name).size(13.5).strong().color(TEXT_PRIMARY));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} • {:.1} MB",
+                                            state.snapshot.hardware.encoder_backend,
+                                            state.snapshot.daemon_ram_mb
+                                        ))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
                             ui.add_space(8.0);
                             settings_divider(ui);
                             ui.add_space(4.0);
+                            if popover_simple_item(ui, "Edit Profile") {
+                                state.settings_category = SettingsCategory::Personalization;
+                                state.navigate(NavTab::Settings);
+                            }
                             if popover_simple_item(ui, "Manage Storage") {
+                                state.settings_category = SettingsCategory::Storage;
                                 state.navigate(NavTab::Settings);
                             }
                             if popover_simple_item(ui, "Recorder Settings") {
+                                state.settings_category = SettingsCategory::Capture;
                                 state.navigate(NavTab::Settings);
                             }
                             if popover_simple_item(ui, "Rescan Clips Folder") {
@@ -3906,7 +4172,7 @@ fn render_active_popover(
                                     ui,
                                     enc.label(),
                                     sub,
-                                    state.snapshot.hardware.native_encoder() == enc,
+                                    state.snapshot.config.encoder_preference == enc,
                                     accent,
                                     supported,
                                 ) && supported
@@ -5511,8 +5777,13 @@ fn split_clip_pill(
     accent_color: Color32,
     flash_alpha: f32,
 ) -> (bool, bool, Rect) {
-    let main_w = keycap.len() as f32 * 6.4 + label.len() as f32 * 6.5 + 32.0;
-    let total_w = (main_w + 24.0).max(124.0);
+    let show_keycap = !keycap.trim().is_empty() && !keycap.eq_ignore_ascii_case("None");
+    let main_w = if show_keycap {
+        keycap.len() as f32 * 6.4 + label.len() as f32 * 6.5 + 32.0
+    } else {
+        label.len() as f32 * 6.5 + 22.0
+    };
+    let total_w = (main_w + 24.0).max(if show_keycap { 124.0 } else { 96.0 });
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 28.0), Sense::hover());
 
     let main_r = Rect::from_min_max(rect.left_top(), Pos2::new(rect.right() - 24.0, rect.bottom()));
@@ -5554,27 +5825,32 @@ fn split_clip_pill(
         Stroke::new(1.0_f32, border_col()),
     );
 
-    let kw = keycap.len() as f32 * 6.2 + 12.0;
-    let k_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 8.0, rect.center().y - 9.0),
-        Vec2::new(kw, 18.0),
-    );
-    ui.painter()
-        .rect_filled(k_rect, Rounding::same(4.0), Color32::from_rgb(35, 42, 56));
-    ui.painter().rect_stroke(
-        k_rect,
-        Rounding::same(4.0),
-        Stroke::new(1.0_f32, Color32::from_rgb(56, 66, 86)),
-    );
+    let label_x = if show_keycap {
+        let kw = keycap.len() as f32 * 6.2 + 12.0;
+        let k_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 8.0, rect.center().y - 9.0),
+            Vec2::new(kw, 18.0),
+        );
+        ui.painter()
+            .rect_filled(k_rect, Rounding::same(4.0), Color32::from_rgb(36, 36, 40));
+        ui.painter().rect_stroke(
+            k_rect,
+            Rounding::same(4.0),
+            Stroke::new(1.0_f32, Color32::from_rgb(63, 63, 70)),
+        );
+        ui.painter().text(
+            k_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            keycap,
+            FontId::proportional(10.0),
+            TEXT_PRIMARY,
+        );
+        k_rect.right() + 7.0
+    } else {
+        rect.left() + 10.0
+    };
     ui.painter().text(
-        k_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        keycap,
-        FontId::proportional(10.0),
-        TEXT_PRIMARY,
-    );
-    ui.painter().text(
-        Pos2::new(k_rect.right() + 7.0, rect.center().y),
+        Pos2::new(label_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(12.0),
@@ -5658,28 +5934,69 @@ fn window_ctrl_button(ui: &mut Ui, icon: UiIcon, is_close: bool) -> Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn avatar_button(ui: &mut Ui, initials: &str, active: bool, accent: ThemeAccent) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    let av_ac = sweep_color(rect.center(), accent.color());
-    let fill = if active || resp.hovered() {
-        Color32::from_rgba_unmultiplied(av_ac.r(), av_ac.g(), av_ac.b(), 36)
-    } else {
-        Color32::from_rgb(24, 34, 52)
-    };
+fn paint_user_avatar(
+    painter: &egui::Painter,
+    rect: Rect,
+    avatar_tex: Option<&egui::TextureHandle>,
+    accent: Color32,
+    active: bool,
+) {
+    let rad = rect.width().min(rect.height()) * 0.5 - 1.5;
+    let c = rect.center();
+    let av_ac = sweep_color(c, accent);
     let border = if active {
         av_ac
     } else {
         Color32::from_rgb(48, 66, 98)
     };
-    ui.painter().circle_filled(rect.center(), 12.5, fill);
-    ui.painter()
-        .circle_stroke(rect.center(), 12.5, Stroke::new(1.1_f32, border));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initials,
-        FontId::proportional(10.5),
-        av_ac,
+    if let Some(tex) = avatar_tex {
+        let img_rect = Rect::from_center_size(c, Vec2::splat(rad * 2.0));
+        painter.image(
+            tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(av_ac.r(), av_ac.g(), av_ac.b(), 36)
+        } else {
+            Color32::from_rgb(24, 34, 52)
+        };
+        painter.circle_filled(c, rad, fill);
+        let head_r = rad * 0.30;
+        painter.circle_filled(c + Vec2::new(0.0, -rad * 0.20), head_r, av_ac);
+        let body_rect = Rect::from_center_size(
+            c + Vec2::new(0.0, rad * 0.42),
+            Vec2::new(rad * 1.05, rad * 0.56),
+        );
+        painter.rect_filled(
+            body_rect,
+            Rounding {
+                nw: rad * 0.45,
+                ne: rad * 0.45,
+                sw: rad * 0.25,
+                se: rad * 0.25,
+            },
+            av_ac,
+        );
+    }
+    painter.circle_stroke(c, rad, Stroke::new(1.1_f32, border));
+}
+
+fn avatar_button(
+    ui: &mut Ui,
+    avatar_tex: Option<&egui::TextureHandle>,
+    active: bool,
+    accent: ThemeAccent,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    paint_user_avatar(
+        ui.painter(),
+        rect,
+        avatar_tex,
+        accent.color(),
+        active || resp.hovered(),
     );
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -5727,12 +6044,13 @@ fn settings_divider(ui: &mut Ui) {
 fn settings_row(
     ui: &mut Ui,
     icon: UiIcon,
-    icon_color: Color32,
+    _icon_color: Color32,
     title: &str,
     subtitle: &str,
     right_ctrl: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
         let (icon_box, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
         ui.painter()
             .rect_filled(icon_box, Rounding::same(8.0), icon_box_bg());
@@ -5740,10 +6058,9 @@ fn settings_row(
             ui.painter(),
             icon_box.shrink(8.0),
             icon,
-            sweep_color(icon_box.center(), icon_color),
+            Color32::from_rgb(212, 216, 222),
         );
 
-        ui.add_space(8.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(RichText::new(title).size(13.0).strong().color(TEXT_PRIMARY));
@@ -5793,7 +6110,14 @@ fn hotkey_row(
             ui.label(RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if rebinding { "Press key..." } else { keycap };
+            let is_disabled = keycap.trim().is_empty() || keycap.eq_ignore_ascii_case("None");
+            let label = if rebinding {
+                "Press key..."
+            } else if is_disabled {
+                "None"
+            } else {
+                keycap
+            };
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(98.0, 30.0), Sense::click());
             let bg = if rebinding {
                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 35)
@@ -5815,7 +6139,13 @@ fn hotkey_row(
                 egui::Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(11.5),
-                if rebinding { accent } else { TEXT_PRIMARY },
+                if rebinding {
+                    accent
+                } else if is_disabled {
+                    TEXT_MUTED
+                } else {
+                    TEXT_PRIMARY
+                },
             );
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 on_click();
@@ -6007,35 +6337,70 @@ fn render_exe_list_block(
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add_space(40.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let txt_resp = ui.add(
-            TextEdit::singleline(input)
-                .desired_width(240.0)
-                .hint_text(hint),
-        );
-        let enter_pressed = txt_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        let add_fg = contrasting_fg(accent.color());
-        if (modal_action_pill(
-            ui,
-            UiIcon::Check,
-            add_label,
-            add_fg,
-            accent.color(),
-            accent.color(),
-            add_fg,
-        ) || enter_pressed)
-            && !input.trim().is_empty()
-        {
-            *add_out = Some(input.trim().to_owned());
-            input.clear();
-            interacted = true;
-        }
+        ui.add_space(36.0);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let row_h = 32.0_f32;
+            let mut enter_pressed = false;
+            let frame_resp = egui::Frame::none()
+                .fill(pill_bg())
+                .stroke(Stroke::new(1.0_f32, border_col()))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(10.0, 5.0))
+                .show(ui, |ui| {
+                    ui.set_min_height(row_h - 10.0);
+                    ui.set_max_height(row_h - 10.0);
+                    let txt_resp = ui.add(
+                        TextEdit::singleline(input)
+                            .desired_width(240.0)
+                            .frame(false)
+                            .font(FontId::proportional(12.0))
+                            .hint_text(hint),
+                    );
+                    enter_pressed =
+                        txt_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                });
+
+            let btn_h = frame_resp.response.rect.height().max(row_h);
+            let add_fg = contrasting_fg(accent.color());
+            let btn_w = (add_label.len() as f32 * 7.2 + 42.0).max(86.0);
+            let (btn_rect, btn_resp) =
+                ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
+            let btn_bg = if btn_resp.hovered() {
+                accent.color().lerp_to_gamma(Color32::WHITE, 0.12)
+            } else {
+                accent.color()
+            };
+            ui.painter()
+                .rect_filled(btn_rect, Rounding::same(8.0), btn_bg);
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(btn_rect.left() + 18.0, btn_rect.center().y),
+                    Vec2::splat(12.0),
+                ),
+                UiIcon::Check,
+                add_fg,
+            );
+            ui.painter().text(
+                Pos2::new(btn_rect.left() + 30.0, btn_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                add_label,
+                FontId::proportional(12.0),
+                add_fg,
+            );
+            let clicked = btn_resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
+            if (clicked || enter_pressed) && !input.trim().is_empty() {
+                *add_out = Some(input.trim().to_owned());
+                input.clear();
+                interacted = true;
+            }
+        });
     });
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add_space(40.0);
+        ui.add_space(36.0);
         if entries.is_empty() {
             ui.label(
                 RichText::new("None configured")
@@ -6166,21 +6531,6 @@ fn popover_simple_item(ui: &mut Ui, title: &str) -> bool {
         TEXT_PRIMARY,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-}
-
-fn user_initials() -> String {
-    let raw = std::env::var("USERNAME").unwrap_or_else(|_| "U".to_owned());
-    let chars: Vec<char> = raw
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .take(2)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if chars.is_empty() {
-        "U".to_owned()
-    } else {
-        chars.into_iter().collect()
-    }
 }
 
 fn truncate_text(s: &str, max_chars: usize) -> String {
@@ -6718,6 +7068,56 @@ fn render_close_notice_modal(ctx: &egui::Context, state: &mut RewindUiState) {
         });
 }
 
+fn paint_desktop_badge(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(s));
+    let x0 = b.left() + s * 0.04;
+    let x1 = b.right() - s * 0.04;
+    let r = (s * 0.10).clamp(1.2, 3.0);
+
+    // Upper screen panel
+    let top_rect = Rect::from_min_max(
+        Pos2::new(x0, b.top() + s * 0.08),
+        Pos2::new(x1, b.top() + s * 0.63),
+    );
+    painter.rect_filled(
+        top_rect,
+        Rounding {
+            nw: r,
+            ne: r,
+            sw: 0.0,
+            se: 0.0,
+        },
+        color,
+    );
+
+    // Lower bezel strip (leaves a transparent cutout gap above it)
+    let chin_rect = Rect::from_min_max(
+        Pos2::new(x0, b.top() + s * 0.71),
+        Pos2::new(x1, b.top() + s * 0.81),
+    );
+    painter.rect_filled(
+        chin_rect,
+        Rounding {
+            nw: 0.0,
+            ne: 0.0,
+            sw: r,
+            se: r,
+        },
+        color,
+    );
+
+    // Trapezoid stand
+    let cx = b.center().x;
+    let stand = vec![
+        Pos2::new(cx - s * 0.14, b.top() + s * 0.81),
+        Pos2::new(cx + s * 0.14, b.top() + s * 0.81),
+        Pos2::new(cx + s * 0.21, b.top() + s * 0.96),
+        Pos2::new(cx - s * 0.21, b.top() + s * 0.96),
+    ];
+    painter.add(egui::Shape::convex_polygon(stand, color, Stroke::NONE));
+}
+
 fn paint_game_badge(
     ui: &mut Ui,
     state: &mut RewindUiState,
@@ -6725,6 +7125,23 @@ fn paint_game_badge(
     game_name: &str,
     accent: Color32,
 ) {
+    if game_name.eq_ignore_ascii_case("Desktop") {
+        paint_desktop_badge(ui.painter(), rect, Color32::from_rgb(186, 196, 214));
+        return;
+    }
+    if game_name.eq_ignore_ascii_case("Rewind") {
+        if let Some(tex) = &state.app_icon_texture {
+            paint_rounded_image(
+                ui.painter(),
+                tex.id(),
+                rect,
+                Rounding::same(rect.width().min(rect.height()) * 0.22),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
+        }
+    }
     if let Some(tex) = state.get_or_fetch_game_icon(ui.ctx(), game_name) {
         let rad = rect.width().min(rect.height()) * 0.5;
         paint_rounded_image(
@@ -6911,6 +7328,453 @@ fn render_rename_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_
     }
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else {
+        format!("{:.0} MB", (bytes as f64 / (1024.0 * 1024.0)).max(1.0))
+    }
+}
+
+fn shadcn_button(
+    ui: &mut Ui,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    size: Vec2,
+) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && resp.hovered();
+    let (bg, border, fg) = if !enabled {
+        (
+            Color32::from_rgb(24, 24, 27),
+            Color32::from_rgb(39, 39, 42),
+            Color32::from_rgb(113, 113, 122),
+        )
+    } else if primary {
+        (
+            if hovered {
+                Color32::from_rgb(228, 228, 231)
+            } else {
+                Color32::from_rgb(250, 250, 250)
+            },
+            Color32::TRANSPARENT,
+            Color32::from_rgb(9, 9, 11),
+        )
+    } else {
+        (
+            if hovered {
+                Color32::from_rgb(39, 39, 42)
+            } else {
+                Color32::from_rgb(24, 24, 27)
+            },
+            Color32::from_rgb(39, 39, 42),
+            Color32::from_rgb(244, 244, 245),
+        )
+    };
+    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    if border != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        fg,
+    );
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    } else {
+        false
+    }
+}
+
+fn render_external_import_body(
+    ui: &mut Ui,
+    state: &mut RewindUiState,
+    ac: Color32,
+    now_secs: f64,
+    close_on_import: bool,
+) {
+    let zinc_border = Color32::from_rgb(39, 39, 42);
+    let zinc_muted = Color32::from_rgb(161, 161, 170);
+
+    if state.external_sources.is_empty() {
+        let (empty_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 92.0), Sense::hover());
+        ui.painter().rect_filled(
+            empty_rect,
+            Rounding::same(8.0),
+            Color32::from_rgb(15, 15, 18),
+        );
+        ui.painter().rect_stroke(
+            empty_rect,
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, zinc_border),
+        );
+        ui.painter().text(
+            Pos2::new(empty_rect.center().x, empty_rect.center().y - 9.0),
+            egui::Align2::CENTER_CENTER,
+            "No external clippers detected",
+            FontId::proportional(13.0),
+            Color32::from_rgb(228, 228, 231),
+        );
+        ui.painter().text(
+            Pos2::new(empty_rect.center().x, empty_rect.center().y + 11.0),
+            egui::Align2::CENTER_CENTER,
+            "Checked Medal, ShadowPlay, OBS, SteelSeries, Outplayed, and Game Bar",
+            FontId::proportional(11.0),
+            zinc_muted,
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(210.0)
+            .show(ui, |ui| {
+                for i in 0..state.external_sources.len() {
+                    let src = state.external_sources[i].clone();
+                    let checked = state.external_selected.get(i).copied().unwrap_or(true);
+                    let preview_open = state.external_preview_idx == Some(i);
+                    let row_w = ui.available_width();
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 54.0), Sense::click());
+
+                    let prev_lbl = if preview_open { "Hide" } else { "Preview" };
+                    let prev_w = 60.0_f32;
+                    let prev_rect = Rect::from_center_size(
+                        Pos2::new(row_rect.right() - prev_w * 0.5 - 12.0, row_rect.center().y),
+                        Vec2::new(prev_w, 26.0),
+                    );
+                    let prev_resp = ui.interact(
+                        prev_rect,
+                        Id::new(("ext_prev_btn", i)),
+                        Sense::click(),
+                    );
+                    let hovered = row_resp.hovered() && !prev_resp.hovered();
+                    let row_bg = if checked {
+                        Color32::from_rgb(24, 24, 27)
+                    } else if hovered {
+                        Color32::from_rgb(20, 20, 24)
+                    } else {
+                        Color32::from_rgb(14, 14, 17)
+                    };
+                    let row_stroke = if checked {
+                        Color32::from_rgb(63, 63, 70)
+                    } else {
+                        zinc_border
+                    };
+                    ui.painter().rect_filled(row_rect, Rounding::same(8.0), row_bg);
+                    ui.painter()
+                        .rect_stroke(row_rect, Rounding::same(8.0), Stroke::new(1.0_f32, row_stroke));
+
+                    let chk_rect = Rect::from_center_size(
+                        Pos2::new(row_rect.left() + 22.0, row_rect.center().y),
+                        Vec2::splat(16.0),
+                    );
+                    if checked {
+                        ui.painter().rect_filled(
+                            chk_rect,
+                            Rounding::same(4.0),
+                            Color32::from_rgb(250, 250, 250),
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            chk_rect.shrink(3.0),
+                            UiIcon::Check,
+                            Color32::from_rgb(9, 9, 11),
+                        );
+                    } else {
+                        ui.painter().rect_stroke(
+                            chk_rect,
+                            Rounding::same(4.0),
+                            Stroke::new(1.2_f32, Color32::from_rgb(82, 82, 91)),
+                        );
+                    }
+
+                    let text_x = row_rect.left() + 42.0;
+                    ui.painter().text(
+                        Pos2::new(text_x, row_rect.top() + 18.0),
+                        egui::Align2::LEFT_CENTER,
+                        &src.app_name,
+                        FontId::proportional(13.0),
+                        Color32::from_rgb(250, 250, 250),
+                    );
+                    ui.painter().text(
+                        Pos2::new(text_x, row_rect.top() + 36.0),
+                        egui::Align2::LEFT_CENTER,
+                        src.folder.to_string_lossy().as_ref(),
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(113, 113, 122),
+                    );
+
+                    let badge_txt = format!(
+                        "{} clips • {}",
+                        src.clip_count,
+                        format_bytes_human(src.total_bytes)
+                    );
+                    let badge_w = (badge_txt.len() as f32 * 6.4 + 18.0).max(86.0);
+                    let badge_rect = Rect::from_center_size(
+                        Pos2::new(prev_rect.left() - badge_w * 0.5 - 8.0, row_rect.center().y),
+                        Vec2::new(badge_w, 24.0),
+                    );
+                    ui.painter().rect_filled(
+                        badge_rect,
+                        Rounding::same(6.0),
+                        Color32::from_rgb(39, 39, 42),
+                    );
+                    ui.painter().text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        badge_txt,
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(228, 228, 231),
+                    );
+
+                    ui.painter().rect_filled(
+                        prev_rect,
+                        Rounding::same(6.0),
+                        if prev_resp.hovered() {
+                            Color32::from_rgb(48, 48, 54)
+                        } else {
+                            Color32::from_rgb(24, 24, 27)
+                        },
+                    );
+                    ui.painter().rect_stroke(
+                        prev_rect,
+                        Rounding::same(6.0),
+                        Stroke::new(1.0_f32, zinc_border),
+                    );
+                    ui.painter().text(
+                        prev_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        prev_lbl,
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(228, 228, 231),
+                    );
+
+                    if prev_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        state.external_preview_idx = if preview_open { None } else { Some(i) };
+                    } else if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        if let Some(slot) = state.external_selected.get_mut(i) {
+                            *slot = !checked;
+                        }
+                    }
+
+                    if preview_open {
+                        ui.add_space(4.0);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(13, 13, 16))
+                            .stroke(Stroke::new(1.0_f32, zinc_border))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for clip in src.clips.iter().take(25) {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&clip.file_name)
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(228, 228, 231)),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format_bytes_human(clip.size_bytes))
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(113, 113, 122)),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(format!("-> {}", clip.target_game))
+                                                    .size(10.5)
+                                                    .color(ac),
+                                            );
+                                        });
+                                    });
+                                }
+                                if src.clips.len() > 25 {
+                                    ui.label(
+                                        RichText::new(format!("+ {} more clip(s)", src.clips.len() - 25))
+                                            .size(10.5)
+                                            .color(zinc_muted),
+                                    );
+                                }
+                            });
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    ui.add_space(10.0);
+    let div_y = ui.cursor().top();
+    ui.painter().line_segment(
+        [
+            Pos2::new(ui.available_rect_before_wrap().left(), div_y),
+            Pos2::new(ui.available_rect_before_wrap().right(), div_y),
+        ],
+        Stroke::new(1.0_f32, zinc_border),
+    );
+    ui.add_space(14.0);
+
+    ui.horizontal(|ui| {
+        toggle_switch(
+            ui,
+            "ext_import_move_sw",
+            &mut state.external_move_files,
+            ac,
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Move files")
+                .size(12.0)
+                .color(Color32::from_rgb(228, 228, 231)),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let selected_folders: Vec<String> = state
+                .external_sources
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    if state.external_selected.get(i).copied().unwrap_or(false) {
+                        Some(s.folder.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let sel_clips: usize = state
+                .external_sources
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    if state.external_selected.get(i).copied().unwrap_or(false) {
+                        Some(s.clip_count)
+                    } else {
+                        None
+                    }
+                })
+                .sum();
+            let imp_lbl = if sel_clips > 0 {
+                format!("Import ({sel_clips})")
+            } else {
+                "Import Selected".to_owned()
+            };
+            if shadcn_button(
+                ui,
+                &imp_lbl,
+                true,
+                !selected_folders.is_empty(),
+                Vec2::new(124.0, 34.0),
+            ) {
+                state.send_async(IpcRequest::ImportExternalClips {
+                    folders: selected_folders,
+                    move_files: state.external_move_files,
+                });
+                if close_on_import {
+                    state.show_import_modal = false;
+                }
+            }
+            ui.add_space(8.0);
+            if shadcn_button(ui, "Browse Folder", false, true, Vec2::new(112.0, 34.0)) {
+                if let Some(folder) = rewind::win_ffi::pick_folder_dialog("") {
+                    if let Some(src) = rewind::library::inspect_clip_folder(
+                        "Custom Folder",
+                        std::path::Path::new(&folder),
+                    ) {
+                        if !state.external_sources.iter().any(|s| s.folder == src.folder) {
+                            state.external_sources.push(src);
+                            state.external_selected.push(true);
+                        }
+                    } else {
+                        state.status_banner = Some((
+                            "No .mp4 or .mkv clips found in that folder".to_owned(),
+                            now_secs,
+                        ));
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn render_import_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
+    if !state.show_import_modal {
+        return;
+    }
+    let accent = ThemeAccent::from_config(&state.snapshot.config);
+    let ac = accent.color();
+    let screen = ctx.screen_rect();
+    let card_h = if state.external_sources.is_empty() {
+        262.0
+    } else if state.external_preview_idx.is_some() {
+        410.0
+    } else {
+        (190.0 + (state.external_sources.len().min(3) as f32) * 60.0).min(360.0)
+    };
+    let card_rect = Rect::from_center_size(screen.center(), Vec2::new(540.0, card_h));
+
+    egui::Area::new(Id::new("rewind_import_modal"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            ui.painter()
+                .rect_filled(screen, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 195));
+            let _ = ui.interact(screen, Id::new("import_modal_bg"), Sense::click());
+            ui.painter().rect_filled(
+                card_rect,
+                Rounding::same(12.0),
+                Color32::from_rgb(9, 9, 11),
+            );
+            ui.painter().rect_stroke(
+                card_rect,
+                Rounding::same(12.0),
+                Stroke::new(1.0_f32, Color32::from_rgb(39, 39, 42)),
+            );
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card_rect.shrink(24.0)), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Import from Another Clipper")
+                            .size(16.5)
+                            .strong()
+                            .color(Color32::from_rgb(250, 250, 250)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (cr, cresp) =
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                        if cresp.hovered() {
+                            ui.painter().rect_filled(
+                                cr,
+                                Rounding::same(6.0),
+                                Color32::from_rgb(39, 39, 42),
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            cr.shrink(7.5),
+                            UiIcon::Close,
+                            Color32::from_rgb(161, 161, 170),
+                        );
+                        if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            state.show_import_modal = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Select detected folders to copy or move into your Rewind library.")
+                        .size(12.0)
+                        .color(Color32::from_rgb(161, 161, 170)),
+                );
+                ui.add_space(16.0);
+                render_external_import_body(ui, state, ac, now_secs, true);
+            });
+        });
+}
+
 fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
     if !state.daemon_connected {
         return;
@@ -6967,31 +7831,35 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
         let card_h = 176.0_f32;
         let card_pos = match tour_idx {
             0 => Pos2::new(
-                (target_rect.center().x - card_w * 0.5).clamp(24.0, screen.right() - card_w - 24.0),
+                (target_rect.center().x - card_w * 0.5)
+                    .clamp(24.0, (screen.right() - card_w - 24.0).max(24.0)),
                 target_rect.bottom() + 16.0 + (1.0 - t) * 10.0,
             ),
             1 => Pos2::new(
-                (target_rect.right() + 18.0).min(screen.right() - card_w - 24.0),
+                (target_rect.right() + 18.0).min((screen.right() - card_w - 24.0).max(24.0)),
                 target_rect.top() + (1.0 - t) * 10.0,
             ),
             2 => {
                 if target_rect.right() + 20.0 + card_w <= screen.right() - 16.0 {
                     Pos2::new(
                         target_rect.right() + 20.0,
-                        target_rect.top().clamp(64.0, screen.bottom() - card_h - 20.0)
+                        target_rect
+                            .top()
+                            .clamp(64.0, (screen.bottom() - card_h - 20.0).max(64.0))
                             + (1.0 - t) * 10.0,
                     )
                 } else {
                     Pos2::new(
                         (target_rect.center().x - card_w * 0.5)
-                            .clamp(24.0, screen.right() - card_w - 24.0),
-                        (target_rect.bottom() + 16.0).min(screen.bottom() - card_h - 20.0)
+                            .clamp(24.0, (screen.right() - card_w - 24.0).max(24.0)),
+                        (target_rect.bottom() + 16.0)
+                            .min((screen.bottom() - card_h - 20.0).max(64.0))
                             + (1.0 - t) * 10.0,
                     )
                 }
             }
             _ => Pos2::new(
-                (target_rect.right() + 18.0).min(screen.right() - card_w - 24.0),
+                (target_rect.right() + 18.0).min((screen.right() - card_w - 24.0).max(24.0)),
                 (target_rect.bottom() - card_h).max(24.0) + (1.0 - t) * 10.0,
             ),
         };
@@ -7103,7 +7971,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
         return;
     }
 
-    let step = state.onboarding_step.min(2);
+    let step = state.onboarding_step.min(3);
     let t = anim_open_progress(
         ctx,
         Id::new("onboarding_card_anim"),
@@ -7112,7 +7980,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
         0.24,
     );
     let card_w = 460.0_f32.min(screen.width() - 48.0);
-    let card_h = 356.0_f32;
+    let card_h = if step == 0 { 424.0_f32 } else { 356.0_f32 };
     let card_center = screen.center() + Vec2::new(0.0, (1.0 - t) * 16.0);
     let card_rect = Rect::from_center_size(card_center, Vec2::new(card_w, card_h));
 
@@ -7148,7 +8016,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                     ui.set_opacity(t);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            for i in 0..3 {
+                            for i in 0..4 {
                                 let col = if i == step { ac } else { border_bright() };
                                 let w = if i == step { 20.0 } else { 7.0 };
                                 let (dr, _) =
@@ -7180,11 +8048,60 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("A clipping software. Two quick questions to set things up:")
+                                    RichText::new("A clipping software. Set up your profile & preferences:")
                                         .size(12.5)
                                         .color(TEXT_MUTED),
                                 );
-                                ui.add_space(20.0);
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    let (av_r, av_resp) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::click());
+                                    paint_user_avatar(
+                                        ui.painter(),
+                                        av_r,
+                                        state.profile_avatar_texture.as_ref(),
+                                        ac,
+                                        av_resp.hovered(),
+                                    );
+                                    if av_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Click to choose a profile picture")
+                                        .clicked()
+                                    {
+                                        if let Some(p) = rewind::win_ffi::pick_image_file_dialog() {
+                                            state.snapshot.config.profile_avatar_path = p;
+                                            state.push_config_update(now_secs);
+                                        }
+                                    }
+                                    ui.add_space(10.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("How would you like to be called?")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(4.0);
+                                        egui::Frame::none()
+                                            .fill(Color32::from_rgb(18, 24, 35))
+                                            .stroke(Stroke::new(1.0_f32, border_bright()))
+                                            .rounding(Rounding::same(8.0))
+                                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                                            .show(ui, |ui| {
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(&mut state.snapshot.config.profile_name)
+                                                        .desired_width(f32::INFINITY)
+                                                        .frame(false)
+                                                        .hint_text("Enter your name...")
+                                                        .font(FontId::proportional(12.5))
+                                                        .text_color(TEXT_PRIMARY),
+                                                );
+                                                if resp.changed() {
+                                                    state.push_config_update(now_secs);
+                                                }
+                                            });
+                                    });
+                                });
+                                ui.add_space(14.0);
                                 if onboarding_question_toggle(
                                     ui,
                                     "ob_autostart",
@@ -7273,6 +8190,26 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                     );
                                 });
                             }
+                            2 => {
+                                if !state.external_scan_done {
+                                    state.external_scan_done = true;
+                                    state.send_async(IpcRequest::ScanExternalClips);
+                                }
+                                ui.label(
+                                    RichText::new("Coming from another clipper?")
+                                        .size(21.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("We can import your existing clips into Rewind with your permission.")
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(12.0);
+                                render_external_import_body(ui, state, ac, now_secs, false);
+                            }
                             _ => {
                                 ui.add_space(12.0);
                                 ui.label(
@@ -7293,7 +8230,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
 
                         ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
                             ui.horizontal(|ui| {
-                                if step < 2 {
+                                if step < 3 {
                                     if onboarding_pill(ui, "Continue", true, ac) {
                                         state.onboarding_step = step + 1;
                                     }

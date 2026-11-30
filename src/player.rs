@@ -968,7 +968,92 @@ fn decode_single_audio_stream(
     }
 }
 
-fn preload_audio_pcm(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<u8> {
+#[derive(Debug, Clone)]
+pub struct AudioTrackInfo {
+    pub track_idx: usize,
+    pub label: String,
+    pub peaks: Vec<f32>,
+}
+
+struct PreloadedAudioTrack {
+    info: AudioTrackInfo,
+    pcm: Vec<u8>,
+}
+
+fn compute_waveform_peaks(pcm: &[u8], buckets: usize) -> Vec<f32> {
+    let n = buckets.max(1);
+    let total_frames = pcm.len() / 4; // 16-bit stereo = 4 bytes/frame
+    if total_frames == 0 {
+        return vec![0.05; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    for b in 0..n {
+        let f_start = (b * total_frames) / n;
+        let f_end = (((b + 1) * total_frames) / n).max(f_start + 1).min(total_frames);
+        let step = ((f_end - f_start) / 64).max(1);
+        let mut peak = 0_i32;
+        let mut fi = f_start;
+        while fi < f_end {
+            let off = fi * 4;
+            let l = i16::from_le_bytes([pcm[off], pcm[off + 1]]) as i32;
+            let r = i16::from_le_bytes([pcm[off + 2], pcm[off + 3]]) as i32;
+            peak = peak.max(l.abs()).max(r.abs());
+            fi += step;
+        }
+        out.push((peak as f32 / 32768.0).clamp(0.05, 1.0));
+    }
+    out
+}
+
+fn mix_tracks_pcm(
+    tracks: &[PreloadedAudioTrack],
+    muted_tracks: &[usize],
+    audio_mute_ranges: &[(usize, f32, f32)],
+) -> Vec<u8> {
+    let max_len = tracks
+        .iter()
+        .filter(|t| !muted_tracks.contains(&t.info.track_idx))
+        .map(|t| t.pcm.len())
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
+        return Vec::new();
+    }
+    let mut mixed = vec![0_u8; max_len];
+    for tr in tracks {
+        if muted_tracks.contains(&tr.info.track_idx) || tr.pcm.is_empty() {
+            continue;
+        }
+        let ranges: Vec<(usize, usize)> = audio_mute_ranges
+            .iter()
+            .filter(|(ti, _, _)| *ti == tr.info.track_idx)
+            .map(|(_, s, e)| {
+                let sb = (((s.max(0.0) * 48_000.0) as usize) * 4) & !3;
+                let eb = (((e.max(*s) * 48_000.0) as usize) * 4) & !3;
+                (sb, eb)
+            })
+            .collect();
+        let len = tr.pcm.len().min(max_len);
+        for (i, (dst, src)) in mixed[..len]
+            .chunks_exact_mut(2)
+            .zip(tr.pcm[..len].chunks_exact(2))
+            .enumerate()
+        {
+            let byte_off = i * 2;
+            if ranges.iter().any(|&(sb, eb)| byte_off >= sb && byte_off < eb) {
+                continue;
+            }
+            let a = i16::from_le_bytes([dst[0], dst[1]]);
+            let b = i16::from_le_bytes([src[0], src[1]]);
+            let sum = a.saturating_add(b).to_le_bytes();
+            dst[0] = sum[0];
+            dst[1] = sum[1];
+        }
+    }
+    mixed
+}
+
+fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<PreloadedAudioTrack> {
     if !path.exists() || cancel.load(Ordering::Acquire) {
         return Vec::new();
     }
@@ -995,35 +1080,43 @@ fn preload_audio_pcm(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<u8>
         }
         if audio_indices.is_empty() {
             audio_indices.push(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32);
+        } else if audio_indices.len() > 1 {
+            // Windows MP4 MFSourceReader enumerates multi-audio tracks in reverse moov order.
+            audio_indices.reverse();
         }
 
-        let mut mixed: Option<Vec<u8>> = None;
-        for aud_idx in audio_indices {
+        let multi = audio_indices.len() > 1;
+        let mut out = Vec::new();
+        for (ord, aud_idx) in audio_indices.into_iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
             if let Some(track_pcm) = decode_single_audio_stream(path, aud_idx, dur_hint, cancel) {
-                if let Some(base) = &mut mixed {
-                    if track_pcm.len() > base.len() {
-                        base.resize(track_pcm.len(), 0);
-                    }
-                    for (dst, src) in base.chunks_exact_mut(2).zip(track_pcm.chunks_exact(2)) {
-                        let a = i16::from_le_bytes([dst[0], dst[1]]);
-                        let b = i16::from_le_bytes([src[0], src[1]]);
-                        let sum = a.saturating_add(b).to_le_bytes();
-                        dst[0] = sum[0];
-                        dst[1] = sum[1];
-                    }
+                let label = if !multi {
+                    "Audio".to_owned()
+                } else if ord == 0 {
+                    "Game Audio".to_owned()
+                } else if ord == 1 {
+                    "Mic".to_owned()
                 } else {
-                    mixed = Some(track_pcm);
-                }
+                    format!("Audio {}", ord + 1)
+                };
+                let peaks = compute_waveform_peaks(&track_pcm, 128);
+                out.push(PreloadedAudioTrack {
+                    info: AudioTrackInfo {
+                        track_idx: ord,
+                        label,
+                        peaks,
+                    },
+                    pcm: track_pcm,
+                });
             }
         }
         let _ = MFShutdown();
         if com_ok {
             windows::Win32::System::Com::CoUninitialize();
         }
-        mixed.unwrap_or_default()
+        out
     }
 }
 
@@ -1304,6 +1397,11 @@ enum PlayerCmd {
     SetPlaying(bool),
     Seek(f32),
     SetGain(f32),
+    SetEditState {
+        muted_tracks: Vec<usize>,
+        audio_mute_ranges: Vec<(usize, f32, f32)>,
+        cut_ranges: Vec<(f32, f32)>,
+    },
     Stop,
 }
 
@@ -1318,6 +1416,7 @@ struct PlayerShared {
     pos_secs: f32,
     preload_ready: bool,
     preload_progress: f32,
+    audio_tracks: Vec<AudioTrackInfo>,
 }
 
 struct FramePoolInner {
@@ -1442,6 +1541,7 @@ impl VideoDecoder {
             pos_secs: 0.0,
             preload_ready: false,
             preload_progress: 0.0,
+            audio_tracks: Vec::new(),
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let pool = FrameBufferPool::new();
@@ -1482,6 +1582,26 @@ impl VideoDecoder {
         if (prev - clamped).abs() > 0.0005 {
             let _ = self.cmd_tx.send(PlayerCmd::SetGain(clamped));
         }
+    }
+
+    pub fn set_edit_state(
+        &self,
+        muted_tracks: Vec<usize>,
+        audio_mute_ranges: Vec<(usize, f32, f32)>,
+        cut_ranges: Vec<(f32, f32)>,
+    ) {
+        let _ = self.cmd_tx.send(PlayerCmd::SetEditState {
+            muted_tracks,
+            audio_mute_ranges,
+            cut_ranges,
+        });
+    }
+
+    pub fn audio_tracks(&self) -> Vec<AudioTrackInfo> {
+        self.shared
+            .lock()
+            .map(|g| g.audio_tracks.clone())
+            .unwrap_or_default()
     }
 
     pub fn preload_progress(&self) -> (bool, f32) {
@@ -1563,10 +1683,10 @@ fn run_player_worker(
 ) {
     let audio_path = path.clone();
     let audio_cancel = cancel.clone();
-    let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>();
+    let (audio_tx, audio_rx) = mpsc::channel::<Vec<PreloadedAudioTrack>>();
     let audio_thread = thread::spawn(move || {
-        let pcm = preload_audio_pcm(&audio_path, dur_hint, &audio_cancel);
-        let _ = audio_tx.send(pcm);
+        let tracks = preload_audio_tracks(&audio_path, dur_hint, &audio_cancel);
+        let _ = audio_tx.send(tracks);
     });
 
     let Ok(mut video) = HwVideoReader::open(&path) else {
@@ -1588,6 +1708,9 @@ fn run_player_worker(
     let mut playing = true;
     let mut audio_gain = 0.85_f32;
     let mut pending_seek: Option<f32> = None;
+    let mut muted_tracks: Vec<usize> = Vec::new();
+    let mut audio_mute_ranges: Vec<(usize, f32, f32)> = Vec::new();
+    let mut cut_ranges: Vec<(f32, f32)> = Vec::new();
 
     let mut abort_early = false;
     for i in 0..buffer_cap {
@@ -1604,6 +1727,15 @@ fn run_player_worker(
                 PlayerCmd::SetPlaying(p) => playing = p,
                 PlayerCmd::Seek(s) => pending_seek = Some(s),
                 PlayerCmd::SetGain(g) => audio_gain = g,
+                PlayerCmd::SetEditState {
+                    muted_tracks: mt,
+                    audio_mute_ranges: amr,
+                    cut_ranges: cr,
+                } => {
+                    muted_tracks = mt;
+                    audio_mute_ranges = amr;
+                    cut_ranges = cr;
+                }
             }
         }
         if abort_early {
@@ -1632,23 +1764,31 @@ fn run_player_worker(
         return;
     }
 
+    let mut track_pcms: Vec<PreloadedAudioTrack> = Vec::new();
     let mut pcm_buf = Vec::new();
     let audio_deadline = Instant::now() + Duration::from_millis(2000);
     while Instant::now() < audio_deadline && !cancel.load(Ordering::Acquire) {
         match audio_rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(p) => {
-                pcm_buf = p;
+            Ok(tracks) => {
+                if let Ok(mut g) = shared.lock() {
+                    g.audio_tracks = tracks.iter().map(|t| t.info.clone()).collect();
+                }
+                track_pcms = tracks;
+                pcm_buf = mix_tracks_pcm(&track_pcms, &muted_tracks, &audio_mute_ranges);
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let mut audio_pending = pcm_buf.is_empty();
-    let audio_dur = (pcm_buf.len() as f32) / (48_000.0 * 4.0);
+    let mut audio_pending = track_pcms.is_empty();
+    let audio_dur = track_pcms
+        .iter()
+        .map(|t| (t.pcm.len() as f32) / (48_000.0 * 4.0))
+        .fold(0.0_f32, f32::max);
     let mut total_dur = dur_hint.max(max_seen_pts).max(audio_dur).max(0.1);
 
-    let mut wave_out = if !pcm_buf.is_empty() {
+    let mut wave_out = if !track_pcms.is_empty() {
         PcmWaveOutPlayer::open()
     } else {
         None
@@ -1684,12 +1824,19 @@ fn run_player_worker(
         }
 
         if audio_pending {
-            if let Ok(p) = audio_rx.try_recv() {
+            if let Ok(tracks) = audio_rx.try_recv() {
                 audio_pending = false;
-                if !p.is_empty() {
-                    let adur = (p.len() as f32) / (48_000.0 * 4.0);
+                if !tracks.is_empty() {
+                    if let Ok(mut g) = shared.lock() {
+                        g.audio_tracks = tracks.iter().map(|t| t.info.clone()).collect();
+                    }
+                    let adur = tracks
+                        .iter()
+                        .map(|t| (t.pcm.len() as f32) / (48_000.0 * 4.0))
+                        .fold(0.0_f32, f32::max);
                     total_dur = total_dur.max(adur);
-                    pcm_buf = p;
+                    track_pcms = tracks;
+                    pcm_buf = mix_tracks_pcm(&track_pcms, &muted_tracks, &audio_mute_ranges);
                     wave_out = PcmWaveOutPlayer::open();
                     let cur = shared.lock().map(|g| g.pos_secs).unwrap_or(0.0);
                     audio_cursor = (((cur * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
@@ -1699,6 +1846,7 @@ fn run_player_worker(
 
         let mut seek_req: Option<f32> = None;
         let mut stop = false;
+        let mut edit_dirty = false;
 
         let mut mute_flushed = false;
         let handle_cmd = |cmd: PlayerCmd,
@@ -1707,6 +1855,10 @@ fn run_player_worker(
                           seek_req: &mut Option<f32>,
                           stop: &mut bool,
                           mute_flushed: &mut bool,
+                          edit_dirty: &mut bool,
+                          muted_tracks: &mut Vec<usize>,
+                          audio_mute_ranges: &mut Vec<(usize, f32, f32)>,
+                          cut_ranges: &mut Vec<(f32, f32)>,
                           wave_out: &mut Option<PcmWaveOutPlayer>,
                           play_anchor: &mut Option<(Instant, f32)>,
                           shared: &Arc<Mutex<PlayerShared>>,
@@ -1744,6 +1896,20 @@ fn run_player_worker(
                     }
                     *audio_gain = g;
                 }
+                PlayerCmd::SetEditState {
+                    muted_tracks: mt,
+                    audio_mute_ranges: amr,
+                    cut_ranges: cr,
+                } => {
+                    *muted_tracks = mt;
+                    *audio_mute_ranges = amr;
+                    *cut_ranges = cr;
+                    if let Some(wo) = wave_out {
+                        wo.reset();
+                    }
+                    *edit_dirty = true;
+                    *mute_flushed = true;
+                }
             }
         };
 
@@ -1757,13 +1923,17 @@ fn run_player_worker(
                         &mut seek_req,
                         &mut stop,
                         &mut mute_flushed,
+                        &mut edit_dirty,
+                        &mut muted_tracks,
+                        &mut audio_mute_ranges,
+                        &mut cut_ranges,
                         &mut wave_out,
                         &mut play_anchor,
                         &shared,
                         total_dur,
                     );
                 }
-                if !stop && seek_req.is_none() && !playing {
+                if !stop && seek_req.is_none() && !playing && !edit_dirty {
                     match video.read_next_frame(&pool) {
                         Ok(Some((pts, image))) => {
                             total_dur = total_dur.max(pts);
@@ -1782,6 +1952,10 @@ fn run_player_worker(
                         &mut seek_req,
                         &mut stop,
                         &mut mute_flushed,
+                        &mut edit_dirty,
+                        &mut muted_tracks,
+                        &mut audio_mute_ranges,
+                        &mut cut_ranges,
                         &mut wave_out,
                         &mut play_anchor,
                         &shared,
@@ -1800,6 +1974,10 @@ fn run_player_worker(
                 &mut seek_req,
                 &mut stop,
                 &mut mute_flushed,
+                &mut edit_dirty,
+                &mut muted_tracks,
+                &mut audio_mute_ranges,
+                &mut cut_ranges,
                 &mut wave_out,
                 &mut play_anchor,
                 &shared,
@@ -1808,6 +1986,9 @@ fn run_player_worker(
         }
         if stop {
             break;
+        }
+        if edit_dirty && !track_pcms.is_empty() {
+            pcm_buf = mix_tracks_pcm(&track_pcms, &muted_tracks, &audio_mute_ranges);
         }
         if mute_flushed {
             let cur = play_anchor
@@ -1850,6 +2031,25 @@ fn run_player_worker(
             continue;
         };
         let target_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
+        if let Some(&(_, ce)) = cut_ranges
+            .iter()
+            .find(|&&(cs, ce)| target_pts >= cs && target_pts < ce - 0.03)
+        {
+            let t = ce.clamp(0.0, total_dur);
+            if let Some(wo) = &mut wave_out {
+                wo.reset();
+            }
+            audio_cursor = (((t * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
+            drain_queue_to_pool(&mut queue, &pool);
+            eof = false;
+            if let Some((_pts, image)) = video.seek_and_land(t, &pool, &cancel) {
+                push_frame_to_shared(&shared, image, Some(t), &pool);
+            } else if let Ok(mut g) = shared.lock() {
+                g.pos_secs = t;
+            }
+            play_anchor = Some((Instant::now(), t));
+            continue;
+        }
         if target_pts >= total_dur || (eof && queue.is_empty()) {
             if let Some(wo) = &mut wave_out {
                 wo.reset();
@@ -2240,5 +2440,73 @@ pub fn probe_audio_stream_pcm(path: &Path) -> Result<Vec<u8>, String> {
         })();
         let _ = MFShutdown();
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remuxer::mux_packets_to_mp4;
+    use crate::config::VideoCodec;
+    use crate::ring_buffer::{EncodedPacket, PacketTrack};
+
+    #[test]
+    fn preload_audio_tracks_order_matches_game_then_mic() {
+        let dir = std::env::temp_dir().join("rewind_player_track_order");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tracks.mp4");
+
+        let idr: Vec<u8> = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78,
+            0, 0, 0, 1, 0x68, 0xEB, 0xE3, 0xCB,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0,
+        ];
+        let mut pkts = Vec::new();
+        let mut sample_idx = 0_usize;
+        for i in 0..60_i64 {
+            let dur = 10_000_000 / 30;
+            pkts.push(EncodedPacket {
+                track: PacketTrack::Video,
+                pts_100ns: i * dur,
+                dts_100ns: i * dur,
+                duration_100ns: dur,
+                is_idr_keyframe: i == 0 || i == 30,
+                data: idr.clone(),
+            });
+            if i % 3 == 0 {
+                let mut loud = Vec::with_capacity(4096);
+                for _ in 0..1024 {
+                    let s = ((sample_idx as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 16_000.0) as i16;
+                    loud.extend_from_slice(&s.to_le_bytes());
+                    loud.extend_from_slice(&s.to_le_bytes());
+                    sample_idx += 1;
+                }
+                pkts.push(EncodedPacket {
+                    track: PacketTrack::GameAudio,
+                    pts_100ns: i * dur,
+                    dts_100ns: i * dur,
+                    duration_100ns: dur * 3,
+                    is_idr_keyframe: false,
+                    data: loud,
+                });
+                pkts.push(EncodedPacket {
+                    track: PacketTrack::MicAudio,
+                    pts_100ns: i * dur,
+                    dts_100ns: i * dur,
+                    duration_100ns: dur * 3,
+                    is_idr_keyframe: false,
+                    data: vec![0_u8; 4096],
+                });
+            }
+        }
+        mux_packets_to_mp4(&src, &pkts, 1920, 1080, 30, VideoCodec::H264, true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let tracks = preload_audio_tracks(&src, 2.0, &cancel);
+        assert_eq!(tracks.len(), 2);
+        let peak0 = tracks[0].pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).abs()).max().unwrap_or(0);
+        let peak1 = tracks[1].pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).abs()).max().unwrap_or(0);
+        assert!(peak0 > 5000 && peak1 < 500, "expected track 0 (Game) loud ({peak0}) and track 1 (Mic) quiet ({peak1})");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

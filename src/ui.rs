@@ -2621,7 +2621,7 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Clipping,
-                    "clip length post clip tail replay buffer duration",
+                    "clip length post clip tail replay buffer duration editor edit split mute",
                 ) {
                     settings_section_header(ui, "Clipping", None);
                     settings_card(ui, |ui| {
@@ -2719,6 +2719,29 @@ fn render_settings(
                                     &mut state.snapshot.config.auto_switch_to_game,
                                     accent.color(),
                                 ) {
+                                    cfg_changed = true;
+                                }
+                            },
+                        );
+
+                        settings_divider(ui);
+
+                        settings_row(
+                            ui,
+                            UiIcon::Edit,
+                            accent.color(),
+                            "Clip Editor",
+                            "Show Edit mode in the clip player (split clips, cut segments, mute audio tracks)",
+                            |ui| {
+                                if toggle_switch(
+                                    ui,
+                                    "clip_editor_enabled_switch",
+                                    &mut state.snapshot.config.clip_editor_enabled,
+                                    accent.color(),
+                                ) {
+                                    if !state.snapshot.config.clip_editor_enabled {
+                                        state.modal_editor_open = false;
+                                    }
                                     cfg_changed = true;
                                 }
                             },
@@ -4802,10 +4825,42 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
     if modal_t < 1.0 {
         ctx.request_repaint();
     }
+    let editor_enabled = state.snapshot.config.clip_editor_enabled;
+    if !editor_enabled {
+        state.modal_editor_open = false;
+    }
+    let editor_anim = ctx.animate_bool_with_time(
+        Id::new(("modal_editor_anim", clip.id)),
+        state.modal_editor_open && editor_enabled,
+        0.28,
+    );
+    if editor_anim > 0.002 && editor_anim < 0.998 {
+        ctx.request_repaint();
+    }
+    let editor_t = editor_anim * editor_anim * (3.0 - 2.0 * editor_anim);
+    let smooth_pos = ctx.animate_value_with_time(
+        Id::new(("smooth_playhead", clip.id)),
+        state.player_pos_secs,
+        if state.player_playing { 0.045 } else { 0.0 },
+    );
+
     let modal_w = 820.0_f32.min(screen.width() - 84.0).max(560.0);
     let content_w_est = (modal_w - 28.0).max(320.0);
-    let video_h_est = (content_w_est * 9.0 / 16.0).clamp(240.0, (screen.height() - 212.0).max(240.0));
-    let modal_h = (video_h_est + 176.0).min(screen.height() - 36.0).max(420.0);
+    let audio_tracks = state
+        .decoder
+        .as_ref()
+        .map(|d| d.audio_tracks())
+        .unwrap_or_default();
+    let track_rows = (audio_tracks.len().max(1) as f32) * 30.0;
+    let quick_trim_h = 54.0_f32;
+    let editor_h = 96.0 + track_rows;
+    let panel_h = quick_trim_h + (editor_h - quick_trim_h) * editor_t;
+    let extra_edit_h = (editor_h - quick_trim_h) * editor_t;
+    let max_vid_h = (screen.height() - 212.0 - extra_edit_h).max(200.0);
+    let video_h_est = (content_w_est * 9.0 / 16.0).clamp(200.0, max_vid_h);
+    let modal_h = (video_h_est + 176.0 + extra_edit_h)
+        .min(screen.height() - 36.0)
+        .max(420.0);
     let modal_center = screen.center() + Vec2::new(0.0, (1.0 - modal_t) * 14.0);
     let modal_rect = Rect::from_center_size(modal_center, Vec2::new(modal_w, modal_h));
     let hud_hit_rect = if state.modal_fullscreen {
@@ -4907,6 +4962,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
 
     let now_unix = rewind::win_ffi::unix_now_secs();
     let mut should_close = false;
+    let mut force_close = false;
 
     egui::Area::new(Id::new("clip_modal_overlay"))
         .order(Order::Foreground)
@@ -5188,9 +5244,19 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 hud_alpha,
                             );
 
+                            let (panel_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(content_w, panel_h),
+                                Sense::hover(),
+                            );
+                            if editor_t < 0.99 {
+                            let qt_alpha = (1.0 - editor_t * 1.45).clamp(0.0, 1.0);
+                            if qt_alpha > 0.01 {
+                            let mut qt_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect));
+                            qt_ui.set_clip_rect(panel_rect);
+                            qt_ui.multiply_opacity(qt_alpha);
                             egui::Frame::none()
                                 .inner_margin(Margin::ZERO)
-                                .show(ui, |ui| {
+                                .show(&mut qt_ui, |ui| {
                                     ui.set_width(content_w);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -5389,18 +5455,32 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                         );
 
                                         let bar_count = ((inner_w / 5.5).floor() as usize).clamp(32, 140);
+                                        let main_peaks = audio_tracks.first().map(|t| t.peaks.as_slice());
                                         for b_idx in 0..bar_count {
                                             let bx = inner_left
                                                 + ((b_idx as f32 + 0.5) / bar_count as f32)
                                                     * inner_w;
-                                            let seed = ((clip.id as u64)
-                                                .wrapping_mul(6364136223846793005)
-                                                ^ (b_idx as u64).wrapping_mul(1442695040888963407))
-                                            .rotate_left(13);
-                                            let amp = 0.25 + ((seed % 100) as f32 / 100.0) * 0.70;
+                                            let amp = if let Some(pks) = main_peaks {
+                                                let pi = (b_idx * pks.len()) / bar_count;
+                                                pks.get(pi).copied().unwrap_or(0.25)
+                                            } else {
+                                                let seed = ((clip.id as u64)
+                                                    .wrapping_mul(6364136223846793005)
+                                                    ^ (b_idx as u64)
+                                                        .wrapping_mul(1442695040888963407))
+                                                .rotate_left(13);
+                                                0.25 + ((seed % 100) as f32 / 100.0) * 0.70
+                                            };
                                             let half_h = (amp * 10.0).max(2.5);
+                                            let bar_t = ((b_idx as f32 + 0.5) / bar_count as f32) * dur;
+                                            let in_cut = state
+                                                .edit_cut_ranges
+                                                .iter()
+                                                .any(|&(cs, ce)| bar_t >= cs && bar_t <= ce);
                                             let in_range = bx >= start_x && bx <= end_x;
-                                            let bar_col = if in_range {
+                                            let bar_col = if in_cut {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                                            } else if in_range {
                                                 Color32::from_rgba_unmultiplied(
                                                     ac.r(),
                                                     ac.g(),
@@ -5419,8 +5499,23 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             );
                                         }
 
+                                        for &(cs, ce) in &state.edit_cut_ranges {
+                                            let cx0 = inner_left + ((cs / dur).clamp(0.0, 1.0)) * inner_w;
+                                            let cx1 = inner_left + ((ce / dur).clamp(0.0, 1.0)) * inner_w;
+                                            if cx1 > cx0 {
+                                                ui.painter().rect_filled(
+                                                    Rect::from_min_max(
+                                                        Pos2::new(cx0, tl_rect.top() + 2.0),
+                                                        Pos2::new(cx1, tl_rect.bottom() - 2.0),
+                                                    ),
+                                                    Rounding::ZERO,
+                                                    Color32::from_rgb(17, 18, 22),
+                                                );
+                                            }
+                                        }
+
                                         let playhead_x = inner_left
-                                            + ((state.player_pos_secs / dur).clamp(0.0, 1.0))
+                                            + ((smooth_pos / dur).clamp(0.0, 1.0))
                                                 * inner_w;
                                         ui.painter().line_segment(
                                             [
@@ -5458,32 +5553,496 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             .on_hover_cursor(CursorIcon::ResizeHorizontal);
                                     });
                                 });
+                            }
+                            }
+
+                            if editor_t > 0.01 {
+                                let ed_alpha = ((editor_t - 0.12) / 0.88).clamp(0.0, 1.0);
+                                if ed_alpha > 0.01 {
+                                let mut ed_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect));
+                                ed_ui.set_clip_rect(panel_rect);
+                                ed_ui.multiply_opacity(ed_alpha);
+                                let ui = &mut ed_ui;
+                                let mut edit_changed = false;
+                                let vid_segs = compute_timeline_segments(
+                                    state.trim_start_secs,
+                                    state.trim_end_secs,
+                                    &state.edit_cut_ranges,
+                                    &state.edit_split_points,
+                                );
+                                egui::Frame::none()
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::symmetric(2.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_w - 4.0).max(200.0));
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let ph = state.player_pos_secs.clamp(0.0, dur);
+                                            let can_split = vid_segs
+                                                .iter()
+                                                .any(|&(s, e)| ph > s + 0.15 && ph < e - 0.15);
+                                            if modal_action_pill_ex(
+                                                ui,
+                                                UiIcon::Scissors,
+                                                "Split",
+                                                if can_split { TEXT_PRIMARY } else { TEXT_DIM },
+                                                Color32::from_rgb(28, 31, 39),
+                                                Color32::TRANSPARENT,
+                                                if can_split { ac } else { TEXT_DIM },
+                                                can_split,
+                                                Some("Split clip at playhead"),
+                                            ) {
+                                                if let Some((ti, _, _)) = state.edit_selected_aud_seg {
+                                                    state.edit_audio_split_points.push((ti, ph));
+                                                    state.edit_selected_aud_seg = None;
+                                                } else {
+                                                    state.edit_split_points.push(ph);
+                                                    state.edit_selected_vid_seg = None;
+                                                }
+                                            }
+
+                                            let can_del_vid = state.edit_selected_vid_seg.is_some()
+                                                && vid_segs.len() > 1;
+                                            if modal_action_pill_ex(
+                                                ui,
+                                                UiIcon::Trash,
+                                                "Delete Segment",
+                                                if can_del_vid { TEXT_PRIMARY } else { TEXT_DIM },
+                                                Color32::from_rgb(28, 31, 39),
+                                                Color32::TRANSPARENT,
+                                                if can_del_vid { Color32::from_rgb(244, 63, 94) } else { TEXT_DIM },
+                                                can_del_vid,
+                                                Some("Click a split clip segment below, then Delete Segment"),
+                                            ) {
+                                                if let Some((ss, se)) = state.edit_selected_vid_seg.take() {
+                                                    state.edit_cut_ranges.push((ss, se));
+                                                    edit_changed = true;
+                                                }
+                                            }
+
+                                            let seg_sel_muted = if let Some((ti, ss, se)) = state.edit_selected_aud_seg {
+                                                state.edit_audio_mute_ranges.iter().any(|&(mt, ms, me)| {
+                                                    mt == ti && (ms - ss).abs() < 0.05 && (me - se).abs() < 0.05
+                                                })
+                                            } else if let Some((ss, se)) = state.edit_selected_vid_seg {
+                                                !audio_tracks.is_empty()
+                                                    && audio_tracks.iter().all(|tr| {
+                                                        state.edit_audio_mute_ranges.iter().any(|&(mt, ms, me)| {
+                                                            mt == tr.track_idx && (ms - ss).abs() < 0.05 && (me - se).abs() < 0.05
+                                                        })
+                                                    })
+                                            } else {
+                                                false
+                                            };
+                                            let can_mute_seg = state.edit_selected_aud_seg.is_some()
+                                                || (state.edit_selected_vid_seg.is_some() && !audio_tracks.is_empty());
+                                            if modal_action_pill_ex(
+                                                ui,
+                                                UiIcon::Speaker,
+                                                if seg_sel_muted { "Unmute Segment" } else { "Mute Segment" },
+                                                if can_mute_seg { TEXT_PRIMARY } else { TEXT_DIM },
+                                                Color32::from_rgb(28, 31, 39),
+                                                Color32::TRANSPARENT,
+                                                if can_mute_seg { ac } else { TEXT_DIM },
+                                                can_mute_seg,
+                                                Some("Click a split clip or audio segment below, then Mute Segment"),
+                                            ) {
+                                                if let Some((ti, ss, se)) = state.edit_selected_aud_seg {
+                                                    if let Some(pos) = state.edit_audio_mute_ranges.iter().position(|&(mt, ms, me)| {
+                                                        mt == ti && (ms - ss).abs() < 0.05 && (me - se).abs() < 0.05
+                                                    }) {
+                                                        state.edit_audio_mute_ranges.remove(pos);
+                                                    } else {
+                                                        state.edit_audio_mute_ranges.push((ti, ss, se));
+                                                    }
+                                                    edit_changed = true;
+                                                } else if let Some((ss, se)) = state.edit_selected_vid_seg {
+                                                    if seg_sel_muted {
+                                                        state.edit_audio_mute_ranges.retain(|&(mt, ms, me)| {
+                                                            !(audio_tracks.iter().any(|t| t.track_idx == mt)
+                                                                && (ms - ss).abs() < 0.05
+                                                                && (me - se).abs() < 0.05)
+                                                        });
+                                                    } else {
+                                                        for tr in &audio_tracks {
+                                                            let exists = state.edit_audio_mute_ranges.iter().any(|&(mt, ms, me)| {
+                                                                mt == tr.track_idx && (ms - ss).abs() < 0.05 && (me - se).abs() < 0.05
+                                                            });
+                                                            if !exists {
+                                                                state.edit_audio_mute_ranges.push((tr.track_idx, ss, se));
+                                                            }
+                                                        }
+                                                    }
+                                                    edit_changed = true;
+                                                }
+                                            }
+
+                                            let has_any = !state.edit_split_points.is_empty()
+                                                || !state.edit_cut_ranges.is_empty()
+                                                || !state.edit_audio_split_points.is_empty()
+                                                || !state.edit_audio_mute_ranges.is_empty()
+                                                || !state.edit_muted_tracks.is_empty();
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                let span_s = (state.trim_end_secs - state.trim_start_secs).max(0.1);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} - {}  ({span_s:.1}s)",
+                                                        format_m_ss(state.trim_start_secs),
+                                                        format_m_ss(state.trim_end_secs)
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                                );
+                                                if has_any
+                                                    && ui
+                                                        .small_button(RichText::new("Reset").size(11.0).color(TEXT_MUTED))
+                                                        .clicked()
+                                                {
+                                                    state.edit_split_points.clear();
+                                                    state.edit_cut_ranges.clear();
+                                                    state.edit_audio_split_points.clear();
+                                                    state.edit_audio_mute_ranges.clear();
+                                                    state.edit_muted_tracks.clear();
+                                                    state.edit_selected_vid_seg = None;
+                                                    state.edit_selected_aud_seg = None;
+                                                    edit_changed = true;
+                                                }
+                                            });
+                                        });
+
+                                        // Time ruler
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.allocate_exact_size(Vec2::new(112.0, 18.0), Sense::hover());
+                                            let rw = ui.available_width().max(80.0);
+                                            let (ruler_r, ruler_resp) =
+                                                ui.allocate_exact_size(Vec2::new(rw, 18.0), Sense::click_and_drag());
+                                            let step_secs = if dur <= 15.0 {
+                                                2.0_f32
+                                            } else if dur <= 45.0 {
+                                                5.0_f32
+                                            } else {
+                                                10.0_f32
+                                            };
+                                            let mut t_tick = 0.0_f32;
+                                            while t_tick <= dur + 0.01 {
+                                                let tx = ruler_r.left() + (t_tick / dur).clamp(0.0, 1.0) * rw;
+                                                ui.painter().line_segment(
+                                                    [Pos2::new(tx, ruler_r.bottom() - 5.0), Pos2::new(tx, ruler_r.bottom())],
+                                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+                                                );
+                                                ui.painter().text(
+                                                    Pos2::new(tx + 2.0, ruler_r.top() + 1.0),
+                                                    egui::Align2::LEFT_TOP,
+                                                    format_m_ss(t_tick),
+                                                    FontId::monospace(9.5),
+                                                    TEXT_DIM,
+                                                );
+                                                t_tick += step_secs;
+                                            }
+                                            let ph_x = ruler_r.left() + (smooth_pos / dur).clamp(0.0, 1.0) * rw;
+                                            ui.painter().circle_filled(Pos2::new(ph_x, ruler_r.bottom() - 2.0), 3.0, ac);
+                                            if (ruler_resp.clicked() || ruler_resp.dragged()) && ruler_resp.interact_pointer_pos().is_some() {
+                                                if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                                                    let t = (((pos.x - ruler_r.left()) / rw.max(1.0)).clamp(0.0, 1.0)) * dur;
+                                                    state.player_pos_secs = t;
+                                                    if let Some(d) = &state.decoder {
+                                                        d.seek(t);
+                                                    }
+                                                }
+                                            }
+                                        });
+
+                                        // Video split-clip track
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (vl_r, _) = ui.allocate_exact_size(Vec2::new(112.0, 26.0), Sense::hover());
+                                            ui.painter().rect_filled(vl_r, Rounding::same(6.0), Color32::from_rgb(27, 30, 38));
+                                            let v_ic = Rect::from_center_size(Pos2::new(vl_r.left() + 13.0, vl_r.center().y), Vec2::splat(13.0));
+                                            paint_icon(ui.painter(), v_ic, UiIcon::Scissors, ac);
+                                            ui.painter().text(
+                                                Pos2::new(vl_r.left() + 24.0, vl_r.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                "Clip",
+                                                FontId::proportional(11.0),
+                                                TEXT_PRIMARY,
+                                            );
+
+                                            let vw = ui.available_width().max(80.0);
+                                            let (vt_r, _) = ui.allocate_exact_size(Vec2::new(vw, 26.0), Sense::hover());
+                                            ui.painter().rect_filled(vt_r, Rounding::same(6.0), Color32::from_rgb(17, 18, 22));
+                                            let gap = if vid_segs.len() > 1 { 2.0_f32 } else { 0.0 };
+                                            for &(ss, se) in &vid_segs {
+                                                let x0 = vt_r.left() + ((ss / dur).clamp(0.0, 1.0)) * vw + gap * 0.5;
+                                                let x1 = vt_r.left() + ((se / dur).clamp(0.0, 1.0)) * vw - gap * 0.5;
+                                                if x1 <= x0 + 2.0 {
+                                                    continue;
+                                                }
+                                                let seg_r = Rect::from_min_max(Pos2::new(x0, vt_r.top() + 1.0), Pos2::new(x1, vt_r.bottom() - 1.0));
+                                                let is_sel = state
+                                                    .edit_selected_vid_seg
+                                                    .map(|(a, b)| (a - ss).abs() < 0.05 && (b - se).abs() < 0.05)
+                                                    .unwrap_or(false);
+                                                ui.painter().rect_filled(seg_r, Rounding::same(5.0), Color32::from_rgb(28, 32, 42));
+                                                if is_sel {
+                                                    ui.painter().rect_stroke(
+                                                        seg_r,
+                                                        Rounding::same(5.0),
+                                                        Stroke::new(1.5_f32, ac),
+                                                    );
+                                                }
+                                                if seg_r.width() > 48.0 {
+                                                    ui.painter().text(
+                                                        Pos2::new(seg_r.left() + 14.0, seg_r.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        format!("{:.1}s", se - ss),
+                                                        FontId::monospace(10.0),
+                                                        if is_sel { TEXT_PRIMARY } else { TEXT_MUTED },
+                                                    );
+                                                }
+                                                let resp = ui.interact(seg_r, Id::new(("vid_seg", (ss * 100.0) as i32)), Sense::click());
+                                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                    state.edit_selected_vid_seg = if is_sel { None } else { Some((ss, se)) };
+                                                    state.edit_selected_aud_seg = None;
+                                                }
+                                            }
+                                            let ph_x = vt_r.left() + (smooth_pos / dur).clamp(0.0, 1.0) * vw;
+                                            ui.painter().line_segment(
+                                                [Pos2::new(ph_x, vt_r.top()), Pos2::new(ph_x, vt_r.bottom())],
+                                                Stroke::new(1.4_f32, ac),
+                                            );
+
+                                            // Trim handles on Clip track
+                                            let handle_w = 10.0_f32;
+                                            let grip_col = Color32::from_rgb(40, 46, 58);
+                                            for (is_start, hx_t) in [(true, state.trim_start_secs), (false, state.trim_end_secs)] {
+                                                let hx = (vt_r.left() + ((hx_t / dur).clamp(0.0, 1.0)) * vw)
+                                                    .clamp(vt_r.left() + handle_w * 0.5, vt_r.right() - handle_w * 0.5);
+                                                let h_rect = Rect::from_center_size(Pos2::new(hx, vt_r.center().y), Vec2::new(handle_w, 26.0));
+                                                let h_resp = ui.interact(h_rect.expand(3.0), Id::new(("ed_trim_h", is_start)), Sense::drag());
+                                                if h_resp.dragged() {
+                                                    if let Some(pos) = h_resp.interact_pointer_pos() {
+                                                        let t_val = (((pos.x - vt_r.left()) / vw.max(1.0)).clamp(0.0, 1.0)) * dur;
+                                                        if is_start {
+                                                            state.trim_start_secs = t_val.min((state.trim_end_secs - 0.2).max(0.0));
+                                                            if state.player_pos_secs < state.trim_start_secs {
+                                                                state.player_pos_secs = state.trim_start_secs;
+                                                                if let Some(d) = &state.decoder {
+                                                                    d.seek(state.trim_start_secs);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            state.trim_end_secs = t_val.max((state.trim_start_secs + 0.2).min(dur));
+                                                            if state.player_pos_secs > state.trim_end_secs {
+                                                                state.player_pos_secs = state.trim_end_secs;
+                                                                if let Some(d) = &state.decoder {
+                                                                    d.seek(state.trim_end_secs);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                let _ = h_resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+                                                ui.painter().rect_filled(h_rect, Rounding::same(4.0), Color32::WHITE);
+                                                ui.painter().line_segment(
+                                                    [Pos2::new(hx, h_rect.top() + 7.0), Pos2::new(hx, h_rect.bottom() - 7.0)],
+                                                    Stroke::new(1.4_f32, grip_col),
+                                                );
+                                            }
+                                        });
+
+                                        if audio_tracks.is_empty() {
+                                            ui.label(
+                                                RichText::new("Loading audio tracks...")
+                                                    .size(11.0)
+                                                    .color(TEXT_DIM),
+                                            );
+                                        } else {
+                                            for tr in &audio_tracks {
+                                                let is_muted = state.edit_muted_tracks.contains(&tr.track_idx);
+                                                let mut tr_splits = state.edit_split_points.clone();
+                                                for &(ti, sp) in &state.edit_audio_split_points {
+                                                    if ti == tr.track_idx {
+                                                        tr_splits.push(sp);
+                                                    }
+                                                }
+                                                let aud_segs = compute_timeline_segments(
+                                                    state.trim_start_secs,
+                                                    state.trim_end_secs,
+                                                    &state.edit_cut_ranges,
+                                                    &tr_splits,
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let m_lbl = if is_muted {
+                                                        format!("{} (Muted)", tr.label)
+                                                    } else {
+                                                        tr.label.clone()
+                                                    };
+                                                    let (mb_r, mb_resp) = ui.allocate_exact_size(
+                                                        Vec2::new(112.0, 24.0),
+                                                        Sense::click(),
+                                                    );
+                                                    let mb_bg = if is_muted {
+                                                        Color32::from_rgba_unmultiplied(244, 63, 94, 34)
+                                                    } else if mb_resp.hovered() {
+                                                        Color32::from_rgb(34, 37, 46)
+                                                    } else {
+                                                        Color32::from_rgb(27, 30, 38)
+                                                    };
+                                                    ui.painter().rect_filled(mb_r, Rounding::same(6.0), mb_bg);
+                                                    let ic_r = Rect::from_center_size(
+                                                        Pos2::new(mb_r.left() + 13.0, mb_r.center().y),
+                                                        Vec2::splat(13.0),
+                                                    );
+                                                    paint_icon(
+                                                        ui.painter(),
+                                                        ic_r,
+                                                        UiIcon::Speaker,
+                                                        if is_muted { Color32::from_rgb(244, 63, 94) } else { ac },
+                                                    );
+                                                    ui.painter().text(
+                                                        Pos2::new(mb_r.left() + 24.0, mb_r.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        m_lbl,
+                                                        FontId::proportional(11.0),
+                                                        if is_muted { Color32::from_rgb(244, 63, 94) } else { TEXT_PRIMARY },
+                                                    );
+                                                    if mb_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                        if let Some(pos) = state.edit_muted_tracks.iter().position(|&x| x == tr.track_idx) {
+                                                            state.edit_muted_tracks.remove(pos);
+                                                        } else {
+                                                            state.edit_muted_tracks.push(tr.track_idx);
+                                                        }
+                                                        edit_changed = true;
+                                                    }
+
+                                                    let wf_w = ui.available_width().max(80.0);
+                                                    let (wf_r, _) = ui.allocate_exact_size(
+                                                        Vec2::new(wf_w, 24.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        wf_r,
+                                                        Rounding::same(6.0),
+                                                        Color32::from_rgb(17, 18, 22),
+                                                    );
+                                                    let gap = if aud_segs.len() > 1 { 2.0_f32 } else { 0.0 };
+                                                    for &(ss, se) in &aud_segs {
+                                                        let x0 = wf_r.left() + ((ss / dur).clamp(0.0, 1.0)) * wf_w + gap * 0.5;
+                                                        let x1 = wf_r.left() + ((se / dur).clamp(0.0, 1.0)) * wf_w - gap * 0.5;
+                                                        if x1 <= x0 + 2.0 {
+                                                            continue;
+                                                        }
+                                                        let seg_r = Rect::from_min_max(Pos2::new(x0, wf_r.top() + 1.0), Pos2::new(x1, wf_r.bottom() - 1.0));
+                                                        let seg_muted = is_muted || state.edit_audio_mute_ranges.iter().any(|&(ti, ms, me)| {
+                                                            ti == tr.track_idx && ss >= ms - 0.05 && se <= me + 0.05
+                                                        });
+                                                        let is_sel = state
+                                                            .edit_selected_aud_seg
+                                                            .map(|(ti, a, b)| ti == tr.track_idx && (a - ss).abs() < 0.05 && (b - se).abs() < 0.05)
+                                                            .unwrap_or(false);
+                                                        ui.painter().rect_filled(
+                                                            seg_r,
+                                                            Rounding::same(5.0),
+                                                            if seg_muted { Color32::from_rgb(22, 23, 28) } else { Color32::from_rgb(25, 27, 34) },
+                                                        );
+                                                        let seg_w = seg_r.width();
+                                                        let nb = ((seg_w / 4.5).floor() as usize).clamp(4, 128);
+                                                        for bi in 0..nb {
+                                                            let bx = seg_r.left() + 3.0 + ((bi as f32 + 0.5) / nb as f32) * (seg_w - 6.0).max(1.0);
+                                                            let bt = ss + ((bi as f32 + 0.5) / nb as f32) * (se - ss);
+                                                            let pi = (((bt / dur).clamp(0.0, 0.999)) * tr.peaks.len() as f32) as usize;
+                                                            let amp = tr.peaks.get(pi).copied().unwrap_or(0.1);
+                                                            let hh = (amp * 8.5).max(1.5);
+                                                            let col = if seg_muted {
+                                                                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                                                            } else {
+                                                                Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 185)
+                                                            };
+                                                            ui.painter().line_segment(
+                                                                [Pos2::new(bx, seg_r.center().y - hh), Pos2::new(bx, seg_r.center().y + hh)],
+                                                                Stroke::new(1.8_f32, col),
+                                                            );
+                                                        }
+                                                        if is_sel {
+                                                            ui.painter().rect_stroke(
+                                                                seg_r,
+                                                                Rounding::same(5.0),
+                                                                Stroke::new(1.5_f32, ac),
+                                                            );
+                                                        }
+                                                        let resp = ui.interact(seg_r, Id::new(("aud_seg", tr.track_idx, (ss * 100.0) as i32)), Sense::click());
+                                                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                            state.edit_selected_aud_seg = if is_sel { None } else { Some((tr.track_idx, ss, se)) };
+                                                            state.edit_selected_vid_seg = None;
+                                                        }
+                                                    }
+                                                    let ph_x = wf_r.left() + (smooth_pos / dur).clamp(0.0, 1.0) * wf_w;
+                                                    ui.painter().line_segment(
+                                                        [Pos2::new(ph_x, wf_r.top()), Pos2::new(ph_x, wf_r.bottom())],
+                                                        Stroke::new(1.4_f32, ac),
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    });
+                                if edit_changed {
+                                    if let Some(d) = &state.decoder {
+                                        d.set_edit_state(
+                                            state.edit_muted_tracks.clone(),
+                                            state.edit_audio_mute_ranges.clone(),
+                                            state.edit_cut_ranges.clone(),
+                                        );
+                                    }
+                                }
+                                }
+                            }
 
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                                let fav_lbl = if clip.favorite { "Favorited" } else { "Favorite" };
-                                if modal_action_pill(
-                                    ui,
-                                    if clip.favorite {
-                                        UiIcon::StarFilled
-                                    } else {
-                                        UiIcon::StarOutline
-                                    },
-                                    fav_lbl,
-                                    if clip.favorite { STAR_GOLD } else { TEXT_PRIMARY },
-                                    if clip.favorite {
-                                        Color32::from_rgba_unmultiplied(250, 204, 21, 24)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    },
-                                    Color32::TRANSPARENT,
-                                    if clip.favorite { STAR_GOLD } else { TEXT_MUTED },
-                                ) {
-                                    state.send_sync(
-                                        IpcRequest::ToggleFavorite { id: clip.id },
-                                        now_secs,
-                                    );
+                                if editor_enabled {
+                                    let ed_on = state.modal_editor_open;
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Edit,
+                                        "Edit",
+                                        if ed_on { contrasting_fg(ac) } else { TEXT_PRIMARY },
+                                        if ed_on { ac } else { Color32::TRANSPARENT },
+                                        Color32::TRANSPARENT,
+                                        if ed_on { contrasting_fg(ac) } else { TEXT_MUTED },
+                                    ) {
+                                        state.modal_editor_open = !state.modal_editor_open;
+                                    }
+                                } else {
+                                    let fav_lbl = if clip.favorite { "Favorited" } else { "Favorite" };
+                                    if modal_action_pill(
+                                        ui,
+                                        if clip.favorite {
+                                            UiIcon::StarFilled
+                                        } else {
+                                            UiIcon::StarOutline
+                                        },
+                                        fav_lbl,
+                                        if clip.favorite { STAR_GOLD } else { TEXT_PRIMARY },
+                                        if clip.favorite {
+                                            Color32::from_rgba_unmultiplied(250, 204, 21, 24)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        },
+                                        Color32::TRANSPARENT,
+                                        if clip.favorite { STAR_GOLD } else { TEXT_MUTED },
+                                    ) {
+                                        state.send_sync(
+                                            IpcRequest::ToggleFavorite { id: clip.id },
+                                            now_secs,
+                                        );
+                                    }
                                 }
 
                                 if modal_action_pill(
@@ -5565,38 +6124,107 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
 
                                 let is_trimmed = state.trim_start_secs > 0.05
                                     || (dur - state.trim_end_secs) > 0.05;
+                                let has_edits = is_trimmed
+                                    || !state.edit_muted_tracks.is_empty()
+                                    || !state.edit_cut_ranges.is_empty()
+                                    || !state.edit_audio_mute_ranges.is_empty();
                                 let save_vis = ui.ctx().animate_bool_with_time(
                                     Id::new(("save_trim_vis", clip.id)),
-                                    is_trimmed,
+                                    has_edits,
                                     0.18,
                                 );
                                 if save_vis > 0.02 {
                                     let save_fg = Color32::from_rgb(14, 18, 26);
-                                    let mut clicked_save = false;
+                                    let mut clicked_copy = false;
+                                    let mut clicked_overwrite = false;
                                     ui.scope(|ui| {
                                         ui.multiply_opacity(save_vis);
-                                        clicked_save = modal_action_pill_ex(
-                                            ui,
-                                            UiIcon::Check,
-                                            "Save Trim",
-                                            save_fg,
-                                            Color32::WHITE,
-                                            Color32::TRANSPARENT,
-                                            save_fg,
-                                            save_vis > 0.5,
-                                            None,
-                                        );
+                                        if editor_enabled {
+                                            clicked_copy = modal_action_pill_sized(
+                                                ui,
+                                                UiIcon::Library,
+                                                "Save as Copy",
+                                                save_fg,
+                                                Color32::WHITE,
+                                                Color32::TRANSPARENT,
+                                                save_fg,
+                                                save_vis > 0.5,
+                                                None,
+                                                Some(156.0),
+                                            );
+                                            clicked_overwrite = modal_action_pill_sized(
+                                                ui,
+                                                UiIcon::Check,
+                                                "Overwrite Original",
+                                                save_fg,
+                                                Color32::WHITE,
+                                                Color32::TRANSPARENT,
+                                                save_fg,
+                                                save_vis > 0.5,
+                                                None,
+                                                Some(156.0),
+                                            );
+                                        } else {
+                                            clicked_copy = modal_action_pill_ex(
+                                                ui,
+                                                UiIcon::Check,
+                                                "Save Trim",
+                                                save_fg,
+                                                Color32::WHITE,
+                                                Color32::TRANSPARENT,
+                                                save_fg,
+                                                save_vis > 0.5,
+                                                None,
+                                            );
+                                        }
                                     });
-                                    if clicked_save {
+                                    if clicked_copy {
+                                        let cid = clip.id;
+                                        let s = state.trim_start_secs;
+                                        let e = state.trim_end_secs;
+                                        let mt = state.edit_muted_tracks.clone();
+                                        let cr = state.edit_cut_ranges.clone();
+                                        let amr = state.edit_audio_mute_ranges.clone();
                                         state.send_sync(
                                             IpcRequest::TrimClip {
-                                                id: clip.id,
-                                                start_secs: state.trim_start_secs,
-                                                end_secs: state.trim_end_secs,
+                                                id: cid,
+                                                start_secs: s,
+                                                end_secs: e,
                                                 vertical_9_16: false,
+                                                overwrite: false,
+                                                muted_audio_tracks: mt,
+                                                cut_ranges: cr,
+                                                audio_mute_ranges: amr,
                                             },
                                             now_secs,
                                         );
+                                        if editor_enabled {
+                                            state.close_clip_modal();
+                                        }
+                                    } else if clicked_overwrite {
+                                        let cid = clip.id;
+                                        let s = state.trim_start_secs;
+                                        let e = state.trim_end_secs;
+                                        let mt = state.edit_muted_tracks.clone();
+                                        let cr = state.edit_cut_ranges.clone();
+                                        let amr = state.edit_audio_mute_ranges.clone();
+                                        if let Some(old) = state.decoder.take() {
+                                            drop(old);
+                                        }
+                                        state.send_sync(
+                                            IpcRequest::TrimClip {
+                                                id: cid,
+                                                start_secs: s,
+                                                end_secs: e,
+                                                vertical_9_16: false,
+                                                overwrite: true,
+                                                muted_audio_tracks: mt,
+                                                cut_ranges: cr,
+                                                audio_mute_ranges: amr,
+                                            },
+                                            now_secs,
+                                        );
+                                        state.close_clip_modal();
                                     }
                                 }
 
@@ -5611,7 +6239,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                         Color32::TRANSPARENT,
                                         del_col,
                                     ) {
-                                        should_close = true;
+                                        force_close = true;
                                         state.send_sync(
                                             IpcRequest::DeleteClip { id: clip.id },
                                             now_secs,
@@ -5624,7 +6252,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 });
             });
 
-            let can_backdrop_close = (now_secs - state.modal_opened_at) > 0.20;
+            let can_backdrop_close = (now_secs - state.modal_opened_at) > 0.20
+                && !state.edit_discard_prompt_open;
             let clicked_outside = can_backdrop_close
                 && ctx.input(|i| {
                     i.pointer.primary_clicked()
@@ -5642,8 +6271,95 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             }
         });
 
-    if should_close {
+    let has_unsaved_edits = state.trim_start_secs > 0.05
+        || (dur - state.trim_end_secs) > 0.05
+        || !state.edit_muted_tracks.is_empty()
+        || !state.edit_cut_ranges.is_empty()
+        || !state.edit_audio_mute_ranges.is_empty();
+
+    if force_close {
         state.close_clip_modal();
+        return;
+    }
+    if should_close {
+        if has_unsaved_edits {
+            state.edit_discard_prompt_open = true;
+        } else {
+            state.close_clip_modal();
+            return;
+        }
+    }
+
+    if state.edit_discard_prompt_open {
+        egui::Area::new(Id::new("clip_edit_discard_popup"))
+            .order(Order::Tooltip)
+            .fixed_pos(screen.left_top())
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 8, 13, 170),
+                );
+                let pop_sz = Vec2::new(340.0, 132.0);
+                let pop_rect = Rect::from_center_size(screen.center(), pop_sz);
+                ui.painter().rect_filled(pop_rect, Rounding::same(10.0), Color32::from_rgb(20, 22, 28));
+                ui.painter().rect_stroke(
+                    pop_rect,
+                    Rounding::same(10.0),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(pop_rect.shrink2(Vec2::new(18.0, 16.0))),
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.label(
+                                RichText::new("Unsaved edits")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new("You have unsaved changes to this clip. Continue editing or exit?")
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if modal_action_pill(
+                                    ui,
+                                    UiIcon::Edit,
+                                    "Continue Editing",
+                                    contrasting_fg(ac),
+                                    ac,
+                                    Color32::TRANSPARENT,
+                                    contrasting_fg(ac),
+                                ) {
+                                    state.edit_discard_prompt_open = false;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let ex_col = Color32::from_rgb(244, 63, 94);
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Close,
+                                        "Exit",
+                                        ex_col,
+                                        Color32::from_rgba_unmultiplied(244, 63, 94, 24),
+                                        Color32::TRANSPARENT,
+                                        ex_col,
+                                    ) {
+                                        state.edit_discard_prompt_open = false;
+                                        state.close_clip_modal();
+                                    }
+                                });
+                            });
+                        });
+                    },
+                );
+            });
     }
 }
 
@@ -5822,7 +6538,33 @@ fn modal_action_pill_ex(
     enabled: bool,
     disabled_tooltip: Option<&str>,
 ) -> bool {
-    let w = (label.len() as f32 * 6.8 + 42.0).max(86.0);
+    modal_action_pill_sized(
+        ui,
+        icon,
+        label,
+        fg,
+        fill,
+        stroke,
+        icon_col,
+        enabled,
+        disabled_tooltip,
+        None,
+    )
+}
+
+fn modal_action_pill_sized(
+    ui: &mut Ui,
+    icon: UiIcon,
+    label: &str,
+    fg: Color32,
+    fill: Color32,
+    stroke: Color32,
+    icon_col: Color32,
+    enabled: bool,
+    disabled_tooltip: Option<&str>,
+    fixed_w: Option<f32>,
+) -> bool {
+    let w = fixed_w.unwrap_or_else(|| (label.len() as f32 * 6.8 + 42.0).max(86.0));
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), sense);
     let draw_fill = if enabled && resp.hovered() {
@@ -5836,12 +6578,18 @@ fn modal_action_pill_ex(
     } else {
         fill
     };
+    let text_w = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.0), fg).size().x;
+    let content_left = if fixed_w.is_some() {
+        rect.center().x - (13.0 + 7.0 + text_w) * 0.5
+    } else {
+        rect.left() + 10.5
+    };
     let ic_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 17.0, rect.center().y),
+        Pos2::new(content_left + 6.5, rect.center().y),
         Vec2::splat(13.0),
     );
     let draw_pill = |painter: &egui::Painter, p_fill: Color32, p_stroke: Color32, p_fg: Color32, p_ic: Color32| {
-        let p_rect = if p_fill == Color32::WHITE {
+        let p_rect = if p_fill == Color32::WHITE && fixed_w.is_none() {
             rect.shrink2(Vec2::new(0.0, 1.5))
         } else {
             rect
@@ -8724,4 +9472,59 @@ fn paint_tour_spotlight(
             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (230.0 * t) as u8),
         ),
     );
+}
+
+fn compute_timeline_segments(
+    start: f32,
+    end: f32,
+    cuts: &[(f32, f32)],
+    splits: &[f32],
+) -> Vec<(f32, f32)> {
+    let s0 = start.max(0.0);
+    let e0 = end.max(s0 + 0.1);
+    let mut c: Vec<(f32, f32)> = cuts
+        .iter()
+        .filter_map(|&(a, b)| {
+            let cs = a.min(b).clamp(s0, e0);
+            let ce = a.max(b).clamp(s0, e0);
+            if ce - cs > 0.05 { Some((cs, ce)) } else { None }
+        })
+        .collect();
+    c.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (cs, ce) in c {
+        if let Some(last) = merged.last_mut() {
+            if cs <= last.1 + 0.02 {
+                last.1 = last.1.max(ce);
+                continue;
+            }
+        }
+        merged.push((cs, ce));
+    }
+    let mut kept = Vec::new();
+    let mut cur = s0;
+    for (cs, ce) in merged {
+        if cs - cur > 0.05 {
+            kept.push((cur, cs));
+        }
+        cur = cur.max(ce);
+    }
+    if e0 - cur > 0.05 {
+        kept.push((cur, e0));
+    }
+
+    let mut sp = splits.to_vec();
+    sp.sort_by(|x, y| x.total_cmp(y));
+    let mut out = Vec::new();
+    for (ks, ke) in kept {
+        let mut c_s = ks;
+        for &p in &sp {
+            if p > c_s + 0.12 && p < ke - 0.12 {
+                out.push((c_s, p));
+                c_s = p;
+            }
+        }
+        out.push((c_s, ke));
+    }
+    out
 }

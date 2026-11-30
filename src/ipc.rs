@@ -86,6 +86,14 @@ pub enum IpcRequest {
         start_secs: f32,
         end_secs: f32,
         vertical_9_16: bool,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default)]
+        muted_audio_tracks: Vec<usize>,
+        #[serde(default)]
+        cut_ranges: Vec<(f32, f32)>,
+        #[serde(default)]
+        audio_mute_ranges: Vec<(usize, f32, f32)>,
     },
     PickFolder,
     RevealClip { id: i64 },

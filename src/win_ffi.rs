@@ -44,8 +44,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, DROPFILES, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, SHFileOperationW, DROPFILES, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, SetWindowPos, HWND_NOTOPMOST, HWND_TOP, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
@@ -1016,4 +1017,40 @@ pub fn hide_path(path: &Path) {
             );
         }
     }
+}
+
+/// Moves a file to the Windows Recycle Bin, falling back to `fs::remove_file` if Shell deletion fails.
+pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let raw = abs.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let wide: Vec<u16> = std::ffi::OsStr::new(clean)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .chain(std::iter::once(0))
+        .collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fAnyOperationsAborted: FALSE,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists() {
+        return Ok(());
+    }
+    std::fs::remove_file(path).map_err(|e| format!("recycle bin failed (rc={rc}): {e}"))
 }

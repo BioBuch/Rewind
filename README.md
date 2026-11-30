@@ -58,11 +58,11 @@ OBS Studio                     ████████████████�
 ### Audio, Editing & Sharing
 - **Multi-Track Audio Splitting (Game + Mic)** — Captures WASAPI system loopback and microphone in lockstep with per-device selection, independent volume sliders, global mic-mute hotkey (`Ctrl+M`), and **separate Game + Mic audio tracks** in `.mp4`/`.mkv` for editing.
 - **1-Click Discord `< 10 MB` Export** — Automatically calculates bitrate, resolution, and framerate to compress any clip (or trimmed range) strictly under Discord's `10 MB` free upload limit.
-- **Lossless Quick Trim & `9:16` Vertical** — Hardware-decoded clip player with frame scrubbing, instant lossless IDR-keyframe MP4 trimming (non-blocking so live replay keeps recording), and a `9:16` vertical export option.
+- **Lossless Quick Trim, Clip Editor & `9:16` Vertical** — Hardware-decoded clip player with frame scrubbing, instant lossless IDR-keyframe MP4 trimming (non-blocking so live replay keeps recording), an opt-in **Clip Editor** (**Settings → Clipping**) to split/cut segments and mute separate `Game Audio` / `Mic` tracks, and a `9:16` vertical export option.
 
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.
-- **SQLite Clip Library & Auto-Cleanup** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, an 8-second **Undo Delete**, and automatic cleanup of oldest non-favorite clips at your storage limit.
+- **SQLite Clip Library & Auto-Cleanup** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and automatic cleanup of oldest non-favorite clips at your storage limit.
 - **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (international layouts, Numpad, media keys), show live status on Discord Rich Presence, and update in one click from GitHub Releases.
 
 ## How Rewind Compares

@@ -223,6 +223,14 @@ pub struct RewindUiState {
     pub rename_modal_clip: Option<(i64, String)>,
     pub rename_modal_just_opened: bool,
     pub modal_editor_open: bool,
+    pub edit_muted_tracks: Vec<usize>,
+    pub edit_cut_ranges: Vec<(f32, f32)>,
+    pub edit_audio_mute_ranges: Vec<(usize, f32, f32)>,
+    pub edit_split_points: Vec<f32>,
+    pub edit_audio_split_points: Vec<(usize, f32)>,
+    pub edit_selected_vid_seg: Option<(f32, f32)>,
+    pub edit_selected_aud_seg: Option<(usize, f32, f32)>,
+    pub edit_discard_prompt_open: bool,
 
     pub bg_cache_key: Option<(String, u32)>,
     pub bg_texture: Option<TextureHandle>,
@@ -352,6 +360,14 @@ impl RewindUiState {
             rename_modal_clip: None,
             rename_modal_just_opened: false,
             modal_editor_open: false,
+            edit_muted_tracks: Vec::new(),
+            edit_cut_ranges: Vec::new(),
+            edit_audio_mute_ranges: Vec::new(),
+            edit_split_points: Vec::new(),
+            edit_audio_split_points: Vec::new(),
+            edit_selected_vid_seg: None,
+            edit_selected_aud_seg: None,
+            edit_discard_prompt_open: false,
             modal_blur_tex: None,
             modal_blur_requested_at: None,
 
@@ -899,6 +915,14 @@ impl RewindUiState {
         self.rename_buf = clip.title.clone();
         self.rename_editing = false;
         self.modal_editor_open = false;
+        self.edit_muted_tracks.clear();
+        self.edit_cut_ranges.clear();
+        self.edit_audio_mute_ranges.clear();
+        self.edit_split_points.clear();
+        self.edit_audio_split_points.clear();
+        self.edit_selected_vid_seg = None;
+        self.edit_selected_aud_seg = None;
+        self.edit_discard_prompt_open = false;
         self.modal_fullscreen = false;
         self.player_texture = None;
         self.player_frame_seq = 0;

@@ -398,6 +398,25 @@ impl ClipLibrary {
         Ok(())
     }
 
+    pub fn update_clip_after_edit(
+        &self,
+        id: i64,
+        duration_secs: f32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: &str,
+        size_bytes: u64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE clips SET duration_secs = ?1, width = ?2, height = ?3, fps = ?4, codec = ?5, size_bytes = ?6 WHERE id = ?7",
+                params![duration_secs as f64, width as i64, height as i64, fps as i64, codec, size_bytes as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn purge_expired_deletes(&self, now_unix: i64, grace_secs: i64) -> Result<usize, String> {
         let cutoff = now_unix - grace_secs;
         let mut stmt = self
@@ -414,13 +433,8 @@ impl ClipLibrary {
 
         let count = targets.len();
         for (id, fp, tp) in targets {
-            if let Err(_) = fs::remove_file(&fp) {
-                if Path::new(&fp).exists() {
-                    break;
-                }
-            }
-            if !tp.is_empty() {
-                let _ = fs::remove_file(&tp);
+            if !remove_clip_and_thumb(&fp, &tp) {
+                break;
             }
             let _ = self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id]);
         }
@@ -462,19 +476,29 @@ impl ClipLibrary {
             let Some((id, fp, tp)) = oldest else {
                 break;
             };
-            if let Err(_) = fs::remove_file(&fp) {
-                if Path::new(&fp).exists() {
-                    break;
-                }
-            }
-            if !tp.is_empty() {
-                let _ = fs::remove_file(&tp);
+            if !remove_clip_and_thumb(&fp, &tp) {
+                break;
             }
             let _ = self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id]);
             removed += 1;
         }
         Ok(removed)
     }
+}
+
+fn remove_clip_and_thumb(file_path: &str, thumb_path: &str) -> bool {
+    let fp = Path::new(file_path);
+    #[cfg(not(test))]
+    let del_res = crate::win_ffi::move_to_recycle_bin(fp);
+    #[cfg(test)]
+    let del_res = fs::remove_file(fp).map_err(|e| e.to_string());
+    if del_res.is_err() && fp.exists() {
+        return false;
+    }
+    if !thumb_path.is_empty() {
+        let _ = fs::remove_file(thumb_path);
+    }
+    true
 }
 
 fn row_to_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {

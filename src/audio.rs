@@ -526,6 +526,23 @@ impl WasapiTrackStream {
     }
 
     pub fn drain_packets(&mut self, volume_pct: u32, muted: bool) -> Vec<EncodedPacket> {
+        unsafe {
+            match self.capture_client.GetNextPacketSize() {
+                Ok(0) => {
+                    if !self.device_lost
+                        && self.diag_last_log.elapsed() < std::time::Duration::from_secs(10)
+                    {
+                        return Vec::new();
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.device_lost = true;
+                    return Vec::new();
+                }
+            }
+        }
+
         let mut raw_chunks: Vec<(Vec<u8>, i64)> = Vec::new();
         let gain = if muted { 0.0 } else { (volume_pct.min(100) as f32) / 100.0 };
         let fmt = self.fmt;
@@ -552,8 +569,13 @@ impl WasapiTrackStream {
                     break;
                 }
 
+                if muted {
+                    let _ = self.capture_client.ReleaseBuffer(num_frames);
+                    continue;
+                }
+
                 let frames = num_frames as usize;
-                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || muted || data_ptr.is_null();
+                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
                 let (pcm, out_frames) = if frames == 0 {
                     (Vec::new(), 0)
                 } else if silent {
@@ -650,6 +672,11 @@ impl WasapiTrackStream {
             self.diag_frames_silent = 0;
             self.diag_peak_pcm = 0;
             self.diag_last_log = std::time::Instant::now();
+        }
+
+        if muted {
+            self.last_packet_qpc = 0;
+            return Vec::new();
         }
 
         let mut packets = Vec::with_capacity(raw_chunks.len());

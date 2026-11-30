@@ -10,25 +10,88 @@ fn main() {
     let ui_src = dist_dir.join("rewind.exe");
     let daemon_src = dist_dir.join("rewind-daemon.exe");
 
-    let ui_dst = out_dir.join("payload_rewind.exe");
-    let daemon_dst = out_dir.join("payload_rewind_daemon.exe");
+    let ui_dst = out_dir.join("rewind.exe.lzms");
+    let daemon_dst = out_dir.join("rewind-daemon.exe.lzms");
 
-    if ui_src.exists() {
-        let _ = fs::copy(&ui_src, &ui_dst);
-    } else if !ui_dst.exists() {
-        let _ = fs::write(&ui_dst, []);
-    }
-
-    if daemon_src.exists() {
-        let _ = fs::copy(&daemon_src, &daemon_dst);
-    } else if !daemon_dst.exists() {
-        let _ = fs::write(&daemon_dst, []);
-    }
+    compress_or_empty(&ui_src, &ui_dst);
+    compress_or_empty(&daemon_src, &daemon_dst);
 
     println!("cargo:rerun-if-changed=dist/rewind.exe");
     println!("cargo:rerun-if-changed=dist/rewind-daemon.exe");
 
     embed_windows_metadata(&out_dir);
+}
+
+fn compress_or_empty(src: &PathBuf, dst: &PathBuf) {
+    if let Ok(data) = fs::read(src) {
+        if !data.is_empty() {
+            if let Ok(compressed) = compress_lzms(&data) {
+                let _ = fs::write(dst, compressed);
+                return;
+            }
+        }
+    }
+    if !dst.exists() {
+        let _ = fs::write(dst, []);
+    }
+}
+
+fn compress_lzms(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    const COMPRESS_ALGORITHM_LZMS: u32 = 5;
+
+    #[link(name = "cabinet")]
+    extern "system" {
+        fn CreateCompressor(
+            algorithm: u32,
+            allocation_routines: *const std::ffi::c_void,
+            compressor_handle: *mut isize,
+        ) -> i32;
+        fn Compress(
+            compressor_handle: isize,
+            uncompressed_data: *const u8,
+            uncompressed_data_size: usize,
+            compressed_buffer: *mut u8,
+            compressed_buffer_size: usize,
+            compressed_data_size: *mut usize,
+        ) -> i32;
+        fn CloseCompressor(compressor_handle: isize) -> i32;
+    }
+
+    unsafe {
+        let mut handle: isize = 0;
+        if CreateCompressor(COMPRESS_ALGORITHM_LZMS, std::ptr::null(), &mut handle) == 0 {
+            return Err("CreateCompressor failed");
+        }
+        let mut compressed_size: usize = 0;
+        let _ = Compress(
+            handle,
+            data.as_ptr(),
+            data.len(),
+            std::ptr::null_mut(),
+            0,
+            &mut compressed_size,
+        );
+        if compressed_size == 0 {
+            CloseCompressor(handle);
+            return Err("Compress size query failed");
+        }
+        let mut out = vec![0u8; compressed_size];
+        let mut actual_size: usize = 0;
+        let ok = Compress(
+            handle,
+            data.as_ptr(),
+            data.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut actual_size,
+        );
+        CloseCompressor(handle);
+        if ok == 0 {
+            return Err("Compress failed");
+        }
+        out.truncate(actual_size);
+        Ok(out)
+    }
 }
 
 fn embed_windows_metadata(out_dir: &PathBuf) {

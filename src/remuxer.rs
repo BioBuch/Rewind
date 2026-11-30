@@ -84,13 +84,14 @@ pub fn mux_packets_to_mp4(
     codec: VideoCodec,
     separate_audio_tracks: bool,
 ) -> Result<(), String> {
-    let video_pkts: Vec<&EncodedPacket> = packets
+    let mut video_pkts: Vec<&EncodedPacket> = packets
         .iter()
         .filter(|p| p.track == PacketTrack::Video)
         .collect();
     if video_pkts.is_empty() {
         return Err("No video packets in snapshot".to_owned());
     }
+    video_pkts.sort_by_key(|p| p.pts_100ns);
     let raw_game_pkts: Vec<&EncodedPacket> = packets
         .iter()
         .filter(|p| p.track == PacketTrack::GameAudio)
@@ -100,7 +101,11 @@ pub fn mux_packets_to_mp4(
         .filter(|p| p.track == PacketTrack::MicAudio)
         .collect();
     let (v_start, total_frames) = video_timeline_span(&video_pkts);
-    let mixed_pcm = mix_game_and_mic_pcm(&video_pkts, &raw_game_pkts, &raw_mic_pkts);
+    let mixed_pcm = if !separate_audio_tracks {
+        mix_game_and_mic_pcm(&video_pkts, &raw_game_pkts, &raw_mic_pkts)
+    } else {
+        Vec::new()
+    };
 
     let mut sps_list: Vec<Vec<u8>> = Vec::new();
     let mut pps_list: Vec<Vec<u8>> = Vec::new();
@@ -224,7 +229,15 @@ impl Drop for RemuxTmpGuard {
     }
 
     let audio_timescale = 48_000_u32;
-    let (game_samples, game_total_ticks, game_stsd) = write_encoded_audio_pcm(&mut f, &mixed_pcm)?;
+    let (game_samples, game_total_ticks, game_stsd) = if separate_audio_tracks {
+        if !raw_game_pkts.is_empty() {
+            write_encoded_audio_samples(&mut f, &raw_game_pkts, v_start, total_frames)?
+        } else {
+            (Vec::new(), 0, Vec::new())
+        }
+    } else {
+        write_encoded_audio_pcm(&mut f, &mixed_pcm)?
+    };
     let (mic_samples, mic_total_ticks, mic_stsd) = if separate_audio_tracks && !raw_mic_pkts.is_empty() {
         write_encoded_audio_samples(&mut f, &raw_mic_pkts, v_start, total_frames)?
     } else {
@@ -300,14 +313,18 @@ impl Drop for RemuxTmpGuard {
 }
 
 fn video_timeline_span(video_pkts: &[&EncodedPacket]) -> (i64, usize) {
-    let v_start = video_pkts.first().map(|p| p.pts_100ns).unwrap_or(0);
+    let v_start = video_pkts
+        .iter()
+        .map(|p| p.pts_100ns)
+        .min()
+        .unwrap_or(0);
     let v_end = video_pkts
-        .last()
-        .map(|p| p.pts_100ns + p.duration_100ns)
+        .iter()
+        .map(|p| p.pts_100ns.saturating_add(p.duration_100ns))
+        .max()
         .unwrap_or(v_start);
     let span_100ns = (v_end - v_start).max(100_000);
-    let total_frames = (((span_100ns as i128 * 48_000) / 10_000_000) as usize)
-        .clamp(480, 48_000 * 360);
+    let total_frames = (((span_100ns as i128 * 48_000) / 10_000_000) as usize).max(480);
     (v_start, total_frames)
 }
 
@@ -644,7 +661,7 @@ fn mux_packets_to_mkv(
         .map(|p| p.pts_100ns.saturating_add(p.duration_100ns))
         .max()
         .unwrap_or(v_start);
-    let duration_ms = (((max_end_pts.saturating_sub(v_start)).max(10_000)) as f64) / 10_000.0;
+    let duration_ticks = (((max_end_pts.saturating_sub(v_start)).max(10_000)) as f64) / 1_000.0;
 
     let mut out = Vec::with_capacity(256 * 1024);
 
@@ -661,10 +678,10 @@ fn mux_packets_to_mkv(
     let mut seg = Vec::new();
 
     let mut info = Vec::new();
-    ebml_uint(&mut info, 0x2AD7B1, 1_000_000);
+    ebml_uint(&mut info, 0x2AD7B1, 100_000);
     ebml_str(&mut info, 0x4D80, b"Rewind Lossless Remuxer");
     ebml_str(&mut info, 0x5741, b"Rewind");
-    ebml_f64(&mut info, 0x4489, duration_ms);
+    ebml_f64(&mut info, 0x4489, duration_ticks);
     ebml_master(&mut seg, 0x1549A966, &info);
 
     let mut tracks = Vec::new();
@@ -702,75 +719,121 @@ fn mux_packets_to_mkv(
         Vec::new()
     };
 
-    if track2_pcm.len() >= 4 {
-        tracks.extend_from_slice(&build_mkv_audio_track(2));
+    enum MkvAudioEncoded {
+        Aac { frames: Vec<Vec<u8>>, asc: Vec<u8> },
+        Pcm(Vec<u8>),
     }
-    if track3_pcm.len() >= 4 {
-        tracks.extend_from_slice(&build_mkv_audio_track(3));
+    let encode_mkv_audio = |pcm: Vec<u8>| -> Option<MkvAudioEncoded> {
+        if pcm.len() < 4 {
+            return None;
+        }
+        if let Some((frames, asc)) = encode_pcm_to_aac(&pcm) {
+            if !frames.is_empty() {
+                return Some(MkvAudioEncoded::Aac { frames, asc });
+            }
+        }
+        Some(MkvAudioEncoded::Pcm(pcm))
+    };
+
+    let track2_audio = encode_mkv_audio(track2_pcm);
+    let track3_audio = encode_mkv_audio(track3_pcm);
+
+    if let Some(a) = &track2_audio {
+        match a {
+            MkvAudioEncoded::Aac { asc, .. } => {
+                tracks.extend_from_slice(&build_mkv_aac_track(2, asc));
+            }
+            MkvAudioEncoded::Pcm(_) => {
+                tracks.extend_from_slice(&build_mkv_audio_track(2));
+            }
+        }
+    }
+    if let Some(a) = &track3_audio {
+        match a {
+            MkvAudioEncoded::Aac { asc, .. } => {
+                tracks.extend_from_slice(&build_mkv_aac_track(3, asc));
+            }
+            MkvAudioEncoded::Pcm(_) => {
+                tracks.extend_from_slice(&build_mkv_audio_track(3));
+            }
+        }
     }
     ebml_master(&mut seg, 0x1654AE6B, &tracks);
 
     struct MkvBlock<'a> {
-        rel_ms: i64,
+        rel_ticks: i64,
         track_num: u8,
         keyframe: bool,
         data: &'a [u8],
     }
 
+    let extra_blocks = |a: &Option<MkvAudioEncoded>| -> usize {
+        match a {
+            Some(MkvAudioEncoded::Aac { frames, .. }) => frames.len(),
+            Some(MkvAudioEncoded::Pcm(p)) => p.len() / 3840,
+            None => 0,
+        }
+    };
     let mut blocks: Vec<MkvBlock<'_>> = Vec::with_capacity(
-        video_pkts.len() + track2_pcm.len() / 3840 + track3_pcm.len() / 3840 + 4,
+        video_pkts.len() + extra_blocks(&track2_audio) + extra_blocks(&track3_audio) + 4,
     );
     for vp in &video_pkts {
         blocks.push(MkvBlock {
-            rel_ms: (vp.pts_100ns.saturating_sub(v_start).max(0)) / 10_000,
+            rel_ticks: (vp.pts_100ns.saturating_sub(v_start).max(0)) / 1_000,
             track_num: 1,
             keyframe: vp.is_idr_keyframe,
             data: &vp.data,
         });
     }
-    for (idx, chunk) in track2_pcm.chunks(3840).enumerate() {
-        if chunk.len() < 4 {
-            continue;
+    for (track_num, audio) in [(2_u8, &track2_audio), (3_u8, &track3_audio)] {
+        match audio {
+            Some(MkvAudioEncoded::Aac { frames, .. }) => {
+                for (idx, frame) in frames.iter().enumerate() {
+                    blocks.push(MkvBlock {
+                        rel_ticks: ((idx as i64) * 1024 * 10_000) / 48_000,
+                        track_num,
+                        keyframe: true,
+                        data: frame.as_slice(),
+                    });
+                }
+            }
+            Some(MkvAudioEncoded::Pcm(pcm)) => {
+                for (idx, chunk) in pcm.chunks(3840).enumerate() {
+                    if chunk.len() < 4 {
+                        continue;
+                    }
+                    blocks.push(MkvBlock {
+                        rel_ticks: (idx as i64) * 200,
+                        track_num,
+                        keyframe: true,
+                        data: chunk,
+                    });
+                }
+            }
+            None => {}
         }
-        blocks.push(MkvBlock {
-            rel_ms: (idx as i64) * 20,
-            track_num: 2,
-            keyframe: true,
-            data: chunk,
-        });
     }
-    for (idx, chunk) in track3_pcm.chunks(3840).enumerate() {
-        if chunk.len() < 4 {
-            continue;
-        }
-        blocks.push(MkvBlock {
-            rel_ms: (idx as i64) * 20,
-            track_num: 3,
-            keyframe: true,
-            data: chunk,
-        });
-    }
-    blocks.sort_by_key(|b| (b.rel_ms, b.track_num));
+    blocks.sort_by_key(|b| (b.rel_ticks, b.track_num));
 
     let mut cluster = Vec::new();
-    let mut cluster_start_ms: i64 = 0;
+    let mut cluster_start_ticks: i64 = 0;
     let mut cluster_open = false;
 
     for b in blocks {
-        if !cluster_open || b.rel_ms - cluster_start_ms > 20_000 {
+        if !cluster_open || b.rel_ticks - cluster_start_ticks > 20_000 {
             if cluster_open {
                 ebml_master(&mut seg, 0x1F43B675, &cluster);
                 cluster.clear();
             }
-            cluster_start_ms = b.rel_ms;
-            ebml_uint(&mut cluster, 0xE7, cluster_start_ms as u64);
+            cluster_start_ticks = b.rel_ticks;
+            ebml_uint(&mut cluster, 0xE7, cluster_start_ticks as u64);
             cluster_open = true;
         }
-        let ts_ms = (b.rel_ms - cluster_start_ms).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        let ts_ticks = (b.rel_ticks - cluster_start_ticks).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
         let flags: u8 = if b.keyframe { 0x80 } else { 0x00 };
         let mut blk = Vec::with_capacity(4 + b.data.len());
         blk.push(0x80 | b.track_num);
-        blk.extend_from_slice(&ts_ms.to_be_bytes());
+        blk.extend_from_slice(&ts_ticks.to_be_bytes());
         blk.push(flags);
         blk.extend_from_slice(b.data);
         ebml_bin(&mut cluster, 0xA3, &blk);
@@ -797,6 +860,26 @@ fn mux_packets_to_mkv(
     fs::rename(&tmp_path, path).map_err(|e| format!("rename mkv: {e}"))?;
     tmp_guard.0 = None;
     Ok(())
+}
+
+fn build_mkv_aac_track(num: u64, asc: &[u8]) -> Vec<u8> {
+    let mut a_entry = Vec::new();
+    ebml_uint(&mut a_entry, 0xD7, num);
+    ebml_uint(&mut a_entry, 0x73C5, num);
+    ebml_uint(&mut a_entry, 0x83, 2);
+    ebml_str(&mut a_entry, 0x86, b"A_AAC");
+    if !asc.is_empty() {
+        ebml_bin(&mut a_entry, 0x63A2, asc);
+    }
+    ebml_uint(&mut a_entry, 0x23E383, (1024_u64 * 1_000_000_000) / 48_000);
+    let mut a_set = Vec::new();
+    ebml_f64(&mut a_set, 0xB5, 48_000.0);
+    ebml_uint(&mut a_set, 0x9F, 2);
+    ebml_uint(&mut a_set, 0x6264, 16);
+    ebml_master(&mut a_entry, 0xE1, &a_set);
+    let mut wrap = Vec::new();
+    ebml_master(&mut wrap, 0xAE, &a_entry);
+    wrap
 }
 
 fn build_mkv_audio_track(num: u64) -> Vec<u8> {
@@ -1523,6 +1606,62 @@ pub fn probe_mp4_metadata(path: &Path) -> Result<Mp4Metadata, String> {
     })
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ClipEditSpec<'a> {
+    pub start_secs: f32,
+    pub end_secs: f32,
+    pub vertical_9_16: bool,
+    pub cut_ranges: &'a [(f32, f32)],
+    pub muted_audio_tracks: &'a [usize],
+    pub audio_mute_ranges: &'a [(usize, f32, f32)],
+}
+
+fn build_kept_intervals(start_secs: f32, end_secs: f32, cut_ranges: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let s0 = start_secs.max(0.0);
+    let e0 = end_secs.max(s0 + 0.25);
+    let mut cuts: Vec<(f32, f32)> = cut_ranges
+        .iter()
+        .filter_map(|&(a, b)| {
+            let cs = a.min(b).clamp(s0, e0);
+            let ce = a.max(b).clamp(s0, e0);
+            if ce - cs > 0.05 {
+                Some((cs, ce))
+            } else {
+                None
+            }
+        })
+        .collect();
+    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (cs, ce) in cuts {
+        if let Some(last) = merged.last_mut() {
+            if cs <= last.1 + 0.02 {
+                last.1 = last.1.max(ce);
+                continue;
+            }
+        }
+        merged.push((cs, ce));
+    }
+    let mut kept = Vec::new();
+    let mut cur = s0;
+    for (cs, ce) in merged {
+        if cs - cur > 0.05 {
+            kept.push((cur, cs));
+        }
+        cur = cur.max(ce);
+    }
+    if e0 - cur > 0.05 {
+        kept.push((cur, e0));
+    }
+    kept
+}
+
+fn encode_silent_aac_frame() -> Option<Vec<u8>> {
+    let pcm = vec![0_u8; 1024 * 4 * 4];
+    let (frames, _) = encode_pcm_to_aac(&pcm)?;
+    frames.into_iter().last()
+}
+
 pub fn trim_mp4_lossless(
     src_path: &Path,
     dst_path: &Path,
@@ -1530,14 +1669,36 @@ pub fn trim_mp4_lossless(
     end_secs: f32,
     vertical_9_16: bool,
 ) -> Result<Mp4Metadata, String> {
+    edit_mp4_lossless(
+        src_path,
+        dst_path,
+        &ClipEditSpec {
+            start_secs,
+            end_secs,
+            vertical_9_16,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn edit_mp4_lossless(
+    src_path: &Path,
+    dst_path: &Path,
+    spec: &ClipEditSpec<'_>,
+) -> Result<Mp4Metadata, String> {
     if src_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("mkv"))
         .unwrap_or(false)
     {
-        return Err("Lossless trim currently supports MP4 clips".to_owned());
+        return Err("Lossless Quick Trim requires an MP4 clip".to_owned());
     }
+    let kept_intervals = build_kept_intervals(spec.start_secs, spec.end_secs, spec.cut_ranges);
+    if kept_intervals.is_empty() {
+        return Err("Nothing left in clip after cuts".to_owned());
+    }
+
     let src_bytes = fs::read(src_path).map_err(|e| format!("read source mp4: {e}"))?;
     let (_, _, tracks) = parse_mp4_tracks(&src_bytes)?;
     let vid_idx = tracks
@@ -1546,35 +1707,51 @@ pub fn trim_mp4_lossless(
         .ok_or_else(|| "Source MP4 missing video track".to_owned())?;
 
     let vid = &tracks[vid_idx];
-    let target_start_ticks = (start_secs.max(0.0) * vid.timescale as f32) as u64;
-    let target_end_ticks = (end_secs.max(start_secs + 0.25) * vid.timescale as f32) as u64;
+    let mut vid_segments: Vec<(usize, usize, f32, f32)> = Vec::new();
+    let mut min_next_sample = 0_usize;
 
-    let mut acc = 0_u64;
-    let mut start_sample_idx = 0_usize;
-    let mut actual_start_ticks = 0_u64;
-    let mut end_sample_idx = vid.samples.len();
+    for &(iv_start, iv_end) in &kept_intervals {
+        let target_start_ticks = (iv_start.max(0.0) * vid.timescale as f32) as u64;
+        let target_end_ticks = (iv_end.max(iv_start + 0.05) * vid.timescale as f32) as u64;
 
-    for (i, s) in vid.samples.iter().enumerate() {
-        if s.is_sync && acc <= target_start_ticks {
-            start_sample_idx = i;
-            actual_start_ticks = acc;
+        let mut acc = 0_u64;
+        let mut start_sample_idx = min_next_sample;
+        let mut actual_start_ticks = 0_u64;
+        let mut end_sample_idx = vid.samples.len();
+
+        for (i, s) in vid.samples.iter().enumerate() {
+            if i >= min_next_sample && s.is_sync && acc <= target_start_ticks {
+                start_sample_idx = i;
+                actual_start_ticks = acc;
+            } else if i == min_next_sample && acc > actual_start_ticks {
+                actual_start_ticks = acc;
+            }
+            acc += s.duration_ticks as u64;
+            if acc >= target_end_ticks && i >= start_sample_idx {
+                end_sample_idx = i + 1;
+                break;
+            }
         }
-        acc += s.duration_ticks as u64;
-        if acc >= target_end_ticks && i >= start_sample_idx {
-            end_sample_idx = i + 1;
-            break;
+        if start_sample_idx >= end_sample_idx {
+            if min_next_sample < vid.samples.len() {
+                end_sample_idx = (start_sample_idx + 1).min(vid.samples.len());
+            } else {
+                continue;
+            }
         }
-    }
-    if start_sample_idx >= end_sample_idx {
-        end_sample_idx = (start_sample_idx + 1).min(vid.samples.len());
+        min_next_sample = end_sample_idx;
+        let actual_start_secs = actual_start_ticks as f32 / vid.timescale as f32;
+        let vid_slice_ticks: u64 = vid.samples[start_sample_idx..end_sample_idx]
+            .iter()
+            .map(|s| s.duration_ticks as u64)
+            .sum();
+        let actual_end_secs = actual_start_secs + (vid_slice_ticks as f32 / vid.timescale as f32);
+        vid_segments.push((start_sample_idx, end_sample_idx, actual_start_secs, actual_end_secs));
     }
 
-    let actual_start_secs = actual_start_ticks as f32 / vid.timescale as f32;
-    let vid_slice_ticks: u64 = vid.samples[start_sample_idx..end_sample_idx]
-        .iter()
-        .map(|s| s.duration_ticks as u64)
-        .sum();
-    let actual_end_secs = actual_start_secs + (vid_slice_ticks as f32 / vid.timescale as f32);
+    if vid_segments.is_empty() {
+        return Err("No video frames in selected range".to_owned());
+    }
 
     if let Some(parent) = dst_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
@@ -1601,46 +1778,108 @@ pub fn trim_mp4_lossless(
     f.write_all(&0_u32.to_be_bytes()).map_err(|e| e.to_string())?;
     f.write_all(b"mdat").map_err(|e| e.to_string())?;
 
+    let silent_aac: Option<Vec<u8>> = if !spec.audio_mute_ranges.is_empty() {
+        encode_silent_aac_frame()
+    } else {
+        None
+    };
+
     let mut out_tracks_samples: Vec<(usize, Vec<MuxedSample>, u64)> = Vec::new();
+    let mut audio_ordinal = 0_usize;
     for (t_idx, tr) in tracks.iter().enumerate() {
-        let (s_from, s_to) = if t_idx == vid_idx {
-            (start_sample_idx, end_sample_idx)
-        } else {
-            let t_start = (actual_start_secs * tr.timescale as f32) as u64;
-            let t_end = (actual_end_secs * tr.timescale as f32) as u64;
-            let mut a = 0_u64;
-            let mut from_i = tr.samples.len();
-            let mut to_i = tr.samples.len();
-            let mut found_from = false;
-            for (i, s) in tr.samples.iter().enumerate() {
-                if !found_from && a >= t_start {
-                    from_i = i;
-                    found_from = true;
+        if !tr.is_video {
+            let cur_ord = audio_ordinal;
+            audio_ordinal += 1;
+            if spec.muted_audio_tracks.contains(&cur_ord) {
+                continue;
+            }
+            let mute_wins: Vec<(f32, f32)> = spec
+                .audio_mute_ranges
+                .iter()
+                .filter(|&&(ao, _, _)| ao == cur_ord)
+                .map(|&(_, ms, me)| (ms.min(me), ms.max(me)))
+                .collect();
+
+            let mut copied = Vec::new();
+            let mut total_ticks = 0_u64;
+            for &(_, _, actual_start_secs, actual_end_secs) in &vid_segments {
+                let t_start = (actual_start_secs * tr.timescale as f32) as u64;
+                let t_end = (actual_end_secs * tr.timescale as f32) as u64;
+                let mut a = 0_u64;
+                let mut from_i = tr.samples.len();
+                let mut to_i = tr.samples.len();
+                let mut found_from = false;
+                let mut from_ticks = 0_u64;
+                for (i, s) in tr.samples.iter().enumerate() {
+                    if !found_from && a >= t_start {
+                        from_i = i;
+                        from_ticks = a;
+                        found_from = true;
+                    }
+                    a += s.duration_ticks as u64;
+                    if a >= t_end {
+                        to_i = i + 1;
+                        break;
+                    }
                 }
-                a += s.duration_ticks as u64;
-                if a >= t_end {
-                    to_i = i + 1;
-                    break;
+                let to_i = to_i.max(from_i);
+                let mut cur_t = from_ticks;
+                for s in &tr.samples[from_i..to_i] {
+                    let sample_sec = cur_t as f32 / tr.timescale.max(1) as f32;
+                    cur_t += s.duration_ticks as u64;
+                    let muted_here = mute_wins
+                        .iter()
+                        .any(|&(ms, me)| sample_sec >= ms && sample_sec < me);
+                    if muted_here {
+                        if let Some(ref sil) = silent_aac {
+                            let new_off = f.stream_position().map_err(|e| e.to_string())?;
+                            f.write_all(sil).map_err(|e| e.to_string())?;
+                            copied.push(MuxedSample {
+                                offset: new_off,
+                                size: sil.len() as u32,
+                                duration_ticks: s.duration_ticks,
+                                is_sync: s.is_sync,
+                            });
+                            total_ticks += s.duration_ticks as u64;
+                            continue;
+                        }
+                    }
+                    let start = s.offset as usize;
+                    let end = start + s.size as usize;
+                    if end <= src_bytes.len() {
+                        let new_off = f.stream_position().map_err(|e| e.to_string())?;
+                        f.write_all(&src_bytes[start..end]).map_err(|e| e.to_string())?;
+                        copied.push(MuxedSample {
+                            offset: new_off,
+                            size: s.size,
+                            duration_ticks: s.duration_ticks,
+                            is_sync: s.is_sync,
+                        });
+                        total_ticks += s.duration_ticks as u64;
+                    }
                 }
             }
-            (from_i, to_i.max(from_i))
-        };
+            out_tracks_samples.push((t_idx, copied, total_ticks));
+            continue;
+        }
 
         let mut copied = Vec::new();
         let mut total_ticks = 0_u64;
-        for s in &tr.samples[s_from..s_to] {
-            let start = s.offset as usize;
-            let end = start + s.size as usize;
-            if end <= src_bytes.len() {
-                let new_off = f.stream_position().map_err(|e| e.to_string())?;
-                f.write_all(&src_bytes[start..end]).map_err(|e| e.to_string())?;
-                copied.push(MuxedSample {
-                    offset: new_off,
-                    size: s.size,
-                    duration_ticks: s.duration_ticks,
-                    is_sync: s.is_sync,
-                });
-                total_ticks += s.duration_ticks as u64;
+        for &(s_from, s_to, _, _) in &vid_segments {
+            for s in &tr.samples[s_from..s_to] {
+                let start = s.offset as usize;
+                let end = start + s.size as usize;
+                if end <= src_bytes.len() {
+                    let new_off = f.stream_position().map_err(|e| e.to_string())?;
+                    f.write_all(&src_bytes[start..end]).map_err(|e| e.to_string())?;
+                    copied.push(MuxedSample {
+                        offset: new_off,
+                        size: s.size,
+                        duration_ticks: s.duration_ticks,
+                        is_sync: s.is_sync,
+                    });
+                    total_ticks += s.duration_ticks as u64;
+                }
             }
         }
         out_tracks_samples.push((t_idx, copied, total_ticks));
@@ -1657,13 +1896,17 @@ pub fn trim_mp4_lossless(
     }
 
     let movie_timescale = 1000_u32;
-    let (_, _, vid_ticks_out) = &out_tracks_samples[vid_idx];
-    let movie_dur_ms = ((*vid_ticks_out * movie_timescale as u64) / vid.timescale as u64).max(1) as u32;
+    let vid_ticks_out = out_tracks_samples
+        .iter()
+        .find(|(ti, _, _)| *ti == vid_idx)
+        .map(|(_, _, tk)| *tk)
+        .unwrap_or(0);
+    let movie_dur_ms = ((vid_ticks_out * movie_timescale as u64) / vid.timescale as u64).max(1) as u32;
 
     let mut moov_body = Vec::new();
     moov_body.extend_from_slice(&build_mvhd(movie_timescale, movie_dur_ms, (tracks.len() + 1) as u32));
 
-    let (out_w, out_h) = if vertical_9_16 {
+    let (out_w, out_h) = if spec.vertical_9_16 {
         let w = ((vid.height * 9) / 16) & !1;
         (w.max(360), vid.height.max(640))
     } else {
@@ -2066,7 +2309,8 @@ mod tests {
             .windows(3)
             .position(|w| w == [0x44, 0x89, 0x88])
             .expect("missing EBML duration element");
-        let dur_ms = f64::from_be_bytes(bytes[dur_pos + 3..dur_pos + 11].try_into().unwrap());
+        let dur_ticks = f64::from_be_bytes(bytes[dur_pos + 3..dur_pos + 11].try_into().unwrap());
+        let dur_ms = dur_ticks / 10.0;
         assert!(
             (dur_ms - 45_000.0).abs() < 1.0,
             "MKV segment duration must reflect relative clip length (~45000ms), got {dur_ms}"
@@ -2102,5 +2346,68 @@ mod tests {
             false,
         );
         assert!(mkv_err.is_err());
+    }
+
+    #[test]
+    fn edit_mp4_lossless_mutes_tracks_and_cuts_segments() {
+        let dir = std::env::temp_dir().join("rewind_edit_lossless_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let pkts = synthetic_h264_annexb_packets(6, 30);
+        mux_packets_to_mp4(&src, &pkts, 1920, 1080, 30, VideoCodec::H264, true).unwrap();
+
+        let src_bytes = fs::read(&src).unwrap();
+        let (_, _, src_tracks) = parse_mp4_tracks(&src_bytes).unwrap();
+        assert_eq!(src_tracks.iter().filter(|t| !t.is_video).count(), 2);
+
+        // 1. Mute mic track (ordinal 1)
+        let mute_mic = dir.join("mute_mic.mp4");
+        edit_mp4_lossless(
+            &src,
+            &mute_mic,
+            &ClipEditSpec {
+                start_secs: 0.0,
+                end_secs: 6.0,
+                muted_audio_tracks: &[1],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, _, mm_tracks) = parse_mp4_tracks(&fs::read(&mute_mic).unwrap()).unwrap();
+        assert_eq!(mm_tracks.iter().filter(|t| !t.is_video).count(), 1);
+
+        // 2. Mute all audio tracks
+        let mute_all = dir.join("mute_all.mp4");
+        edit_mp4_lossless(
+            &src,
+            &mute_all,
+            &ClipEditSpec {
+                start_secs: 0.0,
+                end_secs: 6.0,
+                muted_audio_tracks: &[0, 1],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, _, ma_tracks) = parse_mp4_tracks(&fs::read(&mute_all).unwrap()).unwrap();
+        assert_eq!(ma_tracks.iter().filter(|t| !t.is_video).count(), 0);
+
+        // 3. Cut middle segment (2.0..4.0) + silence audio range on track 0 (0.5..1.5)
+        let cut_out = dir.join("cut.mp4");
+        let meta = edit_mp4_lossless(
+            &src,
+            &cut_out,
+            &ClipEditSpec {
+                start_secs: 0.0,
+                end_secs: 6.0,
+                cut_ranges: &[(2.0, 4.0)],
+                audio_mute_ranges: &[(0, 0.5, 1.5)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(meta.duration_secs < 5.0 && meta.duration_secs >= 3.0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

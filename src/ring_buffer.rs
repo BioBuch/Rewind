@@ -17,47 +17,21 @@ pub struct EncodedPacket {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PacketMeta {
-    track: PacketTrack,
-    pts_100ns: i64,
-    dts_100ns: i64,
-    duration_100ns: i64,
-    is_idr_keyframe: bool,
-    offset: usize,
-    len: usize,
-}
-
-fn meta_intersects_range(meta: &PacketMeta, seg_start: usize, seg_end: usize) -> bool {
-    if seg_start >= seg_end {
-        return false;
-    }
-    if meta.len == 0 {
-        meta.offset >= seg_start && meta.offset < seg_end
-    } else {
-        meta.offset < seg_end && seg_start < meta.offset + meta.len
-    }
-}
-
 pub struct CompressedRingBuffer {
-    slab: Vec<u8>,
-    packets: VecDeque<PacketMeta>,
+    packets: VecDeque<EncodedPacket>,
     max_duration_100ns: i64,
     max_bytes_cap: usize,
     used_bytes: usize,
-    write_head: usize,
     latest_pts_100ns: i64,
 }
 
 impl CompressedRingBuffer {
     pub fn new(max_duration_secs: u32, max_bytes_cap: usize) -> Self {
         Self {
-            slab: Vec::new(),
-            packets: VecDeque::with_capacity(8192),
+            packets: VecDeque::new(),
             max_duration_100ns: (max_duration_secs.max(1) as i64) * 10_000_000,
             max_bytes_cap,
             used_bytes: 0,
-            write_head: 0,
             latest_pts_100ns: i64::MIN,
         }
     }
@@ -69,63 +43,26 @@ impl CompressedRingBuffer {
 
     pub fn set_budget(&mut self, max_duration_secs: u32, max_bytes_cap: usize) {
         self.max_duration_100ns = (max_duration_secs.max(1) as i64) * 10_000_000;
-        if self.max_bytes_cap != max_bytes_cap {
-            self.max_bytes_cap = max_bytes_cap;
-            if max_bytes_cap == 0 {
-                self.clear();
-            } else if self.slab.is_empty() {
-                // Lazily allocated on next preallocate/push.
-            } else if self.packets.is_empty() {
-                self.preallocate();
-            } else {
-                // Preserve existing packets when resizing the slab.
-                while self.used_bytes > max_bytes_cap && !self.packets.is_empty() {
-                    self.evict_front();
-                }
-                let mut new_slab = vec![0_u8; max_bytes_cap];
-                let mut new_head = 0_usize;
-                let mut new_used = 0_usize;
-                let mut kept = VecDeque::with_capacity(self.packets.len());
-                for mut pkt in self.packets.drain(..) {
-                    if new_head + pkt.len > max_bytes_cap {
-                        continue;
-                    }
-                    let src = &self.slab[pkt.offset..pkt.offset + pkt.len];
-                    new_slab[new_head..new_head + pkt.len].copy_from_slice(src);
-                    pkt.offset = new_head;
-                    new_head += pkt.len;
-                    new_used += pkt.len;
-                    kept.push_back(pkt);
-                }
-                self.slab = new_slab;
-                self.packets = kept;
-                self.write_head = if new_head == max_bytes_cap { 0 } else { new_head };
-                self.used_bytes = new_used;
-                self.evict_by_time();
-            }
-        } else {
-            self.evict_by_time();
+        self.max_bytes_cap = max_bytes_cap;
+        if max_bytes_cap == 0 {
+            self.clear();
+            return;
         }
+        while self.used_bytes > max_bytes_cap && !self.packets.is_empty() {
+            self.evict_front();
+        }
+        self.evict_by_time();
     }
 
     pub fn preallocate(&mut self) {
         if self.max_bytes_cap == 0 {
             self.clear();
-            return;
         }
-        if self.slab.len() == self.max_bytes_cap {
-            return;
-        }
-        self.packets.clear();
-        self.used_bytes = 0;
-        self.write_head = 0;
-        self.latest_pts_100ns = i64::MIN;
-        self.slab = vec![0_u8; self.max_bytes_cap];
     }
 
     fn evict_front(&mut self) {
         if let Some(removed) = self.packets.pop_front() {
-            self.used_bytes = self.used_bytes.saturating_sub(removed.len);
+            self.used_bytes = self.used_bytes.saturating_sub(removed.data.len());
         }
     }
 
@@ -148,77 +85,22 @@ impl CompressedRingBuffer {
         if self.max_bytes_cap == 0 || pkt_len > self.max_bytes_cap {
             return;
         }
-        if self.slab.len() != self.max_bytes_cap {
-            self.preallocate();
+        while self.used_bytes.saturating_add(pkt_len) > self.max_bytes_cap && !self.packets.is_empty() {
+            self.evict_front();
         }
-        let cap = self.slab.len();
-        if cap == 0 || pkt_len > cap {
-            return;
-        }
-
-        let early_wrap = match self.packets.front() {
-            None => true,
-            Some(f) => f.offset < self.write_head && f.offset >= pkt_len.max(self.used_bytes),
-        };
-        if early_wrap {
-            self.write_head = 0;
-        }
-
-        let offset = if pkt_len <= cap.saturating_sub(self.write_head) {
-            let start = self.write_head;
-            let end = start + pkt_len;
-            while let Some(front) = self.packets.front() {
-                if meta_intersects_range(front, start, end) {
-                    self.evict_front();
-                } else {
-                    break;
-                }
-            }
-            self.write_head = end;
-            start
-        } else {
-            let old_wh = self.write_head;
-            while let Some(front) = self.packets.front() {
-                if meta_intersects_range(front, old_wh, cap)
-                    || meta_intersects_range(front, 0, pkt_len)
-                {
-                    self.evict_front();
-                } else {
-                    break;
-                }
-            }
-            self.write_head = pkt_len;
-            0
-        };
-
-        if pkt_len > 0 {
-            self.slab[offset..offset + pkt_len].copy_from_slice(&packet.data);
-        }
-
         if self.latest_pts_100ns == i64::MIN || packet.pts_100ns > self.latest_pts_100ns {
             self.latest_pts_100ns = packet.pts_100ns;
         }
         self.used_bytes += pkt_len;
-        self.packets.push_back(PacketMeta {
-            track: packet.track,
-            pts_100ns: packet.pts_100ns,
-            dts_100ns: packet.dts_100ns,
-            duration_100ns: packet.duration_100ns,
-            is_idr_keyframe: packet.is_idr_keyframe,
-            offset,
-            len: pkt_len,
-        });
-
+        self.packets.push_back(packet);
         self.evict_by_time();
     }
 
     pub fn clear(&mut self) {
         self.packets.clear();
+        self.packets.shrink_to_fit();
         self.used_bytes = 0;
-        self.write_head = 0;
         self.latest_pts_100ns = i64::MIN;
-        self.slab = Vec::new();
-        self.slab.shrink_to_fit();
     }
 
     pub fn len(&self) -> usize {
@@ -258,32 +140,16 @@ impl CompressedRingBuffer {
 
         let start_pts = self.packets[start_idx].pts_100ns;
         let mut out = Vec::with_capacity(self.packets.len().saturating_sub(start_idx) + 16);
-        let push_meta = |meta: &PacketMeta, slab: &[u8], dst: &mut Vec<EncodedPacket>| {
-            let end = meta.offset + meta.len;
-            let data = if meta.len > 0 && end <= slab.len() {
-                slab[meta.offset..end].to_vec()
-            } else {
-                Vec::new()
-            };
-            dst.push(EncodedPacket {
-                track: meta.track,
-                pts_100ns: meta.pts_100ns,
-                dts_100ns: meta.dts_100ns,
-                duration_100ns: meta.duration_100ns,
-                is_idr_keyframe: meta.is_idr_keyframe,
-                data,
-            });
-        };
-        push_meta(&self.packets[start_idx], &self.slab, &mut out);
-        for meta in self.packets.iter().take(start_idx) {
-            if meta.track != PacketTrack::Video
-                && meta.pts_100ns.saturating_add(meta.duration_100ns) > start_pts
+        out.push(self.packets[start_idx].clone());
+        for pkt in self.packets.iter().take(start_idx) {
+            if pkt.track != PacketTrack::Video
+                && pkt.pts_100ns.saturating_add(pkt.duration_100ns) > start_pts
             {
-                push_meta(meta, &self.slab, &mut out);
+                out.push(pkt.clone());
             }
         }
-        for meta in self.packets.iter().skip(start_idx + 1) {
-            push_meta(meta, &self.slab, &mut out);
+        for pkt in self.packets.iter().skip(start_idx + 1) {
+            out.push(pkt.clone());
         }
         out
     }
@@ -339,14 +205,13 @@ mod tests {
         rb.clear();
         assert!(rb.is_empty());
         assert_eq!(rb.total_bytes(), 0);
-        assert_eq!(rb.slab.capacity(), 0);
+        assert_eq!(rb.packets.capacity(), 0);
     }
 
     #[test]
     fn circular_slab_wraps_and_evicts_without_corruption() {
         let mut rb = CompressedRingBuffer::new(120, 4096);
         rb.preallocate();
-        assert_eq!(rb.slab.len(), 4096);
 
         for i in 0_i64..20 {
             let tag = ((i % 200) + 1) as u8;
@@ -375,7 +240,6 @@ mod tests {
     fn early_wrap_keeps_touched_region_near_live_data() {
         let mut rb = CompressedRingBuffer::new(2, 64 * 1024 * 1024);
         rb.preallocate();
-        let mut max_head = 0_usize;
         for i in 0_i64..2000 {
             let tag = ((i % 200) + 1) as u8;
             rb.push(EncodedPacket {
@@ -386,9 +250,8 @@ mod tests {
                 is_idr_keyframe: i % 60 == 0,
                 data: vec![tag; 8192],
             });
-            max_head = max_head.max(rb.write_head);
         }
-        assert!(max_head <= rb.total_bytes() * 3, "max_head={max_head} live={}", rb.total_bytes());
+        assert!(rb.total_bytes() <= 64 * 1024 * 1024);
         let snap = rb.snapshot_from_nearest_idr(2);
         assert!(!snap.is_empty());
         assert!(snap[0].is_idr_keyframe);

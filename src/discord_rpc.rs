@@ -125,7 +125,7 @@ pub fn build_activity_strings(
     };
     match active_game {
         Some("Desktop") => ("Idle on Desktop".to_owned(), replay_lbl),
-        Some(_) => (replay_lbl, String::new()),
+        Some(g) => (format!("{g} With Rewind"), replay_lbl),
         None => ("Idle · Ready to Clip".to_owned(), replay_lbl),
     }
 }
@@ -141,7 +141,7 @@ pub fn build_set_activity_json(
     let mut activity = json!({
         "name": name,
         "details": details,
-        "status_display_type": 0,
+        "status_display_type": if name == "Rewind" { 0 } else { 2 },
         "timestamps": { "start": start_unix },
         "assets": {
             "large_image": "rewind_logo",
@@ -231,8 +231,8 @@ mod tests {
     #[test]
     fn encodes_discord_ipc_frame_and_activity_payload() {
         let (details, state) = build_activity_strings(Some("Fortnite"), true, "1080p", 120);
-        assert_eq!(details, "Replay On");
-        assert_eq!(state, "");
+        assert_eq!(details, "Fortnite With Rewind");
+        assert_eq!(state, "Replay On");
         let (d_desk, s_desk) = build_activity_strings(Some("Desktop"), false, "1080p", 120);
         assert_eq!(d_desk, "Idle on Desktop");
         assert_eq!(s_desk, "Replay Paused");
@@ -250,9 +250,9 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&frame[8..]).expect("valid json");
         assert_eq!(parsed["cmd"], "SET_ACTIVITY");
         assert_eq!(parsed["args"]["activity"]["name"], "Fortnite With Rewind");
-        assert_eq!(parsed["args"]["activity"]["details"], "Replay On");
-        assert!(parsed["args"]["activity"]["state"].is_null());
-        assert_eq!(parsed["args"]["activity"]["status_display_type"], 0);
+        assert_eq!(parsed["args"]["activity"]["details"], "Fortnite With Rewind");
+        assert_eq!(parsed["args"]["activity"]["state"], "Replay On");
+        assert_eq!(parsed["args"]["activity"]["status_display_type"], 2);
         assert_eq!(
             parsed["args"]["activity"]["buttons"][0]["label"],
             "Download Rewind"

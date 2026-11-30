@@ -13,9 +13,9 @@ use egui::{
 };
 use rewind::win_ffi::{apply_win11_rounded_corners_to_active_window, pick_install_folder_dialog};
 
-const PAYLOAD_REWIND_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_rewind.exe"));
+const PAYLOAD_REWIND_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rewind.exe.lzms"));
 const PAYLOAD_REWIND_DAEMON: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/payload_rewind_daemon.exe"));
+    include_bytes!(concat!(env!("OUT_DIR"), "/rewind-daemon.exe.lzms"));
 
 const BG_BASE: Color32 = Color32::from_rgb(9, 9, 11);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(250, 250, 250);
@@ -200,6 +200,47 @@ fn force_stop_rewind_fallback() {
     std::thread::sleep(std::time::Duration::from_millis(250));
 }
 
+fn decompress_lzms(compressed: &[u8], label: &str) -> Result<Vec<u8>, String> {
+    use windows::Win32::Storage::Compression::{
+        CloseDecompressor, CreateDecompressor, Decompress, COMPRESS_ALGORITHM_LZMS,
+    };
+
+    unsafe {
+        let mut handle = Default::default();
+        CreateDecompressor(COMPRESS_ALGORITHM_LZMS, None, &mut handle)
+            .map_err(|e| format!("Failed to initialize {label} decompressor: {e}"))?;
+
+        let mut decompressed_size: usize = 0;
+        let _ = Decompress(
+            handle,
+            Some(compressed.as_ptr().cast()),
+            compressed.len(),
+            None,
+            0,
+            Some(&mut decompressed_size),
+        );
+        if decompressed_size == 0 {
+            let _ = CloseDecompressor(handle);
+            return Err(format!("Failed to query {label} decompressed size"));
+        }
+
+        let mut out = vec![0u8; decompressed_size];
+        let mut actual_size: usize = 0;
+        let res = Decompress(
+            handle,
+            Some(compressed.as_ptr().cast()),
+            compressed.len(),
+            Some(out.as_mut_ptr().cast()),
+            out.len(),
+            Some(&mut actual_size),
+        );
+        let _ = CloseDecompressor(handle);
+        res.map_err(|e| format!("Failed to decompress {label}: {e}"))?;
+        out.truncate(actual_size);
+        Ok(out)
+    }
+}
+
 fn perform_install(
     install_dir: &str,
     portable: bool,
@@ -209,6 +250,8 @@ fn perform_install(
     if PAYLOAD_REWIND_UI.len() < 1024 || PAYLOAD_REWIND_DAEMON.len() < 1024 {
         return Err("Installer payloads are missing or incomplete".to_owned());
     }
+    let ui_bytes = decompress_lzms(PAYLOAD_REWIND_UI, "rewind.exe")?;
+    let daemon_bytes = decompress_lzms(PAYLOAD_REWIND_DAEMON, "rewind-daemon.exe")?;
     let trimmed = install_dir.trim().trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return Err("Please choose an install folder".to_owned());
@@ -227,16 +270,16 @@ fn perform_install(
     let ui_exe = target.join("rewind.exe");
     let daemon_exe = target.join("rewind-daemon.exe");
 
-    if write_with_retry(&ui_exe, PAYLOAD_REWIND_UI).is_err() {
+    if write_with_retry(&ui_exe, &ui_bytes).is_err() {
         force_stop_rewind_fallback();
-        write_with_retry(&ui_exe, PAYLOAD_REWIND_UI)
+        write_with_retry(&ui_exe, &ui_bytes)
             .map_err(|e| format!("Failed to write rewind.exe: {e}"))?;
     }
     progress.store(64, Ordering::Release);
 
-    if write_with_retry(&daemon_exe, PAYLOAD_REWIND_DAEMON).is_err() {
+    if write_with_retry(&daemon_exe, &daemon_bytes).is_err() {
         force_stop_rewind_fallback();
-        write_with_retry(&daemon_exe, PAYLOAD_REWIND_DAEMON)
+        write_with_retry(&daemon_exe, &daemon_bytes)
             .map_err(|e| format!("Failed to write rewind-daemon.exe: {e}"))?;
     }
     progress.store(78, Ordering::Release);

@@ -49,7 +49,7 @@ OBS Studio                     ████████████████�
 
 ### Capture & Performance
 - **Zero-Lag RAM Ring Buffer** — Keeps the last `15s`–`5m` in system RAM (`64–768 MB` budget) so your SSD isn't constantly worn down by temp writes.
-- **Zero-Copy GPU Capture & Encoding** — Captures via **Windows Graphics Capture (`WGC`)** and **DXGI Desktop Duplication** with automatic alt-tab/display recovery, keeping frames on the GPU (`D3D11` → `Media Foundation`, zero CPU readback) for **NVIDIA (`NVENC`)**, **AMD (`AMF`)**, and **Intel (`QuickSync`)** in `HEVC`, `AV1`, or `H.264` up to `4K 120fps`.
+- **Zero-Copy GPU Capture & Encoding** — Captures via **Windows Graphics Capture (`WGC`)** and **DXGI Desktop Duplication** with automatic alt-tab/display recovery, keeping frames on the GPU (`D3D11` → `Media Foundation`, zero CPU readback) with `OPTIMAL_QUALITY` color conversion and default **GPU CAS Sharpening** for **NVIDIA (`NVENC`)**, **AMD (`AMF`)**, and **Intel (`QuickSync`)** in `HEVC`, `AV1`, or `H.264` up to `4K 120fps`.
 - **GPU CAS Sharpening** — Optional Direct3D 11 Contrast-Adaptive Sharpening compute shader (`Light` / `Medium`) applied directly on the GPU before encoding.
 - **Toggle Manual Game & Screen Recording** — Start/stop continuous recording anytime from the top bar (`Rec`), global hotkey (`F10`), or tray menu with rising/falling start/stop audio chimes. Packets spool directly to disk so long recordings keep RAM usage flat.
 - **Post-Clip Reaction Buffer** — Add `+5s`, `+10s`, or `+15s` after pressing your save hotkey so you never cut off your friends' reactions.
@@ -63,7 +63,7 @@ OBS Studio                     ████████████████�
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.
 - **SQLite Clip Library & Auto-Cleanup** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and automatic cleanup of oldest non-favorite clips at your storage limit.
-- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (international layouts, Numpad, media keys), show live status on Discord Rich Presence, and update in one click from GitHub Releases.
+- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Toggle Instant Replay**, international layouts, Numpad, media keys), show live status on Discord Rich Presence, and update in one click from GitHub Releases.
 
 ## How Rewind Compares
 

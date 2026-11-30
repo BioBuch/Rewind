@@ -3452,6 +3452,16 @@ fn render_settings(
                             accent.color(),
                             || state.rebind_target = RebindTarget::ToggleRecording,
                         );
+                        settings_divider(ui);
+                        hotkey_row(
+                            ui,
+                            "Toggle Instant Replay",
+                            "Turn instant replay buffer on or off",
+                            &state.snapshot.config.hotkey_toggle_replay,
+                            state.rebind_target == RebindTarget::ToggleReplay,
+                            accent.color(),
+                            || state.rebind_target = RebindTarget::ToggleReplay,
+                        );
                     });
 
                     ui.add_space(18.0);
@@ -4726,21 +4736,27 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             let sz = img.size;
             let arc = std::sync::Arc::new(img);
             let img_data = egui::ImageData::Color(arc.clone());
+            let player_tex_opts = TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Linear,
+                mipmap_mode: Some(egui::TextureFilter::Linear),
+                ..TextureOptions::LINEAR
+            };
             if let Some(tex) = &mut state.player_texture {
                 if tex.size() == sz {
-                    tex.set(img_data, TextureOptions::LINEAR);
+                    tex.set(img_data, player_tex_opts);
                 } else {
                     *tex = ctx.load_texture(
                         format!("player_frame_{clip_id}"),
                         img_data,
-                        TextureOptions::LINEAR,
+                        player_tex_opts,
                     );
                 }
             } else {
                 state.player_texture = Some(ctx.load_texture(
                     format!("player_frame_{clip_id}"),
                     img_data,
-                    TextureOptions::LINEAR,
+                    player_tex_opts,
                 ));
             }
             state.last_player_frame = Some(arc);
@@ -4838,11 +4854,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         ctx.request_repaint();
     }
     let editor_t = editor_anim * editor_anim * (3.0 - 2.0 * editor_anim);
-    let smooth_pos = ctx.animate_value_with_time(
-        Id::new(("smooth_playhead", clip.id)),
-        state.player_pos_secs,
-        if state.player_playing { 0.045 } else { 0.0 },
-    );
+    let smooth_pos = state.player_pos_secs;
 
     let modal_w = 820.0_f32.min(screen.width() - 84.0).max(560.0);
     let content_w_est = (modal_w - 28.0).max(320.0);

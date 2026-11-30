@@ -310,8 +310,8 @@ impl AccentColor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SharpenLevel {
-    #[default]
     Off,
+    #[default]
     Light,
     Medium,
 }
@@ -330,8 +330,8 @@ impl SharpenLevel {
     pub fn strength(self) -> f32 {
         match self {
             Self::Off => 0.0,
-            Self::Light => 0.30,
-            Self::Medium => 0.55,
+            Self::Light => 0.42,
+            Self::Medium => 0.72,
         }
     }
 }
@@ -365,6 +365,8 @@ pub struct AppConfig {
     pub hotkey_add_bookmark: String,
     #[serde(default = "default_hotkey_toggle_recording")]
     pub hotkey_toggle_recording: String,
+    #[serde(default = "default_hotkey_toggle_replay")]
+    pub hotkey_toggle_replay: String,
 
     pub clips_folder: String,
     pub max_storage_gb: u32,
@@ -414,7 +416,7 @@ impl Default for AppConfig {
             codec: VideoCodec::Hevc,
             encoder_preference: EncoderPreference::Auto,
             rate_control: RateControl::Cqp,
-            cqp_qp: 22,
+            cqp_qp: 19,
             bitrate_mbps: 30,
             gop_secs: 2,
             container: ContainerFormat::Mp4,
@@ -429,6 +431,7 @@ impl Default for AppConfig {
             hotkey_toggle_mic: "Ctrl+M".to_owned(),
             hotkey_add_bookmark: "F9".to_owned(),
             hotkey_toggle_recording: default_hotkey_toggle_recording(),
+            hotkey_toggle_replay: default_hotkey_toggle_replay(),
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
             max_storage_gb: 100,
             auto_delete_oldest: true,
@@ -450,7 +453,7 @@ impl Default for AppConfig {
             discord_app_id: DEFAULT_DISCORD_APP_ID.to_owned(),
             clip_post_buffer_secs: 0,
             suppress_recording_close_prompt: false,
-            capture_sharpen: SharpenLevel::Off,
+            capture_sharpen: SharpenLevel::Light,
             auto_switch_to_game: false,
             profile_name: String::new(),
             profile_avatar_path: String::new(),
@@ -464,6 +467,10 @@ pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
 
 fn default_hotkey_toggle_recording() -> String {
     "F10".to_owned()
+}
+
+fn default_hotkey_toggle_replay() -> String {
+    "None".to_owned()
 }
 
 fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {

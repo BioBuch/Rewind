@@ -257,7 +257,7 @@ mod tests {
         let sharpened = cas_sharpen_pixel(0.6, 0.2, 0.6, 0.6, 0.2, 0.55);
         assert!(sharpened > 0.6 && sharpened <= 1.0);
         let cfg: AppConfig = serde_json::from_str("{}").unwrap_or_default();
-        assert_eq!(cfg.capture_sharpen, SharpenLevel::Off);
-        assert_eq!(SharpenLevel::Light.strength(), 0.30);
+        assert_eq!(cfg.capture_sharpen, SharpenLevel::Light);
+        assert_eq!(SharpenLevel::Light.strength(), 0.42);
     }
 }

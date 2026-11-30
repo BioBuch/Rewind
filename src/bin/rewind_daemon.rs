@@ -96,6 +96,7 @@ const HK_ID_SAVE: i32 = 1;
 const HK_ID_MIC: i32 = 2;
 const HK_ID_BOOKMARK: i32 = 3;
 const HK_ID_TOGGLE_RECORDING: i32 = 4;
+const HK_ID_TOGGLE_REPLAY: i32 = 5;
 const MENU_OPEN_UI: usize = 1001;
 const MENU_SAVE_CLIP: usize = 1002;
 const MENU_TOGGLE_REPLAY: usize = 1003;
@@ -326,16 +327,15 @@ fn trigger_save_clip(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
     let save_guard = SaveInFlightGuard;
     let post_secs = {
         let mut guard = core.lock().map_err(|_| "Mutex poisoned".to_owned())?;
+        if !guard.config.replay_on {
+            return Err("Replay is Off — turn Replay On to save clips.".to_owned());
+        }
         let has_capture_source =
             guard.active_game.is_some() || guard.manual_source.as_deref() == Some("Desktop");
         if !has_capture_source {
             return Err("No capture source active — launch a game or select Desktop.".to_owned());
         }
-        let post_secs = if guard.config.replay_on {
-            guard.config.clip_post_buffer_secs.min(15)
-        } else {
-            0
-        };
+        let post_secs = guard.config.clip_post_buffer_secs.min(15);
         if post_secs > 0 {
             guard.clip_flash_counter += 1;
             guard.push_event(format!("Capturing {post_secs}s post-clip..."));
@@ -776,7 +776,8 @@ fn handle_ipc_request(
             let hotkeys_changed = g.config.hotkey_save_clip != new_cfg.hotkey_save_clip
                 || g.config.hotkey_toggle_mic != new_cfg.hotkey_toggle_mic
                 || g.config.hotkey_add_bookmark != new_cfg.hotkey_add_bookmark
-                || g.config.hotkey_toggle_recording != new_cfg.hotkey_toggle_recording;
+                || g.config.hotkey_toggle_recording != new_cfg.hotkey_toggle_recording
+                || g.config.hotkey_toggle_replay != new_cfg.hotkey_toggle_replay;
 
             if new_cfg.auto_start_capture && !prev_auto && g.manual_source.is_none() {
                 g.manual_source = Some("Desktop".to_owned());
@@ -1466,7 +1467,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 }
 
 unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
-    for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING] {
+    for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING, HK_ID_TOGGLE_REPLAY] {
         let _ = UnregisterHotKey(hwnd, id);
     }
     for (id, combo) in [
@@ -1474,6 +1475,7 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         (HK_ID_MIC, cfg.hotkey_toggle_mic.as_str()),
         (HK_ID_BOOKMARK, cfg.hotkey_add_bookmark.as_str()),
         (HK_ID_TOGGLE_RECORDING, cfg.hotkey_toggle_recording.as_str()),
+        (HK_ID_TOGGLE_REPLAY, cfg.hotkey_toggle_replay.as_str()),
     ] {
         if let Some((mods, vk)) = parse_hotkey_combo(combo) {
             if let Err(e) = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk) {
@@ -1665,6 +1667,28 @@ unsafe extern "system" fn tray_wnd_proc(
                     });
                 }
             }
+            HK_ID_TOGGLE_REPLAY => {
+                if let Some(core) = TRAY_CORE.get() {
+                    if let Ok(mut g) = core.lock() {
+                        g.config.replay_on = !g.config.replay_on;
+                        let on = g.config.replay_on;
+                        let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+                        if let Ok(mut sink) = g.packet_sink.lock() {
+                            sink.keep_replay = on;
+                            if !on {
+                                sink.ring_buffer.clear();
+                                sink.sync_stats();
+                            }
+                        }
+                        g.push_event(if on {
+                            "Instant Replay turned On (hotkey)"
+                        } else {
+                            "Instant Replay turned Off (hotkey)"
+                        });
+                    }
+                    play_clip_chime();
+                }
+            }
             _ => {}
         }
         return LRESULT(0);
@@ -1795,7 +1819,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING] {
+        for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING, HK_ID_TOGGLE_REPLAY] {
             let _ = UnregisterHotKey(hwnd, id);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);

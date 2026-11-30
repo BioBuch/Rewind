@@ -94,6 +94,7 @@ pub enum RebindTarget {
     ToggleMic,
     AddBookmark,
     ToggleRecording,
+    ToggleReplay,
 }
 
 #[derive(Debug, Clone)]
@@ -1213,6 +1214,7 @@ impl RewindUiState {
             RebindTarget::ToggleMic => self.snapshot.config.hotkey_toggle_mic = combo,
             RebindTarget::AddBookmark => self.snapshot.config.hotkey_add_bookmark = combo,
             RebindTarget::ToggleRecording => self.snapshot.config.hotkey_toggle_recording = combo,
+            RebindTarget::ToggleReplay => self.snapshot.config.hotkey_toggle_replay = combo,
             RebindTarget::None => return,
         }
         self.rebind_target = RebindTarget::None;

@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -178,7 +178,7 @@ impl DxvaVideoBlitter {
                 },
                 OutputWidth: out_w,
                 OutputHeight: out_h,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
             };
             let enumerator = self
                 .video_device
@@ -217,6 +217,8 @@ impl DxvaVideoBlitter {
                 .VideoProcessorSetStreamColorSpace(&processor, 0, &stream_cs);
             self.video_context
                 .VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            self.video_context
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
             let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,

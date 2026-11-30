@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -1032,7 +1032,7 @@ unsafe fn create_nv12_video_processor(
         OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
         OutputWidth: out_w,
         OutputHeight: out_h,
-        Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
     };
     let enumerator = vdev.CreateVideoProcessorEnumerator(&content)?;
     let processor = vdev.CreateVideoProcessor(&enumerator, 0)?;
@@ -1062,6 +1062,7 @@ unsafe fn create_nv12_video_processor(
         _bitfield: (1 << 2) | (1 << 4),
     };
     vctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+    vctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
     let tex_desc = D3D11_TEXTURE2D_DESC {
         Width: out_w,
@@ -1288,12 +1289,12 @@ unsafe fn apply_codec_api_settings(mft: &IMFTransform, fps: u32, cfg: &AppConfig
         };
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(rc_mode));
         if cfg.rate_control == RateControl::Cqp {
-            let qp_u32 = cfg.cqp_qp.clamp(12, 32);
+            let qp_u32 = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
             let quality = (100_u32).saturating_sub(qp_u32 * 2).clamp(35, 95);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(quality));
             let qp_i = qp_u32 as u64;
-            let qp_p = (qp_u32 + 1).min(34) as u64;
-            let qp_b = (qp_u32 + 4).min(38) as u64;
+            let qp_p = qp_u32 as u64;
+            let qp_b = (qp_u32 + 1).min(34) as u64;
             let packed_qp = qp_i | (qp_p << 16) | (qp_b << 32);
             if codec_api
                 .SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(packed_qp))
@@ -1314,8 +1315,10 @@ unsafe fn apply_codec_api_settings(mft: &IMFTransform, fps: u32, cfg: &AppConfig
         let low_lat = cfg.rate_control == RateControl::Cqp;
         let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(low_lat));
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0_u32));
-        let qvs = if cfg.rate_control == RateControl::Cqp || fps > 60 {
+        let qvs = if fps > 60 {
             0_u32
+        } else if cfg.rate_control == RateControl::Cqp {
+            50_u32
         } else {
             33_u32
         };

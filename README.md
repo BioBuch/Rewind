@@ -4,7 +4,7 @@
 
 # Rewind
 
-**A fast, local-only clipping software for Windows 11.**
+**Rewind Clipper — a fast, local-only game clipper and clipping software for Windows 11.**
 
 [![Release](https://img.shields.io/github/v/release/BioBuch/Rewind?label=latest)](https://github.com/BioBuch/Rewind/releases)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/HfXe7dwFXV)

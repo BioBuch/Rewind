@@ -87,18 +87,22 @@ fn detect_existing_install() -> Option<(String, bool)> {
     None
 }
 
+fn default_install_target() -> (String, bool) {
+    detect_existing_install().unwrap_or_else(|| {
+        let dir = std::env::var("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("Programs").join("Rewind"))
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Rewind"))
+            .to_string_lossy()
+            .into_owned();
+        (dir, false)
+    })
+}
+
 impl InstallerApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         apply_visuals(&cc.egui_ctx);
-        let (default_dir, portable) = detect_existing_install().unwrap_or_else(|| {
-            let dir = std::env::var("LOCALAPPDATA")
-                .map(|p| PathBuf::from(p).join("Programs").join("Rewind"))
-                .unwrap_or_else(|_| PathBuf::from(r"C:\Rewind"))
-                .to_string_lossy()
-                .into_owned();
-            (dir, false)
-        });
+        let (default_dir, portable) = default_install_target();
         let logo_blue_rgba =
             rewind::app_icon::render_icon_rgba(rewind::config::AccentColor::Blue.color(), 128);
         let logo_blue_tex = cc.egui_ctx.load_texture(
@@ -136,7 +140,7 @@ impl InstallerApp {
         let p_bg = Arc::clone(&progress);
         let r_bg = Arc::clone(&result);
         std::thread::spawn(move || {
-            let res = perform_install(&dir, portable, fresh_install, &p_bg);
+            let res = perform_install(&dir, portable, fresh_install, &p_bg, true);
             if let Ok(mut guard) = r_bg.lock() {
                 *guard = Some(res);
             }
@@ -246,6 +250,7 @@ fn perform_install(
     portable: bool,
     fresh_install: bool,
     progress: &AtomicU32,
+    launch_ui: bool,
 ) -> Result<String, String> {
     if PAYLOAD_REWIND_UI.len() < 1024 || PAYLOAD_REWIND_DAEMON.len() < 1024 {
         return Err("Installer payloads are missing or incomplete".to_owned());
@@ -342,7 +347,9 @@ fn perform_install(
     }
 
     let _ = Command::new(&daemon_exe).current_dir(&target).spawn();
-    let _ = Command::new(&ui_exe).current_dir(&target).spawn();
+    if launch_ui {
+        let _ = Command::new(&ui_exe).current_dir(&target).spawn();
+    }
     progress.store(100, Ordering::Release);
 
     Ok(dir_str)
@@ -1220,6 +1227,14 @@ fn run_uninstall() {
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--uninstall") {
         run_uninstall();
+        return Ok(());
+    }
+    if std::env::args().any(|a| matches!(a.as_str(), "--silent" | "--quiet" | "/S" | "/s")) {
+        let (dir, portable) = default_install_target();
+        let progress = AtomicU32::new(0);
+        if perform_install(&dir, portable, false, &progress, false).is_err() {
+            std::process::exit(1);
+        }
         return Ok(());
     }
     let icon_rgba =

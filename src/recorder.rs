@@ -4,13 +4,11 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
 
 pub struct RecordingSpooler {
     spool_path: PathBuf,
-    started_at: Instant,
     tx: Option<Sender<EncodedPacket>>,
     writer_handle: Option<JoinHandle<Result<u64, String>>>,
     finished: bool,
@@ -59,7 +57,6 @@ impl RecordingSpooler {
 
         Ok(Self {
             spool_path,
-            started_at: Instant::now(),
             tx: Some(tx),
             writer_handle: Some(writer_handle),
             finished: false,
@@ -70,10 +67,6 @@ impl RecordingSpooler {
         if let Some(tx) = &self.tx {
             let _ = tx.send(pkt);
         }
-    }
-
-    pub fn elapsed_secs(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
     }
 
     pub fn finish(mut self) -> Result<(PathBuf, Vec<EncodedPacket>), String> {

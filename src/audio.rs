@@ -152,7 +152,6 @@ struct RawBlobPropVariant {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveAudioSession {
-    pub pid: u32,
     pub root_pid: u32,
     pub exe_name: String,
     pub active: bool,
@@ -215,7 +214,6 @@ pub fn enumerate_active_audio_sessions() -> Vec<ActiveAudioSession> {
         for (pid, active) in raw {
             if let Some((_, exe_name, root_pid)) = resolved.iter().find(|(p, _, _)| *p == pid) {
                 out.push(ActiveAudioSession {
-                    pid,
                     root_pid: *root_pid,
                     exe_name: exe_name.clone(),
                     active,
@@ -488,10 +486,6 @@ pub struct WasapiTrackStream {
 impl WasapiTrackStream {
     pub fn event_handle(&self) -> Option<HANDLE> {
         self.event_handle
-    }
-
-    pub fn open_system_loopback_fallback() -> Option<Self> {
-        Self::open_loopback("Default System Output")
     }
 
     pub fn open_process_loopback(

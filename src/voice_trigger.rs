@@ -131,10 +131,6 @@ pub fn build_kws_keywords_buf_for_lang(_en_phone_txt: &str, lang: AppLanguage) -
     lines.join("\n")
 }
 
-pub fn build_kws_keywords_buf(en_phone_txt: &str, _phrase: &str) -> String {
-    build_kws_keywords_buf_for_lang(en_phone_txt, AppLanguage::English)
-}
-
 pub struct VoiceTriggerGate {
     target_norm: String,
     aliases: Vec<String>,
@@ -214,10 +210,6 @@ impl VoiceTriggerManager {
         }
     }
 
-    pub fn is_running(&self) -> bool {
-        self.worker.is_some()
-    }
-
     pub fn status(&self) -> Option<String> {
         self.status.lock().ok().and_then(|g| g.clone())
     }
@@ -247,16 +239,6 @@ impl VoiceTriggerManager {
 
     pub fn sync(&mut self, enabled: bool, phrase: &str, on_trigger: Arc<dyn Fn() + Send + Sync>) {
         self.sync_with_lang(enabled, phrase, "", AppLanguage::English, on_trigger);
-    }
-
-    pub fn sync_with_mic(
-        &mut self,
-        enabled: bool,
-        phrase: &str,
-        mic_device: &str,
-        on_trigger: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        self.sync_with_lang(enabled, phrase, mic_device, AppLanguage::English, on_trigger);
     }
 
     pub fn sync_with_lang(

@@ -39,11 +39,6 @@ impl CompressedRingBuffer {
         }
     }
 
-    pub fn set_max_duration_secs(&mut self, secs: u32) {
-        self.max_duration_100ns = (secs.max(1) as i64) * 10_000_000;
-        self.evict_by_time();
-    }
-
     pub fn set_budget(&mut self, max_duration_secs: u32, max_bytes_cap: usize) {
         self.max_duration_100ns = (max_duration_secs.max(1) as i64) * 10_000_000;
         self.max_bytes_cap = max_bytes_cap;
@@ -67,10 +62,6 @@ impl CompressedRingBuffer {
         if self.packets.capacity() < want {
             self.packets.reserve(want.saturating_sub(self.packets.len()));
         }
-    }
-
-    pub fn packet_capacity(&self) -> usize {
-        self.packets.capacity()
     }
 
     fn evict_front(&mut self) {

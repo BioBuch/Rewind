@@ -237,18 +237,3 @@ impl GpuSharpener {
         }
     }
 }
-
-pub fn cas_sharpen_pixel(c: f32, n: f32, s: f32, w: f32, e: f32, strength: f32) -> f32 {
-    if strength <= 0.0 {
-        return c.clamp(0.0, 1.0);
-    }
-    let min_l = c.min(n.min(s).min(w.min(e)));
-    let max_l = c.max(n.max(s).max(w.max(e)));
-    let amp = (min_l.min(1.0 - max_l) / max_l.max(1e-5))
-        .clamp(0.0, 1.0)
-        .sqrt();
-    let peak = -1.0 / (8.0 + (5.0 - 8.0) * strength.clamp(0.0, 1.0));
-    let weight = amp * peak;
-    let inv = 1.0 / (1.0 + 4.0 * weight);
-    ((c + (n + s + w + e) * weight) * inv).clamp(0.0, 1.0)
-}

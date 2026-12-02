@@ -155,23 +155,6 @@ fn prune_old_discord_exports(dir: &Path, keep: usize) {
     }
 }
 
-pub fn encode_for_discord(
-    src_path: &Path,
-    out_path: &Path,
-    trim_range: Option<(f32, f32)>,
-    duration_hint_secs: f32,
-    progress_pct: &Arc<AtomicU32>,
-) -> Result<(PathBuf, u64), String> {
-    encode_for_discord_cancellable(
-        src_path,
-        out_path,
-        trim_range,
-        duration_hint_secs,
-        progress_pct,
-        &AtomicBool::new(false),
-    )
-}
-
 pub fn encode_for_discord_with_mix(
     src_path: &Path,
     out_path: &Path,
@@ -458,7 +441,7 @@ fn decode_mixed_audio(
     let has_master = track_names.len() >= 2
         && track_names
             .first()
-            .is_some_and(|n| n.eq_ignore_ascii_case("Master Mix"));
+            .is_some_and(|n| crate::remuxer::is_mix_track_name(n));
     let mut ordered: Vec<u32> = indices.to_vec();
     if ordered.len() > 1 {
         ordered.reverse();

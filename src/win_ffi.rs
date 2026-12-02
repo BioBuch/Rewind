@@ -413,13 +413,30 @@ pub fn pick_exe_file_dialog() -> Option<String> {
     pick_path_dialog(false, "Select Game Executable (.exe)", true)
 }
 
-pub fn reveal_in_explorer(file_path: &str) {
+pub fn reveal_in_explorer(file_path: &str) -> bool {
     let p = Path::new(file_path);
-    if p.exists() {
-        let arg = format!("/select,\"{}\"", file_path);
-        let _ = Command::new("explorer.exe").raw_arg_compat(&arg).spawn();
+    let v_p = verbatim_path(p);
+    let plain = file_path
+        .strip_prefix(r"\\?\UNC\")
+        .map(|s| format!(r"\\{s}"))
+        .or_else(|| file_path.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| file_path.to_owned());
+    if v_p.exists() {
+        let arg = format!("/select,\"{plain}\"");
+        Command::new("explorer.exe").raw_arg_compat(&arg).spawn().is_ok()
     } else if let Some(parent) = p.parent() {
-        let _ = Command::new("explorer.exe").arg(parent).spawn();
+        let v_parent = verbatim_path(parent);
+        if v_parent.exists() {
+            let plain_parent = Path::new(&plain)
+                .parent()
+                .map(|pp| pp.to_string_lossy().into_owned())
+                .unwrap_or(plain);
+            Command::new("explorer.exe").arg(plain_parent).spawn().is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
     }
 }
 

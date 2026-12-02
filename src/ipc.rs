@@ -51,7 +51,6 @@ pub struct DaemonSnapshot {
     pub replay_on: bool,
     pub capture_active: bool,
     pub active_game: Option<String>,
-    pub active_pid: Option<u32>,
     pub manual_source: Option<String>,
     pub ring_buffer_bytes: usize,
     pub clips: Vec<ClipRecord>,
@@ -113,7 +112,6 @@ pub enum IpcRequest {
         track_volumes: Vec<(usize, f32)>,
     },
     PickFolder,
-    RevealClip { id: i64 },
     SyncLibrary,
     ScanExternalClips,
     ReprobeEncoder,
@@ -241,10 +239,6 @@ pub fn try_get_snapshot_once() -> (bool, Option<DaemonSnapshot>) {
         Ok(resp) => (true, resp.snapshot),
         Err(_) => (false, None),
     }
-}
-
-pub fn ensure_daemon_running() -> bool {
-    ensure_daemon_running_with_snapshot().0
 }
 
 pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {

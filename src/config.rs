@@ -179,23 +179,9 @@ impl VideoQuality {
         }
     }
 
-    pub fn from_parts(res: Resolution, fps: FrameRate) -> Option<Self> {
-        match (res, fps) {
-            (Resolution::P1080, FrameRate::Fps60) => Some(VideoQuality::Fhd60),
-            (Resolution::P1080, FrameRate::Fps120) => Some(VideoQuality::Fhd120),
-            (Resolution::P1440, FrameRate::Fps60) => Some(VideoQuality::Qhd60),
-            (Resolution::K4, FrameRate::Fps60) => Some(VideoQuality::Uhd60),
-            _ => None,
-        }
-    }
-
     pub fn pixel_rate(self) -> u64 {
         let (res, fps) = self.parts();
         fps.pixel_rate(res)
-    }
-
-    pub fn fits_budget(self, budget_pixels_per_sec: u64) -> bool {
-        fits_encode_budget(self.pixel_rate(), budget_pixels_per_sec)
     }
 }
 
@@ -327,16 +313,6 @@ impl ClipLength {
         }
     }
 
-    pub fn long_suffix(self) -> &'static str {
-        match self {
-            ClipLength::Sec15 => "(15 seconds)",
-            ClipLength::Sec30 => "(30 seconds)",
-            ClipLength::Min1 => "(1 minute)",
-            ClipLength::Min2 => "(2 minutes)",
-            ClipLength::Min5 => "(5 minutes)",
-        }
-    }
-
     pub fn settings_label(self) -> &'static str {
         match self {
             ClipLength::Sec15 => "15 seconds",
@@ -434,6 +410,8 @@ pub struct AppConfig {
     pub clip_editor_enabled: bool,
     #[serde(alias = "multi_track_audio")]
     pub separate_audio_tracks: bool,
+    #[serde(default)]
+    pub audio_tracks_v2_migrated: bool,
     #[serde(default)]
     pub excluded_apps: Vec<String>,
     #[serde(default = "default_voice_comms_app")]
@@ -559,7 +537,8 @@ impl Default for AppConfig {
             mic_enabled: true,
             mic_volume: 85,
             clip_editor_enabled: false,
-            separate_audio_tracks: true,
+            separate_audio_tracks: false,
+            audio_tracks_v2_migrated: true,
             excluded_apps: Vec::new(),
             voice_comms_app: default_voice_comms_app(),
             voice_track_enabled: default_voice_track_enabled(),
@@ -648,6 +627,10 @@ fn default_voice_clip_phrase() -> String {
 }
 
 pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
+    if !cfg.audio_tracks_v2_migrated {
+        cfg.separate_audio_tracks = false;
+        cfg.audio_tracks_v2_migrated = true;
+    }
     if cfg.discord_app_id.trim().is_empty() {
         cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
     }
@@ -696,13 +679,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
 }
 
 impl AppConfig {
-    pub fn is_portable() -> bool {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("portable.flag").exists()))
-            .unwrap_or(false)
-    }
-
     pub fn app_data_dir() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -849,39 +825,11 @@ impl AppConfig {
         )
     }
 
-    pub fn downgrade_to_encode_budget(&mut self, budget_pixels_per_sec: u64) -> bool {
-        if self.fits_encode_budget(budget_pixels_per_sec) || self.resolution.is_native() {
-            return false;
-        }
-        let candidates = [
-            (Resolution::P1440, FrameRate::Fps60),
-            (Resolution::P1080, FrameRate::Fps120),
-            (Resolution::P1080, FrameRate::Fps60),
-        ];
-        let (res, fps) = candidates
-            .into_iter()
-            .find(|(res, fps)| {
-                crate::config::fits_encode_budget(
-                    fps.pixel_rate(*res),
-                    budget_pixels_per_sec,
-                )
-            })
-            .unwrap_or((Resolution::P1080, FrameRate::Fps60));
-        self.resolution = res;
-        self.fps = fps;
-        true
-    }
-
     pub fn effective_accent_color(&self) -> Color32 {
         if let Some([r, g, b]) = self.custom_accent_rgb {
             return Color32::from_rgb(r, g, b);
         }
         self.accent_color.color()
-    }
-
-    pub fn effective_soft_bg(&self) -> Color32 {
-        let c = self.effective_accent_color();
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 38)
     }
 }
 

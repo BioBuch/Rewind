@@ -44,16 +44,6 @@ impl NavTab {
             NavTab::Settings => "settings",
         }
     }
-
-    pub fn parse_saved(s: &str) -> Self {
-        match s {
-            "all_clips" => NavTab::AllClips,
-            "favorites" => NavTab::Favorites,
-            "folders" => NavTab::Folders,
-            "settings" => NavTab::Settings,
-            _ => NavTab::Home,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +261,8 @@ fn enqueue_game_art_fetch(
 pub struct RewindUiState {
     pub snapshot: DaemonSnapshot,
     pub daemon_connected: bool,
+    pub snapshot_loaded: bool,
+    pub daemon_connecting_since: Option<f64>,
     pub last_poll_secs: f64,
 
     pub active_tab: NavTab,
@@ -341,6 +333,7 @@ pub struct RewindUiState {
     pub edit_selected_vid_seg: Option<(f32, f32)>,
     pub edit_selected_aud_seg: Option<(usize, f32, f32)>,
     pub edit_discard_prompt_open: bool,
+    pub trim_replace_confirm: Option<i64>,
 
     pub bg_cache_key: Option<(String, u32)>,
     pub bg_texture: Option<TextureHandle>,
@@ -403,8 +396,10 @@ impl RewindUiState {
                 let _ = ensure_daemon_running_with_snapshot();
             });
         }
+        let snapshot_loaded = connected && initial_snap.is_some();
         let snapshot = initial_snap.unwrap_or_else(empty_snapshot);
         let mut state = Self::from_initial_snapshot(connected, snapshot, true);
+        state.snapshot_loaded = snapshot_loaded;
         state.trigger_update_check(false);
         state
     }
@@ -444,15 +439,11 @@ impl RewindUiState {
             });
         }
 
-        let init_tab = snapshot
-            .config
-            .last_tab
-            .as_deref()
-            .map(NavTab::parse_saved)
-            .unwrap_or(NavTab::Home);
+        let init_tab = NavTab::Home;
         Self {
             snapshot,
             daemon_connected: connected,
+            snapshot_loaded: false,
             last_poll_secs: 0.0,
             snapshot_inflight,
             ipc_mutations_inflight,
@@ -523,6 +514,7 @@ impl RewindUiState {
             edit_selected_vid_seg: None,
             edit_selected_aud_seg: None,
             edit_discard_prompt_open: false,
+            trim_replace_confirm: None,
             modal_blur_tex: None,
             modal_blur_requested_at: None,
 
@@ -545,6 +537,7 @@ impl RewindUiState {
             game_cover_tx,
 
             restarting_from_pid: None,
+            daemon_connecting_since: None,
             daemon_restart_started_at: 0.0,
             pending_config_update: None,
             pending_config_at: 0.0,
@@ -577,6 +570,7 @@ impl RewindUiState {
     }
 
     fn apply_snapshot(&mut self, snap: DaemonSnapshot, now_secs: f64) {
+        self.snapshot_loaded = true;
         if snap.clip_flash_counter > self.last_seen_flash_counter {
             self.last_seen_flash_counter = snap.clip_flash_counter;
             self.clip_flash_start = Some(now_secs);
@@ -860,9 +854,10 @@ impl RewindUiState {
                         self.external_preview_idx = None;
                     }
                     if let Some(msg) = resp.message {
-                        if msg.contains("Trimmed") {
+                        if msg.contains("Trimmed") || msg.contains("Saved edits to") {
                             self.thumb_cache.clear();
-        self.thumb_lru.clear();
+                            self.thumb_lru.clear();
+                            self.thumb_inflight.clear();
                         }
                         self.status_banner = Some((msg, now_secs));
                     }
@@ -1271,6 +1266,7 @@ impl RewindUiState {
         self.edit_selected_vid_seg = None;
         self.edit_selected_aud_seg = None;
         self.edit_discard_prompt_open = false;
+        self.trim_replace_confirm = None;
         self.modal_fullscreen = false;
         self.player_texture = None;
         self.player_texture_nearest = false;
@@ -1555,6 +1551,12 @@ impl RewindUiState {
         None
     }
 
+    pub fn invalidate_thumb_cache(&mut self, thumb_path: &str) {
+        self.thumb_cache.remove(thumb_path);
+        self.thumb_lru.retain(|k| k != thumb_path);
+        self.thumb_inflight.remove(thumb_path);
+    }
+
     pub fn clear_game_icon_cache(&mut self) {
         self.game_icon_cache.clear();
         self.game_icon_inflight.clear();
@@ -1690,7 +1692,6 @@ fn empty_snapshot() -> DaemonSnapshot {
         replay_on: false,
         capture_active: false,
         active_game: None,
-        active_pid: None,
         manual_source: None,
         ring_buffer_bytes: 0,
         clips: Vec::new(),

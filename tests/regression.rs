@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rewind::config::{normalize_loaded_config, AppConfig, ClipLength, ContainerFormat, VideoCodec};
 use rewind::library::ClipLibrary;
 use rewind::remuxer::{
-    edit_mp4_lossless, mux_packets_to_file, mux_packets_to_mp4, probe_mp4_metadata, ClipEditSpec,
+    edit_mp4_lossless, is_mix_track_name, mux_packets_to_file, mux_packets_to_mp4,
+    probe_mp4_audio_track_names, probe_mp4_metadata, ClipEditSpec, MIX_TRACK_NAME,
 };
 use rewind::ring_buffer::{CompressedRingBuffer, EncodedPacket, PacketTrack};
 
@@ -259,4 +260,133 @@ fn long_path_over_260_and_worker_catch_unwind() {
     assert!(caught.is_err(), "panic=unwind must allow catch_unwind to catch");
 
     let _ = fs::remove_dir_all(rewind::win_ffi::verbatim_path(&base));
+}
+
+fn inspect_audio_tkhd_flags_and_groups(mp4_bytes: &[u8]) -> Vec<(String, u8, u16)> {
+    fn iter_boxes(buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut out = Vec::new();
+        let mut off = 0_usize;
+        while off + 8 <= buf.len() {
+            let size32 = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+            let tag = [buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]];
+            if size32 < 8 || off + size32 > buf.len() {
+                break;
+            }
+            out.push((tag, &buf[off + 8..off + size32]));
+            off += size32;
+        }
+        out
+    }
+    let Some((_, moov)) = iter_boxes(mp4_bytes).into_iter().find(|(t, _)| t == b"moov") else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for (tag, trak) in iter_boxes(moov) {
+        if tag != *b"trak" {
+            continue;
+        }
+        let mut flags_byte = 0_u8;
+        let mut alt_group = 0_u16;
+        let mut is_audio = false;
+        let mut handler_name = String::new();
+        for (tt, tb) in iter_boxes(trak) {
+            if tt == *b"tkhd" && tb.len() >= 36 {
+                flags_byte = tb[3];
+                alt_group = u16::from_be_bytes([tb[34], tb[35]]);
+            } else if tt == *b"mdia" {
+                for (mt, mb) in iter_boxes(tb) {
+                    if mt == *b"hdlr" && mb.len() >= 24 {
+                        is_audio = &mb[8..12] == b"soun";
+                        let raw = &mb[24..];
+                        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        handler_name = String::from_utf8_lossy(&raw[..end]).into_owned();
+                    }
+                }
+            }
+        }
+        if is_audio {
+            result.push((handler_name, flags_byte, alt_group));
+        }
+    }
+    result
+}
+
+#[test]
+fn multitrack_mix_name_and_trim_keeps_stems_disabled() {
+    assert!(is_mix_track_name("Master Mix"));
+    assert!(is_mix_track_name(MIX_TRACK_NAME));
+    assert!(is_mix_track_name("rewind mix"));
+    assert!(!is_mix_track_name("Game Audio"));
+
+    let dir = make_temp_dir("multitrack");
+    let fps = 30_u32;
+    let frame_dur = 10_000_000_i64 / fps as i64;
+    let mut packets = Vec::new();
+    for i in 0..60_usize {
+        packets.push(make_h264_packet(i, i % 15 == 0, (i as i64) * frame_dur, frame_dur));
+    }
+    let pcm_1s = vec![0_u8; 48_000 * 4];
+    for sec in 0..2_i64 {
+        packets.push(EncodedPacket {
+            track: PacketTrack::GameAudio,
+            pts_100ns: sec * 10_000_000,
+            dts_100ns: sec * 10_000_000,
+            duration_100ns: 10_000_000,
+            is_idr_keyframe: false,
+            data: Arc::from(pcm_1s.clone()),
+        });
+        packets.push(EncodedPacket {
+            track: PacketTrack::MicAudio,
+            pts_100ns: sec * 10_000_000,
+            dts_100ns: sec * 10_000_000,
+            duration_100ns: 10_000_000,
+            is_idr_keyframe: false,
+            data: Arc::from(pcm_1s.clone()),
+        });
+    }
+
+    let single_path = dir.join("single.mp4");
+    mux_packets_to_mp4(&single_path, &packets, 640, 360, fps, VideoCodec::H264, false)
+        .expect("mux single");
+    assert_eq!(probe_mp4_audio_track_names(&single_path), vec!["Rewind Mix"]);
+    let single_trimmed = dir.join("single_trim.mp4");
+    edit_mp4_lossless(
+        &single_path,
+        &single_trimmed,
+        &ClipEditSpec {
+            start_secs: 0.0,
+            end_secs: 1.5,
+            ..Default::default()
+        },
+    )
+    .expect("trim single");
+    let single_info = inspect_audio_tkhd_flags_and_groups(&fs::read(&single_trimmed).unwrap());
+    assert_eq!(single_info.len(), 1);
+    assert_eq!(single_info[0].1 & 0x01, 0x01);
+
+    let multi_path = dir.join("multi.mp4");
+    mux_packets_to_mp4(&multi_path, &packets, 640, 360, fps, VideoCodec::H264, true)
+        .expect("mux multi");
+    let multi_trimmed = dir.join("multi_trim.mp4");
+    edit_mp4_lossless(
+        &multi_path,
+        &multi_trimmed,
+        &ClipEditSpec {
+            start_secs: 0.0,
+            end_secs: 1.5,
+            ..Default::default()
+        },
+    )
+    .expect("trim multi");
+    let multi_info = inspect_audio_tkhd_flags_and_groups(&fs::read(&multi_trimmed).unwrap());
+    assert!(multi_info.len() >= 2);
+    assert!(is_mix_track_name(&multi_info[0].0));
+    assert_eq!(multi_info[0].1 & 0x01, 0x01);
+    assert_eq!(multi_info[0].2, 0);
+    for stem in &multi_info[1..] {
+        assert_eq!(stem.1 & 0x01, 0x00, "stem {} must stay disabled", stem.0);
+        assert_eq!(stem.2, 1, "stem {} must stay in alternate_group=1", stem.0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

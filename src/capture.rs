@@ -97,15 +97,10 @@ pub struct HardwareInfo {
     pub encoder_backend: String,
     #[serde(default)]
     pub vendor: String,
-    #[serde(default)]
-    pub encoder_name: String,
-    #[serde(default)]
-    pub zero_copy: bool,
     pub vram_mb: u32,
     pub supports_hevc: bool,
     pub supports_av1: bool,
     pub supports_h264: bool,
-    pub wgc_available: bool,
     #[serde(default)]
     pub encode_budget_pixels_per_sec: u64,
 }
@@ -117,13 +112,10 @@ impl Default for HardwareInfo {
             vendor_id: 0,
             encoder_backend: "Hardware MFT".to_owned(),
             vendor: "Unknown".to_owned(),
-            encoder_name: String::new(),
-            zero_copy: false,
             vram_mb: 0,
             supports_hevc: false,
             supports_av1: false,
             supports_h264: true,
-            wgc_available: false,
             encode_budget_pixels_per_sec: 0,
         }
     }
@@ -158,10 +150,6 @@ impl HardwareInfo {
 
     pub fn fits_pixel_rate(&self, pixels_per_sec: u64) -> bool {
         crate::config::fits_encode_budget(pixels_per_sec, self.encode_budget_pixels_per_sec)
-    }
-
-    pub fn supports_mode(&self, res: Resolution, fps: FrameRate) -> bool {
-        self.fits_pixel_rate(fps.pixel_rate(res))
     }
 }
 
@@ -263,10 +251,7 @@ fn ensure_mf_started() -> bool {
 }
 
 pub fn detect_hardware() -> HardwareInfo {
-    let mut info = HardwareInfo {
-        wgc_available: GraphicsCaptureSession::IsSupported().unwrap_or(false),
-        ..HardwareInfo::default()
-    };
+    let mut info = HardwareInfo::default();
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

@@ -182,13 +182,26 @@ fn pick_best_game_ids(search_json: &serde_json::Value, game_name: &str) -> Vec<u
     ranked.into_iter().map(|(_, id)| id).take(3).collect()
 }
 
-pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathBuf> {
-    if !is_fetchable_game(game_name) {
+pub fn fetch_discord_app_icon_url(app_id: &str) -> Option<String> {
+    let id = app_id.trim();
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let cache_path = cache_path_for_game(game_name);
-    if cache_path.exists() {
-        return Some(cache_path);
+    let url = format!("https://discord.com/api/v9/applications/{id}/rpc");
+    let bytes = curl_get_bytes(&url, None, "6")?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let icon = val.get("icon")?.as_str()?.trim();
+    if icon.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://cdn.discordapp.com/app-icons/{id}/{icon}.png?size=1024"
+    ))
+}
+
+pub fn resolve_game_art_url(game_name: &str, api_key: &str) -> Option<String> {
+    if !is_fetchable_game(game_name) {
+        return None;
     }
     let key = api_key.trim();
     if key.is_empty() {
@@ -201,11 +214,10 @@ pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathB
     let search_json: serde_json::Value = serde_json::from_slice(&search_bytes).ok()?;
     let candidate_ids = pick_best_game_ids(&search_json, game_name);
 
-    let mut img_url = None;
     for game_id in candidate_ids {
         let png_icons_url =
             format!("https://www.steamgriddb.com/api/v2/icons/game/{game_id}?mimes=image/png&types=static");
-        img_url = curl_get_bytes(&png_icons_url, Some(key), "8")
+        let img_url = curl_get_bytes(&png_icons_url, Some(key), "8")
             .and_then(|b| pick_icon_url(&b))
             .or_else(|| {
                 let any_url =
@@ -218,10 +230,21 @@ pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathB
                 curl_get_bytes(&grid_url, Some(key), "8").and_then(|b| pick_icon_url(&b))
             });
         if img_url.is_some() {
-            break;
+            return img_url;
         }
     }
-    let img_url = img_url?;
+    None
+}
+
+pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathBuf> {
+    if !is_fetchable_game(game_name) {
+        return None;
+    }
+    let cache_path = cache_path_for_game(game_name);
+    if cache_path.exists() {
+        return Some(cache_path);
+    }
+    let img_url = resolve_game_art_url(game_name, api_key)?;
 
     let img_bytes = curl_get_bytes(&img_url, None, "10")?;
     let dyn_img = image::load_from_memory(&img_bytes).ok()?;

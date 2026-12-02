@@ -1,14 +1,11 @@
-# Rewind v1.4.0
+# Rewind v1.4.1
 
-## Performance & Capture Pipeline
-- **Lower In-Game Overhead**: Removed per-frame immediate `D3D11` context `Flush()`, lowered GPU thread priority (`SetGPUThreadPriority(-1)`), reduced video capture thread priority (`THREAD_PRIORITY_BELOW_NORMAL` without MMCSS), and tuned audio capture priority (`THREAD_PRIORITY_NORMAL` with AVRT `Pro Audio`).
-- **Bounded Memory & Pools**: Added `48 MB–4 GB` auto-sized ring buffer budget (`clip_mb * 1.15 + audio + 16 MB`), 48 MB NV12 frame pool, 96 MB player frame pool, 256-entry thumbnail LRU with 2-worker decode pool, and 2-worker game art queue.
-- **UI Responsiveness & DPI Polish**: Virtualized 4-column clip grid, non-blocking startup IPC with 3s overlapped pipe timeout, snapped font sizes to integer pixels, width-accurate ellipsis (`…`), persisted window geometry, and full **English / Deutsch / Greek** localization.
-
-## Reliability & Data Safety
-- **Process Survival & Safe Shutdown**: Enabled `panic = "unwind"` so the daemon worker supervisor (`catch_unwind`) is active in release builds; daemon refuses IPC shutdown while recording is active and joins in-flight finalizers (10s timeout) on exit.
-- **No Silent Overwrites or Index Loss**: Millisecond + sequence clip naming (`create_new`/no-overwrite muxing), 500 MB free-space pre-flight, root-scoped library sync with >20% missing-row circuit breaker, single-pass quota eviction excluding the just-saved clip, and streaming MP4 lossless trim with cancel support.
-- **Long Paths, Bounds & Audio Recovery**: `\\?\` verbatim path handling for >260 char paths, clamped DB dimensions/FPS (`16..=16384`, `1..=480`), 2 MB IPC line cap, `ctts` B-frame box emission, stale fullscreen marker recovery, and audio disconnect notifications.
+## What's New
+- **Discord Rich Presence**: Shows the detected game's square cover as the large image with the Rewind badge overlapping it, and displays `"<Game> with Rewind"` in the member list and profile header with `"Clipping <Game>"` and `"with Rewind"` beneath. Game art requires a free SteamGridDB API key (**Settings → Personalization**).
+- **Single Mixed Audio Track by Default**: Clips now default to a single mixed `"Rewind Mix"` audio track (`1/sqrt(n)` headroom) for consistent playback in Discord and media players; separate stems are opt-in in **Settings → Audio** (existing configs migrate to off).
+- **Show in Folder**: Added **Show in folder** to the clip right-click menu, a hover folder icon on clip cards, and a folder button in the clip player/editor header (with long-path support and missing-file toast).
+- **Save & Replace on Trim**: Added **Save & Replace** alongside **Save as Copy** / **Save Trim** in both compact and expanded trim bars, with a confirmation prompt, safe `.bak` swap, player unlock, and automatic thumbnail refresh.
+- **Compact Empty-Library Strip & Clean Startup**: Replaced the centered 480 px empty-library card with a compact inline strip, added a daemon-connecting overlay with stalled-engine feedback, always launch on the Home tab, and prevented maximized window dimensions from overwriting the saved window size.
 
 ## Installation & Verification
 - Download and run **`Rewind-Setup-x64.exe`** below to install or update.

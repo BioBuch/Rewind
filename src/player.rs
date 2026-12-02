@@ -1126,7 +1126,7 @@ fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<
     let has_master = mp4_names.len() >= 2
         && mp4_names
             .first()
-            .is_some_and(|n| n.eq_ignore_ascii_case("Master Mix"));
+            .is_some_and(|n| crate::remuxer::is_mix_track_name(n));
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
@@ -1213,7 +1213,6 @@ struct SyncMfReader {
     stride: u32,
     nominal_range: u32,
     is_nv12: bool,
-    has_audio: bool,
 }
 
 impl SyncMfReader {
@@ -1255,7 +1254,6 @@ impl SyncMfReader {
             })();
 
             if let Some((reader, width, height, stride, nominal_range)) = nv12_attempt {
-                let has_audio = configure_audio_pcm_stream(&reader);
                 return Ok(Self {
                     reader,
                     width,
@@ -1263,7 +1261,6 @@ impl SyncMfReader {
                     stride,
                     nominal_range,
                     is_nv12: true,
-                    has_audio,
                 });
             }
 
@@ -1294,7 +1291,6 @@ impl SyncMfReader {
                     .GetUINT64(&MF_MT_FRAME_SIZE)
                     .unwrap_or(((1280_u64) << 32) | 720);
                 let (w, h) = unpack_u32_pair(packed);
-                let has_audio = configure_audio_pcm_stream(&reader);
                 Ok(Self {
                     reader,
                     width: w.max(1),
@@ -1302,7 +1298,6 @@ impl SyncMfReader {
                     stride: w.max(1),
                     nominal_range: 1,
                     is_nv12: false,
-                    has_audio,
                 })
             })();
 
@@ -1419,64 +1414,6 @@ impl SyncMfReader {
             }
         }
         Err(())
-    }
-
-    fn read_audio_sample(&mut self, gain: f32) -> Result<Option<(f32, Vec<u8>)>, ()> {
-        if !self.has_audio {
-            return Ok(None);
-        }
-        let audio_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
-        unsafe {
-            let mut flags = 0_u32;
-            let mut ts_100ns = 0_i64;
-            let mut sample: Option<IMFSample> = None;
-            if self
-                .reader
-                .ReadSample(
-                    audio_idx,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(&mut ts_100ns),
-                    Some(&mut sample),
-                )
-                .is_err()
-            {
-                return Err(());
-            }
-            if (flags & 0x02) != 0 {
-                return Ok(None);
-            }
-            let Some(s) = sample else {
-                return Err(());
-            };
-            let Ok(buf) = s.ConvertToContiguousBuffer() else {
-                return Err(());
-            };
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut len = 0_u32;
-            if buf.Lock(&mut ptr, None, Some(&mut len)).is_err() {
-                return Err(());
-            }
-            let out = if !ptr.is_null() && len > 0 {
-                let mut pcm = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-                if (gain - 1.0).abs() > 0.01 {
-                    for chunk in pcm.as_chunks_mut::<2>().0 {
-                        let val = i16::from_le_bytes([chunk[0], chunk[1]]);
-                        let scaled = ((val as f32) * gain).clamp(-32768.0, 32767.0) as i16;
-                        let b = scaled.to_le_bytes();
-                        chunk[0] = b[0];
-                        chunk[1] = b[1];
-                    }
-                }
-                let pts = (ts_100ns as f32) / 10_000_000.0;
-                Some((pts, pcm))
-            } else {
-                None
-            };
-            let _ = buf.Unlock();
-            Ok(out)
-        }
     }
 }
 
@@ -1666,14 +1603,6 @@ impl VideoDecoder {
             pool,
             worker: Some(worker),
         })
-    }
-
-    pub fn native_dimensions(&self) -> Option<(u32, u32)> {
-        self.shared
-            .lock()
-            .ok()
-            .map(|g| g.native_dims)
-            .filter(|&(w, h)| w > 0 && h > 0)
     }
 
     pub fn recycle_frame_pixels(&self, pixels: Vec<Color32>) {
@@ -2561,14 +2490,6 @@ pub fn extract_mp4_thumbnail_jpg(
     enc.encode_image(&rgb).map_err(|e| format!("save jpg: {e}"))
 }
 
-pub fn probe_first_av_sync(path: &Path) -> Result<(bool, bool, bool), String> {
-    let mut mf = SyncMfReader::open(path)?;
-    let has_audio = mf.has_audio;
-    let has_video_frame = mf.read_video_frame_rgba(960).ok().flatten().is_some();
-    let has_audio_sample = mf.read_audio_sample(1.0).ok().flatten().is_some();
-    Ok((has_audio, has_video_frame, has_audio_sample))
-}
-
 unsafe fn configure_audio_pcm_stream_idx(reader: &IMFSourceReader, audio_idx: u32) -> bool {
     let Ok(pcm_mt) = MFCreateMediaType() else {
         return false;
@@ -2579,62 +2500,4 @@ unsafe fn configure_audio_pcm_stream_idx(reader: &IMFSourceReader, audio_idx: u3
     let _ = pcm_mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000);
     let _ = pcm_mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2);
     reader.SetCurrentMediaType(audio_idx, None, &pcm_mt).is_ok()
-}
-
-unsafe fn configure_audio_pcm_stream(reader: &IMFSourceReader) -> bool {
-    configure_audio_pcm_stream_idx(reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
-}
-
-pub fn probe_audio_stream_pcm(path: &Path) -> Result<Vec<u8>, String> {
-    if !path.exists() {
-        return Err("File does not exist".to_owned());
-    }
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))?;
-        let res = (|| {
-            let wide = to_wide_null(&path.to_string_lossy());
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
-                .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
-            if !configure_audio_pcm_stream(&reader) {
-                return Err("Audio stream not decodable as 48kHz stereo PCM".to_owned());
-            }
-            let audio_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
-            let mut out = Vec::new();
-            for _ in 0..8 {
-                let mut flags = 0_u32;
-                let mut ts = 0_i64;
-                let mut sample: Option<IMFSample> = None;
-                reader
-                    .ReadSample(
-                        audio_idx,
-                        0,
-                        None,
-                        Some(&mut flags),
-                        Some(&mut ts),
-                        Some(&mut sample),
-                    )
-                    .map_err(|e| format!("ReadSample audio: {e}"))?;
-                if (flags & 0x02) != 0 {
-                    break;
-                }
-                let Some(s) = sample else { break };
-                let buf = s.ConvertToContiguousBuffer().map_err(|e| e.to_string())?;
-                let mut ptr: *mut u8 = std::ptr::null_mut();
-                let mut len = 0_u32;
-                buf.Lock(&mut ptr, None, Some(&mut len))
-                    .map_err(|e| e.to_string())?;
-                if !ptr.is_null() && len > 0 {
-                    out.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
-                }
-                let _ = buf.Unlock();
-            }
-            if out.is_empty() {
-                return Err("No audio sample decoded".to_owned());
-            }
-            Ok(out)
-        })();
-        let _ = MFShutdown();
-        res
-    }
 }

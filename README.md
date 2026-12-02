@@ -49,7 +49,7 @@ OBS Studio                     ████████████████�
 
 <sub>Rewind measured on AMD Ryzen 5 5600X / Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30 s ring buffer full (`77.5 MB` working set, `83.2 MB` private, `1.10%` of one core; UI = `0 MB` when closed). Competitor figures are user-reported idle/background ranges and vary with buffer settings and plugins.</sub>
 
-### Measured Performance (`v1.4.0`)
+### Measured Performance (`v1.4.1`)
 
 Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRAM, AMD AMF) / `15.9 GB RAM` / `Windows 11 build 26200` / `1920×1080 @ 185 Hz`:
 
@@ -75,14 +75,14 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 - **Hook-Free Game Detection** — Detects active games via foreground window titles and classes (`SetWinEventHook`) only. Never opens game process handles, reads memory, or injects overlay DLLs. Supports custom/ignored game lists and manual `Desktop` capture.
 
 ### Audio, Editing & Sharing
-- **Multi-Track Audio Splitting (Game + Mic)** — Captures WASAPI system loopback and microphone in lockstep with per-device selection, independent volume sliders, global mic-mute hotkey (`Ctrl+M`), and **separate Game + Mic audio tracks** in `.mp4`/`.mkv` for editing.
+- **Mixed Audio + Opt-In Multi-Track Stems** — Captures WASAPI system loopback and microphone into a single mixed track (`Rewind Mix`) by default for consistent playback across Discord and players, with opt-in separate stems in **Settings → Audio**, independent volume sliders, and global mic-mute hotkey (`Ctrl+M`).
 - **1-Click Discord `< 10 MB` Export** — Automatically calculates bitrate, resolution, and framerate to compress any clip (or trimmed range) strictly under Discord's `10 MB` free upload limit.
 - **Lossless Quick Trim, Clip Editor & `9:16` Vertical** — Hardware-decoded clip player with frame scrubbing, instant lossless IDR-keyframe MP4 trimming (non-blocking so live replay keeps recording), an opt-in **Clip Editor** (**Settings → Clipping**) to split/cut segments and mute separate `Game Audio` / `Mic` tracks, and a `9:16` vertical export option.
 
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.
 - **SQLite Clip Library & Auto-Cleanup** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and automatic cleanup of oldest non-favorite clips at your storage limit.
-- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Toggle Instant Replay**, international layouts, Numpad, media keys), switch UI language (**English**, **Deutsch**, **Greek**), show live status on Discord Rich Presence, and update in one click from GitHub Releases.
+- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Toggle Instant Replay**, international layouts, Numpad, media keys), switch UI language (**English**, **Deutsch**, **Greek**), show the running game's cover plus a Rewind badge on Discord Rich Presence (needs a free SteamGridDB API key in **Settings → Personalization**), and update in one click from GitHub Releases.
 
 ## How Rewind Compares
 
@@ -91,7 +91,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 | **100% Local, Free & Open Source** | ✅ GPL-3.0 | ❌ Ads / Paywalls | ❌ Proprietary | ✅ GPL-2.0 |
 | **Any GPU (`NVENC` / `AMF` / `QSV`)** | ✅ | ✅ | ❌ Vendor-locked | ✅ |
 | **Zero-Copy GPU Capture Pipeline** | ✅ `D3D11` → `MFT` | ⚠️ | ✅ | ✅ |
-| **Multi-Track Audio (Game + Mic)** | ✅ Separate tracks | ⚠️ | ✅ | ✅ |
+| **Audio Tracks (Game + Mic)** | ✅ Mix + opt-in stems | ⚠️ | ✅ | ✅ |
 | **No Electron / Overwolf Bloat** | ✅ Native Rust | ❌ | ✅ | ✅ |
 | **RAM Ring Buffer + Manual Recording** | ✅ | ⚠️ Disk-only | ✅ | ✅ |
 | **1-Click Discord `< 10 MB` Export** | ✅ | ❌ Paid / Cloud | ❌ | ❌ |

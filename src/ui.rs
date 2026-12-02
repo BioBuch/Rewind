@@ -391,6 +391,15 @@ fn tr_ui(s: &str) -> &str {
     rewind::i18n::tr_dyn(ui_lang(), s)
 }
 
+fn reveal_clip_with_toast(state: &mut RewindUiState, file_path: &str, now_secs: f64) {
+    if !rewind::win_ffi::reveal_in_explorer(file_path) {
+        state.status_banner = Some((
+            tr_ui("Couldn't open the folder — the file may have been moved").to_owned(),
+            now_secs,
+        ));
+    }
+}
+
 pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     set_ui_lang(state.snapshot.config.language);
     let now_secs = ctx.input(|i| i.time);
@@ -535,6 +544,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     render_close_notice_modal(ctx, state);
     render_undo_or_status_toast(ctx, state, now_secs, modal_blocking);
     render_encoder_capacity_alert(ctx, state);
+    render_daemon_connecting_overlay(ctx, state, now_secs);
     render_mandatory_update_modal(ctx, state);
     render_import_modal(ctx, state, now_secs);
     render_onboarding_and_tour(ctx, state, now_secs);
@@ -1441,7 +1451,9 @@ fn render_home(
 
     smooth_bounce_scroll(ui, "home_scroll", |ui| {
             if state.snapshot.clips.is_empty() {
-                render_empty_library_state(ui, state, now_secs);
+                if state.snapshot_loaded {
+                    render_empty_library_state(ui, state, now_secs);
+                }
                 return;
             }
 
@@ -1808,86 +1820,76 @@ fn render_home(
 }
 
 fn render_empty_library_state(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
+    if !state.snapshot_loaded {
+        return;
+    }
     let accent = ThemeAccent::from_config(&state.snapshot.config);
     let hw = state.snapshot.hardware.clone();
     let hk = rewind::win_ffi::hotkey_display_label(&state.snapshot.config.hotkey_save_clip);
 
-    ui.add_space(48.0);
-    ui.vertical_centered(|ui| {
-        egui::Frame::none()
-            .fill(card_bg())
-            .stroke(Stroke::new(1.0_f32, border_col()))
-            .rounding(Rounding::same(14.0))
-            .inner_margin(Margin::symmetric(32.0, 28.0))
-            .show(ui, |ui| {
-                ui.set_max_width(480.0);
-                ui.vertical_centered(|ui| {
-                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                    paint_icon(ui.painter(), ic_r, UiIcon::Library, accent.color());
-                    ui.add_space(10.0);
+    egui::Frame::none()
+        .fill(card_bg())
+        .stroke(Stroke::new(1.0_f32, border_col()))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                paint_icon(ui.painter(), ic_r, UiIcon::Library, accent.color());
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
                     ui.label(
                         RichText::new(tr_ui("No clips yet"))
-                            .size(18.0)
+                            .size(13.5)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
-                            "{} {hk} {}",
+                            "{} {hk} {}  •  GPU: {}  •  {}",
                             tr_ui("Launch a game and press"),
                             tr_ui("to capture an instant replay."),
+                            hw.gpu_name,
+                            hw.encoder_backend,
                         ))
-                        .size(13.0)
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "GPU: {}  •  {}",
-                            hw.gpu_name, hw.encoder_backend
-                        ))
-                        .size(12.0)
+                        .size(11.5)
                         .color(TEXT_DIM),
                     );
-                    ui.add_space(16.0);
-
-                    ui.horizontal(|ui| {
-                        ui.add_space(92.0);
-                        let (btn_r, btn_resp) =
-                            ui.allocate_exact_size(Vec2::new(190.0, 34.0), Sense::click());
-                        ui.painter().rect_filled(
-                            btn_r,
-                            Rounding::same(8.0),
-                            if btn_resp.hovered() {
-                                accent.color()
-                            } else {
-                                accent.soft_bg()
-                            },
-                        );
-                        ui.painter().rect_stroke(
-                            btn_r,
-                            Rounding::same(8.0),
-                            Stroke::new(1.0_f32, accent.color()),
-                        );
-                        ui.painter().text(
-                            btn_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "Capture Instant Clip Now",
-                            FontId::proportional(13.0),
-                            if btn_resp.hovered() {
-                                Color32::WHITE
-                            } else {
-                                accent.color()
-                            },
-                        );
-                        if btn_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            state.dispatch_ipc(IpcRequest::SaveClipNow, now_secs);
-                        }
-                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (btn_r, btn_resp) =
+                        ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::click());
+                    ui.painter().rect_filled(
+                        btn_r,
+                        Rounding::same(8.0),
+                        if btn_resp.hovered() {
+                            accent.color()
+                        } else {
+                            accent.soft_bg()
+                        },
+                    );
+                    ui.painter().rect_stroke(
+                        btn_r,
+                        Rounding::same(8.0),
+                        Stroke::new(1.0_f32, accent.color()),
+                    );
+                    ui.painter().text(
+                        btn_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Capture Instant Clip Now",
+                        FontId::proportional(12.5),
+                        if btn_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            accent.color()
+                        },
+                    );
+                    if btn_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        state.dispatch_ipc(IpcRequest::SaveClipNow, now_secs);
+                    }
                 });
             });
-    });
+        });
 }
 
 fn render_library(
@@ -1909,18 +1911,22 @@ fn render_library(
             let visible_count = clips.len();
             ui.label(RichText::new(heading).size(18.0).strong().color(TEXT_PRIMARY));
             ui.add_space(2.0);
-            let sub = format!(
-                "{} {}  •  {:.2} GB {}",
-                visible_count,
-                tr_ui(if visible_count == 1 { "clip" } else { "clips" }),
-                state.used_storage_gb(),
-                tr_ui("stored")
-            );
-            ui.label(RichText::new(sub).size(12.0).color(TEXT_MUTED));
+            if state.snapshot_loaded {
+                let sub = format!(
+                    "{} {}  •  {:.2} GB {}",
+                    visible_count,
+                    tr_ui(if visible_count == 1 { "clip" } else { "clips" }),
+                    state.used_storage_gb(),
+                    tr_ui("stored")
+                );
+                ui.label(RichText::new(sub).size(12.0).color(TEXT_MUTED));
+            }
             ui.add_space(14.0);
 
             if state.snapshot.clips.is_empty() {
-                render_empty_library_state(ui, state, now_secs);
+                if state.snapshot_loaded {
+                    render_empty_library_state(ui, state, now_secs);
+                }
                 return;
             }
 
@@ -2495,6 +2501,30 @@ fn render_clips_collection(
                     TEXT_PRIMARY,
                 );
 
+                let folder_box = Rect::from_min_size(
+                    Pos2::new(thumb_rect.right() - 56.0, thumb_rect.top() + 8.0),
+                    Vec2::splat(22.0),
+                );
+                let folder_resp = ui.interact(
+                    folder_box,
+                    Id::new(("clip_folder", clip.id)),
+                    Sense::click(),
+                );
+                let folder_hov_t = ui.ctx().animate_bool_with_time(
+                    Id::new(("clip_folder_hov", clip.id)),
+                    folder_resp.hovered(),
+                    0.14,
+                );
+                if hovered || folder_resp.hovered() {
+                    paint_corner_glass_badge(ui.painter(), folder_box, folder_hov_t);
+                    paint_icon(
+                        ui.painter(),
+                        folder_box.shrink(5.0),
+                        UiIcon::Folder,
+                        lerp_color(TEXT_MUTED, TEXT_PRIMARY, folder_hov_t),
+                    );
+                }
+
                 let star_box = Rect::from_min_size(
                     Pos2::new(thumb_rect.right() - 30.0, thumb_rect.top() + 8.0),
                     Vec2::splat(22.0),
@@ -2614,6 +2644,13 @@ fn render_clips_collection(
                 } else if star_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     card_clicked = true;
                     state.dispatch_ipc(IpcRequest::ToggleFavorite { id: clip.id }, now_secs);
+                } else if folder_resp
+                    .on_hover_text(tr_ui("Show folder location"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    card_clicked = true;
+                    reveal_clip_with_toast(state, &clip.file_path, now_secs);
                 } else if title_resp
                     .on_hover_text(tr_ui("Click to rename"))
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -2629,6 +2666,7 @@ fn render_clips_collection(
                 } else if card_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                     && !cb_hit.contains(ptr_pos)
                     && !star_box.contains(ptr_pos)
+                    && !folder_box.contains(ptr_pos)
                     && !title_r.contains(ptr_pos)
                 {
                     card_clicked = true;
@@ -4035,8 +4073,8 @@ fn render_settings(
                             ui,
                             UiIcon::AudioTracks,
                             TEXT_MUTED,
-                            "Multi-Track Audio",
-                            "Master Mix + isolated Game, Voice, Music, and Microphone tracks",
+                            tr_ui("Export separate audio tracks (advanced — most players use the mixed track)"),
+                            tr_ui("Rewind Mix + isolated Game, Voice, Music, and Microphone tracks"),
                             |ui| {
                                 if toggle_switch(
                                     ui,
@@ -6198,6 +6236,35 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 }
                             }
 
+                            let (fr, fresp) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                            ui.painter().rect_filled(
+                                fr,
+                                Rounding::same(6.0),
+                                if fresp.hovered() {
+                                    Color32::from_rgb(32, 35, 44)
+                                } else {
+                                    Color32::from_rgb(20, 22, 28)
+                                },
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                fr.shrink(6.0),
+                                UiIcon::Folder,
+                                if fresp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            if fresp
+                                .on_hover_text(tr_ui("Show folder location"))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                reveal_clip_with_toast(state, &clip.file_path, now_secs);
+                            }
+
                             let res_fps = if clip.fps > 0 {
                                 format!("{} {}fps", clip.resolution_badge(), clip.fps)
                             } else {
@@ -7186,8 +7253,41 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             || !state.edit_track_volumes.is_empty()
                                             || state.edit_solo_track.is_some());
                                     let copy_path = if custom_mix {
-                                        let tmp = std::env::temp_dir()
-                                            .join(format!("rewind_copy_{}.mp4", clip.id));
+                                        let temp_dir = std::env::temp_dir();
+                                        let mut prior: Vec<(std::time::SystemTime, std::path::PathBuf)> =
+                                            std::fs::read_dir(&temp_dir)
+                                                .ok()
+                                                .into_iter()
+                                                .flatten()
+                                                .flatten()
+                                                .filter_map(|e| {
+                                                    let name = e.file_name();
+                                                    let ns = name.to_string_lossy();
+                                                    if ns.starts_with("rewind_copy_") && ns.ends_with(".mp4") {
+                                                        let m = e
+                                                            .metadata()
+                                                            .and_then(|md| md.modified())
+                                                            .unwrap_or(std::time::UNIX_EPOCH);
+                                                        Some((m, e.path()))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .collect();
+                                        prior.sort_by_key(|(t, _)| *t);
+                                        if prior.len() > 1 {
+                                            for (_, old_p) in &prior[..prior.len() - 1] {
+                                                let _ = std::fs::remove_file(old_p);
+                                            }
+                                        }
+                                        let unix_secs = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        let tmp = temp_dir.join(format!(
+                                            "rewind_copy_{}_{unix_secs}.mp4",
+                                            clip.id
+                                        ));
                                         let mt = state.effective_muted_tracks(track_cnt);
                                         let tv = state.active_stem_gains_vec(track_cnt);
                                         let spec = rewind::remuxer::ClipEditSpec {
@@ -7308,44 +7408,36 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     let mut clicked_overwrite = false;
                                     ui.scope(|ui| {
                                         ui.multiply_opacity(save_vis);
-                                        if editor_enabled {
-                                            clicked_copy = modal_action_pill_sized(
-                                                ui,
-                                                UiIcon::Library,
-                                                "Save as Copy",
-                                                save_fg,
-                                                Color32::WHITE,
-                                                Color32::TRANSPARENT,
-                                                save_fg,
-                                                can_save,
-                                                mkv_tip,
-                                                Some(156.0),
-                                            );
-                                            clicked_overwrite = modal_action_pill_sized(
-                                                ui,
-                                                UiIcon::Check,
-                                                "Overwrite Original",
-                                                save_fg,
-                                                Color32::WHITE,
-                                                Color32::TRANSPARENT,
-                                                save_fg,
-                                                can_save,
-                                                mkv_tip,
-                                                Some(156.0),
-                                            );
+                                        let copy_lbl = if editor_enabled {
+                                            tr_ui("Save as Copy")
                                         } else {
-                                            clicked_copy = modal_action_pill_ex(
-                                                ui,
-                                                UiIcon::Check,
-                                                "Save Trim",
-                                                save_fg,
-                                                Color32::WHITE,
-                                                Color32::TRANSPARENT,
-                                                save_fg,
-                                                can_save,
-                                                mkv_tip,
-                                            );
-                                        }
+                                            tr_ui("Save Trim")
+                                        };
+                                        let pill_w = if editor_enabled { Some(156.0) } else { Some(132.0) };
+                                        clicked_copy = modal_action_pill_sized(
+                                            ui,
+                                            UiIcon::Library,
+                                            copy_lbl,
+                                            save_fg,
+                                            Color32::WHITE,
+                                            Color32::TRANSPARENT,
+                                            save_fg,
+                                            can_save,
+                                            mkv_tip,
+                                            pill_w,
+                                        );
+                                        clicked_overwrite = modal_action_pill_sized(
+                                            ui,
+                                            UiIcon::Check,
+                                            tr_ui("Save & Replace"),
+                                            save_fg,
+                                            Color32::WHITE,
+                                            Color32::TRANSPARENT,
+                                            save_fg,
+                                            can_save,
+                                            mkv_tip,
+                                            pill_w,
+                                        );
                                     });
                                     if clicked_copy {
                                         let cid = clip.id;
@@ -7374,32 +7466,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             state.close_clip_modal();
                                         }
                                     } else if clicked_overwrite {
-                                        let cid = clip.id;
-                                        let s = state.trim_start_secs;
-                                        let e = state.trim_end_secs;
-                                        let track_cnt = audio_tracks.len();
-                                        let mt = state.effective_muted_tracks(track_cnt);
-                                        let tv = state.active_stem_gains_vec(track_cnt);
-                                        let cr = state.edit_cut_ranges.clone();
-                                        let amr = state.edit_audio_mute_ranges.clone();
-                                        if let Some(old) = state.decoder.take() {
-                                            drop(old);
-                                        }
-                                        state.dispatch_ipc(
-                                            IpcRequest::TrimClip {
-                                                id: cid,
-                                                start_secs: s,
-                                                end_secs: e,
-                                                vertical_9_16: false,
-                                                overwrite: true,
-                                                muted_audio_tracks: mt,
-                                                cut_ranges: cr,
-                                                audio_mute_ranges: amr,
-                                                track_volumes: tv,
-                                            },
-                                            now_secs,
-                                        );
-                                        state.close_clip_modal();
+                                        state.trim_replace_confirm = Some(clip.id);
                                     }
                                 }
 
@@ -7463,6 +7530,108 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             state.close_clip_modal();
             return;
         }
+    }
+
+    if state.trim_replace_confirm == Some(clip.id) {
+        egui::Area::new(Id::new("clip_trim_replace_confirm_popup"))
+            .order(Order::Tooltip)
+            .fixed_pos(screen.left_top())
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+                let _ = ui.interact(screen, Id::new("trim_replace_backdrop"), Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 8, 13, 170),
+                );
+                let pop_sz = Vec2::new(340.0, 132.0);
+                let pop_rect = Rect::from_center_size(screen.center(), pop_sz);
+                ui.painter().rect_filled(pop_rect, Rounding::same(10.0), Color32::from_rgb(20, 22, 28));
+                ui.painter().rect_stroke(
+                    pop_rect,
+                    Rounding::same(10.0),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(pop_rect.shrink2(Vec2::new(18.0, 16.0))),
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.label(
+                                RichText::new(tr_ui("Save & Replace"))
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(tr_ui(
+                                    "Replace the original clip? This cannot be undone.",
+                                ))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if modal_action_pill(
+                                    ui,
+                                    UiIcon::Close,
+                                    tr_ui("Cancel"),
+                                    TEXT_PRIMARY,
+                                    Color32::from_rgb(32, 35, 44),
+                                    Color32::TRANSPARENT,
+                                    TEXT_MUTED,
+                                ) {
+                                    state.trim_replace_confirm = None;
+                                }
+                                if modal_action_pill_sized(
+                                    ui,
+                                    UiIcon::Check,
+                                    tr_ui("Save & Replace"),
+                                    contrasting_fg(ac),
+                                    ac,
+                                    Color32::TRANSPARENT,
+                                    contrasting_fg(ac),
+                                    true,
+                                    None,
+                                    Some(148.0),
+                                ) {
+                                    let cid = clip.id;
+                                    let s = state.trim_start_secs;
+                                    let e = state.trim_end_secs;
+                                    let track_cnt = audio_tracks.len();
+                                    let mt = state.effective_muted_tracks(track_cnt);
+                                    let tv = state.active_stem_gains_vec(track_cnt);
+                                    let cr = state.edit_cut_ranges.clone();
+                                    let amr = state.edit_audio_mute_ranges.clone();
+                                    if let Some(old) = state.decoder.take() {
+                                        drop(old);
+                                    }
+                                    state.player_texture = None;
+                                    state.invalidate_thumb_cache(&clip.thumb_path);
+                                    state.trim_replace_confirm = None;
+                                    state.dispatch_ipc(
+                                        IpcRequest::TrimClip {
+                                            id: cid,
+                                            start_secs: s,
+                                            end_secs: e,
+                                            vertical_9_16: false,
+                                            overwrite: true,
+                                            muted_audio_tracks: mt,
+                                            cut_ranges: cr,
+                                            audio_mute_ranges: amr,
+                                            track_volumes: tv,
+                                        },
+                                        now_secs,
+                                    );
+                                    state.close_clip_modal();
+                                }
+                            });
+                        });
+                    },
+                );
+            });
     }
 
     if state.edit_discard_prompt_open {
@@ -7538,6 +7707,130 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                     },
                 );
             });
+    }
+}
+
+fn render_daemon_connecting_overlay(
+    ctx: &egui::Context,
+    state: &mut RewindUiState,
+    now_secs: f64,
+) {
+    let connecting = !state.snapshot_loaded || state.restarting_from_pid.is_some();
+    if connecting {
+        state.daemon_connecting_since.get_or_insert(now_secs);
+    } else {
+        state.daemon_connecting_since = None;
+    }
+    let waited = if connecting {
+        now_secs - state.daemon_connecting_since.unwrap_or(now_secs)
+    } else {
+        0.0
+    };
+    let fade = ctx.animate_bool_with_time(
+        Id::new("daemon_connecting_visible"),
+        connecting,
+        0.18,
+    );
+    if fade <= 0.001 {
+        return;
+    }
+
+    let sub_text = if waited < 15.0 {
+        tr_ui("Starting the capture engine…")
+    } else if waited < 30.0 {
+        tr_ui("Still waiting for rewind-daemon…")
+    } else {
+        tr_ui("Still waiting for rewind-daemon — it may need a restart")
+    };
+    let sweep = if waited < 15.0 { 0.9 } else { 0.55 };
+
+    let ac = ThemeAccent::from_config(&state.snapshot.config).color();
+    let screen = ctx.screen_rect();
+    let box_rect = Rect::from_center_size(screen.center(), Vec2::new(260.0, 136.0));
+
+    egui::Area::new(Id::new("daemon_connecting_overlay"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            ui.set_opacity(fade);
+            let _ = ui.interact(
+                screen,
+                Id::new("daemon_connecting_backdrop"),
+                Sense::click_and_drag(),
+            );
+            ui.painter().rect_filled(
+                screen,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(6, 8, 13, (170.0 * fade) as u8),
+            );
+
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(box_rect), |ui| {
+                ui.vertical_centered(|ui| {
+                    if let Some(tex) = &state.app_icon_texture {
+                        let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        ui.painter().image(
+                            tex.id(),
+                            ic_r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (150.0 * fade) as u8),
+                        );
+                        ui.add_space(12.0);
+                    }
+                    ui.label(
+                        RichText::new(tr_ui("Connecting to daemon"))
+                            .size(15.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    let (sub_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(260.0, 32.0), Sense::hover());
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sub_rect), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub_text).size(12.0).color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                    ui.add_space(14.0);
+
+                    let (track, _) =
+                        ui.allocate_exact_size(Vec2::new(220.0, 4.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        track,
+                        Rounding::same(2.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * fade) as u8),
+                    );
+                    let phase = ((now_secs as f32) * sweep).rem_euclid(1.0);
+                    let e = phase * phase * (3.0 - 2.0 * phase);
+                    let band_w = track.width() * 0.35;
+                    let band_x = track.left() + (-0.35 + 1.35 * e) * track.width();
+                    let band = Rect::from_min_size(
+                        Pos2::new(band_x, track.top()),
+                        Vec2::new(band_w, track.height()),
+                    );
+                    let clipped = ui.painter().with_clip_rect(track);
+                    clipped.rect_filled(
+                        band,
+                        Rounding::same(2.0),
+                        Color32::from_rgba_unmultiplied(
+                            ac.r(),
+                            ac.g(),
+                            ac.b(),
+                            (200.0 * fade) as u8,
+                        ),
+                    );
+                });
+            });
+        });
+
+    if fade > 0.01 || connecting {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 }
 
@@ -9241,7 +9534,7 @@ fn render_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState, now_
     }
 
     let screen = ctx.screen_rect();
-    let menu_size = Vec2::new(196.0, 128.0);
+    let menu_size = Vec2::new(196.0, 158.0);
     let anim_t = anim_open_progress(
         ctx,
         Id::new("ctx_menu_open_anim"),
@@ -9295,6 +9588,11 @@ fn render_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState, now_
                             },
                             now_secs,
                         ));
+                        state.clip_context_menu = None;
+                    }
+
+                    if context_menu_item(ui, UiIcon::Folder, tr_ui("Show in folder"), TEXT_PRIMARY) {
+                        reveal_clip_with_toast(state, &clip.file_path, now_secs);
                         state.clip_context_menu = None;
                     }
 

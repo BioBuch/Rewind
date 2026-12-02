@@ -25,8 +25,6 @@ pub struct DetectedGame {
     pub hwnd: isize,
     pub exe_name: String,
     pub display_name: String,
-    pub window_title: String,
-    pub is_fullscreen: bool,
 }
 
 pub struct ForegroundHookGuard {
@@ -303,8 +301,6 @@ pub fn classify_game_window(
             hwnd,
             exe_name: normalize_game_entry(entry),
             display_name: clean_display_name(entry),
-            window_title: window_title.to_owned(),
-            is_fullscreen,
         });
     }
 
@@ -394,8 +390,6 @@ pub fn classify_game_window(
         hwnd,
         exe_name: class_name.to_owned(),
         display_name: display,
-        window_title: window_title.to_owned(),
-        is_fullscreen,
     })
 }
 

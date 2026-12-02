@@ -30,7 +30,8 @@ impl eframe::App for RewindApp {
         if !self.corners_applied {
             self.corners_applied = rewind::win_ffi::apply_win11_rounded_corners_to_active_window();
         }
-        if !self.state.viewport_fullscreen_applied {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if !self.state.viewport_fullscreen_applied && !is_maximized {
             if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
                 if r.width() >= 900.0 && r.height() >= 560.0 {
                     self.last_inner_rect = Some(r);
@@ -139,16 +140,24 @@ fn main() -> eframe::Result<()> {
     if stale_fullscreen {
         let _ = std::fs::remove_file(&fs_marker);
     }
-    let win_w = if stale_fullscreen {
-        1280.0
-    } else {
-        (cfg.window_width.unwrap_or(1280) as f32).clamp(960.0, 3840.0)
+    #[cfg(target_os = "windows")]
+    let (screen_w, screen_h) = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+        (
+            GetSystemMetrics(SM_CXSCREEN).max(1280) as f32,
+            GetSystemMetrics(SM_CYSCREEN).max(720) as f32,
+        )
     };
-    let win_h = if stale_fullscreen {
-        800.0
-    } else {
-        (cfg.window_height.unwrap_or(800) as f32).clamp(600.0, 2160.0)
-    };
+    #[cfg(not(target_os = "windows"))]
+    let (screen_w, screen_h) = (1920.0_f32, 1080.0_f32);
+    let raw_w = (cfg.window_width.unwrap_or(1280) as f32).clamp(960.0, 3840.0);
+    let raw_h = (cfg.window_height.unwrap_or(800) as f32).clamp(600.0, 2160.0);
+    let oversized_saved = raw_w >= screen_w - 40.0 && raw_h >= screen_h - 60.0;
+    let reset_size = stale_fullscreen || oversized_saved;
+    let win_w = if reset_size { 1280.0 } else { raw_w };
+    let win_h = if reset_size { 800.0 } else { raw_h };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Rewind")
         .with_inner_size([win_w, win_h])
@@ -161,27 +170,29 @@ fn main() -> eframe::Result<()> {
             width: 256,
             height: 256,
         }));
-    if let (Some(wx), Some(wy)) = (cfg.window_x, cfg.window_y) {
-        let wx = wx as f32;
-        let wy = wy as f32;
-        #[cfg(target_os = "windows")]
-        let (vx, vy, vw, vh) = unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
+    if !reset_size {
+        if let (Some(wx), Some(wy)) = (cfg.window_x, cfg.window_y) {
+            let wx = wx as f32;
+            let wy = wy as f32;
+            #[cfg(target_os = "windows")]
+            let (vx, vy, vw, vh) = unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                    SM_YVIRTUALSCREEN,
+                };
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
+                    GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1280) as f32,
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(720) as f32,
+                )
             };
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
-                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
-                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1280) as f32,
-                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(720) as f32,
-            )
-        };
-        #[cfg(not(target_os = "windows"))]
-        let (vx, vy, vw, vh) = (0.0_f32, 0.0_f32, 3840.0_f32, 2160.0_f32);
-        let max_x = (vx + vw - win_w).max(vx);
-        let max_y = (vy + vh - win_h).max(vy);
-        viewport = viewport.with_position([wx.clamp(vx, max_x), wy.clamp(vy, max_y)]);
+            #[cfg(not(target_os = "windows"))]
+            let (vx, vy, vw, vh) = (0.0_f32, 0.0_f32, 3840.0_f32, 2160.0_f32);
+            let max_x = (vx + vw - win_w).max(vx);
+            let max_y = (vy + vh - win_h).max(vy);
+            viewport = viewport.with_position([wx.clamp(vx, max_x), wy.clamp(vy, max_y)]);
+        }
     }
 
     let options = eframe::NativeOptions {

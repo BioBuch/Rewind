@@ -135,7 +135,7 @@ use rewind::ring_buffer::{CompressedRingBuffer, PacketTrack};
 use rewind::win_ffi::{
     create_hicon_from_rgba, current_process_ram_mb, destroy_hicon, is_rewind_ui_open,
     is_start_with_windows_enabled, parse_hotkey_combo, pick_folder_dialog, qpc_now_100ns,
-    reveal_in_explorer, set_start_with_windows, to_wide_null, unix_now_secs, HighResTimer,
+    set_start_with_windows, to_wide_null, unix_now_secs, HighResTimer,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -405,7 +405,6 @@ impl DaemonCore {
             replay_on: self.config.replay_on,
             capture_active: self.capture_active,
             active_game: self.active_game.clone(),
-            active_pid: None,
             manual_source: self.manual_source.clone(),
             ring_buffer_bytes: self.ring_buffer_bytes.load(Ordering::Relaxed) as usize,
             clips,
@@ -1377,23 +1376,6 @@ fn handle_ipc_request(
                     return IpcResponse::err("Daemon lock failed");
                 };
                 IpcResponse::ok_snapshot(g.snapshot(), None)
-            }
-        }
-        IpcRequest::RevealClip { id } => {
-            let fp = {
-                core.lock()
-                    .ok()
-                    .and_then(|g| g.library.get_by_id(id).ok().flatten())
-                    .map(|r| r.file_path)
-            };
-            if let Some(path) = fp {
-                reveal_in_explorer(&path);
-                let Ok(mut g) = core.lock() else {
-                    return IpcResponse::err("Daemon lock failed");
-                };
-                IpcResponse::ok_snapshot(g.snapshot(), None)
-            } else {
-                IpcResponse::err("Clip not found")
             }
         }
         IpcRequest::SyncLibrary => {
@@ -2389,6 +2371,10 @@ fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut start_unix = unix_now_secs();
     let mut current_source: Option<String> = None;
     let mut last_key: Option<(bool, String, Option<String>, bool, String, u32)> = None;
+    let mut art_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut art_rejected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut badge_cache: Option<Option<String>> = None;
 
     while !stop.load(Ordering::Acquire) {
         let snap = {
@@ -2405,13 +2391,14 @@ fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                     g.config.replay_on,
                     g.config.resolution.label().to_owned(),
                     g.config.fps.as_u32(),
+                    g.config.steamgriddb_api_key.trim().to_owned(),
                 ))
             } else {
                 None
             }
         };
 
-        if let Some((enabled, app_id, game, replay_on, res_lbl, fps)) = snap {
+        if let Some((enabled, app_id, game, replay_on, res_lbl, fps, api_key)) = snap {
             if !enabled || app_id.is_empty() {
                 if client.is_connected_to(&app_id) || last_key.is_some() {
                     client.clear_activity();
@@ -2428,12 +2415,49 @@ fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 if need_send {
                     let name = match game.as_deref() {
                         Some("Desktop") | None => "Rewind".to_owned(),
-                        Some(g) => format!("{g} With Rewind"),
+                        Some(g) => format!("{g} with Rewind"),
                     };
                     let (details, state) =
                         build_activity_strings(game.as_deref(), replay_on, &res_lbl, fps);
-                    if client.set_activity(&app_id, &name, &details, &state, start_unix) {
+                    let art_url = match game.as_deref() {
+                        Some(g)
+                            if !art_rejected.contains(g)
+                                && !api_key.is_empty()
+                                && rewind::game_icons::is_fetchable_game(g) =>
+                        {
+                            art_cache
+                                .entry(g.to_owned())
+                                .or_insert_with(|| {
+                                    rewind::game_icons::resolve_game_art_url(g, &api_key)
+                                })
+                                .clone()
+                        }
+                        _ => None,
+                    };
+                    let art = match (&game, &art_url) {
+                        (Some(g), Some(u)) => {
+                            let badge = badge_cache
+                                .get_or_insert_with(|| {
+                                    rewind::game_icons::fetch_discord_app_icon_url(&app_id)
+                                })
+                                .as_deref()
+                                .unwrap_or("rewind_logo");
+                            Some((u.as_str(), g.as_str(), badge))
+                        }
+                        _ => None,
+                    };
+                    if client.set_activity(&app_id, &name, &details, &state, start_unix, art) {
                         last_key = Some(key);
+                    } else if art.is_some() {
+                        if let Some(g) = game.as_ref() {
+                            art_rejected.insert(g.clone());
+                        }
+                        if client.set_activity(&app_id, &name, &details, &state, start_unix, None)
+                        {
+                            last_key = Some(key);
+                        } else {
+                            last_key = None;
+                        }
                     } else {
                         last_key = None;
                     }

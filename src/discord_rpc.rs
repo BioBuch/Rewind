@@ -60,6 +60,7 @@ impl DiscordRpcClient {
         details: &str,
         state: &str,
         start_unix: i64,
+        art: Option<(&str, &str, &str)>,
     ) -> bool {
         if !self.ensure_connected(client_id) {
             return false;
@@ -72,6 +73,7 @@ impl DiscordRpcClient {
             details,
             state,
             start_unix,
+            art,
         );
         let Some(f) = self.pipe.as_mut() else {
             return false;
@@ -86,7 +88,15 @@ impl DiscordRpcClient {
             {
                 true
             }
-            _ => {
+            Some((op, val)) => {
+                crate::log::warn(
+                    "discord_rpc",
+                    &format!("SET_ACTIVITY rejected (op={op}): {val}"),
+                );
+                self.disconnect();
+                false
+            }
+            None => {
                 self.disconnect();
                 false
             }
@@ -131,7 +141,7 @@ pub fn build_activity_strings(
     };
     match active_game {
         Some("Desktop") => ("Idle on Desktop".to_owned(), replay_lbl),
-        Some(g) => (format!("{g} With Rewind"), replay_lbl),
+        Some(g) => (format!("Clipping {g}"), "with Rewind".to_owned()),
         None => ("Idle · Ready to Clip".to_owned(), replay_lbl),
     }
 }
@@ -143,16 +153,26 @@ pub fn build_set_activity_json(
     details: &str,
     state: &str,
     start_unix: i64,
+    art: Option<(&str, &str, &str)>,
 ) -> String {
+    let assets = match art {
+        Some((url, tooltip, badge_url)) => json!({
+            "large_image": url,
+            "large_text": tooltip,
+            "small_image": badge_url,
+            "small_text": "Rewind"
+        }),
+        None => json!({
+            "large_image": "rewind_logo",
+            "large_text": "Rewind — A clipping software"
+        }),
+    };
     let mut activity = json!({
         "name": name,
         "details": details,
-        "status_display_type": if name == "Rewind" { 0 } else { 2 },
+        "status_display_type": 0,
         "timestamps": { "start": start_unix },
-        "assets": {
-            "large_image": "rewind_logo",
-            "large_text": "Rewind — A clipping software"
-        },
+        "assets": assets,
         "buttons": [
             {
                 "label": "Download Rewind",

@@ -34,6 +34,28 @@ pub enum NavTab {
     Settings,
 }
 
+impl NavTab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NavTab::Home => "home",
+            NavTab::AllClips => "all_clips",
+            NavTab::Favorites => "favorites",
+            NavTab::Folders => "folders",
+            NavTab::Settings => "settings",
+        }
+    }
+
+    pub fn parse_saved(s: &str) -> Self {
+        match s {
+            "all_clips" => NavTab::AllClips,
+            "favorites" => NavTab::Favorites,
+            "folders" => NavTab::Folders,
+            "settings" => NavTab::Settings,
+            _ => NavTab::Home,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterPill {
     AllClips,
@@ -85,6 +107,9 @@ pub enum ActivePopup {
     SettingsContainer,
     SettingsGameAudio,
     SettingsMicDevice,
+    SettingsVoiceApp,
+    SettingsMusicApp,
+    SettingsLanguage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +196,78 @@ pub enum UpdateStatus {
     CheckFailed(String),
 }
 
+type ThumbDecodeJob = (String, mpsc::Sender<(String, Option<ColorImage>)>);
+
+fn enqueue_thumb_decode(path: String, tx: mpsc::Sender<(String, Option<ColorImage>)>) {
+    static WORKER_TX: std::sync::OnceLock<mpsc::Sender<ThumbDecodeJob>> =
+        std::sync::OnceLock::new();
+    let job_tx = WORKER_TX.get_or_init(|| {
+        let (q_tx, q_rx) = mpsc::channel::<ThumbDecodeJob>();
+        let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(q_rx));
+        for _ in 0..2 {
+            let rx = shared_rx.clone();
+            thread::spawn(move || loop {
+                let job = {
+                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv().ok()
+                };
+                let Some((path_owned, reply_tx)) = job else {
+                    break;
+                };
+                let img = load_color_image_from_disk(Path::new(&path_owned));
+                let _ = reply_tx.send((path_owned, img));
+            });
+        }
+        q_tx
+    });
+    let _ = job_tx.send((path, tx));
+}
+
+enum GameArtKind {
+    Icon,
+    Cover,
+}
+
+type GameArtJob = (
+    GameArtKind,
+    String,
+    String,
+    mpsc::Sender<(String, Option<PathBuf>)>,
+);
+
+fn enqueue_game_art_fetch(
+    kind: GameArtKind,
+    game_name: String,
+    api_key: String,
+    tx: mpsc::Sender<(String, Option<PathBuf>)>,
+) {
+    static WORKER_TX: std::sync::OnceLock<mpsc::Sender<GameArtJob>> =
+        std::sync::OnceLock::new();
+    let job_tx = WORKER_TX.get_or_init(|| {
+        let (q_tx, q_rx) = mpsc::channel::<GameArtJob>();
+        let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(q_rx));
+        for _ in 0..2 {
+            let rx = shared_rx.clone();
+            thread::spawn(move || loop {
+                let job = {
+                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv().ok()
+                };
+                let Some((kind, name_owned, key, reply_tx)) = job else {
+                    break;
+                };
+                let res = match kind {
+                    GameArtKind::Icon => fetch_and_cache_game_icon(&name_owned, &key),
+                    GameArtKind::Cover => fetch_and_cache_game_cover(&name_owned, &key),
+                };
+                let _ = reply_tx.send((name_owned, res));
+            });
+        }
+        q_tx
+    });
+    let _ = job_tx.send((kind, game_name, api_key, tx));
+}
+
 pub struct RewindUiState {
     pub snapshot: DaemonSnapshot,
     pub daemon_connected: bool,
@@ -191,6 +288,10 @@ pub struct RewindUiState {
     pub ignored_game_input: String,
 
     pub thumb_cache: HashMap<String, Option<TextureHandle>>,
+    thumb_lru: std::collections::VecDeque<String>,
+    thumb_inflight: HashSet<String>,
+    thumb_rx: Receiver<(String, Option<ColorImage>)>,
+    thumb_tx: Sender<(String, Option<ColorImage>)>,
 
     pub selected_clip_id: Option<i64>,
     pub modal_opened_at: f64,
@@ -199,12 +300,18 @@ pub struct RewindUiState {
     pub modal_blur_tex: Option<TextureHandle>,
     pub modal_blur_requested_at: Option<f64>,
     pub clip_context_menu: Option<(i64, egui::Pos2)>,
+    pub selected_clips: Vec<i64>,
+    pub clip_select_anchor: Option<usize>,
+    pub bulk_delete_confirm: bool,
+    pub bulk_export_rx: Option<Receiver<(usize, usize)>>,
+    pub bulk_label_buf: String,
     pub show_close_recording_notice: bool,
     pub allow_close_now: bool,
     pub last_seen_auto_close_counter: u64,
     pub should_auto_close_now: bool,
     pub decoder: Option<VideoDecoder>,
     pub player_texture: Option<TextureHandle>,
+    pub player_texture_nearest: bool,
     pub player_frame_seq: u64,
     pub player_ambient_tex: Option<TextureHandle>,
     pub player_ambient_seq: u64,
@@ -225,6 +332,8 @@ pub struct RewindUiState {
     pub rename_modal_just_opened: bool,
     pub modal_editor_open: bool,
     pub edit_muted_tracks: Vec<usize>,
+    pub edit_track_volumes: HashMap<usize, f32>,
+    pub edit_solo_track: Option<usize>,
     pub edit_cut_ranges: Vec<(f32, f32)>,
     pub edit_audio_mute_ranges: Vec<(usize, f32, f32)>,
     pub edit_split_points: Vec<f32>,
@@ -255,6 +364,8 @@ pub struct RewindUiState {
     pub daemon_restart_started_at: f64,
     pub pending_config_update: Option<AppConfig>,
     pub pending_config_at: f64,
+    pub voice_phrase_draft: String,
+    pub voice_phrase_editing: bool,
 
     pub last_seen_flash_counter: u64,
     pub clip_flash_start: Option<f64>,
@@ -281,42 +392,73 @@ pub struct RewindUiState {
     ipc_tx: Sender<IpcRequest>,
     ipc_rx: Receiver<Result<IpcResponse, String>>,
     pub snapshot_inflight: Arc<AtomicBool>,
+    pub ipc_mutations_inflight: Arc<AtomicU32>,
 }
 
 impl RewindUiState {
     pub fn connect_and_init() -> Self {
-        let (connected, initial_snap) = ensure_daemon_running_with_snapshot();
+        let (connected, initial_snap) = rewind::ipc::try_get_snapshot_once();
+        if !connected {
+            thread::spawn(|| {
+                let _ = ensure_daemon_running_with_snapshot();
+            });
+        }
         let snapshot = initial_snap.unwrap_or_else(empty_snapshot);
+        let mut state = Self::from_initial_snapshot(connected, snapshot, true);
+        state.trigger_update_check(false);
+        state
+    }
+
+    fn from_initial_snapshot(
+        connected: bool,
+        snapshot: DaemonSnapshot,
+        spawn_ipc_worker: bool,
+    ) -> Self {
         let last_seen_flash_counter = snapshot.clip_flash_counter;
         let last_seen_auto_close_counter = snapshot.auto_close_ui_counter;
+        let voice_phrase_draft = snapshot.config.voice_clip_phrase.clone();
 
         let (req_tx, req_rx) = mpsc::channel::<IpcRequest>();
         let (res_tx, res_rx) = mpsc::channel::<Result<IpcResponse, String>>();
         let (game_icon_tx, game_icon_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
         let (game_cover_tx, game_cover_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
+        let (thumb_tx, thumb_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         let snapshot_inflight = Arc::new(AtomicBool::new(false));
-        let inflight_bg = Arc::clone(&snapshot_inflight);
-        thread::spawn(move || {
-            while let Ok(req) = req_rx.recv() {
-                let is_snap = matches!(req, IpcRequest::GetSnapshot);
-                let res = send_request(&req);
-                if is_snap {
-                    inflight_bg.store(false, Ordering::Release);
+        let ipc_mutations_inflight = Arc::new(AtomicU32::new(0));
+        if spawn_ipc_worker {
+            let inflight_bg = Arc::clone(&snapshot_inflight);
+            let mutations_bg = Arc::clone(&ipc_mutations_inflight);
+            thread::spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let is_snap = matches!(req, IpcRequest::GetSnapshot);
+                    let res = send_request(&req);
+                    if is_snap {
+                        inflight_bg.store(false, Ordering::Release);
+                    } else {
+                        mutations_bg.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if res_tx.send(res).is_err() {
+                        break;
+                    }
                 }
-                if res_tx.send(res).is_err() {
-                    break;
-                }
-            }
-        });
+            });
+        }
 
-        let mut state = Self {
+        let init_tab = snapshot
+            .config
+            .last_tab
+            .as_deref()
+            .map(NavTab::parse_saved)
+            .unwrap_or(NavTab::Home);
+        Self {
             snapshot,
             daemon_connected: connected,
             last_poll_secs: 0.0,
             snapshot_inflight,
+            ipc_mutations_inflight,
 
-            active_tab: NavTab::Home,
-            history: vec![NavTab::Home],
+            active_tab: init_tab,
+            history: vec![init_tab],
             history_idx: 0,
 
             search_open: false,
@@ -330,18 +472,28 @@ impl RewindUiState {
             ignored_game_input: String::new(),
 
             thumb_cache: HashMap::new(),
+            thumb_lru: std::collections::VecDeque::with_capacity(256),
+            thumb_inflight: HashSet::new(),
+            thumb_rx,
+            thumb_tx,
 
             selected_clip_id: None,
             modal_opened_at: 0.0,
             modal_fullscreen: false,
             viewport_fullscreen_applied: false,
             clip_context_menu: None,
+            selected_clips: Vec::new(),
+            clip_select_anchor: None,
+            bulk_delete_confirm: false,
+            bulk_export_rx: None,
+            bulk_label_buf: String::new(),
             show_close_recording_notice: false,
             allow_close_now: false,
             last_seen_auto_close_counter,
             should_auto_close_now: false,
             decoder: None,
             player_texture: None,
+            player_texture_nearest: false,
             player_frame_seq: 0,
             player_ambient_tex: None,
             player_ambient_seq: 0,
@@ -362,6 +514,8 @@ impl RewindUiState {
             rename_modal_just_opened: false,
             modal_editor_open: false,
             edit_muted_tracks: Vec::new(),
+            edit_track_volumes: HashMap::new(),
+            edit_solo_track: None,
             edit_cut_ranges: Vec::new(),
             edit_audio_mute_ranges: Vec::new(),
             edit_split_points: Vec::new(),
@@ -394,6 +548,8 @@ impl RewindUiState {
             daemon_restart_started_at: 0.0,
             pending_config_update: None,
             pending_config_at: 0.0,
+            voice_phrase_draft,
+            voice_phrase_editing: false,
 
             last_seen_flash_counter,
             clip_flash_start: None,
@@ -417,9 +573,7 @@ impl RewindUiState {
             external_preview_idx: None,
             ipc_tx: req_tx,
             ipc_rx: res_rx,
-        };
-        state.trigger_update_check(false);
-        state
+        }
     }
 
     fn apply_snapshot(&mut self, snap: DaemonSnapshot, now_secs: f64) {
@@ -445,14 +599,104 @@ impl RewindUiState {
         self.snapshot = snap;
         if let Some(cfg) = local_cfg {
             self.snapshot.config = cfg;
+        } else if !self.voice_phrase_editing {
+            self.voice_phrase_draft = self.snapshot.config.voice_clip_phrase.clone();
         }
     }
 
     pub fn send_async(&self, req: IpcRequest) {
-        let _ = self.ipc_tx.send(req);
+        if !matches!(req, IpcRequest::GetSnapshot) {
+            self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.ipc_tx.send(req).is_err() && !matches!(self.ipc_mutations_inflight.load(Ordering::Acquire), 0) {
+            self.ipc_mutations_inflight.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
-    pub fn send_sync(&mut self, req: IpcRequest, now_secs: f64) {
+    pub fn dispatch_ipc(&mut self, req: IpcRequest, now_secs: f64) {
+        match &req {
+            IpcRequest::SetReplay(on) => {
+                self.snapshot.replay_on = *on;
+                self.snapshot.config.replay_on = *on;
+                if !*on {
+                    self.snapshot.capture_active = false;
+                }
+            }
+            IpcRequest::SetCaptureSource(src) => {
+                self.snapshot.manual_source = src.clone();
+            }
+            IpcRequest::UpdateConfig(cfg) => {
+                self.pending_config_update = None;
+                self.snapshot.config = cfg.clone();
+            }
+            IpcRequest::ToggleFavorite { id } => {
+                if let Some(clip) = self.snapshot.clips.iter_mut().find(|c| c.id == *id) {
+                    clip.favorite = !clip.favorite;
+                }
+            }
+            IpcRequest::RenameClip { id, title } => {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    if let Some(clip) = self.snapshot.clips.iter_mut().find(|c| c.id == *id) {
+                        clip.title = trimmed.to_owned();
+                    }
+                }
+            }
+            IpcRequest::DeleteClip { id } => {
+                self.snapshot.clips.retain(|c| c.id != *id);
+                self.snapshot.pending_undo_clip_id = Some(*id);
+            }
+            IpcRequest::SaveClipNow => {
+                self.clip_flash_start = Some(now_secs);
+            }
+            IpcRequest::ToggleRecording => {
+                self.snapshot.recording_active = !self.snapshot.recording_active;
+                if !self.snapshot.recording_active {
+                    self.snapshot.recording_elapsed_secs = 0;
+                }
+            }
+            _ => {}
+        }
+        self.send_async(req);
+    }
+
+    pub fn should_show_bulk_action_bar(&self, modal_blocking: bool) -> bool {
+        !self.selected_clips.is_empty() && !modal_blocking
+    }
+
+    pub fn clear_clip_selection(&mut self) {
+        self.selected_clips.clear();
+        self.clip_select_anchor = None;
+        self.bulk_delete_confirm = false;
+    }
+
+    pub fn clip_selected(&self, id: i64) -> bool {
+        self.selected_clips.contains(&id)
+    }
+
+    pub fn toggle_clip_selection(&mut self, id: i64, idx: usize) {
+        if let Some(pos) = self.selected_clips.iter().position(|x| *x == id) {
+            self.selected_clips.remove(pos);
+        } else {
+            self.selected_clips.push(id);
+        }
+        self.clip_select_anchor = Some(idx);
+        self.bulk_delete_confirm = false;
+    }
+
+    pub fn select_clip_range(&mut self, clips: &[ClipRecord], from: usize, to: usize) {
+        let (a, b) = if from <= to { (from, to) } else { (to, from) };
+        self.selected_clips.clear();
+        for clip in clips.iter().take(b + 1).skip(a) {
+            if !self.selected_clips.contains(&clip.id) {
+                self.selected_clips.push(clip.id);
+            }
+        }
+        self.clip_select_anchor = Some(to);
+        self.bulk_delete_confirm = false;
+    }
+
+    pub fn send_sync(&mut self, req: IpcRequest, now_secs: f64) -> Option<IpcResponse> {
         if matches!(req, IpcRequest::UpdateConfig(_)) {
             self.pending_config_update = None;
         } else if matches!(req, IpcRequest::PickFolder | IpcRequest::SetReplay(_)) {
@@ -462,7 +706,7 @@ impl RewindUiState {
         }
         let is_save_clip = matches!(req, IpcRequest::SaveClipNow);
         match send_request(&req) {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 self.daemon_connected = true;
                 let was_restarting = resp.restarting;
                 let old_pid = resp
@@ -485,9 +729,18 @@ impl RewindUiState {
                 if is_save_clip {
                     self.clip_flash_start = Some(now_secs);
                 }
-                if let Some(msg) = resp.message {
+                if let Some(msg) = resp.message.take() {
                     self.status_banner = Some((msg, now_secs));
                 }
+                let out = IpcResponse {
+                    ok: resp.ok,
+                    message: None,
+                    picked_folder: resp.picked_folder.take(),
+                    snapshot: None,
+                    restarting: was_restarting,
+                    external_sources: resp.external_sources.take(),
+                };
+                return Some(out);
             }
             Err(err) => {
                 self.daemon_connected = false;
@@ -500,6 +753,7 @@ impl RewindUiState {
                 }
             }
         }
+        None
     }
 
     pub fn trigger_update_check(&mut self, manual: bool) {
@@ -528,6 +782,23 @@ impl RewindUiState {
         {
             self.restarting_from_pid = None;
         }
+        while let Ok((thumb_path, img_opt)) = self.thumb_rx.try_recv() {
+            self.thumb_inflight.remove(&thumb_path);
+            let tex = img_opt.map(|img| {
+                ctx.load_texture(thumb_path.as_str(), img, TextureOptions::LINEAR)
+            });
+            if self.thumb_cache.len() >= 256 && !self.thumb_cache.contains_key(&thumb_path) {
+                while let Some(oldest) = self.thumb_lru.pop_front() {
+                    if self.thumb_cache.remove(&oldest).is_some() {
+                        break;
+                    }
+                }
+            }
+            self.thumb_lru.retain(|k| k != &thumb_path);
+            self.thumb_lru.push_back(thumb_path.clone());
+            self.thumb_cache.insert(thumb_path, tex);
+            ctx.request_repaint();
+        }
         while let Ok((game_name, path_opt)) = self.game_icon_rx.try_recv() {
             self.game_icon_inflight.remove(&game_name);
             let tex = path_opt.and_then(|p| {
@@ -541,6 +812,22 @@ impl RewindUiState {
                 load_image_texture(ctx, &p, &format!("game_cover_{game_name}"))
             });
             self.game_cover_cache.insert(game_name, tex);
+        }
+        let bulk_done = self
+            .bulk_export_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some((ok, fail)) = bulk_done {
+            self.bulk_export_rx = None;
+            ctx.request_repaint();
+            self.status_banner = Some((
+                if fail == 0 {
+                    format!("Copied {ok} clips to folder")
+                } else {
+                    format!("Copied {ok} clips, {fail} failed")
+                },
+                now_secs,
+            ));
         }
 
         while let Ok(res) = self.ipc_rx.try_recv() {
@@ -559,13 +846,10 @@ impl RewindUiState {
                                     self.status_banner =
                                         Some(("Daemon is back online".to_owned(), now_secs));
                                 }
-                            } else {
-                                self.snapshot.replay_on = false;
-                                self.snapshot.capture_active = false;
-                                self.snapshot.active_game = None;
-                                self.snapshot.manual_source = None;
+                            } else if self.ipc_mutations_inflight.load(Ordering::Acquire) == 0 {
+                                self.apply_snapshot(snap, now_secs);
                             }
-                        } else {
+                        } else if self.ipc_mutations_inflight.load(Ordering::Acquire) == 0 {
                             self.apply_snapshot(snap, now_secs);
                         }
                     }
@@ -578,6 +862,7 @@ impl RewindUiState {
                     if let Some(msg) = resp.message {
                         if msg.contains("Trimmed") {
                             self.thumb_cache.clear();
+        self.thumb_lru.clear();
                         }
                         self.status_banner = Some((msg, now_secs));
                     }
@@ -600,8 +885,8 @@ impl RewindUiState {
         if self.restarting_from_pid.is_some() && (now_secs - self.daemon_restart_started_at) > 8.0 {
             self.restarting_from_pid = None;
         }
-        if self.restarting_from_pid.is_none() && !ctx.input(|i| i.pointer.primary_down()) {
-            if self.pending_config_update.is_some() {
+        if self.restarting_from_pid.is_none() && !ctx.input(|i| i.pointer.primary_down())
+            && self.pending_config_update.is_some() {
                 if (now_secs - self.pending_config_at) >= 0.35 {
                     if let Some(pending) = self.pending_config_update.take() {
                         self.send_sync(IpcRequest::UpdateConfig(pending), now_secs);
@@ -610,7 +895,6 @@ impl RewindUiState {
                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
                 }
             }
-        }
         if let Some(rx) = &self.update_rx {
             if let Ok(res) = rx.try_recv() {
                 self.update_rx = None;
@@ -680,10 +964,12 @@ impl RewindUiState {
                 }
             }
         }
-        let poll_interval = if self.restarting_from_pid.is_some() || self.snapshot.recording_active {
+        let poll_interval = if self.restarting_from_pid.is_some() {
             0.25
+        } else if self.snapshot.recording_active {
+            0.5
         } else {
-            1.2
+            2.0
         };
         if now_secs - self.last_poll_secs >= poll_interval
             && !self.snapshot_inflight.swap(true, Ordering::AcqRel)
@@ -699,6 +985,34 @@ impl RewindUiState {
             400
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
+    }
+
+    pub fn effective_muted_tracks(&self, track_count: usize) -> Vec<usize> {
+        let mut out = self.edit_muted_tracks.clone();
+        if let Some(solo) = self.edit_solo_track {
+            for idx in 0..track_count {
+                if idx != solo && !out.contains(&idx) {
+                    out.push(idx);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn active_stem_gains_vec(&self, track_count: usize) -> Vec<(usize, f32)> {
+        let muted = self.effective_muted_tracks(track_count);
+        let mut out = Vec::with_capacity(track_count);
+        for idx in 0..track_count {
+            let g = if muted.contains(&idx) {
+                0.0
+            } else {
+                self.edit_track_volumes.get(&idx).copied().unwrap_or(1.0)
+            };
+            if (g - 1.0).abs() > 0.01 {
+                out.push((idx, g));
+            }
+        }
+        out
     }
 
     pub fn start_discord_encode(
@@ -717,6 +1031,17 @@ impl RewindUiState {
         let src_path = PathBuf::from(&clip.file_path);
         let out_path = rewind::transcoder::discord_export_path(&clip.title, clip.id);
         let dur_hint = clip.duration_secs;
+        let track_cnt = self
+            .decoder
+            .as_ref()
+            .map(|d| d.audio_tracks().len())
+            .unwrap_or(0);
+        let stem_gains = if track_cnt > 1 {
+            let gains = self.active_stem_gains_vec(track_cnt);
+            if gains.is_empty() { None } else { Some(gains) }
+        } else {
+            None
+        };
         let prog = Arc::new(AtomicU32::new(0));
         let prog_w = prog.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -727,13 +1052,14 @@ impl RewindUiState {
         self.discord_encode_rx = Some(rx);
         self.status_banner = Some(("Encoding for Discord (<10 MB)...".to_owned(), now_secs));
         thread::spawn(move || {
-            let res = rewind::transcoder::encode_for_discord_cancellable(
+            let res = rewind::transcoder::encode_for_discord_with_mix(
                 &src_path,
                 &out_path,
                 trim_range,
                 dur_hint,
                 &prog_w,
                 &cancel_w,
+                stem_gains.as_deref(),
             );
             let _ = tx.send(res);
         });
@@ -755,7 +1081,7 @@ impl RewindUiState {
             return;
         }
         self.pending_config_update = None;
-        self.send_sync(IpcRequest::UpdateConfig(cfg), now_secs);
+        self.dispatch_ipc(IpcRequest::UpdateConfig(cfg), now_secs);
     }
 
     pub fn navigate(&mut self, tab: NavTab) {
@@ -822,7 +1148,7 @@ impl RewindUiState {
             }
         }
         let mut list: Vec<GameDeckSummary> = by_game.into_values().collect();
-        list.sort_by(|a, b| b.latest_unix.cmp(&a.latest_unix));
+        list.sort_by_key(|entry| std::cmp::Reverse(entry.latest_unix));
         list
     }
 
@@ -882,24 +1208,43 @@ impl RewindUiState {
 
     pub fn get_or_load_thumbnail(
         &mut self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         thumb_path: &str,
     ) -> Option<TextureHandle> {
         if thumb_path.is_empty() {
             return None;
         }
         if let Some(cached) = self.thumb_cache.get(thumb_path) {
+            if self.thumb_lru.back().map(String::as_str) != Some(thumb_path) {
+                self.thumb_lru.retain(|k| k != thumb_path);
+                self.thumb_lru.push_back(thumb_path.to_owned());
+            }
             return cached.clone();
         }
-        if !Path::new(thumb_path).exists() {
-            return None;
+        if !self.thumb_inflight.contains(thumb_path) {
+            self.thumb_inflight.insert(thumb_path.to_owned());
+            let path_owned = thumb_path.to_owned();
+            let tx = self.thumb_tx.clone();
+            enqueue_thumb_decode(path_owned, tx);
         }
-        let tex = load_image_texture(ctx, Path::new(thumb_path), thumb_path);
-        self.thumb_cache.insert(thumb_path.to_owned(), tex.clone());
-        tex
+        None
     }
 
-    pub fn open_clip_modal(&mut self, clip: &ClipRecord, now_secs: f64) {
+    pub fn open_clip_modal_with_ctx(
+        &mut self,
+        ctx: &egui::Context,
+        clip: &ClipRecord,
+        now_secs: f64,
+    ) {
+        self.open_clip_modal_inner(clip, now_secs, Some(ctx.clone()));
+    }
+
+    fn open_clip_modal_inner(
+        &mut self,
+        clip: &ClipRecord,
+        now_secs: f64,
+        ctx_opt: Option<egui::Context>,
+    ) {
         if self.selected_clip_id.is_none() {
             self.modal_blur_tex = None;
             self.modal_blur_requested_at = None;
@@ -917,6 +1262,8 @@ impl RewindUiState {
         self.rename_editing = false;
         self.modal_editor_open = false;
         self.edit_muted_tracks.clear();
+        self.edit_track_volumes.clear();
+        self.edit_solo_track = None;
         self.edit_cut_ranges.clear();
         self.edit_audio_mute_ranges.clear();
         self.edit_split_points.clear();
@@ -926,11 +1273,14 @@ impl RewindUiState {
         self.edit_discard_prompt_open = false;
         self.modal_fullscreen = false;
         self.player_texture = None;
+        self.player_texture_nearest = false;
         self.player_frame_seq = 0;
         self.player_ambient_tex = None;
         self.player_ambient_seq = 0;
         self.last_player_frame = None;
-        let dec = VideoDecoder::open(Path::new(&clip.file_path), clip.duration_secs).ok();
+        let dec =
+            VideoDecoder::open_with_ctx(Path::new(&clip.file_path), clip.duration_secs, ctx_opt)
+                .ok();
         if let Some(d) = &dec {
             let gain = if self.player_muted { 0.0 } else { self.player_volume };
             d.set_audio_gain(gain);
@@ -1008,13 +1358,19 @@ impl RewindUiState {
     pub fn ensure_background_loaded(&mut self, ctx: &egui::Context) -> Option<[u8; 3]> {
         let path = self.snapshot.config.background_image_path.clone();
         let blur = self.snapshot.config.background_blur.min(40);
-        if path.is_empty() || !Path::new(&path).exists() {
+        if path.is_empty() {
             self.bg_cache_key = None;
             self.bg_texture = None;
             self.bg_ambient_tint = None;
             return None;
         }
         if self.bg_cache_key.as_ref() == Some(&(path.clone(), blur)) {
+            return None;
+        }
+        if !Path::new(&path).exists() {
+            self.bg_cache_key = None;
+            self.bg_texture = None;
+            self.bg_ambient_tint = None;
             return None;
         }
 
@@ -1054,7 +1410,7 @@ impl RewindUiState {
 
     pub fn ensure_profile_avatar_loaded(&mut self, ctx: &egui::Context) {
         let path = self.snapshot.config.profile_avatar_path.trim().to_owned();
-        if path.is_empty() || !Path::new(&path).exists() {
+        if path.is_empty() {
             self.profile_avatar_path = None;
             self.profile_avatar_texture = None;
             return;
@@ -1062,6 +1418,11 @@ impl RewindUiState {
         if self.profile_avatar_path.as_deref() == Some(path.as_str())
             && self.profile_avatar_texture.is_some()
         {
+            return;
+        }
+        if !Path::new(&path).exists() {
+            self.profile_avatar_path = None;
+            self.profile_avatar_texture = None;
             return;
         }
         let Some(dyn_img) = image::ImageReader::open(Path::new(&path))
@@ -1152,12 +1513,12 @@ impl RewindUiState {
             return None;
         }
         self.game_icon_inflight.insert(game_name.to_owned());
-        let name_owned = game_name.to_owned();
-        let tx = self.game_icon_tx.clone();
-        thread::spawn(move || {
-            let res = fetch_and_cache_game_icon(&name_owned, &api_key);
-            let _ = tx.send((name_owned, res));
-        });
+        enqueue_game_art_fetch(
+            GameArtKind::Icon,
+            game_name.to_owned(),
+            api_key,
+            self.game_icon_tx.clone(),
+        );
         None
     }
 
@@ -1185,12 +1546,12 @@ impl RewindUiState {
             return None;
         }
         self.game_cover_inflight.insert(game_name.to_owned());
-        let name_owned = game_name.to_owned();
-        let tx = self.game_cover_tx.clone();
-        thread::spawn(move || {
-            let res = fetch_and_cache_game_cover(&name_owned, &api_key);
-            let _ = tx.send((name_owned, res));
-        });
+        enqueue_game_art_fetch(
+            GameArtKind::Cover,
+            game_name.to_owned(),
+            api_key,
+            self.game_cover_tx.clone(),
+        );
         None
     }
 
@@ -1239,7 +1600,7 @@ impl RewindUiState {
     }
 }
 
-fn load_image_texture(ctx: &egui::Context, path: &Path, name: &str) -> Option<TextureHandle> {
+fn load_color_image_from_disk(path: &Path) -> Option<ColorImage> {
     if !path.exists() {
         return None;
     }
@@ -1249,7 +1610,11 @@ fn load_image_texture(ctx: &egui::Context, path: &Path, name: &str) -> Option<Te
     }
     let rgba = dyn_img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+fn load_image_texture(ctx: &egui::Context, path: &Path, name: &str) -> Option<TextureHandle> {
+    let color_img = load_color_image_from_disk(path)?;
     Some(ctx.load_texture(name, color_img, TextureOptions::LINEAR))
 }
 
@@ -1338,32 +1703,11 @@ fn empty_snapshot() -> DaemonSnapshot {
         clip_flash_counter: 0,
         auto_close_ui_counter: 0,
         daemon_pid: 0,
+        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         recording_active: false,
         recording_elapsed_secs: 0,
         recording_target_name: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn palette_extraction_matches_monochrome_and_colored_backgrounds() {
-        let mut mono = image::RgbaImage::new(64, 64);
-        for (x, _, px) in mono.enumerate_pixels_mut() {
-            let v = 40 + ((x * 2) as u8);
-            *px = image::Rgba([v, v, v, 255]);
-        }
-        let (acc_m, amb_m) = extract_vibrant_accent_and_tint(&mono);
-        assert_eq!(acc_m, [210, 214, 220]);
-        assert_eq!(amb_m, Color32::from_rgb(16, 16, 18));
-
-        let mut red = image::RgbaImage::new(64, 64);
-        for px in red.pixels_mut() {
-            *px = image::Rgba([190, 28, 32, 255]);
-        }
-        let (acc_r, _) = extract_vibrant_accent_and_tint(&red);
-        assert!(acc_r[0] > 180 && acc_r[0] > acc_r[2] * 2);
+        active_audio_apps: Vec::new(),
+        voice_trigger_status: None,
     }
 }

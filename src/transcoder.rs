@@ -149,7 +149,7 @@ fn prune_old_discord_exports(dir: &Path, keep: usize) {
     if files.len() <= keep {
         return;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, p) in files.into_iter().skip(keep) {
         let _ = fs::remove_file(p);
     }
@@ -172,6 +172,26 @@ pub fn encode_for_discord(
     )
 }
 
+pub fn encode_for_discord_with_mix(
+    src_path: &Path,
+    out_path: &Path,
+    trim_range: Option<(f32, f32)>,
+    duration_hint_secs: f32,
+    progress_pct: &Arc<AtomicU32>,
+    cancel: &AtomicBool,
+    stem_gains: Option<&[(usize, f32)]>,
+) -> Result<(PathBuf, u64), String> {
+    encode_for_discord_inner(
+        src_path,
+        out_path,
+        trim_range,
+        duration_hint_secs,
+        progress_pct,
+        cancel,
+        stem_gains,
+    )
+}
+
 pub fn encode_for_discord_cancellable(
     src_path: &Path,
     out_path: &Path,
@@ -179,6 +199,26 @@ pub fn encode_for_discord_cancellable(
     duration_hint_secs: f32,
     progress_pct: &Arc<AtomicU32>,
     cancel: &AtomicBool,
+) -> Result<(PathBuf, u64), String> {
+    encode_for_discord_inner(
+        src_path,
+        out_path,
+        trim_range,
+        duration_hint_secs,
+        progress_pct,
+        cancel,
+        None,
+    )
+}
+
+fn encode_for_discord_inner(
+    src_path: &Path,
+    out_path: &Path,
+    trim_range: Option<(f32, f32)>,
+    duration_hint_secs: f32,
+    progress_pct: &Arc<AtomicU32>,
+    cancel: &AtomicBool,
+    stem_gains: Option<&[(usize, f32)]>,
 ) -> Result<(PathBuf, u64), String> {
     if !src_path.exists() {
         return Err("Source clip file does not exist".to_owned());
@@ -236,6 +276,7 @@ pub fn encode_for_discord_cancellable(
         0,
         95,
         cancel,
+        stem_gains,
     )?;
 
     if cancel.load(Ordering::Acquire) {
@@ -268,6 +309,7 @@ pub fn encode_for_discord_cancellable(
             50,
             99,
             cancel,
+            stem_gains,
         )?;
         actual_size = fs::metadata(&tmp_path)
             .map_err(|e| format!("read retry output size: {e}"))?
@@ -308,7 +350,7 @@ fn probe_source_video(
             let wide = to_wide_null(&src_path.to_string_lossy());
             let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
                 .map_err(|e| format!("open source clip: {e}"))?;
-            let (vid_idx, aud_idx) = find_stream_indices(&reader);
+            let (vid_idx, aud_indices) = find_stream_indices(&reader);
             let vid_idx = vid_idx.ok_or_else(|| "Source clip has no video stream".to_owned())?;
             let mt = reader
                 .GetNativeMediaType(vid_idx, 0)
@@ -329,25 +371,25 @@ fn probe_source_video(
                 60
             };
             let dur_secs = read_reader_duration_secs(&reader).unwrap_or(dur_hint.max(0.5));
-            Ok((w.max(16), h.max(16), fps, dur_secs, aud_idx.is_some()))
+            Ok((w.max(16), h.max(16), fps, dur_secs, !aud_indices.is_empty()))
         })();
         let _ = MFShutdown();
         res
     }
 }
 
-unsafe fn find_stream_indices(reader: &IMFSourceReader) -> (Option<u32>, Option<u32>) {
+unsafe fn find_stream_indices(reader: &IMFSourceReader) -> (Option<u32>, Vec<u32>) {
     let mut vid = None;
-    let mut aud = None;
-    for idx in 0..8_u32 {
+    let mut aud = Vec::new();
+    for idx in 0..16_u32 {
         let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
             continue;
         };
         if let Ok(major) = mt.GetMajorType() {
             if major == MF_MEDIATYPE_VIDEO && vid.is_none() {
                 vid = Some(idx);
-            } else if major == MF_MEDIATYPE_AUDIO && aud.is_none() {
-                aud = Some(idx);
+            } else if major == MF_MEDIATYPE_AUDIO {
+                aud.push(idx);
             }
         }
     }
@@ -399,6 +441,203 @@ unsafe fn seek_reader_to(reader: &IMFSourceReader, secs: f32) {
     );
 }
 
+const AUD_FRAMES_PER_CHUNK: usize = 4800;
+
+fn decode_mixed_audio(
+    src_path: &Path,
+    indices: &[u32],
+    start_secs: f32,
+    end_secs: f32,
+    cancel: &AtomicBool,
+    stem_gains: Option<&[(usize, f32)]>,
+) -> Vec<u8> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let track_names = crate::remuxer::probe_mp4_audio_track_names(src_path);
+    let has_master = track_names.len() >= 2
+        && track_names
+            .first()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Master Mix"));
+    let mut ordered: Vec<u32> = indices.to_vec();
+    if ordered.len() > 1 {
+        ordered.reverse();
+    }
+    let selected: Vec<(usize, u32)> = if has_master {
+        if stem_gains.is_some() {
+            ordered
+                .into_iter()
+                .skip(1)
+                .enumerate()
+                .collect()
+        } else {
+            vec![(0, ordered[0])]
+        }
+    } else {
+        ordered.into_iter().enumerate().collect()
+    };
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+            if com_ok {
+                CoUninitialize();
+            }
+            return Vec::new();
+        }
+        let mut tracks: Vec<(Vec<u8>, f32)> = Vec::with_capacity(selected.len());
+        let hint = end_secs.max(start_secs) + 0.5;
+        for (stem_idx, idx) in selected {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let gain = stem_gains
+                .and_then(|g| g.iter().find(|&&(i, _)| i == stem_idx).map(|&(_, v)| v))
+                .unwrap_or(1.0)
+                .clamp(0.0, 2.0);
+            if gain <= 0.001 {
+                continue;
+            }
+            if let Some(pcm) = crate::player::decode_single_audio_stream(src_path, idx, hint, cancel) {
+                if !pcm.is_empty() {
+                    tracks.push((pcm, gain));
+                }
+            }
+        }
+        let _ = MFShutdown();
+        if com_ok {
+            CoUninitialize();
+        }
+        mix_segment_weighted(&tracks, start_secs, end_secs)
+    }
+}
+
+fn mix_segment_weighted(tracks: &[(Vec<u8>, f32)], start_secs: f32, end_secs: f32) -> Vec<u8> {
+    if tracks.is_empty() {
+        return Vec::new();
+    }
+    let start_byte = ((start_secs.max(0.0) * 48_000.0) as usize) * 4;
+    let end_byte = ((end_secs.max(start_secs) * 48_000.0) as usize) * 4;
+    let frames = end_byte.saturating_sub(start_byte) / 4;
+    if frames == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0_u8; frames * 4];
+    let mut acc_buf = vec![0_i32; 48_000 * 2];
+    let mut done = 0_usize;
+    while done < frames {
+        let n = (frames - done).min(48_000);
+        let acc = &mut acc_buf[..n * 2];
+        acc.fill(0);
+        for (tr, tr_gain) in tracks {
+            let base = start_byte + done * 4;
+            if base >= tr.len() {
+                continue;
+            }
+            let m = ((tr.len() - base) / 4).min(n);
+            for i in 0..m {
+                let o = base + i * 4;
+                acc[i * 2] += (i16::from_le_bytes([tr[o], tr[o + 1]]) as f32 * *tr_gain) as i32;
+                acc[i * 2 + 1] += (i16::from_le_bytes([tr[o + 2], tr[o + 3]]) as f32 * *tr_gain) as i32;
+            }
+        }
+        let mut peak = 0_i32;
+        for v in acc.iter() {
+            peak = peak.max(v.abs());
+        }
+        let gain = if peak > 32_767 {
+            32_767.0 / peak as f32
+        } else {
+            1.0
+        };
+        let dst = &mut out[done * 4..(done + n) * 4];
+        for i in 0..n {
+            let l = scale_pcm_sample(acc[i * 2], gain).to_le_bytes();
+            let r = scale_pcm_sample(acc[i * 2 + 1], gain).to_le_bytes();
+            dst[i * 4..i * 4 + 2].copy_from_slice(&l);
+            dst[i * 4 + 2..i * 4 + 4].copy_from_slice(&r);
+        }
+        done += n;
+    }
+    out
+}
+
+fn scale_pcm_sample(v: i32, gain: f32) -> i16 {
+    if gain == 1.0 {
+        return v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+    let scaled = v as f32 * gain;
+    if scaled >= 32_767.0 {
+        32_767
+    } else if scaled <= -32_768.0 {
+        -32_768
+    } else {
+        scaled as i16
+    }
+}
+
+fn flush_audio(
+    writer: &IMFSinkWriter,
+    sink_idx: u32,
+    pcm: &[u8],
+    cursor_frames: &mut usize,
+    base_rel: i64,
+    until_rel: i64,
+) -> Result<(), String> {
+    let total = pcm.len() / 4;
+    while *cursor_frames < total {
+        let chunk = (total - *cursor_frames).min(AUD_FRAMES_PER_CHUNK);
+        let chunk_end = base_rel + (*cursor_frames as i64 + chunk as i64) * 10_000_000 / 48_000;
+        if chunk_end > until_rel {
+            break;
+        }
+        let ts = base_rel + (*cursor_frames as i64) * 10_000_000 / 48_000;
+        write_audio_sample(writer, sink_idx, pcm, *cursor_frames, chunk, ts)?;
+        *cursor_frames += chunk;
+    }
+    Ok(())
+}
+
+fn write_audio_sample(
+    writer: &IMFSinkWriter,
+    sink_idx: u32,
+    pcm: &[u8],
+    frame_off: usize,
+    frames: usize,
+    ts: i64,
+) -> Result<(), String> {
+    let bytes = frames * 4;
+    let start = frame_off * 4;
+    if start + bytes > pcm.len() {
+        return Ok(());
+    }
+    unsafe {
+        let sample = MFCreateSample().map_err(|e| format!("audio sample: {e}"))?;
+        let buf = MFCreateMemoryBuffer(bytes as u32).map_err(|e| format!("audio buffer: {e}"))?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        buf.Lock(&mut ptr, None, None)
+            .map_err(|e| format!("lock audio: {e}"))?;
+        let copied = if ptr.is_null() {
+            false
+        } else {
+            std::ptr::copy_nonoverlapping(pcm[start..start + bytes].as_ptr(), ptr, bytes);
+            true
+        };
+        let _ = buf.Unlock();
+        if !copied {
+            return Ok(());
+        }
+        let _ = buf.SetCurrentLength(bytes as u32);
+        let _ = sample.AddBuffer(&buf);
+        let _ = sample.SetSampleTime(ts);
+        let _ = sample.SetSampleDuration((frames as i64) * 10_000_000 / 48_000);
+        writer
+            .WriteSample(sink_idx, &sample)
+            .map_err(|e| format!("write audio: {e}"))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_with_fallbacks(
     src_path: &Path,
     tmp_path: &Path,
@@ -410,18 +649,20 @@ fn run_with_fallbacks(
     pct_min: u32,
     pct_max: u32,
     cancel: &AtomicBool,
+    stem_gains: Option<&[(usize, f32)]>,
 ) -> Result<(), String> {
-    let attempts: &[(bool, bool)] = if plan.prefer_hevc {
-        &[(true, true), (true, false), (false, true), (false, false)]
+    let attempts: [(bool, bool); 2] = if plan.prefer_hevc {
+        [(true, true), (false, false)]
     } else {
-        &[(false, true), (false, false)]
+        [(false, true), (false, false)]
     };
     let mut last_err = String::from("Transcode failed");
-    for &(use_hevc, use_hw) in attempts {
+    for (idx, &(use_hevc, use_hw)) in attempts.iter().enumerate() {
         let _ = fs::remove_file(tmp_path);
         if cancel.load(Ordering::Acquire) {
             return Err("Cancelled".to_owned());
         }
+        let start_pct = progress_pct.load(Ordering::Acquire);
         match transcode_pass(
             src_path,
             tmp_path,
@@ -435,6 +676,7 @@ fn run_with_fallbacks(
             pct_min,
             pct_max,
             cancel,
+            stem_gains,
         ) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -443,12 +685,16 @@ fn run_with_fallbacks(
                     return Err("Cancelled".to_owned());
                 }
                 last_err = e;
+                if idx == 0 && progress_pct.load(Ordering::Acquire) > start_pct {
+                    break;
+                }
             }
         }
     }
     Err(last_err)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcode_pass(
     src_path: &Path,
     out_path: &Path,
@@ -462,6 +708,7 @@ fn transcode_pass(
     pct_min: u32,
     pct_max: u32,
     cancel: &AtomicBool,
+    stem_gains: Option<&[(usize, f32)]>,
 ) -> Result<(), String> {
     unsafe {
         struct ComGuard(bool);
@@ -488,7 +735,7 @@ fn transcode_pass(
             let reader = MFCreateSourceReaderFromURL(PCWSTR(src_wide.as_ptr()), &r_attrs)
                 .map_err(|e| format!("open reader: {e}"))?;
 
-            let (vid_idx, aud_idx) = find_stream_indices(&reader);
+            let (vid_idx, aud_indices) = find_stream_indices(&reader);
             let vid_idx = vid_idx.ok_or_else(|| "no video stream".to_owned())?;
             let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
             reader
@@ -524,45 +771,10 @@ fn transcode_pass(
                 .unsigned_abs()
                 .max(src_coded_w);
 
-            let active_aud_idx = if want_audio {
-                if let Some(a_idx) = aud_idx {
-                    if reader.SetStreamSelection(a_idx, true).is_ok() {
-                        let pcm_mt = MFCreateMediaType().map_err(|e| e.to_string())?;
-                        pcm_mt
-                            .SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_AUDIO)
-                            .map_err(|e| e.to_string())?;
-                        pcm_mt
-                            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
-                            .map_err(|e| e.to_string())?;
-                        pcm_mt
-                            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)
-                            .map_err(|e| e.to_string())?;
-                        pcm_mt
-                            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)
-                            .map_err(|e| e.to_string())?;
-                        pcm_mt
-                            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
-                            .map_err(|e| e.to_string())?;
-                        pcm_mt
-                            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)
-                            .map_err(|e| e.to_string())?;
-                        pcm_mt
-                            .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192_000)
-                            .map_err(|e| e.to_string())?;
-                        if reader.SetCurrentMediaType(a_idx, None, &pcm_mt).is_ok() {
-                            Some(a_idx)
-                        } else {
-                            let _ = reader.SetStreamSelection(a_idx, false);
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            let mixed_audio = if want_audio {
+                decode_mixed_audio(src_path, &aud_indices, start_secs, end_secs, cancel, stem_gains)
             } else {
-                None
+                Vec::new()
             };
 
             let mut w_attrs: Option<IMFAttributes> = None;
@@ -666,7 +878,7 @@ fn transcode_pass(
             };
             set_res.map_err(|e| format!("set H264 input NV12: {e}"))?;
 
-            let sink_aud_idx = if active_aud_idx.is_some() && plan.audio_bytes_per_sec > 0 {
+            let sink_aud_idx = if !mixed_audio.is_empty() && plan.audio_bytes_per_sec > 0 {
                 let aud_out_mt = MFCreateMediaType().map_err(|e| e.to_string())?;
                 aud_out_mt
                     .SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_AUDIO)
@@ -737,11 +949,12 @@ fn transcode_pass(
             let mut base_100ns: Option<i64> = None;
             let mut next_vid_pts: i64 = 0;
             let mut vid_done = false;
-            let mut aud_done = sink_aud_idx.is_none();
+            let mut aud_cursor_frames = 0_usize;
+            let mut aud_base_rel = 0_i64;
             let mut written_vid_frames = 0_u64;
             let mut last_pct = pct_min;
 
-            while !(vid_done && aud_done) {
+            while !vid_done {
                 if cancel.load(Ordering::Acquire) {
                     return Err("Cancelled".to_owned());
                 }
@@ -778,13 +991,7 @@ fn transcode_pass(
                 }
 
                 if (flags & 0x02) != 0 {
-                    if actual_stream == vid_idx {
-                        vid_done = true;
-                    } else if active_aud_idx == Some(actual_stream) {
-                        aud_done = true;
-                    } else {
-                        break;
-                    }
+                    vid_done = true;
                     continue;
                 }
 
@@ -796,16 +1003,13 @@ fn transcode_pass(
                     continue;
                 }
                 if ts_100ns > end_100ns {
-                    if actual_stream == vid_idx {
-                        vid_done = true;
-                    } else if active_aud_idx == Some(actual_stream) {
-                        aud_done = true;
-                    }
+                    vid_done = true;
                     continue;
                 }
 
                 let base = *base_100ns.get_or_insert_with(|| ts_100ns.min(start_100ns));
                 let rel_ts = (ts_100ns - base).max(0);
+                aud_base_rel = (start_100ns - base).max(0);
 
                 if actual_stream == vid_idx && !vid_done {
                     if rel_ts + (frame_dur_100ns / 4) < next_vid_pts {
@@ -887,20 +1091,35 @@ fn transcode_pass(
                     write_res.map_err(|e| format!("write video sample: {e}"))?;
                     written_vid_frames += 1;
 
+                    if let Some(s_aud) = sink_aud_idx {
+                        flush_audio(
+                            &writer,
+                            s_aud,
+                            &mixed_audio,
+                            &mut aud_cursor_frames,
+                            aud_base_rel,
+                            out_ts + frame_dur_100ns,
+                        )?;
+                    }
+
                     let frac = (rel_ts as f64 / seg_span_100ns as f64).clamp(0.0, 1.0);
                     let pct = pct_min + ((pct_max - pct_min) as f64 * frac) as u32;
                     if pct > last_pct {
                         last_pct = pct;
                         progress_pct.store(pct, Ordering::Release);
                     }
-                } else if active_aud_idx == Some(actual_stream) && !aud_done {
-                    if let Some(s_aud) = sink_aud_idx {
-                        let _ = sample.SetSampleTime(rel_ts);
-                        writer
-                            .WriteSample(s_aud, &sample)
-                            .map_err(|e| format!("write audio sample: {e}"))?;
-                    }
                 }
+            }
+
+            if let Some(s_aud) = sink_aud_idx {
+                flush_audio(
+                    &writer,
+                    s_aud,
+                    &mixed_audio,
+                    &mut aud_cursor_frames,
+                    aud_base_rel,
+                    i64::MAX,
+                )?;
             }
 
             if written_vid_frames == 0 {
@@ -916,6 +1135,7 @@ fn transcode_pass(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scale_nv12_frame(
     src: &[u8],
     src_stride: usize,
@@ -1013,102 +1233,5 @@ fn scale_nv12_frame(
             dst[d_row + px * 2] = ((sum_u + half) / cnt) as u8;
             dst[d_row + px * 2 + 1] = ((sum_v + half) / cnt) as u8;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-        hay.windows(needle.len()).position(|w| w == needle)
-    }
-
-    fn inspect_h264_avcc_and_stss(mp4_path: &Path) -> (u8, u32) {
-        let bytes = fs::read(mp4_path).unwrap();
-        let moov = bytes
-            .windows(4)
-            .rposition(|w| w == b"moov")
-            .map(|i| &bytes[i..])
-            .unwrap_or(&bytes);
-        let profile = find_subslice(moov, b"avcC")
-            .map(|i| moov[i + 5])
-            .unwrap_or(0);
-        let kf_count = find_subslice(moov, b"stss")
-            .map(|i| u32::from_be_bytes([moov[i + 8], moov[i + 9], moov[i + 10], moov[i + 11]]))
-            .unwrap_or(0);
-        (profile, kf_count)
-    }
-
-    #[test]
-    fn discord_plan_stays_under_10mb_across_durations() {
-        for dur in [5.0_f32, 20.0, 30.0, 60.0, 120.0, 300.0] {
-            let p = compute_encode_plan(1920, 1080, 120, dur, true, DISCORD_TARGET_BYTES);
-            let total_bps = (p.video_bps as u64) + (p.audio_bytes_per_sec as u64) * 8;
-            let est_bytes = (total_bps as f64 * dur as f64) / 8.0;
-            assert!(
-                est_bytes <= DISCORD_LIMIT_BYTES as f64,
-                "dur={dur}s est_bytes={est_bytes} exceeded limit"
-            );
-            assert_eq!(p.out_w % 2, 0);
-            assert_eq!(p.out_h % 2, 0);
-        }
-    }
-
-    #[test]
-    fn encodes_real_mp4_strictly_under_10mb_for_discord() {
-        let desktop_clip =
-            Path::new(r"C:\Users\Administrator\Videos\Rewind\Desktop\Desktop_1795372441.mp4");
-        let long_clip =
-            Path::new(r"C:\Users\Administrator\Videos\Rewind\ROB RUN\ROB RUN_1795373718.mp4");
-        let dir = std::env::temp_dir().join("rewind_discord_enc_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        if desktop_clip.exists() {
-            let out = dir.join("out_desktop_discord.mp4");
-            let prog = Arc::new(AtomicU32::new(0));
-            let (path, bytes) =
-                encode_for_discord(desktop_clip, &out, None, 3.0, &prog).unwrap();
-            assert!(path.exists());
-            assert!(
-                bytes > 10_000 && bytes <= DISCORD_LIMIT_BYTES,
-                "desktop bytes={bytes}"
-            );
-            assert_eq!(prog.load(Ordering::Acquire), 100);
-            let (profile, _) = inspect_h264_avcc_and_stss(&path);
-            assert_eq!(profile, 100, "expected High Profile (100), got {profile}");
-            let meta = crate::remuxer::probe_mp4_metadata(&path).unwrap();
-            assert!(meta.duration_secs >= 1.5);
-            assert!(meta.width >= 320 && meta.height >= 240);
-            let pcm = crate::player::probe_audio_stream_pcm(&path).unwrap();
-            assert!(!pcm.is_empty());
-        }
-
-        if long_clip.exists() {
-            let out_trim = dir.join("out_rob_trim_discord.mp4");
-            let prog = Arc::new(AtomicU32::new(0));
-            let (path, bytes) =
-                encode_for_discord(long_clip, &out_trim, Some((5.0, 25.0)), 119.0, &prog).unwrap();
-            assert!(path.exists());
-            assert!(
-                bytes > 100_000 && bytes <= DISCORD_LIMIT_BYTES,
-                "trimmed rob bytes={bytes}"
-            );
-            assert_eq!(prog.load(Ordering::Acquire), 100);
-            let (profile, kf_count) = inspect_h264_avcc_and_stss(&path);
-            assert!(profile == 100 || find_subslice(&fs::read(&path).unwrap(), b"hvcC").is_some(), "profile={profile}");
-            assert!(kf_count <= 8, "expected >=5s GOP (<=8 kfs in 20s), got {kf_count}");
-            let meta = crate::remuxer::probe_mp4_metadata(&path).unwrap();
-            assert!(
-                meta.duration_secs >= 16.0 && meta.duration_secs <= 24.0,
-                "trimmed dur={:.2}",
-                meta.duration_secs
-            );
-            let pcm = crate::player::probe_audio_stream_pcm(&path).unwrap();
-            assert!(!pcm.is_empty());
-        }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

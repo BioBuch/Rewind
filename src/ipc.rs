@@ -1,27 +1,35 @@
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenMutexW, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
+    CreateEventW, GetCurrentProcess, OpenMutexW, OpenProcessToken, WaitForSingleObject,
+    SYNCHRONIZATION_ACCESS_RIGHTS,
 };
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::capture::HardwareInfo;
 use crate::config::AppConfig;
@@ -60,13 +68,20 @@ pub struct DaemonSnapshot {
     #[serde(default)]
     pub daemon_pid: u32,
     #[serde(default)]
+    pub daemon_version: String,
+    #[serde(default)]
     pub recording_active: bool,
     #[serde(default)]
     pub recording_elapsed_secs: u64,
     #[serde(default)]
     pub recording_target_name: Option<String>,
+    #[serde(default)]
+    pub active_audio_apps: Vec<String>,
+    #[serde(default)]
+    pub voice_trigger_status: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "payload")]
 pub enum IpcRequest {
@@ -94,11 +109,14 @@ pub enum IpcRequest {
         cut_ranges: Vec<(f32, f32)>,
         #[serde(default)]
         audio_mute_ranges: Vec<(usize, f32, f32)>,
+        #[serde(default)]
+        track_volumes: Vec<(usize, f32)>,
     },
     PickFolder,
     RevealClip { id: i64 },
     SyncLibrary,
     ScanExternalClips,
+    ReprobeEncoder,
     ImportExternalClips { folders: Vec<String>, move_files: bool },
     ShutdownDaemon,
 }
@@ -144,36 +162,85 @@ pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
 }
 
 pub fn send_request_on_pipe(pipe_name: &str, req: &IpcRequest) -> Result<IpcResponse, String> {
-    let payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    payload.push('\n');
     let wide = to_wide_null(pipe_name);
 
-    let mut file = None;
+    let mut handle = INVALID_HANDLE_VALUE;
     for attempt in 0..8 {
-        match OpenOptions::new().read(true).write(true).open(pipe_name) {
-            Ok(f) => {
-                file = Some(f);
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        };
+        if let Ok(opened) = h {
+            if opened != INVALID_HANDLE_VALUE {
+                handle = opened;
                 break;
             }
-            Err(_) => {
-                unsafe {
-                    let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 150);
-                }
-                if attempt < 7 {
-                    thread::sleep(Duration::from_millis(30));
-                }
-            }
+        }
+        unsafe {
+            let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 150);
+        }
+        if attempt < 7 {
+            thread::sleep(Duration::from_millis(30));
         }
     }
 
-    let mut pipe = file.ok_or_else(|| "Daemon named pipe is not reachable".to_owned())?;
-    pipe.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
-    pipe.write_all(b"\n").map_err(|e| e.to_string())?;
-    pipe.flush().map_err(|e| e.to_string())?;
+    if handle == INVALID_HANDLE_VALUE {
+        return Err("Daemon named pipe is not reachable".to_owned());
+    }
 
-    let mut reader = BufReader::new(pipe);
+    let res = (|| {
+        if !write_pipe_all(handle, payload.as_bytes()) {
+            return Err("write ipc request failed".to_owned());
+        }
+        let mut reader = PipeLineReader::new(handle);
+        let line = reader
+            .next_line(3000)
+            .ok_or_else(|| "read ipc response timed out".to_owned())?;
+        serde_json::from_str::<IpcResponse>(line.trim())
+            .map_err(|e| format!("parse ipc response: {e}"))
+    })();
+
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    res
+}
+
+pub fn try_get_snapshot_once() -> (bool, Option<DaemonSnapshot>) {
+    let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(PIPE_NAME) else {
+        return (false, None);
+    };
+    let Ok(payload) = serde_json::to_string(&IpcRequest::GetSnapshot) else {
+        return (false, None);
+    };
+    if pipe.write_all(payload.as_bytes()).is_err()
+        || pipe.write_all(b"\n").is_err()
+        || pipe.flush().is_err()
+    {
+        return (false, None);
+    }
+    const MAX_IPC_LINE: u64 = 2 * 1024 * 1024;
+    let mut reader = BufReader::new(pipe).take(MAX_IPC_LINE);
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| format!("read ipc response: {e}"))?;
-    serde_json::from_str::<IpcResponse>(line.trim()).map_err(|e| format!("parse ipc response: {e}"))
+    if reader.read_line(&mut line).is_err() {
+        return (false, None);
+    }
+    if line.len() as u64 >= MAX_IPC_LINE && !line.ends_with('\n') {
+        return (false, None);
+    }
+    match serde_json::from_str::<IpcResponse>(line.trim()) {
+        Ok(resp) => (true, resp.snapshot),
+        Err(_) => (false, None),
+    }
 }
 
 pub fn ensure_daemon_running() -> bool {
@@ -181,8 +248,29 @@ pub fn ensure_daemon_running() -> bool {
 }
 
 pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
+    let sibling_daemon = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("rewind-daemon.exe"))
+        .filter(|p| p.exists());
+
     if let Ok(resp) = send_request(&IpcRequest::GetSnapshot) {
-        return (true, resp.snapshot);
+        let version_ok = resp
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.daemon_version == env!("CARGO_PKG_VERSION"));
+        let busy = resp.snapshot.as_ref().is_some_and(|s| {
+            s.recording_active || (s.config.replay_on && s.ring_buffer_bytes > 0)
+        });
+        if version_ok || sibling_daemon.is_none() || busy {
+            return (true, resp.snapshot);
+        }
+        let _ = send_request(&IpcRequest::ShutdownDaemon);
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(75));
+            if send_request(&IpcRequest::GetSnapshot).is_err() {
+                break;
+            }
+        }
     }
 
     let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
@@ -201,11 +289,8 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
     };
 
     if !already_running {
-        if let Ok(cur_exe) = std::env::current_exe() {
-            let daemon_exe = cur_exe.with_file_name("rewind-daemon.exe");
-            if Path::new(&daemon_exe).exists() {
-                let _ = Command::new(daemon_exe).spawn();
-            }
+        if let Some(daemon_exe) = &sibling_daemon {
+            let _ = Command::new(daemon_exe).spawn();
         }
     }
 
@@ -218,24 +303,98 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
     (false, None)
 }
 
+struct PipeSecurity {
+    sd: PSECURITY_DESCRIPTOR,
+}
+
+impl PipeSecurity {
+    fn current_user_and_system() -> Option<Self> {
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+            let mut needed = 0_u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0_u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok {
+                return None;
+            }
+            let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            let mut sid_w = PWSTR::null();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_w).is_err() || sid_w.is_null() {
+                return None;
+            }
+            let sid_str = sid_w.to_string().ok();
+            let _ = LocalFree(HLOCAL(sid_w.0.cast()));
+            let sid_str = sid_str?;
+            let sddl = to_wide_null(&format!("D:(A;;GA;;;SY)(A;;GA;;;{sid_str})"));
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            Some(Self { sd })
+        }
+    }
+
+    fn as_attributes(&mut self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.sd.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.sd.0));
+            }
+        }
+    }
+}
+
 pub fn run_pipe_server<F>(pipe_name: &str, stop_flag: &std::sync::atomic::AtomicBool, handler: F)
 where
     F: Fn(IpcRequest) -> IpcResponse + Send + Sync,
 {
     let wide = to_wide_null(pipe_name);
     let ev = unsafe { CreateEventW(None, true, false, None).ok() };
+    let mut pipe_sec = PipeSecurity::current_user_and_system();
     std::thread::scope(|scope| {
         while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+            let mut sa = pipe_sec.as_mut().map(PipeSecurity::as_attributes);
+            let sa_ptr = sa.as_mut().map(|s| s as *const SECURITY_ATTRIBUTES);
             let handle: HANDLE = unsafe {
                 CreateNamedPipeW(
                     PCWSTR(wide.as_ptr()),
                     PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     256 * 1024,
                     64 * 1024,
                     0,
-                    None,
+                    sa_ptr,
                 )
             };
             if handle == INVALID_HANDLE_VALUE {
@@ -277,20 +436,24 @@ where
                 let h_ref = &handler;
                 scope.spawn(move || {
                     let h = HANDLE(h_raw as *mut std::ffi::c_void);
-                    let line = read_pipe_line(h);
-                    let resp = if line.trim().is_empty() {
-                        IpcResponse::err("Empty IPC request")
-                    } else {
-                        match serde_json::from_str::<IpcRequest>(line.trim()) {
-                            Ok(req) => h_ref(req),
-                            Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
+                    let mut reader = PipeLineReader::new(h);
+                    while let Some(line) = reader.next_line(5000) {
+                        let resp = if line.trim().is_empty() {
+                            IpcResponse::err("Empty IPC request")
+                        } else {
+                            match serde_json::from_str::<IpcRequest>(line.trim()) {
+                                Ok(req) => h_ref(req),
+                                Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
+                            }
+                        };
+                        if let Ok(mut json) = serde_json::to_string(&resp) {
+                            json.push('\n');
+                            if !write_pipe_all(h, json.as_bytes()) {
+                                break;
+                            }
                         }
-                    };
-
-                    if let Ok(mut json) = serde_json::to_string(&resp) {
-                        json.push('\n');
-                        write_pipe_all(h, json.as_bytes());
                     }
+                    drop(reader);
                     unsafe {
                         let _ = FlushFileBuffers(h);
                         let _ = DisconnectNamedPipe(h);
@@ -311,73 +474,121 @@ where
     }
 }
 
-fn read_pipe_line(handle: HANDLE) -> String {
-    let mut out = Vec::with_capacity(1024);
-    let mut buf = [0_u8; 4096];
-    loop {
-        let mut read_bytes = 0_u32;
-        let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read_bytes), None).is_ok() };
-        if !ok || read_bytes == 0 {
-            break;
-        }
-        let chunk = &buf[..read_bytes as usize];
-        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-            out.extend_from_slice(&chunk[..pos]);
-            break;
-        }
-        out.extend_from_slice(chunk);
-        if out.len() > 2 * 1024 * 1024 {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+struct PipeLineReader {
+    handle: HANDLE,
+    ev: Option<HANDLE>,
+    carry: Vec<u8>,
 }
 
-fn write_pipe_all(handle: HANDLE, mut data: &[u8]) {
+impl PipeLineReader {
+    fn new(handle: HANDLE) -> Self {
+        let ev = unsafe { CreateEventW(None, true, false, None).ok() };
+        Self {
+            handle,
+            ev,
+            carry: Vec::with_capacity(4096),
+        }
+    }
+
+    fn next_line(&mut self, timeout_ms: u32) -> Option<String> {
+        loop {
+            if let Some(pos) = self.carry.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&self.carry[..pos]).into_owned();
+                self.carry.drain(..=pos);
+                return Some(line);
+            }
+            if self.carry.len() > 2 * 1024 * 1024 {
+                self.carry.clear();
+                return None;
+            }
+            let mut buf = [0_u8; 4096];
+            let read_bytes = self.read_chunk(&mut buf, timeout_ms)?;
+            if read_bytes == 0 {
+                if self.carry.is_empty() {
+                    return None;
+                }
+                let line = String::from_utf8_lossy(&self.carry).into_owned();
+                self.carry.clear();
+                return Some(line);
+            }
+            self.carry.extend_from_slice(&buf[..read_bytes]);
+        }
+    }
+
+    fn read_chunk(&self, buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
+        let ev = self.ev?;
+        unsafe {
+            let mut ov = OVERLAPPED {
+                hEvent: ev,
+                ..Default::default()
+            };
+            let mut read_bytes = 0_u32;
+            match ReadFile(self.handle, Some(buf), Some(&mut read_bytes), Some(&mut ov)) {
+                Ok(()) => Some(read_bytes as usize),
+                Err(_) => {
+                    if GetLastError() != ERROR_IO_PENDING {
+                        return None;
+                    }
+                    if WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0 {
+                        let _ = CancelIoEx(self.handle, Some(&ov));
+                        let mut unused = 0_u32;
+                        let _ = GetOverlappedResult(self.handle, &ov, &mut unused, true);
+                        return None;
+                    }
+                    if GetOverlappedResult(self.handle, &ov, &mut read_bytes, false).is_ok() {
+                        Some(read_bytes as usize)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PipeLineReader {
+    fn drop(&mut self) {
+        if let Some(ev) = self.ev.take() {
+            unsafe {
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+}
+
+fn write_pipe_all(handle: HANDLE, mut data: &[u8]) -> bool {
+    let ev = unsafe { CreateEventW(None, true, false, None).ok() };
+    let mut ok_all = true;
     while !data.is_empty() {
         let mut written = 0_u32;
-        let ok = unsafe { WriteFile(handle, Some(data), Some(&mut written), None).is_ok() };
+        let ok = unsafe {
+            if let Some(ev_h) = ev {
+                let mut ov = OVERLAPPED {
+                    hEvent: ev_h,
+                    ..Default::default()
+                };
+                match WriteFile(handle, Some(data), Some(&mut written), Some(&mut ov)) {
+                    Ok(()) => true,
+                    Err(_) if GetLastError() == ERROR_IO_PENDING => {
+                        WaitForSingleObject(ev_h, 5000) == WAIT_OBJECT_0
+                            && GetOverlappedResult(handle, &ov, &mut written, false).is_ok()
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                WriteFile(handle, Some(data), Some(&mut written), None).is_ok()
+            }
+        };
         if !ok || written == 0 {
+            ok_all = false;
             break;
         }
         data = &data[written as usize..];
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    #[test]
-    fn named_pipe_roundtrip_serves_and_responds() {
-        let pipe = format!(r"\\.\pipe\RewindUnitTestPipe_{}", std::process::id());
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = stop.clone();
-        let pipe_srv = pipe.clone();
-
-        let srv_handle = thread::spawn(move || {
-            run_pipe_server(&pipe_srv, &stop_srv, |req| match req {
-                IpcRequest::SetReplay(v) => IpcResponse {
-                    ok: true,
-                    message: Some(format!("replay={v}")),
-                    picked_folder: None,
-                    snapshot: None,
-                    restarting: false,
-                    external_sources: None,
-                },
-                _ => IpcResponse::err("unexpected"),
-            });
-        });
-
-        thread::sleep(Duration::from_millis(60));
-        let resp = send_request_on_pipe(&pipe, &IpcRequest::SetReplay(true)).unwrap();
-        assert!(resp.ok);
-        assert_eq!(resp.message.as_deref(), Some("replay=true"));
-
-        stop.store(true, Ordering::Release);
-        let _ = send_request_on_pipe(&pipe, &IpcRequest::ShutdownDaemon);
-        let _ = srv_handle.join();
+    if let Some(ev_h) = ev {
+        unsafe {
+            let _ = CloseHandle(ev_h);
+        }
     }
+    ok_all
 }

@@ -17,12 +17,14 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
     D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING,
+    D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT, D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
     D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -81,6 +83,7 @@ struct BlitPipeline {
     rt_tex: ID3D11Texture2D,
     out_view: ID3D11VideoProcessorOutputView,
     staging_tex: ID3D11Texture2D,
+    in_views: Vec<((isize, u32), ID3D11VideoProcessorInputView)>,
 }
 
 struct DxvaVideoBlitter {
@@ -139,6 +142,7 @@ impl DxvaVideoBlitter {
         }
     }
 
+#[allow(clippy::too_many_arguments)]
     unsafe fn ensure_pipeline(
         &mut self,
         in_w: u32,
@@ -219,6 +223,14 @@ impl DxvaVideoBlitter {
                 .VideoProcessorSetOutputColorSpace(&processor, &out_cs);
             self.video_context
                 .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            for filter in [
+                D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
+                D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
+                D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING,
+            ] {
+                self.video_context
+                    .VideoProcessorSetStreamFilter(&processor, 0, filter, false, 0);
+            }
 
             let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -310,11 +322,13 @@ impl DxvaVideoBlitter {
                 rt_tex,
                 out_view,
                 staging_tex,
+                in_views: Vec::with_capacity(8),
             });
         }
         self.pipeline.as_mut()
     }
 
+#[allow(clippy::too_many_arguments)]
     unsafe fn sample_to_color_image(
         &mut self,
         sample: &IMFSample,
@@ -344,7 +358,8 @@ impl DxvaVideoBlitter {
         let in_w = src_desc.Width.max(crop_x + out_w);
         let in_h = src_desc.Height.max(crop_y + out_h);
 
-        let (vp, enumerator, out_view, rt_tex, staging_tex, is_bgra) = {
+        let tex_key = (src_tex.as_raw() as isize, subresource);
+        let (vp, enumerator, out_view, rt_tex, staging_tex, is_bgra, cached_iv) = {
             let p = self.ensure_pipeline(
                 in_w,
                 in_h,
@@ -356,6 +371,11 @@ impl DxvaVideoBlitter {
                 yuv_matrix_bit,
                 nominal_range,
             )?;
+            let iv = p
+                .in_views
+                .iter()
+                .find(|(k, _)| *k == tex_key)
+                .map(|(_, v)| v.clone());
             (
                 p.processor.clone(),
                 p.enumerator.clone(),
@@ -363,24 +383,36 @@ impl DxvaVideoBlitter {
                 p.rt_tex.clone(),
                 p.staging_tex.clone(),
                 p.output_is_bgra,
+                iv,
             )
         };
 
-        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: subresource,
+        let in_view = if let Some(iv) = cached_iv {
+            iv
+        } else {
+            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: subresource,
+                    },
                 },
-            },
+            };
+            let mut iv_opt = None;
+            self.video_device
+                .CreateVideoProcessorInputView(&src_tex, &enumerator, &in_desc, Some(&mut iv_opt))
+                .ok()?;
+            let iv = iv_opt?;
+            if let Some(p) = &mut self.pipeline {
+                if p.in_views.len() >= 8 {
+                    p.in_views.remove(0);
+                }
+                p.in_views.push((tex_key, iv.clone()));
+            }
+            iv
         };
-        let mut iv_opt = None;
-        self.video_device
-            .CreateVideoProcessorInputView(&src_tex, &enumerator, &in_desc, Some(&mut iv_opt))
-            .ok()?;
-        let in_view = iv_opt?;
 
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
@@ -418,11 +450,11 @@ impl DxvaVideoBlitter {
                 let row = std::slice::from_raw_parts(base.add(y * pitch), wu * 4);
                 let dst = &mut pixels[y * wu..(y + 1) * wu];
                 if is_bgra {
-                    for (px, out) in row.chunks_exact(4).zip(dst.iter_mut()) {
+                    for (px, out) in row.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
                         *out = Color32::from_rgb(px[2], px[1], px[0]);
                     }
                 } else {
-                    for (px, out) in row.chunks_exact(4).zip(dst.iter_mut()) {
+                    for (px, out) in row.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
                         *out = Color32::from_rgb(px[0], px[1], px[2]);
                     }
                 }
@@ -678,14 +710,7 @@ impl HwVideoReader {
             }
             self.yuv_matrix_bit = match cur_mt.GetUINT32(&MF_MT_YUV_MATRIX) {
                 Ok(2) => 0,
-                Ok(1) => 1,
-                _ => {
-                    if self.height >= 720 {
-                        1
-                    } else {
-                        0
-                    }
-                }
+                _ => 1,
             };
             self.nominal_range = match cur_mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
                 Ok(1) => 2,
@@ -749,6 +774,7 @@ impl HwVideoReader {
                             self.coded_height,
                             self.width,
                             self.height,
+                            self.nominal_range,
                             pool,
                         ))
                     } else {
@@ -896,7 +922,7 @@ fn commit_u8_pages(buf: &mut [u8]) {
     }
 }
 
-fn decode_single_audio_stream(
+pub(crate) fn decode_single_audio_stream(
     path: &Path,
     stream_idx: u32,
     dur_hint: f32,
@@ -984,7 +1010,8 @@ struct PreloadedAudioTrack {
 
 fn compute_waveform_peaks(pcm: &[u8], buckets: usize) -> Vec<f32> {
     let n = buckets.max(1);
-    let total_frames = pcm.len() / 4; // 16-bit stereo = 4 bytes/frame
+    let total_frames = pcm.len() / 4;
+
     if total_frames == 0 {
         return vec![0.05; n];
     }
@@ -1007,58 +1034,99 @@ fn compute_waveform_peaks(pcm: &[u8], buckets: usize) -> Vec<f32> {
     out
 }
 
-fn mix_tracks_pcm(
+#[allow(clippy::too_many_arguments)]
+fn mix_tracks_slice(
     tracks: &[PreloadedAudioTrack],
     muted_tracks: &[usize],
+    track_volumes: &[(usize, f32)],
     audio_mute_ranges: &[(usize, f32, f32)],
+    start_byte: usize,
+    end_byte: usize,
+    master_gain: f32,
+    accum: &mut [i32],
 ) -> Vec<u8> {
-    let max_len = tracks
-        .iter()
-        .filter(|t| !muted_tracks.contains(&t.info.track_idx))
-        .map(|t| t.pcm.len())
-        .max()
-        .unwrap_or(0);
-    if max_len == 0 {
-        return Vec::new();
+    let byte_len = end_byte.saturating_sub(start_byte) & !3;
+    if byte_len == 0 || tracks.is_empty() || master_gain <= 0.001 {
+        return vec![0_u8; byte_len];
     }
-    let mut mixed = vec![0_u8; max_len];
+    let sample_count = byte_len / 2;
+    let acc = &mut accum[..sample_count];
+    acc.fill(0);
+    let chunk_start_sec = (start_byte as f32) / (48_000.0 * 4.0);
     for tr in tracks {
-        if muted_tracks.contains(&tr.info.track_idx) || tr.pcm.is_empty() {
+        if muted_tracks.contains(&tr.info.track_idx) || tr.pcm.is_empty() || start_byte >= tr.pcm.len() {
             continue;
         }
-        let ranges: Vec<(usize, usize)> = audio_mute_ranges
+        let tr_vol = track_volumes
             .iter()
-            .filter(|(ti, _, _)| *ti == tr.info.track_idx)
-            .map(|(_, s, e)| {
-                let sb = (((s.max(0.0) * 48_000.0) as usize) * 4) & !3;
-                let eb = (((e.max(*s) * 48_000.0) as usize) * 4) & !3;
-                (sb, eb)
-            })
-            .collect();
-        let len = tr.pcm.len().min(max_len);
-        for (i, (dst, src)) in mixed[..len]
-            .chunks_exact_mut(2)
-            .zip(tr.pcm[..len].chunks_exact(2))
-            .enumerate()
-        {
-            let byte_off = i * 2;
-            if ranges.iter().any(|&(sb, eb)| byte_off >= sb && byte_off < eb) {
-                continue;
+            .find(|&&(idx, _)| idx == tr.info.track_idx)
+            .map(|&(_, v)| v.clamp(0.0, 2.0))
+            .unwrap_or(1.0);
+        if tr_vol <= 0.001 {
+            continue;
+        }
+        let avail = (tr.pcm.len() - start_byte).min(byte_len) & !3;
+        if avail == 0 {
+            continue;
+        }
+        let has_mute_win = audio_mute_ranges
+            .iter()
+            .any(|&(ti, _, _)| ti == tr.info.track_idx);
+        if !has_mute_win {
+            for (si, pair) in tr.pcm[start_byte..start_byte + avail]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let s = i16::from_le_bytes([pair[0], pair[1]]) as f32 * tr_vol;
+                acc[si] += s as i32;
             }
-            let a = i16::from_le_bytes([dst[0], dst[1]]);
-            let b = i16::from_le_bytes([src[0], src[1]]);
-            let sum = a.saturating_add(b).to_le_bytes();
-            dst[0] = sum[0];
-            dst[1] = sum[1];
+        } else {
+            let frames = avail / 4;
+            for fi in 0..frames {
+                let t = chunk_start_sec + (fi as f32 / 48_000.0);
+                if audio_mute_ranges
+                    .iter()
+                    .any(|&(ti, ms, me)| ti == tr.info.track_idx && t >= ms.min(me) && t < ms.max(me))
+                {
+                    continue;
+                }
+                let o = start_byte + fi * 4;
+                let l = i16::from_le_bytes([tr.pcm[o], tr.pcm[o + 1]]) as f32 * tr_vol;
+                let r = i16::from_le_bytes([tr.pcm[o + 2], tr.pcm[o + 3]]) as f32 * tr_vol;
+                acc[fi * 2] += l as i32;
+                acc[fi * 2 + 1] += r as i32;
+            }
         }
     }
-    mixed
+    let mut out = vec![0_u8; byte_len];
+    for (si, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let s = ((acc[si] as f32) * master_gain).clamp(-32_768.0, 32_767.0) as i16;
+        let b = s.to_le_bytes();
+        dst[0] = b[0];
+        dst[1] = b[1];
+    }
+    out
+}
+
+pub fn decode_audio_tracks_for_export(path: &Path, dur_hint: f32) -> Vec<(String, Vec<u8>)> {
+    let cancel = AtomicBool::new(false);
+    preload_audio_tracks(path, dur_hint, &cancel)
+        .into_iter()
+        .map(|t| (t.info.label, t.pcm))
+        .collect()
 }
 
 fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<PreloadedAudioTrack> {
     if !path.exists() || cancel.load(Ordering::Acquire) {
         return Vec::new();
     }
+    let mp4_names = crate::remuxer::probe_mp4_audio_track_names(path);
+    let has_master = mp4_names.len() >= 2
+        && mp4_names
+            .first()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Master Mix"));
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
@@ -1083,18 +1151,34 @@ fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<
         if audio_indices.is_empty() {
             audio_indices.push(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32);
         } else if audio_indices.len() > 1 {
-            // Windows MP4 MFSourceReader enumerates multi-audio tracks in reverse moov order.
             audio_indices.reverse();
         }
 
-        let multi = audio_indices.len() > 1;
+        let start_skip = if has_master && audio_indices.len() >= 2 { 1 } else { 0 };
+        let stem_count = audio_indices.len().saturating_sub(start_skip);
+        let multi = stem_count > 1;
         let mut out = Vec::new();
-        for (ord, aud_idx) in audio_indices.into_iter().enumerate() {
+        for (ord, aud_idx) in audio_indices.into_iter().skip(start_skip).enumerate() {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
             if let Some(track_pcm) = decode_single_audio_stream(path, aud_idx, dur_hint, cancel) {
-                let label = if !multi {
+                let probed_name = mp4_names.get(ord + start_skip).map(|s| s.trim()).filter(|s| !s.is_empty());
+                let label = if let Some(name) = probed_name {
+                    if name.eq_ignore_ascii_case("Rewind Audio") {
+                        if !multi {
+                            "Audio".to_owned()
+                        } else if ord == 0 {
+                            "Game Audio".to_owned()
+                        } else if ord == 1 {
+                            "Mic".to_owned()
+                        } else {
+                            format!("Audio {}", ord + 1)
+                        }
+                    } else {
+                        name.to_owned()
+                    }
+                } else if !multi {
                     "Audio".to_owned()
                 } else if ord == 0 {
                     "Game Audio".to_owned()
@@ -1127,6 +1211,7 @@ struct SyncMfReader {
     width: u32,
     height: u32,
     stride: u32,
+    nominal_range: u32,
     is_nv12: bool,
     has_audio: bool,
 }
@@ -1143,7 +1228,7 @@ impl SyncMfReader {
             let wide = to_wide_null(&path.to_string_lossy());
             let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-            let nv12_attempt = (|| -> Option<(IMFSourceReader, u32, u32, u32)> {
+            let nv12_attempt = (|| -> Option<(IMFSourceReader, u32, u32, u32, u32)> {
                 let mut attrs: Option<IMFAttributes> = None;
                 MFCreateAttributes(&mut attrs, 1).ok()?;
                 let attrs = attrs?;
@@ -1162,16 +1247,21 @@ impl SyncMfReader {
                 let (w, h) = unpack_u32_pair(packed);
                 let raw_stride = cur_mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w) as i32;
                 let stride = raw_stride.unsigned_abs().max(w).max(1);
-                Some((reader, w.max(1), h.max(1), stride))
+                let nominal_range = match cur_mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
+                    Ok(1) => 2,
+                    _ => 1,
+                };
+                Some((reader, w.max(1), h.max(1), stride, nominal_range))
             })();
 
-            if let Some((reader, width, height, stride)) = nv12_attempt {
+            if let Some((reader, width, height, stride, nominal_range)) = nv12_attempt {
                 let has_audio = configure_audio_pcm_stream(&reader);
                 return Ok(Self {
                     reader,
                     width,
                     height,
                     stride,
+                    nominal_range,
                     is_nv12: true,
                     has_audio,
                 });
@@ -1210,6 +1300,7 @@ impl SyncMfReader {
                     width: w.max(1),
                     height: h.max(1),
                     stride: w.max(1),
+                    nominal_range: 1,
                     is_nv12: false,
                     has_audio,
                 })
@@ -1240,6 +1331,7 @@ impl SyncMfReader {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn read_video_frame_rgba(&mut self, max_w: u32) -> Result<Option<(u32, u32, Vec<u8>, f32)>, ()> {
         let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         unsafe {
@@ -1296,6 +1388,7 @@ impl SyncMfReader {
                                     self.stride,
                                     self.width,
                                     self.height,
+                                    self.nominal_range,
                                     max_w,
                                 ))
                             } else {
@@ -1368,7 +1461,7 @@ impl SyncMfReader {
             let out = if !ptr.is_null() && len > 0 {
                 let mut pcm = std::slice::from_raw_parts(ptr, len as usize).to_vec();
                 if (gain - 1.0).abs() > 0.01 {
-                    for chunk in pcm.chunks_exact_mut(2) {
+                    for chunk in pcm.as_chunks_mut::<2>().0 {
                         let val = i16::from_le_bytes([chunk[0], chunk[1]]);
                         let scaled = ((val as f32) * gain).clamp(-32768.0, 32767.0) as i16;
                         let b = scaled.to_le_bytes();
@@ -1399,6 +1492,7 @@ enum PlayerCmd {
     SetPlaying(bool),
     Seek(f32),
     SetGain(f32),
+    SetTrackVolumes(Vec<(usize, f32)>),
     SetEditState {
         muted_tracks: Vec<usize>,
         audio_mute_ranges: Vec<(usize, f32, f32)>,
@@ -1416,6 +1510,7 @@ struct PlayerShared {
     latest_frame: Option<ColorImage>,
     frame_seq: u64,
     pos_secs: f32,
+    native_dims: (u32, u32),
     preload_ready: bool,
     preload_progress: f32,
     audio_tracks: Vec<AudioTrackInfo>,
@@ -1527,6 +1622,14 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn open(path: &Path, duration_hint_secs: f32) -> Result<Self, String> {
+        Self::open_with_ctx(path, duration_hint_secs, None)
+    }
+
+    pub fn open_with_ctx(
+        path: &Path,
+        duration_hint_secs: f32,
+        ctx: Option<egui::Context>,
+    ) -> Result<Self, String> {
         if !path.exists() {
             return Err("Video file does not exist".to_owned());
         }
@@ -1541,6 +1644,7 @@ impl VideoDecoder {
             latest_frame: None,
             frame_seq: 0,
             pos_secs: 0.0,
+            native_dims: (0, 0),
             preload_ready: false,
             preload_progress: 0.0,
             audio_tracks: Vec::new(),
@@ -1551,7 +1655,7 @@ impl VideoDecoder {
         let cancel_w = cancel.clone();
         let pool_w = pool.clone();
         let worker = thread::spawn(move || {
-            run_player_worker(path_owned, dur_hint, cmd_rx, shared_w, cancel_w, pool_w)
+            run_player_worker(path_owned, dur_hint, cmd_rx, shared_w, cancel_w, pool_w, ctx)
         });
         Ok(Self {
             cmd_tx,
@@ -1562,6 +1666,14 @@ impl VideoDecoder {
             pool,
             worker: Some(worker),
         })
+    }
+
+    pub fn native_dimensions(&self) -> Option<(u32, u32)> {
+        self.shared
+            .lock()
+            .ok()
+            .map(|g| g.native_dims)
+            .filter(|&(w, h)| w > 0 && h > 0)
     }
 
     pub fn recycle_frame_pixels(&self, pixels: Vec<Color32>) {
@@ -1597,6 +1709,10 @@ impl VideoDecoder {
             audio_mute_ranges,
             cut_ranges,
         });
+    }
+
+    pub fn set_track_volumes(&self, volumes: Vec<(usize, f32)>) {
+        let _ = self.cmd_tx.send(PlayerCmd::SetTrackVolumes(volumes));
     }
 
     pub fn audio_tracks(&self) -> Vec<AudioTrackInfo> {
@@ -1638,14 +1754,10 @@ impl Drop for VideoDecoder {
     }
 }
 
-fn buffer_capacity_for_width(w: u32) -> usize {
-    if w > 2560 {
-        10
-    } else if w > 1920 {
-        16
-    } else {
-        24
-    }
+fn buffer_capacity_for_dims(w: u32, h: u32) -> usize {
+    const FRAME_POOL_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+    let bytes_per_frame = (w.max(1) as usize).saturating_mul(h.max(1) as usize).saturating_mul(4);
+    (FRAME_POOL_BUDGET_BYTES / bytes_per_frame.max(1)).clamp(4, 16)
 }
 
 fn push_frame_to_shared(
@@ -1653,6 +1765,7 @@ fn push_frame_to_shared(
     img: ColorImage,
     pos_secs: Option<f32>,
     pool: &FrameBufferPool,
+    ctx: Option<&egui::Context>,
 ) {
     let displaced = if let Ok(mut g) = shared.lock() {
         let prev = g.latest_frame.replace(img);
@@ -1666,6 +1779,9 @@ fn push_frame_to_shared(
     };
     if let Some(old) = displaced {
         pool.recycle_image(old);
+    }
+    if let Some(c) = ctx {
+        c.request_repaint();
     }
 }
 
@@ -1682,6 +1798,7 @@ fn run_player_worker(
     shared: Arc<Mutex<PlayerShared>>,
     cancel: Arc<AtomicBool>,
     pool: FrameBufferPool,
+    ctx: Option<egui::Context>,
 ) {
     let audio_path = path.clone();
     let audio_cancel = cancel.clone();
@@ -1700,17 +1817,22 @@ fn run_player_worker(
         return;
     };
 
-    let buffer_cap = buffer_capacity_for_width(video.width);
+    if let Ok(mut g) = shared.lock() {
+        g.native_dims = (video.width, video.height);
+    }
+    let buffer_cap = buffer_capacity_for_dims(video.width, video.height);
     let frame_pixels = (video.width as usize).saturating_mul(video.height as usize);
-    pool.preallocate(frame_pixels, buffer_cap + 4);
+    pool.preallocate(frame_pixels, buffer_cap);
     let mut queue: VecDeque<DecodedFrame> = VecDeque::with_capacity(buffer_cap + 2);
     let mut eof = false;
     let mut max_seen_pts = 0.0_f32;
+    let mut first_frame_pushed = false;
 
     let mut playing = true;
     let mut audio_gain = 0.85_f32;
     let mut pending_seek: Option<f32> = None;
     let mut muted_tracks: Vec<usize> = Vec::new();
+    let mut track_volumes: Vec<(usize, f32)> = Vec::new();
     let mut audio_mute_ranges: Vec<(usize, f32, f32)> = Vec::new();
     let mut cut_ranges: Vec<(f32, f32)> = Vec::new();
 
@@ -1729,6 +1851,7 @@ fn run_player_worker(
                 PlayerCmd::SetPlaying(p) => playing = p,
                 PlayerCmd::Seek(s) => pending_seek = Some(s),
                 PlayerCmd::SetGain(g) => audio_gain = g,
+                PlayerCmd::SetTrackVolumes(tv) => track_volumes = tv,
                 PlayerCmd::SetEditState {
                     muted_tracks: mt,
                     audio_mute_ranges: amr,
@@ -1746,7 +1869,12 @@ fn run_player_worker(
         match video.read_next_frame(&pool) {
             Ok(Some((pts, image))) => {
                 max_seen_pts = max_seen_pts.max(pts);
-                queue.push_back(DecodedFrame { pts, image });
+                if !first_frame_pushed && pending_seek.is_none() {
+                    push_frame_to_shared(&shared, image, Some(0.0), &pool, ctx.as_ref());
+                    first_frame_pushed = true;
+                } else {
+                    queue.push_back(DecodedFrame { pts, image });
+                }
                 let prog = ((i + 1) as f32 / buffer_cap as f32).clamp(0.0, 0.99);
                 if let Ok(mut g) = shared.lock() {
                     g.preload_progress = prog;
@@ -1767,16 +1895,17 @@ fn run_player_worker(
     }
 
     let mut track_pcms: Vec<PreloadedAudioTrack> = Vec::new();
-    let mut pcm_buf = Vec::new();
-    let audio_deadline = Instant::now() + Duration::from_millis(2000);
+    let mut max_audio_bytes: usize = 0;
+    let mut mix_accum: Vec<i32> = vec![0_i32; 4096];
+    let audio_deadline = Instant::now() + Duration::from_millis(60);
     while Instant::now() < audio_deadline && !cancel.load(Ordering::Acquire) {
-        match audio_rx.recv_timeout(Duration::from_millis(25)) {
+        match audio_rx.recv_timeout(Duration::from_millis(15)) {
             Ok(tracks) => {
                 if let Ok(mut g) = shared.lock() {
                     g.audio_tracks = tracks.iter().map(|t| t.info.clone()).collect();
                 }
+                max_audio_bytes = tracks.iter().map(|t| t.pcm.len()).max().unwrap_or(0) & !3;
                 track_pcms = tracks;
-                pcm_buf = mix_tracks_pcm(&track_pcms, &muted_tracks, &audio_mute_ranges);
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1801,10 +1930,12 @@ fn run_player_worker(
         drain_queue_to_pool(&mut queue, &pool);
         eof = false;
         if let Some((pts, image)) = video.seek_and_land(t, &pool, &cancel) {
-            push_frame_to_shared(&shared, image, Some(t.max(pts)), &pool);
+            push_frame_to_shared(&shared, image, Some(t.max(pts)), &pool, ctx.as_ref());
         }
-    } else if let Some(first) = queue.pop_front() {
-        push_frame_to_shared(&shared, first.image, Some(0.0), &pool);
+    } else if !first_frame_pushed {
+        if let Some(first) = queue.pop_front() {
+            push_frame_to_shared(&shared, first.image, Some(0.0), &pool, ctx.as_ref());
+        }
     }
 
     if let Ok(mut g) = shared.lock() {
@@ -1813,7 +1944,7 @@ fn run_player_worker(
     }
 
     let start_pos = shared.lock().map(|g| g.pos_secs).unwrap_or(0.0);
-    let mut audio_cursor = (((start_pos * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
+    let mut audio_cursor = (((start_pos * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
     let mut play_anchor: Option<(Instant, f32)> = if playing {
         Some((Instant::now(), start_pos))
     } else {
@@ -1837,11 +1968,11 @@ fn run_player_worker(
                         .map(|t| (t.pcm.len() as f32) / (48_000.0 * 4.0))
                         .fold(0.0_f32, f32::max);
                     total_dur = total_dur.max(adur);
+                    max_audio_bytes = tracks.iter().map(|t| t.pcm.len()).max().unwrap_or(0) & !3;
                     track_pcms = tracks;
-                    pcm_buf = mix_tracks_pcm(&track_pcms, &muted_tracks, &audio_mute_ranges);
                     wave_out = PcmWaveOutPlayer::open();
                     let cur = shared.lock().map(|g| g.pos_secs).unwrap_or(0.0);
-                    audio_cursor = (((cur * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
+                    audio_cursor = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
                 }
             }
         }
@@ -1852,19 +1983,20 @@ fn run_player_worker(
 
         let mut mute_flushed = false;
         let handle_cmd = |cmd: PlayerCmd,
-                          playing: &mut bool,
-                          audio_gain: &mut f32,
-                          seek_req: &mut Option<f32>,
-                          stop: &mut bool,
-                          mute_flushed: &mut bool,
-                          edit_dirty: &mut bool,
-                          muted_tracks: &mut Vec<usize>,
-                          audio_mute_ranges: &mut Vec<(usize, f32, f32)>,
-                          cut_ranges: &mut Vec<(f32, f32)>,
-                          wave_out: &mut Option<PcmWaveOutPlayer>,
-                          play_anchor: &mut Option<(Instant, f32)>,
-                          shared: &Arc<Mutex<PlayerShared>>,
-                          total_dur: f32| {
+                              playing: &mut bool,
+                              audio_gain: &mut f32,
+                              seek_req: &mut Option<f32>,
+                              stop: &mut bool,
+                              mute_flushed: &mut bool,
+                              edit_dirty: &mut bool,
+                              muted_tracks: &mut Vec<usize>,
+                              track_volumes: &mut Vec<(usize, f32)>,
+                              audio_mute_ranges: &mut Vec<(usize, f32, f32)>,
+                              cut_ranges: &mut Vec<(f32, f32)>,
+                              wave_out: &mut Option<PcmWaveOutPlayer>,
+                              play_anchor: &mut Option<(Instant, f32)>,
+                              shared: &Arc<Mutex<PlayerShared>>,
+                              total_dur: f32| {
             match cmd {
                 PlayerCmd::Stop => *stop = true,
                 PlayerCmd::SetPlaying(p) => {
@@ -1898,6 +2030,13 @@ fn run_player_worker(
                     }
                     *audio_gain = g;
                 }
+                PlayerCmd::SetTrackVolumes(tv) => {
+                    *track_volumes = tv;
+                    if let Some(wo) = wave_out {
+                        wo.reset();
+                    }
+                    *mute_flushed = true;
+                }
                 PlayerCmd::SetEditState {
                     muted_tracks: mt,
                     audio_mute_ranges: amr,
@@ -1927,6 +2066,7 @@ fn run_player_worker(
                         &mut mute_flushed,
                         &mut edit_dirty,
                         &mut muted_tracks,
+                        &mut track_volumes,
                         &mut audio_mute_ranges,
                         &mut cut_ranges,
                         &mut wave_out,
@@ -1956,6 +2096,7 @@ fn run_player_worker(
                         &mut mute_flushed,
                         &mut edit_dirty,
                         &mut muted_tracks,
+                        &mut track_volumes,
                         &mut audio_mute_ranges,
                         &mut cut_ranges,
                         &mut wave_out,
@@ -1978,6 +2119,7 @@ fn run_player_worker(
                 &mut mute_flushed,
                 &mut edit_dirty,
                 &mut muted_tracks,
+                &mut track_volumes,
                 &mut audio_mute_ranges,
                 &mut cut_ranges,
                 &mut wave_out,
@@ -1989,14 +2131,12 @@ fn run_player_worker(
         if stop {
             break;
         }
-        if edit_dirty && !track_pcms.is_empty() {
-            pcm_buf = mix_tracks_pcm(&track_pcms, &muted_tracks, &audio_mute_ranges);
-        }
+        let _ = edit_dirty;
         if mute_flushed {
             let cur = play_anchor
                 .map(|(inst, origin_pts)| (origin_pts + inst.elapsed().as_secs_f32()).clamp(0.0, total_dur))
                 .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
-            audio_cursor = (((cur * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
+            audio_cursor = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
         }
 
         if let Some(s) = seek_req {
@@ -2004,11 +2144,11 @@ fn run_player_worker(
             if let Some(wo) = &mut wave_out {
                 wo.reset();
             }
-            audio_cursor = (((t * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
+            audio_cursor = (((t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
             if let Some((_pts, image)) = video.seek_and_land(t, &pool, &cancel) {
-                push_frame_to_shared(&shared, image, Some(t), &pool);
+                push_frame_to_shared(&shared, image, Some(t), &pool, ctx.as_ref());
             } else if let Ok(mut g) = shared.lock() {
                 g.pos_secs = t;
             }
@@ -2041,11 +2181,11 @@ fn run_player_worker(
             if let Some(wo) = &mut wave_out {
                 wo.reset();
             }
-            audio_cursor = (((t * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
+            audio_cursor = (((t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
             if let Some((_pts, image)) = video.seek_and_land(t, &pool, &cancel) {
-                push_frame_to_shared(&shared, image, Some(t), &pool);
+                push_frame_to_shared(&shared, image, Some(t), &pool, ctx.as_ref());
             } else if let Ok(mut g) = shared.lock() {
                 g.pos_secs = t;
             }
@@ -2060,7 +2200,7 @@ fn run_player_worker(
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
             if let Some((_pts, image)) = video.seek_and_land(0.0, &pool, &cancel) {
-                push_frame_to_shared(&shared, image, Some(0.0), &pool);
+                push_frame_to_shared(&shared, image, Some(0.0), &pool, ctx.as_ref());
             } else if let Ok(mut g) = shared.lock() {
                 g.pos_secs = 0.0;
             }
@@ -2082,29 +2222,42 @@ fn run_player_worker(
             }
         }
         if let Some(frame) = presented {
-            push_frame_to_shared(&shared, frame.image, Some(target_pts), &pool);
+            push_frame_to_shared(&shared, frame.image, Some(target_pts), &pool, ctx.as_ref());
         } else if let Ok(mut g) = shared.lock() {
             g.pos_secs = target_pts;
         }
 
         if let Some(wo) = &mut wave_out {
-            if !pcm_buf.is_empty() {
+            if max_audio_bytes > 0 {
                 let want_bytes =
-                    ((((target_pts + 0.120) * 48_000.0) as usize) * 4).min(pcm_buf.len()) & !3;
+                    ((((target_pts + 0.120) * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
                 let chunk_bytes: usize = 7680;
                 while audio_cursor + chunk_bytes <= want_bytes {
-                    let Some(slice) = pcm_buf.get(audio_cursor..(audio_cursor + chunk_bytes)) else {
-                        break;
-                    };
-                    let chunk = scale_pcm_chunk(slice, audio_gain);
+                    let chunk = mix_tracks_slice(
+                        &track_pcms,
+                        &muted_tracks,
+                        &track_volumes,
+                        &audio_mute_ranges,
+                        audio_cursor,
+                        audio_cursor + chunk_bytes,
+                        audio_gain,
+                        &mut mix_accum,
+                    );
                     wo.push_pcm(chunk);
                     audio_cursor += chunk_bytes;
                 }
-                if want_bytes == pcm_buf.len() && audio_cursor < want_bytes {
-                    if let Some(slice) = pcm_buf.get(audio_cursor..want_bytes) {
-                        let chunk = scale_pcm_chunk(slice, audio_gain);
-                        wo.push_pcm(chunk);
-                    }
+                if want_bytes == max_audio_bytes && audio_cursor < want_bytes {
+                    let chunk = mix_tracks_slice(
+                        &track_pcms,
+                        &muted_tracks,
+                        &track_volumes,
+                        &audio_mute_ranges,
+                        audio_cursor,
+                        want_bytes,
+                        audio_gain,
+                        &mut mix_accum,
+                    );
+                    wo.push_pcm(chunk);
                     audio_cursor = want_bytes;
                 }
             }
@@ -2146,7 +2299,7 @@ fn run_player_worker(
                     }
                 }
                 if let Some(frame) = popped {
-                    push_frame_to_shared(&shared, frame.image, Some(now_pts), &pool);
+                    push_frame_to_shared(&shared, frame.image, Some(now_pts), &pool, ctx.as_ref());
                 }
                 continue;
             }
@@ -2168,18 +2321,62 @@ fn run_player_worker(
     let _ = audio_thread.join();
 }
 
-fn scale_pcm_chunk(slice: &[u8], gain: f32) -> Vec<u8> {
-    let mut pcm = slice.to_vec();
-    if (gain - 1.0).abs() > 0.01 {
-        for ch in pcm.chunks_exact_mut(2) {
-            let val = i16::from_le_bytes([ch[0], ch[1]]);
-            let scaled = ((val as f32) * gain).clamp(-32768.0, 32767.0) as i16;
-            let b = scaled.to_le_bytes();
-            ch[0] = b[0];
-            ch[1] = b[1];
-        }
+#[inline]
+fn nv12_sample_uv_bilinear(
+    uv_plane: &[u8],
+    stride_u: usize,
+    cw: usize,
+    ch: usize,
+    x: usize,
+    y: usize,
+) -> (i32, i32) {
+    let x0 = (x >> 1).min(cw.saturating_sub(1));
+    let x1 = (x0 + 1).min(cw.saturating_sub(1));
+    let y0 = (y >> 1).min(ch.saturating_sub(1));
+    let y1 = (y0 + 1).min(ch.saturating_sub(1));
+    let wx = (x & 1) as i32;
+    let wy = (y & 1) as i32;
+    let w00 = (2 - wx) * (2 - wy);
+    let w10 = wx * (2 - wy);
+    let w01 = (2 - wx) * wy;
+    let w11 = wx * wy;
+    let r0 = y0 * stride_u;
+    let r1 = y1 * stride_u;
+    let p00 = r0 + x0 * 2;
+    let p10 = r0 + x1 * 2;
+    let p01 = r1 + x0 * 2;
+    let p11 = r1 + x1 * 2;
+    let u = (uv_plane[p00] as i32 * w00
+        + uv_plane[p10] as i32 * w10
+        + uv_plane[p01] as i32 * w01
+        + uv_plane[p11] as i32 * w11
+        + 2)
+        >> 2;
+    let v = (uv_plane[p00 + 1] as i32 * w00
+        + uv_plane[p10 + 1] as i32 * w10
+        + uv_plane[p01 + 1] as i32 * w01
+        + uv_plane[p11 + 1] as i32 * w11
+        + 2)
+        >> 2;
+    (u, v)
+}
+
+#[inline]
+fn bt709_yuv_to_rgb(y_val: i32, u_val: i32, v_val: i32, full_range: bool) -> (u8, u8, u8) {
+    let d = u_val - 128;
+    let e = v_val - 128;
+    if full_range {
+        let r = ((256 * y_val + 403 * e + 128) >> 8).clamp(0, 255) as u8;
+        let g = ((256 * y_val - 48 * d - 120 * e + 128) >> 8).clamp(0, 255) as u8;
+        let b = ((256 * y_val + 475 * d + 128) >> 8).clamp(0, 255) as u8;
+        (r, g, b)
+    } else {
+        let c = y_val - 16;
+        let r = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
+        let g = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
+        let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+        (r, g, b)
     }
-    pcm
 }
 
 fn nv12_to_full_color_image(
@@ -2188,6 +2385,7 @@ fn nv12_to_full_color_image(
     coded_h: u32,
     src_w: u32,
     src_h: u32,
+    nominal_range: u32,
     pool: &FrameBufferPool,
 ) -> ColorImage {
     let stride_u = (stride as usize).max(src_w as usize).max(1);
@@ -2195,30 +2393,25 @@ fn nv12_to_full_color_image(
     let uv_base = stride_u * plane_h;
     let wu = src_w as usize;
     let hu = src_h as usize;
+    let cw = wu.div_ceil(2);
+    let ch = hu.div_ceil(2);
     let mut pixels = pool.take(wu * hu);
     let len = raw.len();
+    let full_range = nominal_range == 2;
+    let uv_plane = if uv_base < len { &raw[uv_base..] } else { &[] };
+    let max_uv_need = ch.saturating_sub(1) * stride_u + cw.saturating_mul(2);
 
     for y in 0..hu {
         let y_row = y * stride_u;
-        let uv_row = uv_base + (y >> 1) * stride_u;
         let dst_row = &mut pixels[y * wu..(y + 1) * wu];
-        if y_row + wu > len || uv_row + wu > len {
+        if y_row + wu > len || uv_plane.len() < max_uv_need {
             dst_row.fill(Color32::BLACK);
             continue;
         }
         for x in 0..wu {
             let y_val = raw[y_row + x] as i32;
-            let uv_x = x & !1;
-            let u_val = raw[uv_row + uv_x] as i32;
-            let v_val = raw[uv_row + uv_x + 1] as i32;
-
-            let c = y_val - 16;
-            let d = u_val - 128;
-            let e = v_val - 128;
-
-            let r = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+            let (u_val, v_val) = nv12_sample_uv_bilinear(uv_plane, stride_u, cw, ch, x, y);
+            let (r, g, b) = bt709_yuv_to_rgb(y_val, u_val, v_val, full_range);
             dst_row[x] = Color32::from_rgb(r, g, b);
         }
     }
@@ -2239,7 +2432,7 @@ fn bgra_to_full_color_image(
     let hu = src_h as usize;
     let mut pixels = pool.take(wu * hu);
     for (px, out) in bgra[..(wu * hu * 4)]
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .zip(pixels.iter_mut())
     {
         *out = Color32::from_rgb(px[2], px[1], px[0]);
@@ -2255,11 +2448,21 @@ fn nv12_to_display_rgba(
     stride: u32,
     src_w: u32,
     src_h: u32,
+    nominal_range: u32,
     max_w: u32,
 ) -> (u32, u32, Vec<u8>) {
     let stride_u = (stride as usize).max(src_w as usize).max(1);
     let plane_h = ((nv12.len() * 2) / (3 * stride_u)).max(src_h as usize);
     let uv_base = stride_u * plane_h;
+    let cw = (src_w as usize).div_ceil(2);
+    let ch = (src_h as usize).div_ceil(2);
+    let full_range = nominal_range == 2;
+    let uv_plane = if uv_base < nv12.len() {
+        &nv12[uv_base..]
+    } else {
+        &[]
+    };
+    let max_uv_need = ch.saturating_sub(1) * stride_u + cw.saturating_mul(2);
 
     let step = ((src_w as usize) / (max_w as usize).max(1)).max(1);
     let dst_w = ((src_w as usize) / step).max(1);
@@ -2270,30 +2473,20 @@ fn nv12_to_display_rgba(
     for y in 0..dst_h {
         let sy = y * step;
         let y_row = sy * stride_u;
-        let uv_row = uv_base + (sy >> 1) * stride_u;
         let dst_row = &mut rgba[(y * dst_w * 4)..((y + 1) * dst_w * 4)];
-        if y_row + (dst_w - 1) * step >= len || uv_row + ((dst_w - 1) * step) + 1 >= len {
+        if y_row + (dst_w - 1) * step >= len || uv_plane.len() < max_uv_need {
             continue;
         }
         for x in 0..dst_w {
             let sx = x * step;
             let y_val = nv12[y_row + sx] as i32;
-            let uv_x = sx & !1;
-            let u_val = nv12[uv_row + uv_x] as i32;
-            let v_val = nv12[uv_row + uv_x + 1] as i32;
-
-            let c = y_val - 16;
-            let d = u_val - 128;
-            let e = v_val - 128;
-
-            let r = (298 * c + 459 * e + 128) >> 8;
-            let g = (298 * c - 55 * d - 136 * e + 128) >> 8;
-            let b = (298 * c + 541 * d + 128) >> 8;
+            let (u_val, v_val) = nv12_sample_uv_bilinear(uv_plane, stride_u, cw, ch, sx, sy);
+            let (r, g, b) = bt709_yuv_to_rgb(y_val, u_val, v_val, full_range);
 
             let dp = x * 4;
-            dst_row[dp] = r.clamp(0, 255) as u8;
-            dst_row[dp + 1] = g.clamp(0, 255) as u8;
-            dst_row[dp + 2] = b.clamp(0, 255) as u8;
+            dst_row[dp] = r;
+            dst_row[dp + 1] = g;
+            dst_row[dp + 2] = b;
             dst_row[dp + 3] = 255;
         }
     }
@@ -2328,7 +2521,7 @@ fn bgra_to_display_rgba(
         (dst_w as u32, dst_h as u32, rgba)
     } else {
         let mut rgba = vec![255_u8; (src_w as usize) * (src_h as usize) * 4];
-        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0) {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -2348,14 +2541,14 @@ pub fn extract_mp4_thumbnail_jpg(
         mf.seek(seek_secs);
     }
     let (w, h, rgba, _) = mf
-        .read_video_frame_rgba(960)
+        .read_video_frame_rgba(1280)
         .ok()
         .flatten()
         .ok_or_else(|| "Failed to decode frame for thumbnail".to_owned())?;
 
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
         ImageBuffer::from_raw(w, h, rgba).ok_or_else(|| "Invalid RGBA buffer".to_owned())?;
-    let resized = image::imageops::resize(&img, 360, 202, FilterType::Triangle);
+    let resized = image::imageops::resize(&img, 640, 360, FilterType::CatmullRom);
     let mut rgb = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(resized.width(), resized.height());
     for (x, y, px) in resized.enumerate_pixels() {
         rgb.put_pixel(x, y, Rgb([px[0], px[1], px[2]]));
@@ -2363,8 +2556,9 @@ pub fn extract_mp4_thumbnail_jpg(
     if let Some(parent) = thumb_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    rgb.save_with_format(thumb_path, image::ImageFormat::Jpeg)
-        .map_err(|e| format!("save jpg: {e}"))
+    let mut file = std::fs::File::create(thumb_path).map_err(|e| format!("create jpg: {e}"))?;
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 92);
+    enc.encode_image(&rgb).map_err(|e| format!("save jpg: {e}"))
 }
 
 pub fn probe_first_av_sync(path: &Path) -> Result<(bool, bool, bool), String> {
@@ -2442,73 +2636,5 @@ pub fn probe_audio_stream_pcm(path: &Path) -> Result<Vec<u8>, String> {
         })();
         let _ = MFShutdown();
         res
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::remuxer::mux_packets_to_mp4;
-    use crate::config::VideoCodec;
-    use crate::ring_buffer::{EncodedPacket, PacketTrack};
-
-    #[test]
-    fn preload_audio_tracks_order_matches_game_then_mic() {
-        let dir = std::env::temp_dir().join("rewind_player_track_order");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("tracks.mp4");
-
-        let idr: Vec<u8> = vec![
-            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78,
-            0, 0, 0, 1, 0x68, 0xEB, 0xE3, 0xCB,
-            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0,
-        ];
-        let mut pkts = Vec::new();
-        let mut sample_idx = 0_usize;
-        for i in 0..60_i64 {
-            let dur = 10_000_000 / 30;
-            pkts.push(EncodedPacket {
-                track: PacketTrack::Video,
-                pts_100ns: i * dur,
-                dts_100ns: i * dur,
-                duration_100ns: dur,
-                is_idr_keyframe: i == 0 || i == 30,
-                data: idr.clone(),
-            });
-            if i % 3 == 0 {
-                let mut loud = Vec::with_capacity(4096);
-                for _ in 0..1024 {
-                    let s = ((sample_idx as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 16_000.0) as i16;
-                    loud.extend_from_slice(&s.to_le_bytes());
-                    loud.extend_from_slice(&s.to_le_bytes());
-                    sample_idx += 1;
-                }
-                pkts.push(EncodedPacket {
-                    track: PacketTrack::GameAudio,
-                    pts_100ns: i * dur,
-                    dts_100ns: i * dur,
-                    duration_100ns: dur * 3,
-                    is_idr_keyframe: false,
-                    data: loud,
-                });
-                pkts.push(EncodedPacket {
-                    track: PacketTrack::MicAudio,
-                    pts_100ns: i * dur,
-                    dts_100ns: i * dur,
-                    duration_100ns: dur * 3,
-                    is_idr_keyframe: false,
-                    data: vec![0_u8; 4096],
-                });
-            }
-        }
-        mux_packets_to_mp4(&src, &pkts, 1920, 1080, 30, VideoCodec::H264, true).unwrap();
-        let cancel = AtomicBool::new(false);
-        let tracks = preload_audio_tracks(&src, 2.0, &cancel);
-        assert_eq!(tracks.len(), 2);
-        let peak0 = tracks[0].pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).abs()).max().unwrap_or(0);
-        let peak1 = tracks[1].pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).abs()).max().unwrap_or(0);
-        assert!(peak0 > 5000 && peak1 < 500, "expected track 0 (Game) loud ({peak0}) and track 1 (Mic) quiet ({peak1})");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

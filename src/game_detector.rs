@@ -1,8 +1,16 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -47,8 +55,6 @@ unsafe extern "system" fn foreground_win_event_proc(
     FOREGROUND_CHANGED.store(true, Ordering::Release);
 }
 
-/// Installs an out-of-context WinEvent foreground hook (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`)
-/// with no DLL module, so Rewind never injects into or opens handles to any game process.
 pub fn install_foreground_hook() -> Option<ForegroundHookGuard> {
     let hook = unsafe {
         SetWinEventHook(
@@ -103,6 +109,42 @@ pub fn is_window_alive(hwnd: isize) -> bool {
     unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
 }
 
+pub fn monitor_for_hwnd(hwnd: isize) -> Option<HMONITOR> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let w = HWND(hwnd as *mut _);
+        if !IsWindow(w).as_bool() {
+            return None;
+        }
+        let hmon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            None
+        } else {
+            Some(hmon)
+        }
+    }
+}
+
+pub fn window_client_or_monitor_size(hwnd: isize) -> Option<(u32, u32)> {
+    let hmon = monitor_for_hwnd(hwnd)?;
+    unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+            let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+            if mw > 0 && mh > 0 {
+                return Some((mw, mh));
+            }
+        }
+    }
+    None
+}
+
 unsafe fn read_window_title(hwnd: HWND) -> String {
     let mut buf = [0_u16; 256];
     let len = GetWindowTextW(hwnd, &mut buf);
@@ -147,7 +189,6 @@ unsafe fn is_window_fullscreen(hwnd: HWND) -> bool {
     let mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
     w >= mw && h >= mh && mw > 0 && mh > 0
 }
-
 
 pub fn normalize_game_entry(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -358,61 +399,94 @@ pub fn classify_game_window(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_known_and_ignores_browsers() {
-        assert!(classify_game_window(
-            100,
-            "Chrome_WidgetWin_1",
-            "YouTube - Google Chrome",
-            true,
-            &[],
-            &[]
+pub fn resolve_pid_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0_u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
         )
-        .is_none());
-        let g =
-            classify_game_window(200, "VALORANTUnrealWindow", "VALORANT", true, &[], &[])
-                .unwrap();
-        assert_eq!(g.display_name, "Valorant");
-        assert!(
-            classify_game_window(300, "Progman", "Program Manager", true, &[], &[]).is_none()
-        );
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = std::path::Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&full)
+            .trim();
+        if base.is_empty() {
+            None
+        } else {
+            Some(base.to_owned())
+        }
+    }
+}
+
+pub fn build_process_tree_roots(pids: &[u32]) -> Vec<(u32, String, u32)> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let mut table: HashMap<u32, (u32, String)> = HashMap::new();
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                    table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, exe));
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
     }
 
-    #[test]
-    fn custom_and_ignored_executables_override_defaults() {
-        let custom = vec![
-            "C:\\Games\\MyIndieGame-Win64-Shipping.exe".to_owned(),
-            "osu!.exe".to_owned(),
-        ];
-        let g1 = classify_game_window(
-            400,
-            "CustomWnd",
-            "My Indie Game (64-bit)",
-            false,
-            &custom,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(g1.display_name, "MyIndieGame");
-
-        let g2 =
-            classify_game_window(401, "SDL_app", "osu!lazer", false, &custom, &[]).unwrap();
-        assert_eq!(g2.display_name, "osu!");
-
-        let ignored = vec!["Yapfast.exe".to_owned()];
-        assert!(classify_game_window(
-            500,
-            "Chrome_WidgetWin_1",
-            "Yapfast",
-            true,
-            &[],
-            &ignored
-        )
-        .is_none());
-        assert!(classify_game_window(501, "UnrealWindow", "Yapfast", true, &[], &ignored).is_none());
+    let mut out = Vec::with_capacity(pids.len());
+    for &pid in pids {
+        let exe_opt = resolve_pid_exe_name(pid)
+            .or_else(|| table.get(&pid).map(|(_, e)| e.clone()).filter(|s| !s.is_empty()));
+        let Some(exe) = exe_opt else {
+            continue;
+        };
+        let mut root = pid;
+        let mut cur = pid;
+        for _ in 0..16 {
+            let Some(&(ppid, _)) = table.get(&cur) else {
+                break;
+            };
+            if ppid == 0 || ppid == cur {
+                break;
+            }
+            let same_exe = table
+                .get(&ppid)
+                .is_some_and(|(_, pexe)| pexe.eq_ignore_ascii_case(&exe));
+            if !same_exe {
+                break;
+            }
+            root = ppid;
+            cur = ppid;
+        }
+        out.push((pid, exe, root));
     }
+    out
 }

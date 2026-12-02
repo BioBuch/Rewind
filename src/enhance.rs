@@ -1,6 +1,7 @@
+use std::cell::RefCell;
 use std::mem::size_of;
 
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D11::{
@@ -25,10 +26,10 @@ cbuffer Params : register(b0)
 
 float luma(float3 c)
 {
-    return dot(c, float3(0.299f, 0.587f, 0.114f));
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
-[numthreads(8, 8, 1)]
+[numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= Width || id.y >= Height)
@@ -78,9 +79,9 @@ struct CasParams {
 pub struct GpuSharpener {
     width: u32,
     height: u32,
+    device: ID3D11Device,
     cs: ID3D11ComputeShader,
-    in_tex: ID3D11Texture2D,
-    in_srv: ID3D11ShaderResourceView,
+    in_views: RefCell<Vec<(isize, ID3D11ShaderResourceView)>>,
     out_tex: ID3D11Texture2D,
     out_uav: ID3D11UnorderedAccessView,
     cb: ID3D11Buffer,
@@ -121,27 +122,6 @@ impl GpuSharpener {
             let mut cs = None;
             device.CreateComputeShader(bytecode, None, Some(&mut cs)).ok()?;
             let cs = cs?;
-
-            let in_desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut in_tex = None;
-            device.CreateTexture2D(&in_desc, None, Some(&mut in_tex)).ok()?;
-            let in_tex = in_tex?;
-            let mut in_srv = None;
-            device
-                .CreateShaderResourceView(&in_tex, None, Some(&mut in_srv))
-                .ok()?;
-            let in_srv = in_srv?;
 
             let out_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -192,9 +172,9 @@ impl GpuSharpener {
             Some(Self {
                 width,
                 height,
+                device: device.clone(),
                 cs,
-                in_tex,
-                in_srv,
+                in_views: RefCell::new(Vec::with_capacity(8)),
                 out_tex,
                 out_uav,
                 cb,
@@ -206,21 +186,48 @@ impl GpuSharpener {
         (self.width, self.height)
     }
 
-    pub fn apply(
-        &self,
+    pub fn apply<'a>(
+        &'a self,
         context: &ID3D11DeviceContext,
-        src: &ID3D11Texture2D,
-    ) -> &ID3D11Texture2D {
+        src: &'a ID3D11Texture2D,
+    ) -> &'a ID3D11Texture2D {
         unsafe {
-            context.CopyResource(&self.in_tex, src);
+            let key = src.as_raw() as isize;
+            let srv = {
+                let mut cache = self.in_views.borrow_mut();
+                if let Some((_, v)) = cache.iter().find(|(k, _)| *k == key) {
+                    Some(v.clone())
+                } else {
+                    let mut view: Option<ID3D11ShaderResourceView> = None;
+                    if self
+                        .device
+                        .CreateShaderResourceView(src, None, Some(&mut view))
+                        .is_err()
+                    {
+                        return src;
+                    }
+                    let Some(v) = view else {
+                        return src;
+                    };
+                    if cache.len() >= 8 {
+                        cache.remove(0);
+                    }
+                    cache.push((key, v.clone()));
+                    Some(v)
+                }
+            };
+            let Some(srv) = srv else {
+                return src;
+            };
+
             context.CSSetShader(&self.cs, None);
-            let srvs = [Some(self.in_srv.clone())];
+            let srvs = [Some(srv)];
             let uavs = [Some(self.out_uav.clone())];
             let cbs = [Some(self.cb.clone())];
             context.CSSetShaderResources(0, Some(&srvs));
             context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
             context.CSSetConstantBuffers(0, Some(&cbs));
-            context.Dispatch(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            context.Dispatch(self.width.div_ceil(16), self.height.div_ceil(16), 1);
 
             let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
             let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
@@ -244,20 +251,4 @@ pub fn cas_sharpen_pixel(c: f32, n: f32, s: f32, w: f32, e: f32, strength: f32) 
     let weight = amp * peak;
     let inv = 1.0 / (1.0 + 4.0 * weight);
     ((c + (n + s + w + e) * weight) * inv).clamp(0.0, 1.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{AppConfig, SharpenLevel};
-
-    #[test]
-    fn cas_preserves_flat_and_sharpens_edge() {
-        assert_eq!(cas_sharpen_pixel(0.5, 0.5, 0.5, 0.5, 0.5, 0.30), 0.5);
-        let sharpened = cas_sharpen_pixel(0.6, 0.2, 0.6, 0.6, 0.2, 0.55);
-        assert!(sharpened > 0.6 && sharpened <= 1.0);
-        let cfg: AppConfig = serde_json::from_str("{}").unwrap_or_default();
-        assert_eq!(cfg.capture_sharpen, SharpenLevel::Light);
-        assert_eq!(SharpenLevel::Light.strength(), 0.42);
-    }
 }

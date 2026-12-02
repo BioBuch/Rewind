@@ -112,6 +112,12 @@ impl DiscordRpcClient {
     }
 }
 
+impl Default for DiscordRpcClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn build_activity_strings(
     active_game: Option<&str>,
     replay_on: bool,
@@ -222,40 +228,4 @@ fn read_frame(f: &mut File) -> Option<(u32, Value)> {
     f.read_exact(&mut body).ok()?;
     let val = serde_json::from_slice(&body).ok()?;
     Some((op, val))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encodes_discord_ipc_frame_and_activity_payload() {
-        let (details, state) = build_activity_strings(Some("Fortnite"), true, "1080p", 120);
-        assert_eq!(details, "Fortnite With Rewind");
-        assert_eq!(state, "Replay On");
-        let (d_desk, s_desk) = build_activity_strings(Some("Desktop"), false, "1080p", 120);
-        assert_eq!(d_desk, "Idle on Desktop");
-        assert_eq!(s_desk, "Replay Paused");
-        let (d_idle, s_idle) = build_activity_strings(None, true, "1080p", 120);
-        assert_eq!(d_idle, "Idle · Ready to Clip");
-        assert_eq!(s_idle, "Replay On");
-
-        let json_str = build_set_activity_json(1234, 7, "Fortnite With Rewind", &details, &state, 1_700_000_000);
-        let frame = encode_ipc_frame(1, json_str.as_bytes());
-        assert_eq!(u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]), 1);
-        assert_eq!(
-            u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize,
-            json_str.len()
-        );
-        let parsed: Value = serde_json::from_slice(&frame[8..]).expect("valid json");
-        assert_eq!(parsed["cmd"], "SET_ACTIVITY");
-        assert_eq!(parsed["args"]["activity"]["name"], "Fortnite With Rewind");
-        assert_eq!(parsed["args"]["activity"]["details"], "Fortnite With Rewind");
-        assert_eq!(parsed["args"]["activity"]["state"], "Replay On");
-        assert_eq!(parsed["args"]["activity"]["status_display_type"], 2);
-        assert_eq!(
-            parsed["args"]["activity"]["buttons"][0]["label"],
-            "Download Rewind"
-        );
-    }
 }

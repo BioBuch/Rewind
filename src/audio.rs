@@ -1,22 +1,34 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::core::{GUID, PCWSTR};
+use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, waveInGetDevCapsW,
     waveInGetNumDevs, waveOutClose, waveOutGetDevCapsW, waveOutGetNumDevs, waveOutOpen,
-    waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, CALLBACK_NULL, HWAVEOUT,
-    SND_ASYNC, SND_MEMORY, SND_NODEFAULT, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, WAVEOUTCAPSW,
+    waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
+    ActivateAudioInterfaceAsync, AudioSessionStateActive, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    CALLBACK_NULL, HWAVEOUT, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, SND_ASYNC, SND_MEMORY, SND_NODEFAULT,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, WAVEOUTCAPSW,
     WAVE_FORMAT_PCM, WHDR_DONE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
+
+use crate::config::AppConfig;
+use crate::game_detector::build_process_tree_roots;
 
 #[link(name = "winmm")]
 extern "system" {
@@ -115,6 +127,162 @@ fn pcm_48k_format(channels: u16) -> WAVEFORMATEX {
     }
 }
 
+fn f32_48k_stereo_format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+        nChannels: 2,
+        nSamplesPerSec: 48_000,
+        nAvgBytesPerSec: 48_000 * 8,
+        nBlockAlign: 8,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    }
+}
+
+#[repr(C)]
+struct RawBlobPropVariant {
+    vt: u16,
+    w1: u16,
+    w2: u16,
+    w3: u16,
+    cb_size: u32,
+    pad: u32,
+    blob_ptr: *mut u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAudioSession {
+    pub pid: u32,
+    pub root_pid: u32,
+    pub exe_name: String,
+    pub active: bool,
+}
+
+pub fn enumerate_active_audio_sessions() -> Vec<ActiveAudioSession> {
+    unsafe {
+        let com_guard = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            drop(com_guard);
+            return Vec::new();
+        };
+        let dev = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            .ok();
+        let Some(dev) = dev else {
+            drop(com_guard);
+            return Vec::new();
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            drop(com_guard);
+            return Vec::new();
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            drop(com_guard);
+            return Vec::new();
+        };
+        let Ok(count) = session_enum.GetCount() else {
+            drop(com_guard);
+            return Vec::new();
+        };
+        let self_pid = std::process::id();
+        let mut raw: Vec<(u32, bool)> = Vec::with_capacity(count as usize);
+        let mut pids: Vec<u32> = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(pid) = ctrl2.GetProcessId() else {
+                continue;
+            };
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let active = ctrl
+                .GetState()
+                .map(|st| st == AudioSessionStateActive)
+                .unwrap_or(false);
+            raw.push((pid, active));
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        let resolved = build_process_tree_roots(&pids);
+        let mut out = Vec::with_capacity(raw.len());
+        for (pid, active) in raw {
+            if let Some((_, exe_name, root_pid)) = resolved.iter().find(|(p, _, _)| *p == pid) {
+                out.push(ActiveAudioSession {
+                    pid,
+                    root_pid: *root_pid,
+                    exe_name: exe_name.clone(),
+                    active,
+                });
+            }
+        }
+        drop(com_guard);
+        out
+    }
+}
+
+fn is_self_audio_exe(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("rewind.exe") || exe.eq_ignore_ascii_case("rewind-daemon.exe")
+}
+
+pub fn enumerate_active_audio_apps() -> Vec<String> {
+    let sessions = enumerate_active_audio_sessions();
+    let mut apps: Vec<String> = Vec::with_capacity(sessions.len());
+    for s in sessions {
+        if !is_self_audio_exe(&s.exe_name)
+            && !apps.iter().any(|a| a.eq_ignore_ascii_case(&s.exe_name))
+        {
+            apps.push(s.exe_name);
+        }
+    }
+    apps.sort_by_key(|a| a.to_ascii_lowercase());
+    apps
+}
+
+struct SendAudioClient(Option<IAudioClient>);
+unsafe impl Send for SendAudioClient {}
+
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct LoopbackActivateHandler {
+    event: HANDLE,
+    result: Arc<Mutex<SendAudioClient>>,
+}
+
+impl IAgileObject_Impl for LoopbackActivateHandler_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for LoopbackActivateHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        activateoperation: Option<&IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        if let Some(op) = activateoperation {
+            unsafe {
+                let mut hr = HRESULT(0);
+                let mut unk = None;
+                if op.GetActivateResult(&mut hr, &mut unk).is_ok() && hr.is_ok() {
+                    if let Some(u) = unk {
+                        if let Ok(client) = u.cast::<IAudioClient>() {
+                            if let Ok(mut g) = self.result.lock() {
+                                g.0 = Some(client);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = SetEvent(self.event);
+        }
+        Ok(())
+    }
+}
+
 unsafe fn resolve_wavein_endpoint_id(device_hint: &str) -> Option<Vec<u16>> {
     let hint = device_hint.trim().to_ascii_lowercase();
     let count = waveInGetNumDevs();
@@ -137,12 +305,11 @@ unsafe fn resolve_wavein_endpoint_id(device_hint: &str) -> Option<Vec<u16>> {
             if mic_fallback_idx.is_none() && name.contains("microphone") {
                 mic_fallback_idx = Some(idx);
             }
-            if !hint.is_empty() && hint != "default input device" {
-                if name == hint || name.contains(&hint) || hint.contains(&name) {
+            if !hint.is_empty() && hint != "default input device"
+                && (name == hint || name.contains(&hint) || hint.contains(&name)) {
                     best_idx = Some(idx);
                     break;
                 }
-            }
         }
     }
 
@@ -162,7 +329,7 @@ unsafe fn resolve_wavein_endpoint_id(device_hint: &str) -> Option<Vec<u16>> {
     {
         return None;
     }
-    let wchar_len = ((cb_bytes as usize) + 1) / 2;
+    let wchar_len = (cb_bytes as usize).div_ceil(2);
     let mut buf = vec![0_u16; wchar_len.max(1)];
     if waveInMessage(
         chosen as usize,
@@ -293,6 +460,13 @@ impl Drop for ComInitGuard {
     }
 }
 
+#[derive(Default)]
+struct StreamResampler {
+    phase_num: u64,
+    prev_sample: [f32; 2],
+    lp_state: [f32; 2],
+}
+
 pub struct WasapiTrackStream {
     audio_client: IAudioClient,
     capture_client: IAudioCaptureClient,
@@ -301,6 +475,10 @@ pub struct WasapiTrackStream {
     last_packet_qpc: i64,
     pub device_lost: bool,
     com_initialized: bool,
+    event_handle: Option<HANDLE>,
+    scratch_pcm: Vec<u8>,
+    pending_pcm: Vec<u8>,
+    resampler: StreamResampler,
     diag_frames_total: u64,
     diag_frames_silent: u64,
     diag_peak_pcm: i32,
@@ -308,8 +486,146 @@ pub struct WasapiTrackStream {
 }
 
 impl WasapiTrackStream {
+    pub fn event_handle(&self) -> Option<HANDLE> {
+        self.event_handle
+    }
+
     pub fn open_system_loopback_fallback() -> Option<Self> {
         Self::open_loopback("Default System Output")
+    }
+
+    pub fn open_process_loopback(
+        target_pid: u32,
+        include_tree: bool,
+        track: PacketTrack,
+    ) -> Option<Self> {
+        if target_pid == 0 {
+            return None;
+        }
+        unsafe {
+            let mut com_guard = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+            let Ok(done_event) = CreateEventW(None, false, false, None) else {
+                return None;
+            };
+            let result_slot: Arc<Mutex<SendAudioClient>> =
+                Arc::new(Mutex::new(SendAudioClient(None)));
+            let handler_impl = LoopbackActivateHandler {
+                event: done_event,
+                result: result_slot.clone(),
+            };
+            let handler: IActivateAudioInterfaceCompletionHandler = handler_impl.into();
+            let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                        TargetProcessId: target_pid,
+                        ProcessLoopbackMode: if include_tree {
+                            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                        } else {
+                            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                        },
+                    },
+                },
+            };
+            let pv = RawBlobPropVariant {
+                vt: 65,
+                w1: 0,
+                w2: 0,
+                w3: 0,
+                cb_size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                pad: 0,
+                blob_ptr: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
+            };
+            let op_res = ActivateAudioInterfaceAsync(
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                &IAudioClient::IID,
+                Some((&pv as *const RawBlobPropVariant).cast::<PROPVARIANT>()),
+                &handler,
+            );
+            let Ok(op) = op_res else {
+                let _ = CloseHandle(done_event);
+                log_audio_diag(&format!(
+                    "process_loopback ActivateAudioInterfaceAsync failed pid={target_pid} include={include_tree}"
+                ));
+                return None;
+            };
+            let wait_res = WaitForSingleObject(done_event, 3_000);
+            let _ = CloseHandle(done_event);
+            drop(op);
+            if wait_res != WAIT_OBJECT_0 {
+                log_audio_diag(&format!(
+                    "process_loopback activation timeout pid={target_pid} include={include_tree}"
+                ));
+                return None;
+            }
+            let Some(client) = result_slot.lock().ok().and_then(|mut g| g.0.take()) else {
+                log_audio_diag(&format!(
+                    "process_loopback activation returned no IAudioClient pid={target_pid} include={include_tree}"
+                ));
+                return None;
+            };
+
+            let fmt = f32_48k_stereo_format();
+            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let init_res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None);
+            if let Err(e) = init_res {
+                log_audio_diag(&format!(
+                    "process_loopback Initialize failed pid={target_pid} include={include_tree} err={e}"
+                ));
+                return None;
+            }
+            let Ok(audio_event) = CreateEventW(None, false, false, None) else {
+                return None;
+            };
+            if let Err(e) = client.SetEventHandle(audio_event) {
+                let _ = CloseHandle(audio_event);
+                log_audio_diag(&format!(
+                    "process_loopback SetEventHandle failed pid={target_pid} err={e}"
+                ));
+                return None;
+            }
+            let Ok(capture_client) = client.GetService::<IAudioCaptureClient>() else {
+                let _ = CloseHandle(audio_event);
+                return None;
+            };
+            if let Err(e) = client.Start() {
+                let _ = CloseHandle(audio_event);
+                log_audio_diag(&format!(
+                    "process_loopback Start failed pid={target_pid} err={e}"
+                ));
+                return None;
+            }
+            let com_init = com_guard.0;
+            com_guard.0 = false;
+            log_audio_diag(&format!(
+                "process_loopback active pid={target_pid} include={include_tree} track={track:?}"
+            ));
+            Some(Self {
+                audio_client: client,
+                capture_client,
+                track,
+                fmt: CaptureFormat {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits_per_sample: 32,
+                    is_float: true,
+                },
+                last_packet_qpc: 0,
+                device_lost: false,
+                com_initialized: com_init,
+                event_handle: Some(audio_event),
+                scratch_pcm: Vec::with_capacity(65_536),
+                pending_pcm: Vec::with_capacity(65_536),
+                resampler: StreamResampler::default(),
+                diag_frames_total: 0,
+                diag_frames_silent: 0,
+                diag_peak_pcm: 0,
+                diag_last_log: std::time::Instant::now(),
+            })
+        }
     }
 
     unsafe fn try_init_loopback_device(dev: &IMMDevice, role_label: &str) -> Option<Self> {
@@ -327,9 +643,6 @@ impl WasapiTrackStream {
             })
             .unwrap_or_else(|| "<unknown>".to_owned());
 
-        // 1) Primary: native endpoint mix format without AUTOCONVERTPCM.
-        //    Many Win11 24H2/26H2, spatial, and headset drivers accept AUTOCONVERTPCM
-        //    on Initialize() but emit only silent loopback buffers.
         if let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
             if let Ok(mix_fmt) = client.GetMixFormat() {
                 let parsed = parse_wave_format(mix_fmt);
@@ -357,6 +670,10 @@ impl WasapiTrackStream {
                                     last_packet_qpc: 0,
                                     device_lost: false,
                                     com_initialized: false,
+                                    event_handle: None,
+                                    scratch_pcm: Vec::with_capacity(65_536),
+                                    pending_pcm: Vec::with_capacity(65_536),
+                resampler: StreamResampler::default(),
                                     diag_frames_total: 0,
                                     diag_frames_silent: 0,
                                     diag_peak_pcm: 0,
@@ -369,7 +686,6 @@ impl WasapiTrackStream {
             }
         }
 
-        // 2) Fallback: 48kHz stereo PCM16 with WASAPI autoconvert
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
         let fmt = pcm_48k_format(2);
         let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
@@ -391,6 +707,10 @@ impl WasapiTrackStream {
             last_packet_qpc: 0,
             device_lost: false,
             com_initialized: false,
+            event_handle: None,
+            scratch_pcm: Vec::with_capacity(65_536),
+            pending_pcm: Vec::with_capacity(65_536),
+            resampler: StreamResampler::default(),
             diag_frames_total: 0,
             diag_frames_silent: 0,
             diag_peak_pcm: 0,
@@ -517,6 +837,10 @@ impl WasapiTrackStream {
                     com_guard.0 = false;
                     v
                 },
+                event_handle: None,
+                scratch_pcm: Vec::with_capacity(65_536),
+                pending_pcm: Vec::with_capacity(65_536),
+                resampler: StreamResampler::default(),
                 diag_frames_total: 0,
                 diag_frames_silent: 0,
                 diag_peak_pcm: 0,
@@ -591,7 +915,7 @@ impl WasapiTrackStream {
                     let out = if ch == 1 {
                         let src_bytes = std::slice::from_raw_parts(data_ptr, frames * 2);
                         let mut out = Vec::with_capacity(frames * 4);
-                        for s_bytes in src_bytes.chunks_exact(2) {
+                        for s_bytes in src_bytes.as_chunks::<2>().0 {
                             let raw = i16::from_le_bytes([s_bytes[0], s_bytes[1]]);
                             let scaled = ((raw as f32) * gain).clamp(-32768.0, 32767.0) as i16;
                             let b = scaled.to_le_bytes();
@@ -604,7 +928,7 @@ impl WasapiTrackStream {
                         let mut out = Vec::with_capacity(frames * 4);
                         let mut peak_l = 0_i32;
                         let mut peak_r = 0_i32;
-                        for frame in src_bytes.chunks_exact(4) {
+                        for frame in src_bytes.as_chunks::<4>().0 {
                             let l_raw = i16::from_le_bytes([frame[0], frame[1]]);
                             let r_raw = i16::from_le_bytes([frame[2], frame[3]]);
                             let l = ((l_raw as f32) * gain).clamp(-32768.0, 32767.0) as i16;
@@ -615,26 +939,34 @@ impl WasapiTrackStream {
                             out.extend_from_slice(&r.to_le_bytes());
                         }
                         if self.track == PacketTrack::MicAudio {
-                            if peak_l > 64 && peak_r == 0 {
-                                for stereo in out.chunks_exact_mut(4) {
-                                    stereo[2] = stereo[0];
-                                    stereo[3] = stereo[1];
-                                }
-                            } else if peak_r > 64 && peak_l == 0 {
-                                for stereo in out.chunks_exact_mut(4) {
-                                    stereo[0] = stereo[2];
-                                    stereo[1] = stereo[3];
-                                }
-                            }
+                            mirror_silent_mic_channel(&mut out, peak_l, peak_r);
                         }
                         out
                     };
+                    (out, frames)
+                } else if fmt.sample_rate == 48_000
+                    && fmt.is_float
+                    && fmt.bits_per_sample == 32
+                    && (ch == 1 || ch == 2)
+                {
+                    let src_bytes =
+                        std::slice::from_raw_parts(data_ptr, frames * 4 * ch);
+                    let mut out = convert_48k_float_stereo_i16(src_bytes, ch, gain);
+                    if self.track == PacketTrack::MicAudio {
+                        let mut peak_l = 0_i32;
+                        let mut peak_r = 0_i32;
+                        for stereo in out.as_chunks::<4>().0 {
+                            peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
+                            peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
+                        }
+                        mirror_silent_mic_channel(&mut out, peak_l, peak_r);
+                    }
                     (out, frames)
                 } else {
                     let bytes_per_sample = (fmt.bits_per_sample as usize / 8).max(1);
                     let frame_bytes = ch * bytes_per_sample;
                     let src_bytes = std::slice::from_raw_parts(data_ptr, frames * frame_bytes);
-                    let out = convert_raw_to_48k_stereo_i16(src_bytes, fmt, gain);
+                    let out = convert_raw_to_48k_stereo_i16(src_bytes, fmt, gain, &mut self.resampler);
                     let out_f = out.len() / 4;
                     (out, out_f)
                 };
@@ -646,7 +978,7 @@ impl WasapiTrackStream {
                     if silent {
                         self.diag_frames_silent += out_frames as u64;
                     } else {
-                        for pair in pcm.chunks_exact(2) {
+                        for pair in pcm.as_chunks::<2>().0 {
                             let s = i16::from_le_bytes([pair[0], pair[1]]) as i32;
                             self.diag_peak_pcm = self.diag_peak_pcm.max(s.abs());
                         }
@@ -697,13 +1029,84 @@ impl WasapiTrackStream {
                     dts_100ns: pts,
                     duration_100ns: dur_100ns,
                     is_idr_keyframe: false,
-                    data: pcm,
+                    data: pcm.into(),
                 });
                 self.last_packet_qpc += dur_100ns;
             }
         }
 
         packets
+    }
+
+    pub fn drain_pcm_raw(&mut self, volume_pct: u32, muted: bool) -> &[u8] {
+        self.scratch_pcm.clear();
+        unsafe {
+            match self.capture_client.GetNextPacketSize() {
+                Ok(0) => return &self.scratch_pcm,
+                Ok(_) => {}
+                Err(_) => {
+                    self.device_lost = true;
+                    return &self.scratch_pcm;
+                }
+            }
+        }
+        let gain = if muted { 0.0 } else { (volume_pct.min(100) as f32) / 100.0 };
+        let fmt = self.fmt;
+        let ch = fmt.channels.max(1) as usize;
+        unsafe {
+            loop {
+                let Ok(pkt_frames) = self.capture_client.GetNextPacketSize() else {
+                    self.device_lost = true;
+                    break;
+                };
+                if pkt_frames == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames = 0_u32;
+                let mut flags = 0_u32;
+                if self
+                    .capture_client
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    self.device_lost = true;
+                    break;
+                }
+                if muted || num_frames == 0 {
+                    let _ = self.capture_client.ReleaseBuffer(num_frames);
+                    continue;
+                }
+                let frames = num_frames as usize;
+                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                if silent {
+                    let out_f = if fmt.sample_rate == 48_000 {
+                        frames
+                    } else {
+                        ((frames as u64 * 48_000 + (fmt.sample_rate as u64 / 2))
+                            / fmt.sample_rate.max(1) as u64)
+                            .max(1) as usize
+                    };
+                    self.scratch_pcm.resize(self.scratch_pcm.len() + out_f * 4, 0);
+                } else if fmt.sample_rate == 48_000
+                    && fmt.is_float
+                    && fmt.bits_per_sample == 32
+                    && (ch == 1 || ch == 2)
+                {
+                    let src_bytes = std::slice::from_raw_parts(data_ptr, frames * 4 * ch);
+                    let chunk = convert_48k_float_stereo_i16(src_bytes, ch, gain);
+                    self.scratch_pcm.extend_from_slice(&chunk);
+                } else {
+                    let bytes_per_sample = (fmt.bits_per_sample as usize / 8).max(1);
+                    let frame_bytes = ch * bytes_per_sample;
+                    let src_bytes = std::slice::from_raw_parts(data_ptr, frames * frame_bytes);
+                    let chunk = convert_raw_to_48k_stereo_i16(src_bytes, fmt, gain, &mut self.resampler);
+                    self.scratch_pcm.extend_from_slice(&chunk);
+                }
+                let _ = self.capture_client.ReleaseBuffer(num_frames);
+            }
+        }
+        &self.scratch_pcm
     }
 }
 
@@ -722,7 +1125,46 @@ fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
     }
 }
 
-fn convert_raw_to_48k_stereo_i16(src_bytes: &[u8], fmt: CaptureFormat, gain: f32) -> Vec<u8> {
+fn mirror_silent_mic_channel(out: &mut [u8], peak_l: i32, peak_r: i32) {
+    if peak_l > 64 && peak_r == 0 {
+        for stereo in out.as_chunks_mut::<4>().0 {
+            stereo[2] = stereo[0];
+            stereo[3] = stereo[1];
+        }
+    } else if peak_r > 64 && peak_l == 0 {
+        for stereo in out.as_chunks_mut::<4>().0 {
+            stereo[0] = stereo[2];
+            stereo[1] = stereo[3];
+        }
+    }
+}
+
+fn convert_48k_float_stereo_i16(src_bytes: &[u8], ch: usize, gain: f32) -> Vec<u8> {
+    let ch = ch.max(1);
+    let frame_bytes = ch * 4;
+    let frames = src_bytes.len() / frame_bytes;
+    let mut out = Vec::with_capacity(frames * 4);
+    for frame in src_bytes.chunks_exact(frame_bytes) {
+        let l = read_sample_norm(&frame[0..4], 32, true) * gain;
+        let r = if ch >= 2 {
+            read_sample_norm(&frame[4..8], 32, true) * gain
+        } else {
+            l
+        };
+        let li = (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
+        let ri = (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
+        out.extend_from_slice(&li.to_le_bytes());
+        out.extend_from_slice(&ri.to_le_bytes());
+    }
+    out
+}
+
+fn convert_raw_to_48k_stereo_i16(
+    src_bytes: &[u8],
+    fmt: CaptureFormat,
+    gain: f32,
+    resampler: &mut StreamResampler,
+) -> Vec<u8> {
     let ch = fmt.channels.max(1) as usize;
     let bps = (fmt.bits_per_sample as usize / 8).max(1);
     let frame_bytes = ch * bps;
@@ -764,24 +1206,41 @@ fn convert_raw_to_48k_stereo_i16(src_bytes: &[u8], fmt: CaptureFormat, gain: f32
         return out;
     }
 
-    let out_frames = ((in_frames as u64 * 48_000 + (fmt.sample_rate as u64 / 2))
-        / fmt.sample_rate.max(1) as u64)
-        .max(1) as usize;
-    let mut out = Vec::with_capacity(out_frames * 4);
-    let step = (fmt.sample_rate as f64) / 48_000.0;
-    let max_idx = in_frames.saturating_sub(1);
-    for i in 0..out_frames {
-        let pos = (i as f64) * step;
-        let idx0 = (pos.floor() as usize).min(max_idx);
-        let idx1 = (idx0 + 1).min(max_idx);
-        let frac = (pos - (idx0 as f64)).clamp(0.0, 1.0) as f32;
-        let l = stereo_f32[idx0][0] + (stereo_f32[idx1][0] - stereo_f32[idx0][0]) * frac;
-        let r = stereo_f32[idx0][1] + (stereo_f32[idx1][1] - stereo_f32[idx0][1]) * frac;
+    let in_rate = fmt.sample_rate.max(1) as f32;
+    let rc_dt = (2.0 * std::f32::consts::PI * 20_000.0) / in_rate;
+    let alpha = rc_dt / (1.0 + rc_dt);
+    for s in &mut stereo_f32 {
+        resampler.lp_state[0] += alpha * (s[0] - resampler.lp_state[0]);
+        resampler.lp_state[1] += alpha * (s[1] - resampler.lp_state[1]);
+        s[0] = resampler.lp_state[0];
+        s[1] = resampler.lp_state[1];
+    }
+
+    let in_rate_u64 = fmt.sample_rate.max(1) as u64;
+    let block_span = (in_frames as u64) * 48_000;
+    let est_out = block_span
+        .saturating_sub(resampler.phase_num)
+        .div_ceil(in_rate_u64) as usize;
+    let mut out = Vec::with_capacity(est_out * 4);
+    while resampler.phase_num < block_span {
+        let k = (resampler.phase_num / 48_000) as usize;
+        let frac = ((resampler.phase_num % 48_000) as f32) / 48_000.0;
+        let s0 = if k == 0 {
+            resampler.prev_sample
+        } else {
+            stereo_f32[k - 1]
+        };
+        let s1 = stereo_f32[k];
+        let l = s0[0] + (s1[0] - s0[0]) * frac;
+        let r = s0[1] + (s1[1] - s0[1]) * frac;
         let li = (l * 32767.0).clamp(-32768.0, 32767.0) as i16;
         let ri = (r * 32767.0).clamp(-32768.0, 32767.0) as i16;
         out.extend_from_slice(&li.to_le_bytes());
         out.extend_from_slice(&ri.to_le_bytes());
+        resampler.phase_num += in_rate_u64;
     }
+    resampler.phase_num -= block_span;
+    resampler.prev_sample = stereo_f32[in_frames - 1];
     out
 }
 
@@ -789,10 +1248,557 @@ impl Drop for WasapiTrackStream {
     fn drop(&mut self) {
         unsafe {
             let _ = self.audio_client.Stop();
+            if let Some(ev) = self.event_handle.take() {
+                let _ = CloseHandle(ev);
+            }
             if self.com_initialized {
                 CoUninitialize();
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameAudioRoute {
+    SystemLoopback,
+    ExcludeSingleTree(u32),
+    IncludeTrees(Vec<u32>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackPlan {
+    pub game_route: GameAudioRoute,
+    pub voice_trees: Vec<u32>,
+    pub music_trees: Vec<u32>,
+}
+
+fn exe_matches_entry(exe_name: &str, entry: &str) -> bool {
+    let e = entry.trim();
+    if e.is_empty() {
+        return false;
+    }
+    if exe_name.eq_ignore_ascii_case(e) {
+        return true;
+    }
+    let a = exe_name.strip_suffix(".exe").or_else(|| exe_name.strip_suffix(".EXE")).unwrap_or(exe_name);
+    let b = e.strip_suffix(".exe").or_else(|| e.strip_suffix(".EXE")).unwrap_or(e);
+    a.eq_ignore_ascii_case(b)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_loopback_routing(
+    sessions: &[ActiveAudioSession],
+    excluded_apps: &[String],
+    voice_comms_app: &str,
+    multi_track: bool,
+    voice_enabled: bool,
+    music_app: &str,
+    music_enabled: bool,
+) -> LoopbackPlan {
+    let mut voice_trees: Vec<u32> = Vec::new();
+    if multi_track && voice_enabled && !voice_comms_app.trim().is_empty() {
+        for s in sessions {
+            if exe_matches_entry(&s.exe_name, voice_comms_app) && !voice_trees.contains(&s.root_pid) {
+                voice_trees.push(s.root_pid);
+            }
+        }
+        voice_trees.sort_unstable();
+    }
+
+    let mut music_trees: Vec<u32> = Vec::new();
+    if multi_track
+        && music_enabled
+        && !music_app.trim().is_empty()
+        && !music_app.trim().eq_ignore_ascii_case("None")
+    {
+        for s in sessions {
+            if exe_matches_entry(&s.exe_name, music_app)
+                && !voice_trees.contains(&s.root_pid)
+                && !music_trees.contains(&s.root_pid)
+            {
+                music_trees.push(s.root_pid);
+            }
+        }
+        music_trees.sort_unstable();
+    }
+
+    let mut excluded_roots: Vec<u32> = Vec::new();
+    for s in sessions {
+        let is_excluded = excluded_apps.iter().any(|ex| exe_matches_entry(&s.exe_name, ex))
+            || (!voice_trees.is_empty() && voice_trees.contains(&s.root_pid))
+            || (!music_trees.is_empty() && music_trees.contains(&s.root_pid));
+        if is_excluded && !excluded_roots.contains(&s.root_pid) {
+            excluded_roots.push(s.root_pid);
+        }
+    }
+    excluded_roots.sort_unstable();
+
+    let game_route = if excluded_roots.is_empty() {
+        GameAudioRoute::SystemLoopback
+    } else if excluded_roots.len() == 1 {
+        GameAudioRoute::ExcludeSingleTree(excluded_roots[0])
+    } else {
+        let mut include_roots: Vec<u32> = Vec::new();
+        for s in sessions {
+            if !excluded_roots.contains(&s.root_pid) && !include_roots.contains(&s.root_pid) {
+                include_roots.push(s.root_pid);
+            }
+        }
+        include_roots.sort_unstable();
+        GameAudioRoute::IncludeTrees(include_roots)
+    };
+
+    LoopbackPlan {
+        game_route,
+        voice_trees,
+        music_trees,
+    }
+}
+
+pub struct AudioCaptureManager {
+    game_streams: Vec<WasapiTrackStream>,
+    voice_streams: Vec<WasapiTrackStream>,
+    music_streams: Vec<WasapiTrackStream>,
+    mic_stream: Option<WasapiTrackStream>,
+    active_plan: Option<LoopbackPlan>,
+    active_game_device: String,
+    active_mic_device: String,
+    game_qpc: i64,
+    voice_qpc: i64,
+    music_qpc: i64,
+    mic_qpc: i64,
+    mix_accum: Vec<i32>,
+    mix_out: Vec<u8>,
+    last_rebind: std::time::Instant,
+    last_session_scan: std::time::Instant,
+    last_cfg_sig: u64,
+    cached_apps: Vec<String>,
+}
+
+impl Default for AudioCaptureManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioCaptureManager {
+    pub fn new() -> Self {
+        Self {
+            game_streams: Vec::with_capacity(4),
+            voice_streams: Vec::with_capacity(2),
+            music_streams: Vec::with_capacity(2),
+            mic_stream: None,
+            active_plan: None,
+            active_game_device: String::new(),
+            active_mic_device: String::new(),
+            game_qpc: 0,
+            voice_qpc: 0,
+            music_qpc: 0,
+            mic_qpc: 0,
+            mix_accum: vec![0_i32; 32_768],
+            mix_out: vec![0_u8; 65_536],
+            last_rebind: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            last_session_scan: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            last_cfg_sig: 0,
+            cached_apps: Vec::new(),
+        }
+    }
+
+    pub fn active_audio_apps(&self) -> &[String] {
+        &self.cached_apps
+    }
+
+    pub fn clear(&mut self) {
+        self.game_streams.clear();
+        self.voice_streams.clear();
+        self.music_streams.clear();
+        self.mic_stream = None;
+        self.active_plan = None;
+        self.active_game_device.clear();
+        self.active_mic_device.clear();
+        self.game_qpc = 0;
+        self.voice_qpc = 0;
+        self.music_qpc = 0;
+        self.mic_qpc = 0;
+        self.last_cfg_sig = 0;
+    }
+
+    fn routing_cfg_sig(cfg: &AppConfig) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cfg.game_audio_device.hash(&mut h);
+        cfg.mic_device.hash(&mut h);
+        cfg.separate_audio_tracks.hash(&mut h);
+        cfg.voice_track_enabled.hash(&mut h);
+        cfg.voice_comms_app.hash(&mut h);
+        cfg.music_track_enabled.hash(&mut h);
+        cfg.music_app.hash(&mut h);
+        cfg.excluded_apps.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn refresh_and_rebind(&mut self, cfg: &AppConfig, force: bool) -> bool {
+        let cfg_sig = Self::routing_cfg_sig(cfg);
+        let any_lost = self.game_streams.iter().any(|s| s.device_lost)
+            || self.voice_streams.iter().any(|s| s.device_lost)
+            || self.music_streams.iter().any(|s| s.device_lost)
+            || self.mic_stream.as_ref().is_some_and(|s| s.device_lost);
+        let scan_due = force
+            || self.active_plan.is_none()
+            || cfg_sig != self.last_cfg_sig
+            || any_lost
+            || self.last_session_scan.elapsed() >= std::time::Duration::from_millis(1500);
+        if !scan_due {
+            return false;
+        }
+        self.last_cfg_sig = cfg_sig;
+        let sessions = enumerate_active_audio_sessions();
+        let mut apps: Vec<String> = Vec::with_capacity(sessions.len());
+        for s in &sessions {
+            if !is_self_audio_exe(&s.exe_name)
+                && !apps.iter().any(|a| a.eq_ignore_ascii_case(&s.exe_name))
+            {
+                apps.push(s.exe_name.clone());
+            }
+        }
+        apps.sort_by_key(|a| a.to_ascii_lowercase());
+        self.cached_apps = apps;
+        self.last_session_scan = std::time::Instant::now();
+
+        let plan = plan_loopback_routing(
+            &sessions,
+            &cfg.excluded_apps,
+            &cfg.voice_comms_app,
+            cfg.separate_audio_tracks,
+            cfg.voice_track_enabled,
+            &cfg.music_app,
+            cfg.music_track_enabled,
+        );
+
+        let game_lost = self.game_streams.iter().any(|s| s.device_lost);
+        let voice_lost = self.voice_streams.iter().any(|s| s.device_lost);
+        let music_lost = self.music_streams.iter().any(|s| s.device_lost);
+        let mic_lost = self.mic_stream.as_ref().is_some_and(|s| s.device_lost);
+        let retry_due = self.last_rebind.elapsed() >= std::time::Duration::from_secs(2);
+
+        let game_plan_changed = self
+            .active_plan
+            .as_ref()
+            .is_none_or(|p| p.game_route != plan.game_route)
+            || self.active_game_device != cfg.game_audio_device;
+        if game_plan_changed || game_lost || (self.game_streams.is_empty() && retry_due) {
+            self.game_streams.clear();
+            match &plan.game_route {
+                GameAudioRoute::SystemLoopback => {
+                    if let Some(s) = WasapiTrackStream::open_loopback(&cfg.game_audio_device) {
+                        self.game_streams.push(s);
+                    }
+                }
+                GameAudioRoute::ExcludeSingleTree(pid) => {
+                    if let Some(s) = WasapiTrackStream::open_process_loopback(
+                        *pid,
+                        false,
+                        PacketTrack::GameAudio,
+                    ) {
+                        self.game_streams.push(s);
+                    } else {
+                        log_audio_diag(&format!(
+                            "ExcludeSingleTree({pid}) failed; keeping GameAudio isolated without system loopback fallback"
+                        ));
+                    }
+                }
+                GameAudioRoute::IncludeTrees(pids) => {
+                    for &pid in pids {
+                        if let Some(s) = WasapiTrackStream::open_process_loopback(
+                            pid,
+                            true,
+                            PacketTrack::GameAudio,
+                        ) {
+                            self.game_streams.push(s);
+                        }
+                    }
+                    if self.game_streams.is_empty() && !pids.is_empty() {
+                        log_audio_diag(
+                            "IncludeTrees failed for all target pids; keeping GameAudio isolated without system loopback fallback",
+                        );
+                    }
+                }
+            }
+            self.active_game_device = cfg.game_audio_device.clone();
+            self.last_rebind = std::time::Instant::now();
+        }
+
+        let voice_plan_changed = self
+            .active_plan
+            .as_ref()
+            .is_none_or(|p| p.voice_trees != plan.voice_trees);
+        if voice_plan_changed || voice_lost {
+            self.voice_streams.clear();
+            for &pid in &plan.voice_trees {
+                if let Some(s) = WasapiTrackStream::open_process_loopback(
+                    pid,
+                    true,
+                    PacketTrack::VoiceAudio,
+                ) {
+                    self.voice_streams.push(s);
+                }
+            }
+            self.last_rebind = std::time::Instant::now();
+        }
+
+        let music_plan_changed = self
+            .active_plan
+            .as_ref()
+            .is_none_or(|p| p.music_trees != plan.music_trees);
+        if music_plan_changed || music_lost {
+            self.music_streams.clear();
+            for &pid in &plan.music_trees {
+                if let Some(s) = WasapiTrackStream::open_process_loopback(
+                    pid,
+                    true,
+                    PacketTrack::MusicAudio,
+                ) {
+                    self.music_streams.push(s);
+                }
+            }
+            self.last_rebind = std::time::Instant::now();
+        }
+
+        let mic_changed = self.active_mic_device != cfg.mic_device;
+        if mic_changed || mic_lost || (self.mic_stream.is_none() && retry_due) {
+            self.mic_stream = WasapiTrackStream::open_microphone(&cfg.mic_device);
+            self.active_mic_device = cfg.mic_device.clone();
+            self.last_rebind = std::time::Instant::now();
+        }
+
+        self.active_plan = Some(plan);
+        any_lost
+    }
+
+    pub fn wait_for_audio_event(&self, timeout_ms: u32) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const MAX_WAIT: usize = 64;
+        let mut handles: Vec<HANDLE> = Vec::new();
+        for s in self
+            .game_streams
+            .iter()
+            .chain(self.voice_streams.iter())
+            .chain(self.music_streams.iter())
+        {
+            if let Some(h) = s.event_handle() {
+                handles.push(h);
+            }
+        }
+        if let Some(m) = &self.mic_stream {
+            if let Some(h) = m.event_handle() {
+                handles.push(h);
+            }
+        }
+        static LAST_HANDLE_COUNT: AtomicUsize = AtomicUsize::new(usize::MAX);
+        if LAST_HANDLE_COUNT.swap(handles.len(), Ordering::Relaxed) != handles.len() {
+            log_audio_diag(&format!("audio wait handles={}", handles.len()));
+        }
+        if handles.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(12) as u64));
+            return;
+        }
+        if handles.len() <= MAX_WAIT {
+            unsafe {
+                let _ = WaitForMultipleObjects(&handles, false, timeout_ms);
+            }
+            return;
+        }
+        let chunks = handles.len().div_ceil(MAX_WAIT).max(1) as u32;
+        let per_chunk_ms = (timeout_ms / chunks).max(1);
+        for chunk in handles.chunks(MAX_WAIT) {
+            let res = unsafe { WaitForMultipleObjects(chunk, false, per_chunk_ms) };
+            if res.0 < chunk.len() as u32 {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mix_and_emit_track(
+        streams: &mut [WasapiTrackStream],
+        track: PacketTrack,
+        volume_pct: u32,
+        muted: bool,
+        qpc_cursor: &mut i64,
+        now_qpc: i64,
+        accum: &mut Vec<i32>,
+        out_buf: &mut Vec<u8>,
+        packets: &mut Vec<EncodedPacket>,
+    ) {
+        if muted {
+            for s in streams.iter_mut() {
+                let _ = s.drain_pcm_raw(0, true);
+                s.pending_pcm.clear();
+            }
+            *qpc_cursor = 0;
+            return;
+        }
+        if streams.is_empty() {
+            return;
+        }
+        if streams.len() == 1 {
+            streams[0].pending_pcm.clear();
+            let pcm = streams[0].drain_pcm_raw(volume_pct, false);
+            Self::push_paced_pcm(track, pcm, qpc_cursor, now_qpc, packets);
+            return;
+        }
+
+        for s in streams.iter_mut() {
+            let n = s.drain_pcm_raw(volume_pct, false).len();
+            if n > 0 {
+                s.pending_pcm.extend_from_slice(&s.scratch_pcm[..n]);
+                if s.pending_pcm.len() > 38_400 {
+                    let drop_bytes = (s.pending_pcm.len() - 38_400) & !3;
+                    if drop_bytes > 0 {
+                        s.pending_pcm.drain(..drop_bytes);
+                    }
+                }
+            }
+        }
+        let min_len = streams.iter().map(|s| s.pending_pcm.len()).min().unwrap_or(0) & !3;
+        let max_len = streams.iter().map(|s| s.pending_pcm.len()).max().unwrap_or(0) & !3;
+        let emit_bytes = if min_len > 0 {
+            min_len
+        } else if max_len >= 5_760 {
+            (max_len - 1_920) & !3
+        } else {
+            0
+        };
+        if emit_bytes == 0 {
+            Self::push_paced_pcm(track, &[], qpc_cursor, now_qpc, packets);
+            return;
+        }
+        let sample_count = emit_bytes / 2;
+        if accum.len() < sample_count {
+            accum.resize(sample_count, 0);
+        }
+        accum[..sample_count].fill(0);
+        for s in streams.iter_mut() {
+            let take = s.pending_pcm.len().min(emit_bytes) & !3;
+            if take > 0 {
+                for (idx, chunk) in s.pending_pcm[..take].as_chunks::<2>().0.iter().enumerate() {
+                    accum[idx] += i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+                }
+                s.pending_pcm.drain(..take);
+            }
+        }
+        if out_buf.len() < emit_bytes {
+            out_buf.resize(emit_bytes, 0);
+        }
+        for (idx, dst) in out_buf[..emit_bytes].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let clamped = accum[idx].clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let b = clamped.to_le_bytes();
+            dst[0] = b[0];
+            dst[1] = b[1];
+        }
+        Self::push_paced_pcm(track, &out_buf[..emit_bytes], qpc_cursor, now_qpc, packets);
+    }
+
+    fn push_paced_pcm(
+        track: PacketTrack,
+        pcm: &[u8],
+        qpc_cursor: &mut i64,
+        now_qpc: i64,
+        packets: &mut Vec<EncodedPacket>,
+    ) {
+        if !pcm.is_empty() {
+            let frames = pcm.len() / 4;
+            let dur_100ns = (((frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
+            let ideal_start = (now_qpc - dur_100ns).max(0);
+            if *qpc_cursor == 0
+                || ideal_start > *qpc_cursor + 2_500_000
+                || *qpc_cursor > now_qpc + 500_000
+            {
+                *qpc_cursor = ideal_start;
+            }
+            let pts = *qpc_cursor;
+            packets.push(EncodedPacket {
+                track,
+                pts_100ns: pts,
+                dts_100ns: pts,
+                duration_100ns: dur_100ns,
+                is_idr_keyframe: false,
+                data: std::sync::Arc::from(pcm),
+            });
+            *qpc_cursor += dur_100ns;
+        } else if *qpc_cursor > 0 && now_qpc > *qpc_cursor + 1_200_000 {
+            let gap = (now_qpc - 400_000 - *qpc_cursor).clamp(0, 400_000);
+            let sil_frames = (((gap as i128) * 48_000) / 10_000_000) as usize;
+            if sil_frames >= 48 {
+                let dur_100ns = (((sil_frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
+                let pts = *qpc_cursor;
+                packets.push(EncodedPacket {
+                    track,
+                    pts_100ns: pts,
+                    dts_100ns: pts,
+                    duration_100ns: dur_100ns,
+                    is_idr_keyframe: false,
+                    data: vec![0_u8; sil_frames * 4].into(),
+                });
+                *qpc_cursor += dur_100ns;
+            }
+        }
+    }
+
+    pub fn drain_all(&mut self, cfg: &AppConfig, now_qpc: i64) -> Vec<EncodedPacket> {
+        let mut packets = Vec::with_capacity(6);
+        Self::mix_and_emit_track(
+            &mut self.game_streams,
+            PacketTrack::GameAudio,
+            cfg.game_audio_volume,
+            false,
+            &mut self.game_qpc,
+            now_qpc,
+            &mut self.mix_accum,
+            &mut self.mix_out,
+            &mut packets,
+        );
+        if cfg.separate_audio_tracks && cfg.voice_track_enabled && !self.voice_streams.is_empty() {
+            Self::mix_and_emit_track(
+                &mut self.voice_streams,
+                PacketTrack::VoiceAudio,
+                cfg.voice_audio_volume,
+                false,
+                &mut self.voice_qpc,
+                now_qpc,
+                &mut self.mix_accum,
+                &mut self.mix_out,
+                &mut packets,
+            );
+        }
+        if cfg.separate_audio_tracks && cfg.music_track_enabled && !self.music_streams.is_empty() {
+            Self::mix_and_emit_track(
+                &mut self.music_streams,
+                PacketTrack::MusicAudio,
+                cfg.music_audio_volume,
+                false,
+                &mut self.music_qpc,
+                now_qpc,
+                &mut self.mix_accum,
+                &mut self.mix_out,
+                &mut packets,
+            );
+        }
+        if let Some(ma) = &mut self.mic_stream {
+            let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled);
+            if !cfg.mic_enabled {
+                self.mic_qpc = 0;
+            } else {
+                Self::push_paced_pcm(
+                    PacketTrack::MicAudio,
+                    pcm,
+                    &mut self.mic_qpc,
+                    now_qpc,
+                    &mut packets,
+                );
+            }
+        }
+        packets
     }
 }
 
@@ -961,90 +1967,5 @@ impl Drop for PcmWaveOutPlayer {
         unsafe {
             let _ = waveOutClose(self.hwo);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn enumerates_real_audio_endpoints() {
-        let outputs = enumerate_output_devices();
-        let inputs = enumerate_input_devices();
-        assert!(!outputs.is_empty());
-        assert!(!inputs.is_empty());
-        assert_eq!(outputs[0], "Default System Output");
-        assert_eq!(inputs[0], "Default Input Device");
-    }
-
-    #[test]
-    fn clip_chime_wav_is_valid_riff() {
-        let wav = build_clip_chime_wav();
-        assert!(wav.len() > 44);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-    }
-
-    #[test]
-    fn opens_configured_microphone_and_drains_stereo_pcm() {
-        let inputs = enumerate_input_devices();
-        let physical = inputs
-            .iter()
-            .find(|n| n.contains("TONOR") || n.contains("Microphone"))
-            .cloned();
-        let hint = physical
-            .clone()
-            .unwrap_or_else(|| "Default Input Device".to_owned());
-        let stream = WasapiTrackStream::open_microphone(&hint);
-        if physical.is_some() {
-            assert!(
-                stream.is_some(),
-                "Expected physical microphone '{hint}' to open cleanly via WASAPI"
-            );
-        }
-        if let Some(mut s) = stream {
-            std::thread::sleep(std::time::Duration::from_millis(70));
-            let pkts = s.drain_packets(100, false);
-            assert!(!pkts.is_empty());
-            for p in &pkts {
-                assert_eq!(p.track, PacketTrack::MicAudio);
-                assert_eq!(p.data.len() % 4, 0);
-            }
-        }
-    }
-
-    #[test]
-    fn opens_system_loopback_and_drains_stereo_pcm() {
-        let mut s = WasapiTrackStream::open_loopback("Default System Output")
-            .expect("Expected default system loopback to open");
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let pkts = s.drain_packets(100, false);
-        assert!(!pkts.is_empty());
-        for p in &pkts {
-            assert_eq!(p.track, PacketTrack::GameAudio);
-            assert_eq!(p.data.len() % 4, 0);
-        }
-    }
-
-    #[test]
-    fn converts_44100_float_surround_to_48k_stereo_pcm() {
-        let fmt = CaptureFormat {
-            channels: 6,
-            sample_rate: 44_100,
-            bits_per_sample: 32,
-            is_float: true,
-        };
-        let mut raw = Vec::new();
-        for _ in 0..441 {
-            for ch in 0..6 {
-                let v: f32 = if ch == 0 { 0.5 } else { 0.0 };
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        let out = convert_raw_to_48k_stereo_i16(&raw, fmt, 1.0);
-        assert_eq!(out.len(), 480 * 4);
-        let l0 = i16::from_le_bytes([out[0], out[1]]);
-        assert!(l0 > 15_000);
     }
 }

@@ -10,6 +10,7 @@ use state::RewindUiState;
 struct RewindApp {
     state: RewindUiState,
     corners_applied: bool,
+    last_inner_rect: Option<egui::Rect>,
 }
 
 impl RewindApp {
@@ -19,6 +20,7 @@ impl RewindApp {
         Self {
             state: RewindUiState::connect_and_init(),
             corners_applied: false,
+            last_inner_rect: None,
         }
     }
 }
@@ -28,7 +30,27 @@ impl eframe::App for RewindApp {
         if !self.corners_applied {
             self.corners_applied = rewind::win_ffi::apply_win11_rounded_corners_to_active_window();
         }
+        if !self.state.viewport_fullscreen_applied {
+            if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+                if r.width() >= 900.0 && r.height() >= 560.0 {
+                    self.last_inner_rect = Some(r);
+                }
+            }
+        }
         ui::render_app(ctx, &mut self.state);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let dir = rewind::config::AppConfig::app_data_dir();
+        let mut cfg = rewind::config::AppConfig::load_from_dir(&dir);
+        if let Some(r) = self.last_inner_rect {
+            cfg.window_width = Some(r.width().clamp(960.0, 3840.0).round() as i32);
+            cfg.window_height = Some(r.height().clamp(600.0, 2160.0).round() as i32);
+            cfg.window_x = Some(r.left().round() as i32);
+            cfg.window_y = Some(r.top().round() as i32);
+        }
+        cfg.last_tab = Some(self.state.active_tab.as_str().to_owned());
+        let _ = cfg.save_to_dir(&dir);
     }
 }
 
@@ -84,28 +106,86 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
     std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_owned()
+        };
+        rewind::log::error("rewind-ui", &format!("PANIC at {loc}: {msg}"));
         let dir = rewind::config::AppConfig::app_data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let log_path = dir.join("ui_panic.log");
-        let _ = std::fs::write(&log_path, format!("{info}\n"));
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("ui_panic.log"))
+        {
+            let _ = writeln!(f, "{info}");
+        }
     }));
-    let cfg = rewind::config::AppConfig::load_from_dir(&rewind::config::AppConfig::app_data_dir());
+    let app_dir = rewind::config::AppConfig::app_data_dir();
+    let cfg = rewind::config::AppConfig::load_from_dir(&app_dir);
     let init_accent = cfg.effective_accent_color();
     let icon_rgba = rewind::app_icon::render_icon_rgba(init_accent, 256);
 
+    let fs_marker = app_dir.join(".fullscreen_active");
+    let stale_fullscreen = fs_marker.exists();
+    if stale_fullscreen {
+        let _ = std::fs::remove_file(&fs_marker);
+    }
+    let win_w = if stale_fullscreen {
+        1280.0
+    } else {
+        (cfg.window_width.unwrap_or(1280) as f32).clamp(960.0, 3840.0)
+    };
+    let win_h = if stale_fullscreen {
+        800.0
+    } else {
+        (cfg.window_height.unwrap_or(800) as f32).clamp(600.0, 2160.0)
+    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Rewind")
+        .with_inner_size([win_w, win_h])
+        .with_min_inner_size([960.0, 600.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_transparent(false)
+        .with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: icon_rgba,
+            width: 256,
+            height: 256,
+        }));
+    if let (Some(wx), Some(wy)) = (cfg.window_x, cfg.window_y) {
+        let wx = wx as f32;
+        let wy = wy as f32;
+        #[cfg(target_os = "windows")]
+        let (vx, vy, vw, vh) = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            };
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1280) as f32,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(720) as f32,
+            )
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (vx, vy, vw, vh) = (0.0_f32, 0.0_f32, 3840.0_f32, 2160.0_f32);
+        let max_x = (vx + vw - win_w).max(vx);
+        let max_y = (vy + vh - win_h).max(vy);
+        viewport = viewport.with_position([wx.clamp(vx, max_x), wy.clamp(vy, max_y)]);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Rewind")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_transparent(false)
-            .with_icon(std::sync::Arc::new(egui::IconData {
-                rgba: icon_rgba,
-                width: 256,
-                height: 256,
-            })),
+        viewport,
         ..Default::default()
     };
 

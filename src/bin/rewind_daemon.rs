@@ -32,11 +32,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use rewind::app_icon::render_icon_rgba;
 use rewind::audio::{
-    enumerate_input_devices, enumerate_output_devices, play_clip_chime, play_record_start_chime,
-    play_record_stop_chime, WasapiTrackStream,
+    enumerate_active_audio_apps, enumerate_input_devices, enumerate_output_devices,
+    play_clip_chime, play_record_start_chime, play_record_stop_chime, AudioCaptureManager,
+    WasapiTrackStream,
 };
+use rewind::voice_trigger::VoiceTriggerManager;
 use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo};
-use rewind::config::{AppConfig, BufferMode, VideoCodec};
+use rewind::config::{AppConfig, BufferMode, EncoderPreference, VideoCodec};
 use rewind::game_detector::{
     detect_foreground_game, install_foreground_hook, is_window_alive, take_foreground_changed,
 };
@@ -49,8 +51,14 @@ use rewind::library::{
 use rewind::recorder::RecordingSpooler;
 use rewind::remuxer::{mux_packets_to_file, probe_mp4_metadata};
 
+fn mux_codec(pipeline_codec: Option<VideoCodec>, configured: VideoCodec) -> VideoCodec {
+    pipeline_codec.unwrap_or(configured)
+}
+
 fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
-    cfg.encoder_preference = hw.native_encoder();
+    if !hw.is_encoder_supported(cfg.encoder_preference) {
+        cfg.encoder_preference = EncoderPreference::Auto;
+    }
     if !hw.is_codec_supported(cfg.codec) {
         cfg.codec = if hw.supports_hevc {
             VideoCodec::Hevc
@@ -59,6 +67,68 @@ fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
         };
     }
     cfg.buffer_mode = BufferMode::SystemRam;
+}
+
+fn apply_cached_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) {
+    if config.encode_budget_pixels_per_sec > 0 && config.encode_budget_gpu == hardware.gpu_name {
+        hardware.encode_budget_pixels_per_sec = config.encode_budget_pixels_per_sec;
+    }
+}
+
+fn measure_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) -> bool {
+    hardware.encode_budget_pixels_per_sec = 0;
+    let measured = rewind::capture::probe_encode_budget(hardware);
+    if measured == 0 {
+        return false;
+    }
+    hardware.encode_budget_pixels_per_sec = measured;
+    config.encode_budget_pixels_per_sec = measured;
+    config.encode_budget_gpu = hardware.gpu_name.clone();
+    true
+}
+
+fn apply_encode_budget(
+    g: &mut DaemonCore,
+    hardware: HardwareInfo,
+) -> Option<(RecordingSpooler, String, AppConfig, (u32, u32))> {
+    g.hardware = hardware;
+    let mut new_cfg = g.config.clone();
+    new_cfg.encode_budget_pixels_per_sec = g.hardware.encode_budget_pixels_per_sec;
+    new_cfg.encode_budget_gpu = g.hardware.gpu_name.clone();
+    let hw = g.hardware.clone();
+    sanitize_config_for_hardware(&mut new_cfg, &hw);
+    let stream_changed = new_cfg.resolution != g.config.resolution
+        || new_cfg.fps != g.config.fps
+        || new_cfg.codec != g.config.codec;
+    let stop_rec = if stream_changed && g.recording_active.load(Ordering::Relaxed) {
+        stop_recording_locked(g)
+    } else {
+        None
+    };
+    if let Ok(mut sink) = g.packet_sink.lock() {
+        sink.keep_replay = new_cfg.replay_on;
+        sink.ring_buffer.set_budget(
+            new_cfg.clip_length.seconds(),
+            new_cfg.ring_buffer_budget_bytes(),
+        );
+        if stream_changed {
+            sink.ring_buffer.clear();
+        }
+        sink.sync_stats();
+    }
+    g.config = new_cfg;
+    let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+    let budget = g.hardware.encode_budget_pixels_per_sec as f64 / 1_000_000.0;
+    g.push_event(if stream_changed {
+        format!(
+            "Encoder capacity: ~{budget:.0} Mpix/s — switched to {} {}",
+            g.config.resolution.label(),
+            g.config.fps.compact_label()
+        )
+    } else {
+        format!("Encoder capacity: ~{budget:.0} Mpix/s")
+    });
+    stop_rec
 }
 
 use rewind::ring_buffer::{CompressedRingBuffer, PacketTrack};
@@ -130,11 +200,16 @@ struct DaemonCore {
     recording_active: Arc<AtomicBool>,
     recording_started_at_secs: Arc<AtomicU64>,
     active_game: Option<String>,
+    active_hwnd: Option<isize>,
     last_detected_game: Option<String>,
     manual_source: Option<String>,
     capture_active: bool,
+    capture_dims: (u32, u32),
+    capture_codec: Option<VideoCodec>,
     audio_outputs: Vec<String>,
     audio_inputs: Vec<String>,
+    active_audio_apps: Vec<String>,
+    voice_trigger: VoiceTriggerManager,
     recent_events: Vec<DaemonEvent>,
     pending_undo: Option<(i64, i64)>,
     clip_flash_counter: u64,
@@ -146,6 +221,7 @@ struct DaemonCore {
     last_disk_usage_scan: Option<Instant>,
     cached_clips: Vec<rewind::library::ClipRecord>,
     clips_dirty: bool,
+    last_sync_library: Option<Instant>,
 }
 
 impl DaemonCore {
@@ -156,18 +232,46 @@ impl DaemonCore {
         if !had_cfg {
             config.start_with_windows = is_start_with_windows_enabled();
         }
-        let hardware = detect_hardware();
+        let mut hardware = detect_hardware();
+        apply_cached_encode_budget(&mut hardware, &mut config);
         sanitize_config_for_hardware(&mut config, &hardware);
         let db_path = app_dir.join("clips.db");
+        let mut db_recovery_notice: Option<String> = None;
         let library = match ClipLibrary::open(&db_path) {
             Ok(lib) => lib,
-            Err(_) => {
+            Err(open_err) => {
                 let bak = app_dir.join("clips.db.corrupt");
                 let _ = std::fs::remove_file(&bak);
                 let _ = std::fs::rename(&db_path, &bak);
-                ClipLibrary::open(&db_path)
-                    .or_else(|_| ClipLibrary::open(Path::new(":memory:")))
-                    .expect("SQLite in-memory fallback failed")
+                rewind::log::error(
+                    "daemon",
+                    &format!("clips.db corrupt ({open_err}); backed up to {}", bak.display()),
+                );
+                match ClipLibrary::open(&db_path) {
+                    Ok(lib) => {
+                        db_recovery_notice = Some(format!(
+                            "clips.db was corrupt (backed up to {}); rebuilt index from clips folder.",
+                            bak.display()
+                        ));
+                        lib
+                    }
+                    Err(reopen_err) => {
+                        rewind::log::error(
+                            "daemon",
+                            &format!("failed to recreate clips.db ({reopen_err}); using temporary in-memory DB"),
+                        );
+                        db_recovery_notice = Some(format!(
+                            "clips.db could not be opened on disk ({reopen_err}); using temporary in-memory library."
+                        ));
+                        match ClipLibrary::open(Path::new(":memory:")) {
+                            Ok(mem) => mem,
+                            Err(mem_err) => {
+                                rewind::log::error("daemon", &format!("SQLite :memory: failed: {mem_err}"));
+                                panic!("SQLite initialization failed: {mem_err}");
+                            }
+                        }
+                    }
+                }
             }
         };
         let _ = library.sync_folder(Path::new(&config.clips_folder));
@@ -176,6 +280,7 @@ impl DaemonCore {
         let ring_buffer = CompressedRingBuffer::new(config.clip_length.seconds(), ring_cap_bytes);
         let audio_outputs = enumerate_output_devices();
         let audio_inputs = enumerate_input_devices();
+        let active_audio_apps = enumerate_active_audio_apps();
         let initial_game =
             detect_foreground_game(&config.custom_games, &config.ignored_games);
         let force_desktop = std::env::args().any(|a| a == "--source=Desktop");
@@ -200,6 +305,13 @@ impl DaemonCore {
             recording_started_at_secs: recording_started_at_secs.clone(),
         }));
 
+        let mut startup_notices: Vec<String> = Vec::new();
+        if let Some(cfg_warn) = AppConfig::take_last_load_warning() {
+            startup_notices.push(cfg_warn);
+        }
+        if let Some(db_warn) = db_recovery_notice {
+            startup_notices.push(db_warn);
+        }
         Self {
             config,
             hardware,
@@ -209,12 +321,23 @@ impl DaemonCore {
             recording_active,
             recording_started_at_secs,
             active_game: initial_game.as_ref().map(|g| g.display_name.clone()),
+            active_hwnd: initial_game.as_ref().map(|g| g.hwnd),
             last_detected_game: initial_game.as_ref().map(|g| g.display_name.clone()),
             manual_source: initial_manual,
             capture_active: false,
+            capture_dims: (0, 0),
+            capture_codec: None,
             audio_outputs,
             audio_inputs,
-            recent_events: Vec::new(),
+            active_audio_apps,
+            voice_trigger: VoiceTriggerManager::new(),
+            recent_events: startup_notices
+                .into_iter()
+                .map(|message| DaemonEvent {
+                    message,
+                    unix_secs: unix_now_secs(),
+                })
+                .collect(),
             pending_undo: None,
             clip_flash_counter: 0,
             auto_close_ui_counter: 0,
@@ -225,6 +348,7 @@ impl DaemonCore {
             last_disk_usage_scan: None,
             cached_clips: Vec::new(),
             clips_dirty: true,
+            last_sync_library: None,
         }
     }
 
@@ -250,12 +374,14 @@ impl DaemonCore {
         }
         if self.clips_dirty {
             self.cached_clips = self.library.list_active_clips().unwrap_or_default();
+            self.cached_used_storage_bytes =
+                self.cached_clips.iter().map(|c| c.size_bytes).sum();
             self.clips_dirty = false;
         }
         let clips = self.cached_clips.clone();
         let need_scan = self
             .last_disk_usage_scan
-            .map_or(true, |t| t.elapsed() >= Duration::from_secs(5));
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
         if need_scan {
             self.cached_used_storage_bytes =
                 total_disk_usage_bytes(Path::new(&self.config.clips_folder));
@@ -292,10 +418,30 @@ impl DaemonCore {
             clip_flash_counter: self.clip_flash_counter,
             auto_close_ui_counter: self.auto_close_ui_counter,
             daemon_pid: std::process::id(),
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             recording_active: rec_active,
             recording_elapsed_secs: rec_elapsed,
             recording_target_name: self.recording_target_name.clone(),
+            active_audio_apps: self.active_audio_apps.clone(),
+            voice_trigger_status: self.voice_trigger.status(),
         }
+    }
+}
+
+fn sync_voice_trigger(core: &Arc<Mutex<DaemonCore>>) {
+    let core_bg = core.clone();
+    let on_trigger: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let c = core_bg.clone();
+        thread::spawn(move || {
+            let _ = trigger_save_clip(&c);
+        });
+    });
+    if let Ok(mut g) = core.lock() {
+        let en = g.config.voice_clip_enabled;
+        let ph = g.config.voice_clip_phrase.clone();
+        let mic = g.config.mic_device.clone();
+        let lang = g.config.language;
+        g.voice_trigger.sync_with_lang(en, &ph, &mic, lang, on_trigger);
     }
 }
 
@@ -364,7 +510,7 @@ fn trigger_save_clip(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
 }
 
 fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Result<String, String> {
-    let (packet_sink, cfg, hw, game_name) = {
+    let (packet_sink, cfg, hw, game_name, capture_dims, pipeline_codec) = {
         let mut guard = core.lock().map_err(|_| "Mutex poisoned".to_owned())?;
         let has_capture_source =
             guard.active_game.is_some() || guard.manual_source.as_deref() == Some("Desktop");
@@ -385,6 +531,8 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
             guard.config.clone(),
             guard.hardware.clone(),
             game,
+            guard.capture_dims,
+            guard.capture_codec,
         )
     };
 
@@ -446,14 +594,20 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
     let now = unix_now_secs();
     let safe_game = rewind::library::sanitize_filename(&game_name);
     let game_dir = PathBuf::from(&cfg.clips_folder).join(&safe_game);
-    let file_name = format!("{safe_game}_{now}.{}", cfg.container.ext());
-    let out_path = game_dir.join(file_name);
-    let (w, h) = cfg.resolution.dimensions();
+    let (out_path, ms, seq) = unique_clip_path(&game_dir, &safe_game, "", cfg.container.ext(), now);
+    let est_bytes: u64 = packets.iter().map(|p| p.data.len() as u64).sum();
+    check_free_space_for_save(Path::new(&cfg.clips_folder), est_bytes)?;
+    let cfg_dims = cfg.resolution.dimensions().unwrap_or((1920, 1080));
+    let (w, h) = if capture_dims.0 >= 2 && capture_dims.1 >= 2 {
+        capture_dims
+    } else {
+        cfg_dims
+    };
     let fps = cfg.fps.as_u32();
-    let codec = cfg.codec;
+    let codec = mux_codec(pipeline_codec, cfg.codec);
     let container = cfg.container;
     let sep_audio = cfg.separate_audio_tracks;
-    let title = format!("{game_name} Clip {now}");
+    let title = format!("{game_name} Clip {now}_{ms:03}_{seq}");
 
     let core_bg = core.clone();
     let out_clone = out_path.clone();
@@ -477,7 +631,7 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
         cfg.container.ext()
     ));
 
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let res = finalize_packets_to_library(
             &core_bg,
             &packets,
@@ -499,8 +653,42 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
             }
         }
     });
+    if let Ok(mut g) = core.lock() {
+        g.pending_finalizers.retain(|h| !h.is_finished());
+        g.pending_finalizers.push(handle);
+    }
 
     Ok(format!("Saving {title}..."))
+}
+
+fn unique_clip_path(dir: &Path, safe_game: &str, tag: &str, ext: &str, now: i64) -> (PathBuf, u32, u64) {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_millis())
+        .unwrap_or(0);
+    let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = format!("{safe_game}{tag}_{now}_{ms:03}_{seq}.{ext}");
+    (dir.join(file_name), ms, seq)
+}
+
+fn check_free_space_for_save(folder: &Path, required_bytes: u64) -> Result<(), String> {
+    const RESERVE_BYTES: u64 = 500 * 1024 * 1024;
+    let check_dir = if folder.exists() {
+        folder
+    } else {
+        folder.parent().unwrap_or(folder)
+    };
+    if let Some(avail) = rewind::library::free_disk_space_bytes(check_dir) {
+        let needed = required_bytes.saturating_add(RESERVE_BYTES);
+        if avail < needed {
+            return Err(format!(
+                "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)",
+                avail / (1024 * 1024),
+                needed / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +706,10 @@ fn finalize_packets_to_library(
     sep_audio: bool,
     now: i64,
 ) -> Result<(), String> {
+    let est_bytes: u64 = packets.iter().map(|p| p.data.len() as u64).sum();
+    if let Some(parent) = out_path.parent() {
+        check_free_space_for_save(parent, est_bytes)?;
+    }
     mux_packets_to_file(
         out_path,
         packets,
@@ -542,22 +734,55 @@ fn finalize_packets_to_library(
         .unwrap_or(span_secs)
         .max(0.5);
     if let Ok(mut g) = core_bg.lock() {
-        let _ = g.library.register_clip(
-            out_path,
-            Path::new(&g.config.clips_folder),
-            title,
-            game_name,
-            probed_dur,
-            w,
-            h,
-            fps,
-            codec.short_name(),
-            now,
-        );
-        let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
         let clips_root = PathBuf::from(&g.config.clips_folder);
+        let reg_res = g
+            .library
+            .register_clip(
+                out_path,
+                &clips_root,
+                title,
+                game_name,
+                probed_dur,
+                w,
+                h,
+                fps,
+                codec.short_name(),
+                now,
+            )
+            .or_else(|_| {
+                g.library.register_clip(
+                    out_path,
+                    &clips_root,
+                    title,
+                    game_name,
+                    probed_dur,
+                    w,
+                    h,
+                    fps,
+                    codec.short_name(),
+                    now,
+                )
+            });
+        let saved_id = match reg_res {
+            Ok(rec) => Some(rec.id),
+            Err(e) => {
+                rewind::log::error(
+                    "daemon",
+                    &format!("register_clip failed for {}: {e}", out_path.display()),
+                );
+                g.push_event(format!(
+                    "Saved to {} but library DB failed: {e}",
+                    out_path.display()
+                ));
+                None
+            }
+        };
+        let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
         let auto_del = g.config.auto_delete_oldest;
-        let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del);
+        if let Err(e) = g.library.enforce_quota(&clips_root, max_bytes, auto_del, saved_id) {
+            rewind::log::warn("daemon", &format!("enforce_quota failed: {e}"));
+            g.push_event(format!("Storage quota cleanup failed: {e}"));
+        }
         g.clips_dirty = true;
     }
     Ok(())
@@ -568,7 +793,7 @@ static RECORDING_TOGGLE_BUSY: AtomicBool = AtomicBool::new(false);
 
 fn stop_recording_locked(
     g: &mut DaemonCore,
-) -> Option<(RecordingSpooler, String, AppConfig)> {
+) -> Option<(RecordingSpooler, String, AppConfig, (u32, u32))> {
     let spooler = {
         let mut sink = g.packet_sink.lock().ok()?;
         let s = sink.recording_spooler.take()?;
@@ -586,9 +811,11 @@ fn stop_recording_locked(
             g.manual_source = None;
         }
     }
-    let cfg = g.config.clone();
+    let mut cfg = g.config.clone();
+    let dims = g.capture_dims;
+    cfg.codec = mux_codec(g.capture_codec, cfg.codec);
     g.push_event(format!("Stopping recording ({target})..."));
-    Some((spooler, target, cfg))
+    Some((spooler, target, cfg, dims))
 }
 
 fn spawn_finalize_recording(
@@ -596,14 +823,19 @@ fn spawn_finalize_recording(
     spooler: RecordingSpooler,
     target: String,
     cfg: AppConfig,
+    dims: (u32, u32),
 ) {
     let now = unix_now_secs();
     let safe_game = rewind::library::sanitize_filename(&target);
-    let out_path = PathBuf::from(&cfg.clips_folder)
-        .join(&safe_game)
-        .join(format!("{safe_game}_Rec_{now}.{}", cfg.container.ext()));
-    let title = format!("{target} Recording {now}");
-    let (w, h) = cfg.resolution.dimensions();
+    let rec_dir = PathBuf::from(&cfg.clips_folder).join(&safe_game);
+    let (out_path, ms, seq) = unique_clip_path(&rec_dir, &safe_game, "_Rec", cfg.container.ext(), now);
+    let title = format!("{target} Recording {now}_{ms:03}_{seq}");
+    let cfg_dims = cfg.resolution.dimensions().unwrap_or((1920, 1080));
+    let (w, h) = if dims.0 >= 2 && dims.1 >= 2 {
+        dims
+    } else {
+        cfg_dims
+    };
     let fps = cfg.fps.as_u32();
     let codec = cfg.codec;
     let container = cfg.container;
@@ -659,10 +891,10 @@ fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
     let _guard = ToggleGuard;
 
     let mut g = core.lock().map_err(|_| "Daemon lock failed".to_owned())?;
-    if let Some((spooler, target, cfg)) = stop_recording_locked(&mut g) {
+    if let Some((spooler, target, cfg, dims)) = stop_recording_locked(&mut g) {
         drop(g);
         play_record_stop_chime();
-        spawn_finalize_recording(core, spooler, target, cfg);
+        spawn_finalize_recording(core, spooler, target, cfg, dims);
         return Ok("Stopping recording...".to_owned());
     }
 
@@ -676,8 +908,19 @@ fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
         "Desktop".to_owned()
     };
 
+    let clips_dir = PathBuf::from(&g.config.clips_folder);
+    const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    if let Some(avail) = rewind::library::free_disk_space_bytes(&clips_dir) {
+        if avail < MIN_FREE_BYTES {
+            let avail_mb = avail / (1024 * 1024);
+            let msg = format!("Not enough free disk space to record ({avail_mb} MB free; need 2048 MB)");
+            g.push_event(msg.clone());
+            return Err(msg);
+        }
+    }
+
     let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let spool_path = PathBuf::from(&g.config.clips_folder)
+    let spool_path = clips_dir
         .join(format!(".recording_{}_{seq}.spool", unix_now_secs()));
     let spooler = RecordingSpooler::start(spool_path)?;
     if let Ok(mut sink) = g.packet_sink.lock() {
@@ -737,9 +980,9 @@ fn handle_ipc_request(
                 }
                 g.manual_source = src;
             }
-            if let Some((spooler, target, cfg)) = stop_rec {
+            if let Some((spooler, target, cfg, dims)) = stop_rec {
                 play_record_stop_chime();
-                spawn_finalize_recording(core, spooler, target, cfg);
+                spawn_finalize_recording(core, spooler, target, cfg, dims);
             }
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
@@ -772,7 +1015,23 @@ fn handle_ipc_request(
             let prev_auto = g.config.auto_start_capture;
             let prev_accent = g.config.effective_accent_color();
             let prev_start_win = g.config.start_with_windows;
+            new_cfg.encode_budget_pixels_per_sec = g.config.encode_budget_pixels_per_sec;
+            new_cfg.encode_budget_gpu = g.config.encode_budget_gpu.clone();
+            let requested_res = new_cfg.resolution;
+            let requested_fps = new_cfg.fps;
             sanitize_config_for_hardware(&mut new_cfg, &g.hardware);
+            let budget_note = if (new_cfg.resolution != requested_res || new_cfg.fps != requested_fps)
+                && g.hardware.encode_budget_pixels_per_sec > 0
+            {
+                Some(format!(
+                    "Using {} {} — your GPU encoder tops out at ~{:.0} Mpix/s",
+                    new_cfg.resolution.label(),
+                    new_cfg.fps.compact_label(),
+                    g.hardware.encode_budget_pixels_per_sec as f64 / 1_000_000.0
+                ))
+            } else {
+                None
+            };
             let hotkeys_changed = g.config.hotkey_save_clip != new_cfg.hotkey_save_clip
                 || g.config.hotkey_toggle_mic != new_cfg.hotkey_toggle_mic
                 || g.config.hotkey_add_bookmark != new_cfg.hotkey_add_bookmark
@@ -808,6 +1067,10 @@ fn handle_ipc_request(
             }
             let new_accent = new_cfg.effective_accent_color();
             let new_start_win = new_cfg.start_with_windows;
+            let voice_changed = g.config.voice_clip_enabled != new_cfg.voice_clip_enabled
+                || g.config.voice_clip_phrase != new_cfg.voice_clip_phrase
+                || g.config.mic_device != new_cfg.mic_device
+                || g.config.language != new_cfg.language;
             g.config = new_cfg;
             let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
             if prev_start_win != new_start_win {
@@ -816,12 +1079,14 @@ fn handle_ipc_request(
                 }
             }
             if folder_changed {
-                let _ = g.library.sync_folder(Path::new(&g.config.clips_folder));
+                if let Err(e) = g.library.sync_folder(Path::new(&g.config.clips_folder)) {
+                    g.push_event(e);
+                }
             }
             let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
             let clips_root = PathBuf::from(&g.config.clips_folder);
             let auto_del = g.config.auto_delete_oldest;
-            let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del);
+            let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del, None);
         g.clips_dirty = true;
 
             if new_accent != prev_accent {
@@ -850,13 +1115,59 @@ fn handle_ipc_request(
                     }
                 }
             }
-            let snap = g.snapshot();
             drop(g);
-            if let Some((spooler, target, cfg)) = stop_rec {
-                play_record_stop_chime();
-                spawn_finalize_recording(core, spooler, target, cfg);
+            if voice_changed {
+                sync_voice_trigger(core);
             }
-            IpcResponse::ok_snapshot(snap, Some("Settings applied".to_owned()))
+            let snap = {
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                g.snapshot()
+            };
+            if let Some((spooler, target, cfg, dims)) = stop_rec {
+                play_record_stop_chime();
+                spawn_finalize_recording(core, spooler, target, cfg, dims);
+            }
+            IpcResponse::ok_snapshot(
+                snap,
+                Some(budget_note.unwrap_or_else(|| "Settings applied".to_owned())),
+            )
+        }
+        IpcRequest::ReprobeEncoder => {
+            let (mut hardware, mut config) = {
+                let Ok(g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                (g.hardware.clone(), g.config.clone())
+            };
+            let measured = measure_encode_budget(&mut hardware, &mut config);
+            let (stop_rec, snap) = {
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                let stop = if measured {
+                    apply_encode_budget(&mut g, hardware)
+                } else {
+                    None
+                };
+                (stop, g.snapshot())
+            };
+            if let Some((spooler, target, cfg, dims)) = stop_rec {
+                play_record_stop_chime();
+                spawn_finalize_recording(core, spooler, target, cfg, dims);
+            }
+            let msg = if measured {
+                format!(
+                    "Encoder check: ~{:.0} Mpix/s ({})",
+                    snap.hardware.encode_budget_pixels_per_sec as f64 / 1_000_000.0,
+                    snap.hardware.gpu_name
+                )
+            } else {
+                "Encoder check could not capture the desktop — try again while it is visible"
+                    .to_owned()
+            };
+            IpcResponse::ok_snapshot(snap, Some(msg))
         }
         IpcRequest::ToggleFavorite { id } => {
             let Ok(mut g) = core.lock() else {
@@ -936,6 +1247,7 @@ fn handle_ipc_request(
             muted_audio_tracks,
             cut_ranges,
             audio_mute_ranges,
+            track_volumes,
         } => {
             let (src_rec, clips_folder) = {
                 let Ok(g) = core.lock() else {
@@ -983,6 +1295,8 @@ fn handle_ipc_request(
                 cut_ranges: &cut_ranges,
                 muted_audio_tracks: &muted_audio_tracks,
                 audio_mute_ranges: &audio_mute_ranges,
+                track_volumes: &track_volumes,
+                cancel: None,
             };
             match rewind::remuxer::edit_mp4_lossless(&src_path, &dst_path, &spec) {
                 Ok(meta) => {
@@ -1083,14 +1397,32 @@ fn handle_ipc_request(
             }
         }
         IpcRequest::SyncLibrary => {
+            let folder = {
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                if g.last_sync_library
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                {
+                    return IpcResponse::ok_snapshot(g.snapshot(), None);
+                }
+                g.last_sync_library = Some(Instant::now());
+                PathBuf::from(&g.config.clips_folder)
+            };
+            let db_path = AppConfig::app_data_dir().join("clips.db");
+            if let Ok(lib) = ClipLibrary::open(&db_path) {
+                let _ = lib.sync_folder(&folder);
+            }
+            let audio_outputs = enumerate_output_devices();
+            let audio_inputs = enumerate_input_devices();
+            let active_audio_apps = enumerate_active_audio_apps();
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
             };
-            let folder = PathBuf::from(&g.config.clips_folder);
-            let _ = g.library.sync_folder(&folder);
             g.clips_dirty = true;
-            g.audio_outputs = enumerate_output_devices();
-            g.audio_inputs = enumerate_input_devices();
+            g.audio_outputs = audio_outputs;
+            g.audio_inputs = audio_inputs;
+            g.active_audio_apps = active_audio_apps;
             IpcResponse::ok_snapshot(g.snapshot(), None)
         }
         IpcRequest::ScanExternalClips => {
@@ -1136,6 +1468,11 @@ fn handle_ipc_request(
             }
         }
         IpcRequest::ShutdownDaemon => {
+            if let Ok(g) = core.lock() {
+                if g.recording_active.load(Ordering::Acquire) {
+                    return IpcResponse::err("Cannot shut down while a recording is in progress");
+                }
+            }
             stop.store(true, Ordering::Release);
             let hwnd_val = TRAY_HWND.load(Ordering::Acquire);
             if hwnd_val != 0 {
@@ -1171,6 +1508,7 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
                     last_game_exit_at = Some(Instant::now());
                     if let Ok(mut g) = core.lock() {
                         g.active_game = None;
+                        g.active_hwnd = None;
                         g.last_detected_game = None;
                         if switched_from_desktop {
                             g.manual_source = Some("Desktop".to_owned());
@@ -1198,6 +1536,7 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
                     .unwrap_or(false);
                 if let Ok(mut g) = core.lock() {
                     g.active_game = Some(dg.display_name.clone());
+                    g.active_hwnd = Some(dg.hwnd);
                     g.last_detected_game = Some(dg.display_name);
                     if newly_detected
                         && g.config.auto_switch_to_game
@@ -1220,28 +1559,31 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
             } else if tracked_game_hwnd.is_none() {
                 if let Ok(mut g) = core.lock() {
                     g.active_game = None;
+                    g.active_hwnd = None;
                     g.last_detected_game = None;
                 }
             }
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
-fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
+fn run_audio_capture_loop(
+    core: Arc<Mutex<DaemonCore>>,
+    stop: Arc<AtomicBool>,
+    pkt_tx: std::sync::mpsc::SyncSender<Vec<rewind::ring_buffer::EncodedPacket>>,
+) {
     let _mmcss_guard = unsafe {
         use windows::Win32::System::Threading::{
             AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
-            GetCurrentProcess, GetCurrentThread, SetPriorityClass, SetThreadPriority,
-            ABOVE_NORMAL_PRIORITY_CLASS, AVRT_PRIORITY_HIGH, THREAD_PRIORITY_HIGHEST,
+            GetCurrentThread, SetThreadPriority, AVRT_PRIORITY_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        let task_w = to_wide_null("Capture");
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        let task_w = to_wide_null("Pro Audio");
         let mut task_idx = 0_u32;
         let avrt = AvSetMmThreadCharacteristicsW(PCWSTR(task_w.as_ptr()), &mut task_idx).ok();
         if let Some(h) = avrt {
-            let _ = AvSetMmThreadPriority(h, AVRT_PRIORITY_HIGH);
+            let _ = AvSetMmThreadPriority(h, AVRT_PRIORITY_NORMAL);
         }
         struct MmcssGuard(Option<windows::Win32::Foundation::HANDLE>);
         impl Drop for MmcssGuard {
@@ -1255,6 +1597,109 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         }
         MmcssGuard(avrt)
     };
+
+    let mut audio_mgr = AudioCaptureManager::new();
+    let mut last_cfg_refresh = Instant::now() - Duration::from_secs(1);
+    let mut last_idle_app_scan = Instant::now() - Duration::from_secs(5);
+    let mut cached_should_capture = false;
+    let mut cached_cfg: Option<AppConfig> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        let refresh_due = cached_cfg.is_none()
+            || (cached_should_capture && last_cfg_refresh.elapsed() >= Duration::from_millis(200))
+            || (!cached_should_capture && last_cfg_refresh.elapsed() >= Duration::from_millis(400));
+        if refresh_due {
+            let guard = if cached_cfg.is_some() && cached_should_capture {
+                core.try_lock().ok()
+            } else {
+                core.lock().ok()
+            };
+            if let Some(g) = guard {
+                let has_capture_source =
+                    g.active_game.is_some() || g.manual_source.as_deref() == Some("Desktop");
+                cached_should_capture = (g.config.replay_on
+                    || g.recording_active.load(Ordering::Relaxed))
+                    && has_capture_source;
+                cached_cfg = Some(g.config.clone());
+                last_cfg_refresh = Instant::now();
+            } else if cached_cfg.is_none() {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        }
+
+        let Some(cfg) = cached_cfg.as_ref() else {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+
+        if !cached_should_capture {
+            audio_mgr.clear();
+            if last_idle_app_scan.elapsed() >= Duration::from_secs(4) {
+                let apps = enumerate_active_audio_apps();
+                if let Ok(mut g) = core.try_lock() {
+                    g.active_audio_apps = apps;
+                }
+                last_idle_app_scan = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+
+        let device_lost = audio_mgr.refresh_and_rebind(cfg, false);
+        let active_apps = audio_mgr.active_audio_apps();
+        if let Ok(mut g) = core.try_lock() {
+            if device_lost {
+                g.push_event("Audio device disconnected — switched to default");
+            }
+            if g.active_audio_apps != active_apps {
+                g.active_audio_apps = active_apps.to_vec();
+            }
+        }
+
+        let pkts = audio_mgr.drain_all(cfg, qpc_now_100ns());
+        if !pkts.is_empty() {
+            let _ = pkt_tx.try_send(pkts);
+        }
+
+        audio_mgr.wait_for_audio_event(16);
+    }
+}
+
+fn run_packet_sink_worker(
+    packet_sink: Arc<Mutex<PacketSink>>,
+    pkt_rx: std::sync::mpsc::Receiver<Vec<rewind::ring_buffer::EncodedPacket>>,
+) {
+    while let Ok(batch) = pkt_rx.recv() {
+        if batch.is_empty() {
+            continue;
+        }
+        if let Ok(mut sink) = packet_sink.lock() {
+            let keep_replay = sink.keep_replay;
+            for pkt in batch {
+                if let Some(spooler) = &sink.recording_spooler {
+                    spooler.push(pkt.clone());
+                }
+                if keep_replay {
+                    sink.ring_buffer.push(pkt);
+                }
+            }
+            sink.sync_stats();
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, SetPriorityClass, SetThreadPriority,
+            NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    rewind::log::info("capture", "video capture thread priority=BELOW_NORMAL");
     let packet_sink = loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -1264,6 +1709,15 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         }
         thread::sleep(Duration::from_millis(10));
     };
+
+    let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<Vec<rewind::ring_buffer::EncodedPacket>>(256);
+    let sink_clone = packet_sink.clone();
+    let sink_thread = thread::spawn(move || run_packet_sink_worker(sink_clone, pkt_rx));
+    let audio_core = core.clone();
+    let audio_stop = stop.clone();
+    let audio_tx = pkt_tx.clone();
+    let audio_thread = thread::spawn(move || run_audio_capture_loop(audio_core, audio_stop, audio_tx));
+
     let mut pipeline: Option<GpuCapturePipeline> = None;
     let mut active_video_cfg: Option<(
         u32,
@@ -1276,28 +1730,30 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         u32,
         rewind::config::EncoderPreference,
         rewind::config::SharpenLevel,
+        Option<isize>,
     )> = None;
-    let mut game_audio: Option<WasapiTrackStream> = None;
-    let mut mic_audio: Option<WasapiTrackStream> = None;
-    let mut active_game_audio_device = String::new();
-    let mut active_mic_device = String::new();
-    let mut last_audio_retry = Instant::now() - Duration::from_secs(5);
-    let mut last_video_retry = Instant::now() - Duration::from_secs(5);
+    let mut last_video_retry = Instant::now() - Duration::from_secs(35);
+    let mut last_reinit_at = Instant::now() - Duration::from_secs(5);
 
     let mut last_cfg_refresh = Instant::now() - Duration::from_secs(1);
     let mut cached_should_capture = false;
+    let mut cached_recording_active = false;
     let mut cached_cfg: Option<AppConfig> = None;
     let mut cached_hw: Option<HardwareInfo> = None;
+    let mut cached_hwnd: Option<isize> = None;
     let pace_timer = HighResTimer::new();
     let mut pace_origin_qpc: i64 = 0;
     let mut pace_frame_count: u64 = 0;
     let mut empty_video_ticks: u32 = 0;
-    let mut new_packets = Vec::with_capacity(16);
     while !stop.load(Ordering::Acquire) {
-        if cached_cfg.is_none()
-            || !cached_should_capture
-            || last_cfg_refresh.elapsed() >= Duration::from_millis(200)
-        {
+        let refresh_due = if cached_cfg.is_none() {
+            true
+        } else if cached_should_capture {
+            last_cfg_refresh.elapsed() >= Duration::from_millis(200)
+        } else {
+            last_cfg_refresh.elapsed() >= Duration::from_millis(400)
+        };
+        if refresh_due {
             let guard = if cached_cfg.is_some() && cached_should_capture {
                 core.try_lock().ok()
             } else {
@@ -1306,12 +1762,18 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             if let Some(mut g) = guard {
                 let has_capture_source =
                     g.active_game.is_some() || g.manual_source.as_deref() == Some("Desktop");
-                let active = (g.config.replay_on || g.recording_active.load(Ordering::Relaxed))
-                    && has_capture_source;
+                let rec_now = g.recording_active.load(Ordering::Relaxed);
+                let active = (g.config.replay_on || rec_now) && has_capture_source;
                 g.capture_active = active;
                 cached_should_capture = active;
+                cached_recording_active = rec_now;
                 cached_cfg = Some(g.config.clone());
                 cached_hw = Some(g.hardware.clone());
+                cached_hwnd = if g.manual_source.as_deref() == Some("Desktop") {
+                    None
+                } else {
+                    g.active_hwnd
+                };
                 last_cfg_refresh = Instant::now();
             } else if cached_cfg.is_none() {
                 thread::sleep(Duration::from_millis(50));
@@ -1329,25 +1791,24 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         };
 
         if !cached_should_capture {
-            if pipeline.is_some() || game_audio.is_some() || mic_audio.is_some() {
+            if pipeline.is_some() {
                 pipeline = None;
-                active_video_cfg = None;
-                game_audio = None;
-                mic_audio = None;
-                active_game_audio_device.clear();
-                active_mic_device.clear();
                 pace_origin_qpc = 0;
                 pace_frame_count = 0;
-                if let Ok(mut sink) = packet_sink.lock() {
-                    sink.ring_buffer.clear();
-                    sink.sync_stats();
+                if !cfg.replay_on {
+                    active_video_cfg = None;
+                    if let Ok(mut sink) = packet_sink.lock() {
+                        sink.ring_buffer.clear();
+                        sink.sync_stats();
+                    }
+                    rewind::win_ffi::trim_working_set();
                 }
             }
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(200));
             continue;
         }
 
-        let (cw, ch) = cfg.resolution.dimensions();
+        let (cw, ch) = cfg.resolution.dimensions().unwrap_or((0, 0));
         let vid_cfg = (
             cw,
             ch,
@@ -1359,12 +1820,16 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             cfg.gop_secs,
             cfg.encoder_preference,
             cfg.capture_sharpen,
+            cached_hwnd,
         );
-        let vid_retry_due = last_video_retry.elapsed() >= Duration::from_millis(1500);
+        let format_changed = active_video_cfg
+            .as_ref()
+            .is_some_and(|prev| (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.fps.as_u32(), cfg.codec));
+        let vid_retry_due = last_video_retry.elapsed() >= Duration::from_secs(30);
         if (pipeline.is_none() && vid_retry_due) || active_video_cfg != Some(vid_cfg) {
             drop(pipeline.take());
             if let Ok(mut sink) = packet_sink.lock() {
-                if active_video_cfg != Some(vid_cfg) {
+                if format_changed {
                     sink.ring_buffer.clear();
                 }
                 sink.ring_buffer
@@ -1372,70 +1837,68 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 sink.ring_buffer.preallocate();
                 sink.sync_stats();
             }
-            pipeline = GpuCapturePipeline::open(cfg, hw);
+            pipeline = GpuCapturePipeline::open_with_target(cfg, hw, cached_hwnd);
             if pipeline.is_none() {
                 last_video_retry = Instant::now();
+            }
+            if let Some(p) = &pipeline {
+                let dims = (p.width, p.height);
+                let want = cfg.resolution.resolved_dimensions(dims);
+                let clamped = !cfg.resolution.is_native() && dims != want;
+                if let Ok(mut g) = core.try_lock() {
+                    g.capture_dims = dims;
+                    g.capture_codec = Some(p.active_codec);
+                    if !p.has_hardware_encoder() {
+                        g.push_event(
+                            "No hardware video encoder available for this codec".to_owned(),
+                        );
+                    }
+                    if p.hdr_active {
+                        g.push_event(
+                            "HDR display detected — captured frames may appear tone-shifted in SDR."
+                                .to_owned(),
+                        );
+                    }
+                    if clamped {
+                        g.push_event(format!(
+                            "Recording at {}x{} — the capture source is smaller than {}",
+                            dims.0,
+                            dims.1,
+                            cfg.resolution.label()
+                        ));
+                    }
+                }
             }
             active_video_cfg = Some(vid_cfg);
             pace_origin_qpc = 0;
             pace_frame_count = 0;
         }
 
-        if game_audio.as_ref().is_some_and(|s| s.device_lost) {
-            game_audio = None;
-        }
-        if mic_audio.as_ref().is_some_and(|s| s.device_lost) {
-            mic_audio = None;
-        }
-        let retry_due = last_audio_retry.elapsed() >= Duration::from_secs(2);
-        let ga_changed = active_game_audio_device != cfg.game_audio_device;
-        let mic_changed = active_mic_device != cfg.mic_device;
-        if ga_changed || (game_audio.is_none() && retry_due) {
-            game_audio = WasapiTrackStream::open_loopback(&cfg.game_audio_device);
-            active_game_audio_device = cfg.game_audio_device.clone();
-            last_audio_retry = Instant::now();
-        }
-        if mic_changed || (mic_audio.is_none() && retry_due) {
-            mic_audio = WasapiTrackStream::open_microphone(&cfg.mic_device);
-            active_mic_device = cfg.mic_device.clone();
-            last_audio_retry = Instant::now();
-        }
-
-        new_packets.clear();
         if let Some(pipe) = &mut pipeline {
             let vpkts = pipe.capture_and_encode_frame();
             if vpkts.iter().any(|p| p.track == PacketTrack::Video) {
                 empty_video_ticks = 0;
+                let _ = pkt_tx.try_send(vpkts);
             } else {
                 empty_video_ticks = empty_video_ticks.saturating_add(1);
             }
-            new_packets.extend(vpkts);
         }
-        if empty_video_ticks >= 1200 {
+        if pipeline.as_ref().is_some_and(|p| p.reinit_pending)
+            && last_reinit_at.elapsed() >= Duration::from_secs(2)
+        {
+            last_reinit_at = Instant::now();
+            pipeline = None;
+            active_video_cfg = None;
+            last_video_retry = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
+        }
+        let idle_teardown_ticks = cfg.fps.as_u32().max(1).saturating_mul(300).max(18_000);
+        if !cached_recording_active && empty_video_ticks >= idle_teardown_ticks {
             pipeline = None;
             active_video_cfg = None;
             empty_video_ticks = 0;
-        }
-        if let Some(ga) = &mut game_audio {
-            new_packets.extend(ga.drain_packets(cfg.game_audio_volume, false));
-        }
-        if let Some(ma) = &mut mic_audio {
-            new_packets.extend(ma.drain_packets(cfg.mic_volume, !cfg.mic_enabled));
-        }
-
-        if !new_packets.is_empty() {
-            if let Ok(mut sink) = packet_sink.lock() {
-                let keep_replay = sink.keep_replay;
-                for pkt in new_packets.drain(..) {
-                    if let Some(spooler) = &sink.recording_spooler {
-                        spooler.push(pkt.clone());
-                    }
-                    if keep_replay {
-                        sink.ring_buffer.push(pkt);
-                    }
-                }
-                sink.sync_stats();
-            }
+            last_video_retry = Instant::now();
         }
 
         let fps = cfg.fps.as_u32().max(1);
@@ -1464,6 +1927,11 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             }
         }
     }
+
+    drop(pipeline);
+    drop(pkt_tx);
+    let _ = audio_thread.join();
+    let _ = sink_thread.join();
 }
 
 unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
@@ -1733,6 +2201,9 @@ fn main() {
         h
     };
 
+    rewind::log::install_panic_hook("rewind-daemon");
+    rewind::log::info("daemon", "rewind-daemon starting");
+
     let core = Arc::new(Mutex::new(DaemonCore::new()));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -1741,17 +2212,63 @@ fn main() {
 
     let _fg_hook = install_foreground_hook();
 
+    fn spawn_supervised<F>(
+        name: &'static str,
+        stop: Arc<AtomicBool>,
+        mut body: F,
+    ) -> thread::JoinHandle<()>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        thread::spawn(move || {
+            let mut backoff_ms = 250_u64;
+            while !stop.load(Ordering::Acquire) {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut body));
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match res {
+                    Ok(()) => {
+                        rewind::log::warn(
+                            "supervisor",
+                            &format!("worker '{name}' exited unexpectedly; restarting in {backoff_ms} ms"),
+                        );
+                    }
+                    Err(payload) => {
+                        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_owned()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "non-string panic".to_owned()
+                        };
+                        rewind::log::error(
+                            "supervisor",
+                            &format!("worker '{name}' panicked ({msg}); restarting in {backoff_ms} ms"),
+                        );
+                    }
+                }
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(5_000);
+            }
+        })
+    }
+
     let fg_core = core.clone();
     let fg_stop = stop.clone();
-    let fg_thread = thread::spawn(move || run_foreground_poll_loop(fg_core, fg_stop));
+    let fg_thread = spawn_supervised("foreground_poll", stop.clone(), move || {
+        run_foreground_poll_loop(fg_core.clone(), fg_stop.clone());
+    });
 
     let cap_core = core.clone();
     let cap_stop = stop.clone();
-    let cap_thread = thread::spawn(move || run_capture_loop(cap_core, cap_stop));
+    let cap_thread = spawn_supervised("capture_encode", stop.clone(), move || {
+        run_capture_loop(cap_core.clone(), cap_stop.clone());
+    });
 
     let ipc_core = core.clone();
     let ipc_stop = stop.clone();
-    let ipc_thread = thread::spawn(move || {
+    let ipc_thread = spawn_supervised("ipc_pipe", stop.clone(), move || {
         run_pipe_server(PIPE_NAME, &ipc_stop, |req| {
             handle_ipc_request(req, &ipc_core, &ipc_stop)
         });
@@ -1759,7 +2276,9 @@ fn main() {
 
     let rpc_core = core.clone();
     let rpc_stop = stop.clone();
-    let rpc_thread = thread::spawn(move || run_discord_rpc_loop(rpc_core, rpc_stop));
+    let rpc_thread = spawn_supervised("discord_rpc", stop.clone(), move || {
+        run_discord_rpc_loop(rpc_core.clone(), rpc_stop.clone());
+    });
 
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -1793,6 +2312,7 @@ fn main() {
         if let Some(cfg) = &init_cfg {
             register_all_hotkeys(hwnd, cfg);
         }
+        sync_voice_trigger(&core);
         let init_accent = init_cfg
             .as_ref()
             .map(|c| c.effective_accent_color())
@@ -1836,9 +2356,10 @@ fn main() {
     let _ = cap_thread.join();
     let _ = fg_thread.join();
     if let Ok(mut g) = core.lock() {
-        if let Some((spooler, target, cfg)) = stop_recording_locked(&mut g) {
+        g.voice_trigger.stop();
+        if let Some((spooler, target, cfg, dims)) = stop_recording_locked(&mut g) {
             drop(g);
-            spawn_finalize_recording(&core, spooler, target, cfg);
+            spawn_finalize_recording(&core, spooler, target, cfg, dims);
         }
     }
     let _ = ipc_thread.join();
@@ -1847,8 +2368,16 @@ fn main() {
         .lock()
         .map(|mut g| std::mem::take(&mut g.pending_finalizers))
         .unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(10);
     for h in pending {
-        let _ = h.join();
+        while !h.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        } else {
+            rewind::log::warn("daemon", "Finalizer timed out during shutdown");
+        }
     }
     unsafe {
         let _ = CloseHandle(mutex_handle);

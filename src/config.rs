@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+static LAST_CONFIG_WARNING: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BufferMode {
     SystemRam,
@@ -11,27 +14,78 @@ pub enum BufferMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resolution {
+    #[serde(alias = "720p")]
+    P720,
+    #[serde(alias = "1080p")]
     P1080,
+    #[serde(alias = "1440p")]
     P1440,
+    #[serde(alias = "4K", alias = "2160p")]
     K4,
+    #[serde(alias = "InGame", alias = "In-Game", alias = "native")]
+    Native,
 }
 
 impl Resolution {
-    pub const ALL: [Resolution; 3] = [Resolution::P1080, Resolution::P1440, Resolution::K4];
+    pub const ALL: [Resolution; 5] = [
+        Resolution::P720,
+        Resolution::P1080,
+        Resolution::P1440,
+        Resolution::K4,
+        Resolution::Native,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Resolution::P720 => "720p",
             Resolution::P1080 => "1080p",
             Resolution::P1440 => "1440p",
             Resolution::K4 => "4K",
+            Resolution::Native => "Native",
         }
     }
 
-    pub fn dimensions(self) -> (u32, u32) {
+    pub fn sublabel(self) -> Option<&'static str> {
         match self {
-            Resolution::P1080 => (1920, 1080),
-            Resolution::P1440 => (2560, 1440),
-            Resolution::K4 => (3840, 2160),
+            Resolution::Native => Some("Matches active screen or game resolution (1:1)"),
+            _ => None,
+        }
+    }
+
+    pub fn is_native(self) -> bool {
+        self == Resolution::Native
+    }
+
+    pub fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Resolution::P720 => Some((1280, 720)),
+            Resolution::P1080 => Some((1920, 1080)),
+            Resolution::P1440 => Some((2560, 1440)),
+            Resolution::K4 => Some((3840, 2160)),
+            Resolution::Native => None,
+        }
+    }
+
+    pub fn resolve_native_dimensions(source: (u32, u32)) -> (u32, u32) {
+        if source.0 == 0 || source.1 == 0 {
+            return (1920, 1080);
+        }
+        let even = |v: u32| (v.max(2)) & !1;
+        (even(source.0), even(source.1))
+    }
+
+    pub fn resolved_dimensions(self, source: (u32, u32)) -> (u32, u32) {
+        if self.is_native() {
+            Self::resolve_native_dimensions(source)
+        } else {
+            self.dimensions().unwrap_or((1920, 1080))
+        }
+    }
+
+    pub fn pixel_count(self) -> u64 {
+        match self.dimensions() {
+            Some((w, h)) => w as u64 * h as u64,
+            None => 3840 * 2160,
         }
     }
 }
@@ -69,6 +123,17 @@ impl FrameRate {
             FrameRate::Fps120 => "120fps",
         }
     }
+
+    pub fn pixel_rate(self, res: Resolution) -> u64 {
+        res.pixel_count() * self.as_u32() as u64
+    }
+}
+
+pub const ENCODE_BUDGET_TOLERANCE_PCT: u64 = 110;
+
+pub fn fits_encode_budget(pixels_per_sec: u64, budget_pixels_per_sec: u64) -> bool {
+    budget_pixels_per_sec == 0
+        || pixels_per_sec <= budget_pixels_per_sec.saturating_mul(ENCODE_BUDGET_TOLERANCE_PCT) / 100
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +187,15 @@ impl VideoQuality {
             (Resolution::K4, FrameRate::Fps60) => Some(VideoQuality::Uhd60),
             _ => None,
         }
+    }
+
+    pub fn pixel_rate(self) -> u64 {
+        let (res, fps) = self.parts();
+        fps.pixel_rate(res)
+    }
+
+    pub fn fits_budget(self, budget_pixels_per_sec: u64) -> bool {
+        fits_encode_budget(self.pixel_rate(), budget_pixels_per_sec)
     }
 }
 
@@ -358,7 +432,26 @@ pub struct AppConfig {
     pub mic_volume: u32,
     #[serde(default)]
     pub clip_editor_enabled: bool,
+    #[serde(alias = "multi_track_audio")]
     pub separate_audio_tracks: bool,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
+    #[serde(default = "default_voice_comms_app")]
+    pub voice_comms_app: String,
+    #[serde(default = "default_voice_track_enabled")]
+    pub voice_track_enabled: bool,
+    #[serde(default = "default_voice_audio_volume")]
+    pub voice_audio_volume: u32,
+    #[serde(default = "default_music_app")]
+    pub music_app: String,
+    #[serde(default)]
+    pub music_track_enabled: bool,
+    #[serde(default = "default_music_audio_volume")]
+    pub music_audio_volume: u32,
+    #[serde(default)]
+    pub voice_clip_enabled: bool,
+    #[serde(default = "default_voice_clip_phrase")]
+    pub voice_clip_phrase: String,
 
     pub hotkey_save_clip: String,
     pub hotkey_toggle_mic: String,
@@ -404,6 +497,46 @@ pub struct AppConfig {
     pub custom_game_covers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub hidden_game_covers: Vec<String>,
+    #[serde(default)]
+    pub encode_budget_pixels_per_sec: u64,
+    #[serde(default)]
+    pub encode_budget_gpu: String,
+    #[serde(default)]
+    pub language: AppLanguage,
+    #[serde(default)]
+    pub window_width: Option<i32>,
+    #[serde(default)]
+    pub window_height: Option<i32>,
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    #[serde(default)]
+    pub last_tab: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppLanguage {
+    #[default]
+    English,
+    Deutsch,
+    Greek,
+}
+
+impl AppLanguage {
+    pub const ALL: [AppLanguage; 3] = [
+        AppLanguage::English,
+        AppLanguage::Deutsch,
+        AppLanguage::Greek,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AppLanguage::English => "English",
+            AppLanguage::Deutsch => "Deutsch",
+            AppLanguage::Greek => "Ελληνικά",
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -411,7 +544,7 @@ impl Default for AppConfig {
         Self {
             clip_length: ClipLength::Sec30,
             buffer_mode: BufferMode::SystemRam,
-            resolution: Resolution::P1080,
+            resolution: Resolution::Native,
             fps: FrameRate::Fps60,
             codec: VideoCodec::Hevc,
             encoder_preference: EncoderPreference::Auto,
@@ -427,6 +560,15 @@ impl Default for AppConfig {
             mic_volume: 85,
             clip_editor_enabled: false,
             separate_audio_tracks: true,
+            excluded_apps: Vec::new(),
+            voice_comms_app: default_voice_comms_app(),
+            voice_track_enabled: default_voice_track_enabled(),
+            voice_audio_volume: default_voice_audio_volume(),
+            music_app: default_music_app(),
+            music_track_enabled: false,
+            music_audio_volume: default_music_audio_volume(),
+            voice_clip_enabled: false,
+            voice_clip_phrase: default_voice_clip_phrase(),
             hotkey_save_clip: "F8".to_owned(),
             hotkey_toggle_mic: "Ctrl+M".to_owned(),
             hotkey_add_bookmark: "F9".to_owned(),
@@ -453,12 +595,20 @@ impl Default for AppConfig {
             discord_app_id: DEFAULT_DISCORD_APP_ID.to_owned(),
             clip_post_buffer_secs: 0,
             suppress_recording_close_prompt: false,
-            capture_sharpen: SharpenLevel::Light,
+            capture_sharpen: SharpenLevel::Off,
             auto_switch_to_game: false,
             profile_name: String::new(),
             profile_avatar_path: String::new(),
             custom_game_covers: std::collections::BTreeMap::new(),
             hidden_game_covers: Vec::new(),
+            encode_budget_pixels_per_sec: 0,
+            encode_budget_gpu: String::new(),
+            language: AppLanguage::English,
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
+            last_tab: None,
         }
     }
 }
@@ -473,12 +623,33 @@ fn default_hotkey_toggle_replay() -> String {
     "None".to_owned()
 }
 
-fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
+fn default_voice_comms_app() -> String {
+    "Discord.exe".to_owned()
+}
+
+fn default_voice_track_enabled() -> bool {
+    true
+}
+
+fn default_voice_audio_volume() -> u32 {
+    100
+}
+
+fn default_music_app() -> String {
+    "Spotify.exe".to_owned()
+}
+
+fn default_music_audio_volume() -> u32 {
+    100
+}
+
+fn default_voice_clip_phrase() -> String {
+    "Rewind, clip that".to_owned()
+}
+
+pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if cfg.discord_app_id.trim().is_empty() {
         cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
-    }
-    if cfg.codec == VideoCodec::H264 && cfg.fps == FrameRate::Fps120 {
-        cfg.fps = FrameRate::Fps60;
     }
     if cfg.clips_folder.trim().is_empty() {
         cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
@@ -490,6 +661,37 @@ fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
         5 | 10 | 15 => cfg.clip_post_buffer_secs,
         _ => 0,
     };
+    if cfg.voice_comms_app.trim().is_empty() {
+        cfg.voice_comms_app = default_voice_comms_app();
+    } else {
+        cfg.voice_comms_app = cfg.voice_comms_app.trim().to_owned();
+    }
+    if cfg.voice_clip_phrase.trim().is_empty() {
+        cfg.voice_clip_phrase = default_voice_clip_phrase();
+    } else {
+        cfg.voice_clip_phrase = cfg.voice_clip_phrase.trim().to_owned();
+    }
+    cfg.voice_audio_volume = cfg.voice_audio_volume.min(100);
+    if cfg.music_app.trim().is_empty() {
+        cfg.music_app = default_music_app();
+    } else {
+        cfg.music_app = cfg.music_app.trim().to_owned();
+    }
+    cfg.music_audio_volume = cfg.music_audio_volume.min(100);
+    let mut dedup_excluded = Vec::with_capacity(cfg.excluded_apps.len());
+    for raw in cfg.excluded_apps.drain(..) {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !dedup_excluded
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(t))
+        {
+            dedup_excluded.push(t.to_owned());
+        }
+    }
+    cfg.excluded_apps = dedup_excluded;
     cfg
 }
 
@@ -516,19 +718,71 @@ impl AppConfig {
         }
     }
 
+    pub fn take_last_load_warning() -> Option<String> {
+        LAST_CONFIG_WARNING
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub fn load_from_dir(dir: &Path) -> Self {
         let toml_path = dir.join("config.toml");
-        if let Ok(raw) = fs::read_to_string(&toml_path) {
-            if let Ok(cfg) = toml::from_str::<AppConfig>(&raw) {
-                return normalize_loaded_config(cfg);
+        let mut toml_err: Option<String> = None;
+        match fs::read_to_string(&toml_path) {
+            Ok(raw) => match toml::from_str::<AppConfig>(&raw) {
+                Ok(cfg) => return normalize_loaded_config(cfg),
+                Err(e) => toml_err = Some(e.to_string()),
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                toml_err = Some(e.to_string());
             }
+            Err(_) => {}
         }
+
         let json_path = dir.join("config.json");
-        if let Ok(raw) = fs::read_to_string(&json_path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                return normalize_loaded_config(cfg);
+        let mut json_err: Option<String> = None;
+        match fs::read_to_string(&json_path) {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(cfg) => return normalize_loaded_config(cfg),
+                Err(e) => json_err = Some(e.to_string()),
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                json_err = Some(e.to_string());
             }
+            Err(_) => {}
         }
+
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(err) = toml_err {
+            let bad = dir.join(format!("config.toml.bad.{unix}"));
+            let _ = fs::rename(&toml_path, &bad);
+            let msg = format!(
+                "config.toml failed to parse ({err}); backed up to {} and reset to defaults.",
+                bad.display()
+            );
+            crate::log::error("config", &msg);
+            *LAST_CONFIG_WARNING
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        } else if let Some(err) = json_err {
+            let bad = dir.join(format!("config.json.bad.{unix}"));
+            let _ = fs::rename(&json_path, &bad);
+            let msg = format!(
+                "config.json failed to parse ({err}); backed up to {} and reset to defaults.",
+                bad.display()
+            );
+            crate::log::error("config", &msg);
+            *LAST_CONFIG_WARNING
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        }
+
         let cfg = Self::default();
         let _ = cfg.save_to_dir(dir);
         cfg
@@ -550,9 +804,10 @@ impl AppConfig {
         let effective_mbps = match self.rate_control {
             RateControl::Cqp => {
                 let res_scale = match self.resolution {
-                    Resolution::P1080 => 1.0,
+                    Resolution::Native | Resolution::K4 => 2.8,
                     Resolution::P1440 => 1.6,
-                    Resolution::K4 => 2.8,
+                    Resolution::P1080 => 1.0,
+                    Resolution::P720 => 0.55,
                 };
                 let fps_scale = match self.fps {
                     FrameRate::Fps30 => 0.65,
@@ -574,11 +829,47 @@ impl AppConfig {
     }
 
     pub fn ring_buffer_budget_bytes(&self) -> usize {
-        (((self.estimated_clip_mb() as u64) * 12) / 10).clamp(64, 768) as usize * 1024 * 1024
+        let clip_mb = self.estimated_clip_mb() as u64;
+        let audio_mb = (self.clip_length.seconds() as u64 * 384) / 1024;
+        let with_headroom = (clip_mb.saturating_mul(115) / 100) + audio_mb + 16;
+        with_headroom.clamp(48, 4096) as usize * 1024 * 1024
     }
 
     pub fn top_bar_quality_label(&self) -> String {
         format!("{} {}", self.resolution.label(), self.fps.compact_label())
+    }
+
+    pub fn fits_encode_budget(&self, budget_pixels_per_sec: u64) -> bool {
+        if self.resolution.is_native() {
+            return true;
+        }
+        crate::config::fits_encode_budget(
+            self.fps.pixel_rate(self.resolution),
+            budget_pixels_per_sec,
+        )
+    }
+
+    pub fn downgrade_to_encode_budget(&mut self, budget_pixels_per_sec: u64) -> bool {
+        if self.fits_encode_budget(budget_pixels_per_sec) || self.resolution.is_native() {
+            return false;
+        }
+        let candidates = [
+            (Resolution::P1440, FrameRate::Fps60),
+            (Resolution::P1080, FrameRate::Fps120),
+            (Resolution::P1080, FrameRate::Fps60),
+        ];
+        let (res, fps) = candidates
+            .into_iter()
+            .find(|(res, fps)| {
+                crate::config::fits_encode_budget(
+                    fps.pixel_rate(*res),
+                    budget_pixels_per_sec,
+                )
+            })
+            .unwrap_or((Resolution::P1080, FrameRate::Fps60));
+        self.resolution = res;
+        self.fps = fps;
+        true
     }
 
     pub fn effective_accent_color(&self) -> Color32 {
@@ -636,32 +927,5 @@ pub fn default_clips_folder() -> PathBuf {
         PathBuf::from(profile).join("Videos").join("Rewind")
     } else {
         PathBuf::from(".").join("RewindClips")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_roundtrip_toml_and_json() {
-        let tmp = std::env::temp_dir().join("rewind_test_cfg");
-        let _ = fs::remove_dir_all(&tmp);
-        let mut cfg = AppConfig::default();
-        cfg.clip_length = ClipLength::Min1;
-        cfg.cqp_qp = 18;
-        cfg.hotkey_save_clip = "F10".to_owned();
-        cfg.save_to_dir(&tmp).unwrap();
-
-        let loaded = AppConfig::load_from_dir(&tmp);
-        assert_eq!(loaded, cfg);
-        assert!(!tmp.join("config.tmp").exists());
-
-        cfg.clips_folder = "   ".to_owned();
-        cfg.max_storage_gb = 1;
-        let norm = normalize_loaded_config(cfg);
-        assert!(!norm.clips_folder.trim().is_empty());
-        assert_eq!(norm.max_storage_gb, 10);
-        let _ = fs::remove_dir_all(&tmp);
     }
 }

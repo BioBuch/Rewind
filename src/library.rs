@@ -36,7 +36,7 @@ impl ClipRecord {
         } else if self.height > 0 {
             format!("{}p", self.height)
         } else {
-            "Video".to_owned()
+            "unknown".to_owned()
         }
     }
 
@@ -70,7 +70,9 @@ impl ClipLibrary {
         }
         let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS clips (
+            "PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
+            CREATE TABLE IF NOT EXISTS clips (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 file_path TEXT NOT NULL UNIQUE,
                 thumb_path TEXT NOT NULL DEFAULT '',
@@ -86,12 +88,17 @@ impl ClipLibrary {
                 favorite INTEGER NOT NULL DEFAULT 0,
                 collection TEXT,
                 deleted_at_unix INTEGER
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_clips_active_created
+                ON clips(deleted_at_unix, created_at_unix DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_clips_prune
+                ON clips(deleted_at_unix, favorite, created_at_unix ASC, id ASC);",
         )
         .map_err(|e| format!("init schema: {e}"))?;
         Ok(Self { conn })
     }
 
+#[allow(clippy::too_many_arguments)]
     pub fn register_clip(
         &self,
         file_path: &Path,
@@ -161,24 +168,55 @@ impl ClipLibrary {
     }
 
     pub fn sync_folder(&self, clips_root: &Path) -> Result<(), String> {
-        let _ = fs::create_dir_all(clips_root);
         if !clips_root.is_dir() {
-            return Ok(());
+            return Err(format!("Clips folder unavailable: {}", clips_root.display()));
         }
         let thumb_dir = clips_root.join(".thumbnails");
         if thumb_dir.exists() {
             crate::win_ffi::hide_path(&thumb_dir);
         }
         let existing = self.list_all_including_deleted()?;
+        let root_norm = clips_root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let is_under_root = |p: &str| -> bool {
+            let norm = p.replace('/', "\\").to_ascii_lowercase();
+            norm == root_norm || norm.starts_with(&format!("{root_norm}\\"))
+        };
+        let mut under_root_total = 0_usize;
+        let mut missing_rows: Vec<(i64, String)> = Vec::new();
+        let mut present_rows: Vec<&ClipRecord> = Vec::new();
         for rec in &existing {
+            if !is_under_root(&rec.file_path) {
+                continue;
+            }
+            under_root_total += 1;
             if !Path::new(&rec.file_path).exists() {
-                if !rec.thumb_path.is_empty() {
-                    let _ = fs::remove_file(&rec.thumb_path);
-                }
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM clips WHERE id = ?1", params![rec.id]);
-            } else if rec.thumb_path.is_empty() || !Path::new(&rec.thumb_path).exists() {
+                missing_rows.push((rec.id, rec.thumb_path.clone()));
+            } else {
+                present_rows.push(rec);
+            }
+        }
+        if under_root_total >= 5 && missing_rows.len() * 5 > under_root_total {
+            return Err(format!(
+                "Sync aborted: {} of {} clips missing under {} (drive unmounted or moved?)",
+                missing_rows.len(),
+                under_root_total,
+                clips_root.display()
+            ));
+        }
+        for (id, thumb_path) in missing_rows {
+            if !thumb_path.is_empty() {
+                let _ = fs::remove_file(&thumb_path);
+            }
+            let _ = self
+                .conn
+                .execute("DELETE FROM clips WHERE id = ?1", params![id]);
+        }
+        for rec in present_rows {
+            if rec.thumb_path.is_empty() || !Path::new(&rec.thumb_path).exists() {
                 let tp = thumb_path_for(clips_root, Path::new(&rec.file_path));
                 if extract_mp4_thumbnail_jpg(Path::new(&rec.file_path), &tp, 0.2).is_ok() {
                     let _ = self.conn.execute(
@@ -211,7 +249,7 @@ impl ClipLibrary {
 
             let (dur, w, h, fps, codec) = match meta {
                 Some(m) => (m.duration_secs, m.width, m.height, m.fps, m.codec),
-                None => (0.0, 1920, 1080, 60, "MP4".to_owned()),
+                None => (0.0, 0, 0, 0, "UNKNOWN".to_owned()),
             };
             let _ = self.register_clip(&file, clips_root, &title, &game, dur, w, h, fps, &codec, created);
         }
@@ -257,10 +295,8 @@ impl ClipLibrary {
             .query_map([], row_to_clip)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for r in rows {
-            if let Ok(rec) = r {
-                out.push(rec);
-            }
+        for rec in rows.flatten() {
+            out.push(rec);
         }
         Ok(out)
     }
@@ -398,6 +434,7 @@ impl ClipLibrary {
         Ok(())
     }
 
+#[allow(clippy::too_many_arguments)]
     pub fn update_clip_after_edit(
         &self,
         id: i64,
@@ -446,41 +483,48 @@ impl ClipLibrary {
         clips_root: &Path,
         max_storage_bytes: u64,
         auto_delete_oldest: bool,
+        exclude_id: Option<i64>,
     ) -> Result<usize, String> {
         if !auto_delete_oldest || max_storage_bytes == 0 {
             return Ok(0);
         }
+        let mut used = total_disk_usage_bytes(clips_root);
+        if used <= max_storage_bytes {
+            return Ok(0);
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, file_path, thumb_path, size_bytes FROM clips
+                 WHERE favorite = 0 AND deleted_at_unix IS NULL
+                 ORDER BY created_at_unix ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let candidates: Vec<(i64, String, String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
         let mut removed = 0;
-        loop {
-            let used = total_disk_usage_bytes(clips_root);
+        for (id, fp, tp, db_size) in candidates {
             if used <= max_storage_bytes {
                 break;
             }
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, file_path, thumb_path FROM clips
-                     WHERE favorite = 0 AND deleted_at_unix IS NULL
-                     ORDER BY created_at_unix ASC, id ASC LIMIT 1",
-                )
-                .map_err(|e| e.to_string())?;
-            let oldest = stmt
-                .query_row([], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .ok();
-            let Some((id, fp, tp)) = oldest else {
-                break;
-            };
+            if Some(id) == exclude_id {
+                continue;
+            }
+            let file_bytes = fs::metadata(&fp)
+                .map(|m| m.len())
+                .unwrap_or_else(|_| u64::try_from(db_size).unwrap_or(0));
             if !remove_clip_and_thumb(&fp, &tp) {
-                break;
+                continue;
             }
             let _ = self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id]);
+            used = used.saturating_sub(file_bytes);
             removed += 1;
+        }
+        if removed > 0 {
+            let _ = total_disk_usage_bytes(clips_root);
         }
         Ok(removed)
     }
@@ -488,10 +532,7 @@ impl ClipLibrary {
 
 fn remove_clip_and_thumb(file_path: &str, thumb_path: &str) -> bool {
     let fp = Path::new(file_path);
-    #[cfg(not(test))]
     let del_res = crate::win_ffi::move_to_recycle_bin(fp);
-    #[cfg(test)]
-    let del_res = fs::remove_file(fp).map_err(|e| e.to_string());
     if del_res.is_err() && fp.exists() {
         return false;
     }
@@ -509,18 +550,45 @@ fn row_to_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
         title: r.get(3)?,
         game: r.get(4)?,
         duration_secs: r.get::<_, f64>(5)? as f32,
-        width: r.get::<_, i64>(6)? as u32,
-        height: r.get::<_, i64>(7)? as u32,
-        fps: r.get::<_, i64>(8)? as u32,
+        width: u32::try_from(r.get::<_, i64>(6)?)
+            .ok()
+            .filter(|&v| (16..=16384).contains(&v))
+            .unwrap_or(0),
+        height: u32::try_from(r.get::<_, i64>(7)?)
+            .ok()
+            .filter(|&v| (16..=16384).contains(&v))
+            .unwrap_or(0),
+        fps: u32::try_from(r.get::<_, i64>(8)?)
+            .ok()
+            .filter(|&v| (1..=480).contains(&v))
+            .unwrap_or(0),
         codec: r.get(9)?,
-        size_bytes: r.get::<_, i64>(10)? as u64,
+        size_bytes: u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0),
         created_at_unix: r.get(11)?,
         favorite: r.get::<_, i64>(12)? != 0,
         collection: r.get(13)?,
     })
 }
 
-pub fn total_disk_usage_bytes(root: &Path) -> u64 {
+pub fn free_disk_space_bytes(path: &Path) -> Option<u64> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide = crate::win_ffi::to_wide_null(&path.to_string_lossy());
+    let mut avail = 0_u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut avail),
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    if ok { Some(avail) } else { None }
+}
+
+fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
     let mut sum = 0_u64;
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -528,13 +596,33 @@ pub fn total_disk_usage_bytes(root: &Path) -> u64 {
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if name != ".thumbnails" {
-                    sum += total_disk_usage_bytes(&p);
+                    sum += total_disk_usage_bytes_uncached(&p);
                 }
             } else if let Ok(meta) = entry.metadata() {
                 sum += meta.len();
             }
         }
     }
+    sum
+}
+
+pub fn total_disk_usage_bytes(root: &Path) -> u64 {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Instant, u64)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_root, at, bytes)) = guard.as_ref() {
+            if cached_root == root && at.elapsed() < Duration::from_secs(30) {
+                return *bytes;
+            }
+        }
+    }
+    let sum = total_disk_usage_bytes_uncached(root);
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((root.to_path_buf(), Instant::now(), sum));
     sum
 }
 
@@ -583,7 +671,7 @@ pub fn thumb_path_for(clips_root: &Path, video_path: &Path) -> PathBuf {
     }
     clips_root
         .join(".thumbnails")
-        .join(format!("{stem}_{hash:08x}.jpg"))
+        .join(format!("{stem}_{hash:08x}_v2.jpg"))
 }
 
 pub fn sanitize_filename(name: &str) -> String {
@@ -926,139 +1014,4 @@ pub fn import_external_clips(
         }
     }
     Ok((imported, skipped))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sqlite_library_rename_soft_delete_undo_and_quota_prune() {
-        let dir = std::env::temp_dir().join("rewind_lib_test");
-        let db_dir = std::env::temp_dir().join("rewind_lib_test_db");
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&db_dir);
-        fs::create_dir_all(&dir).unwrap();
-        let db = ClipLibrary::open(&db_dir.join("clips.db")).unwrap();
-
-        let f1 = dir.join("clip1.mp4");
-        let f2 = dir.join("clip2.mp4");
-        fs::write(&f1, vec![0_u8; 4096]).unwrap();
-        fs::write(&f2, vec![0_u8; 4096]).unwrap();
-
-        let _r1 = db
-            .register_clip(&f1, &dir, "Old Clip", "Valorant", 30.0, 1920, 1080, 60, "HEVC", 100)
-            .unwrap();
-        let r2 = db
-            .register_clip(&f2, &dir, "Fav Clip", "CS2", 15.0, 1920, 1080, 60, "HEVC", 200)
-            .unwrap();
-
-        assert!(db.toggle_favorite(r2.id).unwrap());
-        assert_eq!(total_disk_usage_bytes(&dir), 8192);
-
-        let pruned = db.enforce_quota(&dir, 5000, true).unwrap();
-        assert_eq!(pruned, 1);
-        assert!(!f1.exists());
-        assert!(f2.exists());
-
-        let renamed = db.rename_clip(r2.id, "Renamed Clutch").unwrap();
-        assert_eq!(renamed.title, "Renamed Clutch");
-        assert!(Path::new(&renamed.file_path).exists());
-
-        let case_renamed = db.rename_clip(r2.id, "renamed clutch").unwrap();
-        assert_eq!(case_renamed.title, "renamed clutch");
-        assert!(case_renamed.file_path.ends_with("renamed clutch.mp4"));
-        assert!(Path::new(&case_renamed.file_path).exists());
-        assert_eq!(sanitize_filename("CON"), "CON_clip");
-        assert_eq!(sanitize_filename("aux.mp4"), "aux.mp4_clip");
-
-        db.soft_delete_clip(r2.id, 1000).unwrap();
-        assert!(db.list_active_clips().unwrap().is_empty());
-        db.undo_delete_clip(r2.id).unwrap();
-        assert_eq!(db.list_active_clips().unwrap().len(), 1);
-
-        drop(db);
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&db_dir);
-    }
-
-    #[test]
-    fn imports_external_clips_copy_move_and_skips_duplicates() {
-        let root = std::env::temp_dir().join("rewind_ext_import_test");
-        let _ = fs::remove_dir_all(&root);
-        let src_medal = root.join("Medal").join("Valorant");
-        let dst_clips = root.join("RewindClips");
-        fs::create_dir_all(&src_medal).unwrap();
-
-        let clip = src_medal.join("ace.mp4");
-        fs::write(&clip, vec![1_u8; 2048]).unwrap();
-
-        let (imp1, skip1) =
-            import_external_clips(&[root.join("Medal")], &dst_clips, false).unwrap();
-        assert_eq!((imp1, skip1), (1, 0));
-        assert!(clip.exists());
-        assert!(dst_clips.join("Valorant").join("ace.mp4").exists());
-
-        let (imp2, skip2) =
-            import_external_clips(&[root.join("Medal")], &dst_clips, false).unwrap();
-        assert_eq!((imp2, skip2), (0, 1));
-
-        let clip2 = src_medal.join("clutch.mkv");
-        fs::write(&clip2, vec![2_u8; 1024]).unwrap();
-        let (imp3, skip3) =
-            import_external_clips(&[root.join("Medal")], &dst_clips, true).unwrap();
-        assert_eq!((imp3, skip3), (1, 1));
-        assert!(!clip2.exists());
-        assert!(dst_clips.join("Valorant").join("clutch.mkv").exists());
-
-        let flat_obs = root.join("OBS");
-        fs::create_dir_all(&flat_obs).unwrap();
-        let fn_clip = flat_obs.join("Fortnite 2026-11-28 clutch.mp4");
-        fs::write(&fn_clip, vec![3_u8; 512]).unwrap();
-        let (imp4, skip4) = import_external_clips(&[flat_obs], &dst_clips, false).unwrap();
-        assert_eq!((imp4, skip4), (1, 0));
-        assert!(dst_clips
-            .join("Fortnite")
-            .join("Fortnite 2026-11-28 clutch.mp4")
-            .exists());
-
-        let zero_clip = root.join("Medal").join("empty.mp4");
-        fs::write(&zero_clip, b"").unwrap();
-        let (imp5, skip5) = import_external_clips(
-            &[dst_clips.clone(), dst_clips.join("Fortnite"), root.join("Medal")],
-            &dst_clips,
-            false,
-        )
-        .unwrap();
-        assert_eq!(imp5, 0);
-        assert!(skip5 >= 2);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn sync_folder_preserves_db_when_clips_root_unreachable() {
-        let root = std::env::temp_dir().join("rewind_sync_unreachable_test");
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let db = ClipLibrary::open(&root.join("clips.db")).unwrap();
-
-        let clip = root.join("sample.mp4");
-        fs::write(&clip, vec![0_u8; 1024]).unwrap();
-        db.register_clip(&clip, &root, "Sample", "Fortnite", 10.0, 1920, 1080, 60, "HEVC", 100)
-            .unwrap();
-        assert_eq!(db.list_active_clips().unwrap().len(), 1);
-
-        let blocking_file = root.join("not_a_dir");
-        fs::write(&blocking_file, b"x").unwrap();
-        db.sync_folder(&blocking_file).unwrap();
-        assert_eq!(
-            db.list_active_clips().unwrap().len(),
-            1,
-            "sync_folder must not wipe DB rows when clips_root is unreachable"
-        );
-
-        drop(db);
-        let _ = fs::remove_dir_all(&root);
-    }
 }

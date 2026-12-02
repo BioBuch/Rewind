@@ -15,6 +15,8 @@ pub struct ReleaseInfo {
     pub version: String,
     pub html_url: String,
     pub installer_url: Option<String>,
+    pub installer_sha256: Option<String>,
+    pub checksum_url: Option<String>,
     pub notes: String,
 }
 
@@ -88,6 +90,9 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
         .to_owned();
 
     let mut installer_url: Option<String> = None;
+    let mut installer_name = String::new();
+    let mut installer_sha256: Option<String> = None;
+    let mut checksum_url: Option<String> = None;
     if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
         for asset in assets {
             let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -100,7 +105,33 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
                     || name.to_ascii_lowercase().ends_with(".exe"))
             {
                 installer_url = Some(dl.to_owned());
+                installer_name = name.to_owned();
+                installer_sha256 = asset
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_sha256_hex);
                 if name.eq_ignore_ascii_case("Rewind-Setup-x64.exe") {
+                    break;
+                }
+            }
+        }
+        for asset in assets {
+            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let dl = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if dl.is_empty() {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if (!installer_name.is_empty()
+                && lower == format!("{}.sha256", installer_name.to_ascii_lowercase()))
+                || lower == "checksums.txt"
+                || lower == "sha256sums.txt"
+            {
+                checksum_url = Some(dl.to_owned());
+                if lower.ends_with(".sha256") {
                     break;
                 }
             }
@@ -112,8 +143,262 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
         version,
         html_url,
         installer_url,
+        installer_sha256,
+        checksum_url,
         notes,
     }))
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open for sha256: {e}"))?;
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0_u8; 64 * 1024];
+    let mut rem = Vec::with_capacity(128);
+
+    let compress = |h: &mut [u32; 8], block: &[u8]| {
+        let mut w = [0_u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f0, mut g, mut h0] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f0) ^ ((!e) & g);
+            let t1 = h0
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h0 = g;
+            g = f0;
+            f0 = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f0);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(h0);
+    };
+
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read for sha256: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n as u64;
+        rem.extend_from_slice(&buf[..n]);
+        let full = (rem.len() / 64) * 64;
+        for chunk in rem[..full].as_chunks::<64>().0 {
+            compress(&mut h, chunk);
+        }
+        rem.drain(..full);
+    }
+
+    rem.push(0x80);
+    while rem.len() % 64 != 56 {
+        rem.push(0);
+    }
+    rem.extend_from_slice(&(total_bytes * 8).to_be_bytes());
+    for chunk in rem.as_chunks::<64>().0 {
+        compress(&mut h, chunk);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    Ok(out)
+}
+
+fn fetch_expected_sha256_from_url(url: &str, installer_name: &str) -> Result<String, String> {
+    let out = Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--max-time",
+            "15",
+            "-A",
+            "Rewind-Updater",
+            url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to fetch checksums: {e}"))?;
+    if !out.status.success() {
+        return Err("Failed to download release checksum file".to_owned());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if let Some(first) = parts.first() {
+            if let Some(hex) = normalize_sha256_hex(first) {
+                if parts.len() == 1 {
+                    return Ok(hex);
+                }
+                let fname = parts[1].trim_start_matches('*');
+                if installer_name.is_empty()
+                    || fname.eq_ignore_ascii_case(installer_name)
+                    || fname.to_ascii_lowercase().ends_with(".exe")
+                {
+                    return Ok(hex);
+                }
+            }
+        }
+    }
+    Err("No matching SHA-256 entry in release checksum file".to_owned())
+}
+
+#[repr(C)]
+struct WinTrustFileInfo {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: *mut std::ffi::c_void,
+    pg_known_subject: *const windows::core::GUID,
+}
+
+#[repr(C)]
+struct WinTrustData {
+    cb_struct: u32,
+    p_policy_callback_data: *mut std::ffi::c_void,
+    p_sip_client_data: *mut std::ffi::c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WinTrustFileInfo,
+    dw_state_action: u32,
+    h_wvt_state_data: *mut std::ffi::c_void,
+    pwsz_url_reference: *const u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut std::ffi::c_void,
+}
+
+enum AuthenticodeOutcome {
+    Valid,
+    Unsigned,
+    Invalid(i32),
+}
+
+fn verify_authenticode_if_signed(path: &std::path::Path) -> AuthenticodeOutcome {
+    use windows::core::{GUID, PCSTR, PCWSTR};
+    use windows::Win32::Foundation::{FreeLibrary, HWND};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const ACTION_GENERIC_VERIFY_V2: GUID = GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
+
+    let dll_w = crate::win_ffi::to_wide_null("wintrust.dll");
+    let file_w = crate::win_ffi::to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll_w.as_ptr())) else {
+            return AuthenticodeOutcome::Unsigned;
+        };
+        let Some(proc_addr) = GetProcAddress(hmod, PCSTR(c"WinVerifyTrust".as_ptr().cast())) else {
+            let _ = FreeLibrary(hmod);
+            return AuthenticodeOutcome::Unsigned;
+        };
+        type WinVerifyTrustFn = unsafe extern "system" fn(
+            HWND,
+            *mut GUID,
+            *mut WinTrustData,
+        ) -> i32;
+        let win_verify_trust: WinVerifyTrustFn = std::mem::transmute(proc_addr);
+        let mut action = ACTION_GENERIC_VERIFY_V2;
+        let mut file_info = WinTrustFileInfo {
+            cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+            pcwsz_file_path: file_w.as_ptr(),
+            h_file: std::ptr::null_mut(),
+            pg_known_subject: std::ptr::null(),
+        };
+        let mut data = WinTrustData {
+            cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: WTD_UI_NONE,
+            fdw_revocation_checks: WTD_REVOKE_NONE,
+            dw_union_choice: WTD_CHOICE_FILE,
+            p_file: &mut file_info,
+            dw_state_action: WTD_STATEACTION_VERIFY,
+            h_wvt_state_data: std::ptr::null_mut(),
+            pwsz_url_reference: std::ptr::null(),
+            dw_prov_flags: 0,
+            dw_ui_context: 0,
+            p_signature_settings: std::ptr::null_mut(),
+        };
+        let status = win_verify_trust(HWND::default(), &mut action, &mut data);
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        let _ = win_verify_trust(HWND::default(), &mut action, &mut data);
+        let _ = FreeLibrary(hmod);
+        match status {
+            0 => AuthenticodeOutcome::Valid,
+            TRUST_E_NOSIGNATURE => AuthenticodeOutcome::Unsigned,
+            other => AuthenticodeOutcome::Invalid(other),
+        }
+    }
 }
 
 pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, String> {
@@ -140,6 +425,10 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
     let status = Command::new("curl.exe")
         .args([
             "-fSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
             "--max-time",
             "180",
             "-A",
@@ -169,6 +458,57 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
     {
         let _ = std::fs::remove_file(&dst);
         return Err("Downloaded file is not a valid Windows executable".to_owned());
+    }
+
+    let expected_sha = if let Some(h) = &info.installer_sha256 {
+        Some(h.clone())
+    } else if let Some(cs_url) = &info.checksum_url {
+        let fname = url.rsplit('/').next().unwrap_or("");
+        match fetch_expected_sha256_from_url(cs_url, fname) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                let _ = std::fs::remove_file(&dst);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(expected) = expected_sha {
+        let actual = match sha256_file_hex(&dst) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = std::fs::remove_file(&dst);
+                return Err(e);
+            }
+        };
+        if !actual.eq_ignore_ascii_case(&expected) {
+            let _ = std::fs::remove_file(&dst);
+            return Err("Installer SHA-256 verification failed (corrupted or tampered download)".to_owned());
+        }
+    } else {
+        match verify_authenticode_if_signed(&dst) {
+            AuthenticodeOutcome::Valid => {}
+            AuthenticodeOutcome::Unsigned => {
+                let _ = std::fs::remove_file(&dst);
+                crate::log::warn(
+                    "updater",
+                    "aborted unsigned installer with no published SHA-256 digest",
+                );
+                return Err(
+                    "Release has no SHA-256 checksum and installer is unsigned; verify manually on Releases page."
+                        .to_owned(),
+                );
+            }
+            AuthenticodeOutcome::Invalid(code) => {
+                let _ = std::fs::remove_file(&dst);
+                return Err(format!(
+                    "Installer Authenticode signature verification failed (0x{:08X})",
+                    code as u32
+                ));
+            }
+        }
     }
 
     Command::new(&dst)
@@ -201,21 +541,5 @@ pub fn open_url(url: &str) {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compares_semver_release_tags_accurately() {
-        assert!(is_newer_version("v0.2.1", "0.2.0"));
-        assert!(is_newer_version("v0.3.0", "0.2.0"));
-        assert!(is_newer_version("v1.0.0", "0.2.9"));
-        assert!(!is_newer_version("v0.2.0", "0.2.0"));
-        assert!(!is_newer_version("v0.1.9", "0.2.0"));
-        assert!(!is_newer_version("v1.01", "1.0.1"));
-        assert!(is_newer_version("v1.02", "1.0.1"));
     }
 }

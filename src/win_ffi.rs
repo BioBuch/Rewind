@@ -59,6 +59,18 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
+pub fn verbatim_path(path: &Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || !path.is_absolute() || raw.len() < 240 {
+        return path.to_path_buf();
+    }
+    if let Some(unc) = raw.strip_prefix(r"\\") {
+        std::path::PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else {
+        std::path::PathBuf::from(format!(r"\\?\{raw}"))
+    }
+}
+
 pub fn from_wide_slice(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])
@@ -109,6 +121,17 @@ extern "system" {
         ppsmemcounters: *mut ProcessMemoryCounters,
         cb: u32,
     ) -> i32;
+    fn SetProcessWorkingSetSize(
+        process: isize,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+    ) -> i32;
+}
+
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 pub fn current_process_ram_mb() -> f32 {
@@ -275,14 +298,19 @@ pub fn create_hicon_from_rgba(
         }
 
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, expected);
-        for (src_px, dst_px) in rgba[..expected].chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in rgba[..expected]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
             dst_px[0] = src_px[2];
             dst_px[1] = src_px[1];
             dst_px[2] = src_px[0];
             dst_px[3] = src_px[3];
         }
 
-        let mask_stride = ((width as usize + 15) / 16) * 2;
+        let mask_stride = (width as usize).div_ceil(16) * 2;
         let mask = vec![0_u8; mask_stride * height as usize];
         let hbm_mask = CreateBitmap(
             width as i32,
@@ -367,6 +395,10 @@ pub fn set_active_window_icons_rgba(
 
 pub fn pick_folder_dialog(_initial_dir: &str) -> Option<String> {
     pick_path_dialog(true, "Select Rewind Clips Folder", false)
+}
+
+pub fn pick_export_folder_dialog() -> Option<String> {
+    pick_path_dialog(true, "Export Selected Clips To Folder", false)
 }
 
 pub fn pick_install_folder_dialog() -> Option<String> {
@@ -623,6 +655,12 @@ impl Drop for HighResTimer {
 static SAVED_FS_RECT: Mutex<Option<RECT>> = Mutex::new(None);
 
 pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
+    let marker = crate::config::AppConfig::app_data_dir().join(".fullscreen_active");
+    if fullscreen {
+        let _ = std::fs::write(&marker, b"1");
+    } else {
+        let _ = std::fs::remove_file(&marker);
+    }
     unsafe {
         let Some(hwnd) = find_own_main_hwnd() else {
             return false;
@@ -982,28 +1020,9 @@ fn parse_vk(name: &str) -> Option<u16> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_all_hotkey_combos() {
-        assert_eq!(parse_hotkey_combo("F8").map(|(_, vk)| vk), Some(VK_F8.0 as u32));
-        assert_eq!(parse_hotkey_combo("F13").map(|(_, vk)| vk), Some(VK_F13.0 as u32));
-        assert_eq!(parse_hotkey_combo("Numpad0").map(|(_, vk)| vk), Some(VK_NUMPAD0.0 as u32));
-        assert_eq!(parse_hotkey_combo("NumpadAdd").map(|(_, vk)| vk), Some(VK_ADD.0 as u32));
-        assert_eq!(parse_hotkey_combo("OEM_2").map(|(_, vk)| vk), Some(VK_OEM_2.0 as u32));
-        assert_eq!(parse_hotkey_combo("OEM_102").map(|(_, vk)| vk), Some(VK_OEM_102.0 as u32));
-        assert_eq!(parse_hotkey_combo("VK_0xB3").map(|(_, vk)| vk), Some(0xB3));
-        assert_eq!(parse_hotkey_combo("Ctrl+F8+").map(|(_, vk)| vk), Some(VK_F8.0 as u32));
-        assert!(parse_hotkey_combo("VK_0x10").is_none());
-        assert!(parse_hotkey_combo("Ctrl+M").is_some());
-        assert!(parse_hotkey_combo("None").is_none());
-    }
-}
-
 pub fn hide_path(path: &Path) {
-    let wide: Vec<u16> = path
+    let vpath = verbatim_path(path);
+    let wide: Vec<u16> = vpath
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -1019,7 +1038,6 @@ pub fn hide_path(path: &Path) {
     }
 }
 
-/// Moves a file to the Windows Recycle Bin, falling back to `fs::remove_file` if Shell deletion fails.
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());

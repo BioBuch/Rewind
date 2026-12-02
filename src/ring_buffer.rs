@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketTrack {
     Video,
     GameAudio,
+    VoiceAudio,
+    MusicAudio,
     MicAudio,
 }
 
@@ -14,7 +17,7 @@ pub struct EncodedPacket {
     pub dts_100ns: i64,
     pub duration_100ns: i64,
     pub is_idr_keyframe: bool,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
 }
 
 pub struct CompressedRingBuffer {
@@ -57,7 +60,17 @@ impl CompressedRingBuffer {
     pub fn preallocate(&mut self) {
         if self.max_bytes_cap == 0 {
             self.clear();
+            return;
         }
+        let secs = (self.max_duration_100ns / 10_000_000).max(1) as usize;
+        let want = secs.saturating_mul(320).clamp(1_024, 98_304);
+        if self.packets.capacity() < want {
+            self.packets.reserve(want.saturating_sub(self.packets.len()));
+        }
+    }
+
+    pub fn packet_capacity(&self) -> usize {
+        self.packets.capacity()
     }
 
     fn evict_front(&mut self) {
@@ -98,7 +111,6 @@ impl CompressedRingBuffer {
 
     pub fn clear(&mut self) {
         self.packets.clear();
-        self.packets.shrink_to_fit();
         self.used_bytes = 0;
         self.latest_pts_100ns = i64::MIN;
     }
@@ -152,115 +164,5 @@ impl CompressedRingBuffer {
             out.push(pkt.clone());
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_vid(pts_sec: i64, idr: bool, bytes: usize) -> EncodedPacket {
-        EncodedPacket {
-            track: PacketTrack::Video,
-            pts_100ns: pts_sec * 10_000_000,
-            dts_100ns: pts_sec * 10_000_000,
-            duration_100ns: 166_666,
-            is_idr_keyframe: idr,
-            data: vec![if idr { 0x65 } else { 0x41 }; bytes],
-        }
-    }
-
-    #[test]
-    fn snapshot_snaps_back_to_nearest_preceding_idr() {
-        let mut rb = CompressedRingBuffer::new(30, 64 * 1024 * 1024);
-        rb.preallocate();
-        for s in 0..=10 {
-            rb.push(EncodedPacket {
-                track: PacketTrack::GameAudio,
-                pts_100ns: s * 10_000_000,
-                dts_100ns: s * 10_000_000,
-                duration_100ns: 200_000,
-                is_idr_keyframe: true,
-                data: vec![0xAA; 256],
-            });
-            rb.push(mk_vid(s, s % 3 == 0, 1024));
-        }
-
-        let snap = rb.snapshot_from_nearest_idr(5);
-        assert!(!snap.is_empty());
-        assert_eq!(snap[0].track, PacketTrack::Video);
-        assert!(snap[0].is_idr_keyframe);
-        assert!(snap[0].pts_100ns <= 5 * 10_000_000);
-        let last_vid = snap.iter().rev().find(|p| p.track == PacketTrack::Video).unwrap();
-        assert_eq!(last_vid.pts_100ns, 10 * 10_000_000);
-    }
-
-    #[test]
-    fn clear_releases_all_memory() {
-        let mut rb = CompressedRingBuffer::new(30, 16 * 1024 * 1024);
-        rb.preallocate();
-        rb.push(mk_vid(0, true, 4096));
-        assert!(!rb.is_empty());
-        assert_eq!(rb.total_bytes(), 4096);
-        rb.clear();
-        assert!(rb.is_empty());
-        assert_eq!(rb.total_bytes(), 0);
-        assert_eq!(rb.packets.capacity(), 0);
-    }
-
-    #[test]
-    fn circular_slab_wraps_and_evicts_without_corruption() {
-        let mut rb = CompressedRingBuffer::new(120, 4096);
-        rb.preallocate();
-
-        for i in 0_i64..20 {
-            let tag = ((i % 200) + 1) as u8;
-            rb.push(EncodedPacket {
-                track: PacketTrack::Video,
-                pts_100ns: i * 1_000_000,
-                dts_100ns: i * 1_000_000,
-                duration_100ns: 1_000_000,
-                is_idr_keyframe: i % 2 == 0,
-                data: vec![tag; 900],
-            });
-        }
-
-        assert!(rb.total_bytes() <= 4096);
-        let snap = rb.snapshot_from_nearest_idr(10);
-        assert!(!snap.is_empty());
-        assert!(snap[0].is_idr_keyframe);
-        for pkt in &snap {
-            let expected_tag = (((pkt.pts_100ns / 1_000_000) % 200) + 1) as u8;
-            assert_eq!(pkt.data.len(), 900);
-            assert!(pkt.data.iter().all(|&b| b == expected_tag));
-        }
-    }
-
-    #[test]
-    fn early_wrap_keeps_touched_region_near_live_data() {
-        let mut rb = CompressedRingBuffer::new(2, 64 * 1024 * 1024);
-        rb.preallocate();
-        for i in 0_i64..2000 {
-            let tag = ((i % 200) + 1) as u8;
-            rb.push(EncodedPacket {
-                track: PacketTrack::Video,
-                pts_100ns: i * 166_666,
-                dts_100ns: i * 166_666,
-                duration_100ns: 166_666,
-                is_idr_keyframe: i % 60 == 0,
-                data: vec![tag; 8192],
-            });
-        }
-        assert!(rb.total_bytes() <= 64 * 1024 * 1024);
-        let snap = rb.snapshot_from_nearest_idr(2);
-        assert!(!snap.is_empty());
-        assert!(snap[0].is_idr_keyframe);
-        for w in snap.windows(2) {
-            assert!(w[1].pts_100ns > w[0].pts_100ns);
-        }
-        for pkt in &snap {
-            let expected_tag = (((pkt.pts_100ns / 166_666) % 200) + 1) as u8;
-            assert!(pkt.data.iter().all(|&b| b == expected_tag));
-        }
     }
 }

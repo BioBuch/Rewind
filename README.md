@@ -17,6 +17,10 @@
 
 Rewind captures your gameplay in the background using a rolling RAM buffer — and lets you toggle manual game or screen recording anytime — saving crisp, synchronized MP4/MKV clips without cloud accounts, telemetry, or heavy overlays.
 
+**Requirements:** Windows 11 (x64); a GPU with NVIDIA NVENC, AMD AMF, or Intel QuickSync for hardware encoding; ~78 MB daemon working set at 1080p60 HEVC desktop capture (scales with active game motion and buffer length up to 48 MB–4 GB); no admin rights and no kernel driver install.
+
+**What it is not:** No overlay injection, no game-memory reading, no cloud accounts, no telemetry, no bundled `ffmpeg.exe`; release binaries are currently unsigned.
+
 ## Screenshots
 
 <p align="center">
@@ -34,7 +38,7 @@ Rewind captures your gameplay in the background using a rolling RAM buffer — a
 Unlike Electron or Overwolf-based clippers, Rewind splits into a tiny native Rust tray daemon and an ephemeral `egui` UI that exits completely (`0 MB` UI RAM) when closed:
 
 ```text
-Rewind (Measured, UI closed)   ███                  ~64 MB
+Rewind (Measured, UI closed)   ████                 77.5 MB
 NVIDIA ShadowPlay              ███████████          150 – 350 MB
 Overwolf / Outplayed           ███████████████      200 – 500 MB  (500–1,000+ MB active)
 AMD Adrenalin / ReLive         ████████████████     300 – 500 MB  (Instant Replay active)
@@ -43,14 +47,29 @@ SteelSeries GG / Moments       ████████████████�
 OBS Studio                     ████████████████████ 400 – 1,000+ MB
 ```
 
-<sub>Rewind measured on Windows 11 x64 (`64.4 MB` daemon RAM during active `1080p 60fps HEVC` desktop capture; UI = `0 MB` when closed). Competitor figures reflect typical user-reported idle/background ranges and vary with buffer settings and plugins.</sub>
+<sub>Rewind measured on AMD Ryzen 5 5600X / Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30 s ring buffer full (`77.5 MB` working set, `83.2 MB` private, `1.10%` of one core; UI = `0 MB` when closed). Competitor figures are user-reported idle/background ranges and vary with buffer settings and plugins.</sub>
+
+### Measured Performance (`v1.4.0`)
+
+Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRAM, AMD AMF) / `15.9 GB RAM` / `Windows 11 build 26200` / `1920×1080 @ 185 Hz`:
+
+| State | Working Set / Private | CPU | Notes |
+|---|---|---|---|
+| Idle, replay off, UI closed | 36.7 MB / 12.7 MB | — | `idle_off.csv` (cold start median: `10 ms` across 5 runs) |
+| Idle, replay on (1080p60 HEVC) | 77.5 MB / 83.2 MB | 1.10% of 1 core | `idle_replay.csv`, 30 s Desktop ring saturated |
+| Recording 1080p60 | not measured on this machine | not measured | dropped frames/min not measured here |
+| UI open (library idle) / closed | 134.0 MB / 195.1 MB -> 0 MB | 1.40% of 1 core | `ui_playback.csv` (active playback not measured) |
+
+- **Ring buffer budget (`clip_mb × 1.15 + audio + 16 MB`, clamped `48 MB–4 GB`) at default 1080p60 HEVC CQP 19:** `15 s` = `142 MB`, `30 s` = `270 MB`, `1 min` = `525 MB`, `2 min` = `1037 MB`, `5 min` = `2567 MB`.
+- **Encoder probe (`AMD Radeon RX 580X`):** `282.0 MP/s` (`HEVC` + `H.264` hardware supported, `AV1` unsupported; supports 1080p120; 4K120 not verified on this machine).
+- **Release binaries:** `rewind.exe` `8.1 MB` (`8,469,504` B), `rewind-daemon.exe` `5.2 MB` (`5,489,152` B).
 
 ## Features
 
 ### Capture & Performance
-- **Zero-Lag RAM Ring Buffer** — Keeps the last `15s`–`5m` in system RAM (`64–768 MB` budget) so your SSD isn't constantly worn down by temp writes.
-- **Zero-Copy GPU Capture & Encoding** — Captures via **Windows Graphics Capture (`WGC`)** and **DXGI Desktop Duplication** with automatic alt-tab/display recovery, keeping frames on the GPU (`D3D11` → `Media Foundation`, zero CPU readback) with `OPTIMAL_QUALITY` color conversion and default **GPU CAS Sharpening** for **NVIDIA (`NVENC`)**, **AMD (`AMF`)**, and **Intel (`QuickSync`)** in `HEVC`, `AV1`, or `H.264` up to `4K 120fps`.
-- **GPU CAS Sharpening** — Optional Direct3D 11 Contrast-Adaptive Sharpening compute shader (`Light` / `Medium`) applied directly on the GPU before encoding.
+- **Zero-Lag RAM Ring Buffer** — Keeps `15 s`–`5 min` in RAM, with the budget sized automatically from clip length, resolution, and codec (`48 MB–4 GB`, `270 MB` at the 1080p60 HEVC 30 s default) so your SSD isn't constantly worn down by temp writes.
+- **Zero-Copy GPU Capture & Encoding** — Captures via **Windows Graphics Capture (`WGC`)** and **DXGI Desktop Duplication** with automatic alt-tab/display recovery, keeping frames on the GPU (`D3D11` → `Media Foundation`, zero CPU readback) with `OPTIMAL_QUALITY` color conversion for **NVIDIA (`NVENC`)**, **AMD (`AMF`)**, and **Intel (`QuickSync`)** in `HEVC`, `AV1`, or `H.264` up to `4K`, `120 fps` when the encoder supports it.
+- **GPU CAS Sharpening** — Optional Contrast-Adaptive Sharpening (`Off` by default; `Light` / `Medium` options), applied on the GPU only when downscaling (`1:1` skipped).
 - **Toggle Manual Game & Screen Recording** — Start/stop continuous recording anytime from the top bar (`Rec`), global hotkey (`F10`), or tray menu with rising/falling start/stop audio chimes. Packets spool directly to disk so long recordings keep RAM usage flat.
 - **Post-Clip Reaction Buffer** — Add `+5s`, `+10s`, or `+15s` after pressing your save hotkey so you never cut off your friends' reactions.
 - **Hook-Free Game Detection** — Detects active games via foreground window titles and classes (`SetWinEventHook`) only. Never opens game process handles, reads memory, or injects overlay DLLs. Supports custom/ignored game lists and manual `Desktop` capture.
@@ -63,7 +82,7 @@ OBS Studio                     ████████████████�
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.
 - **SQLite Clip Library & Auto-Cleanup** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and automatic cleanup of oldest non-favorite clips at your storage limit.
-- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Toggle Instant Replay**, international layouts, Numpad, media keys), show live status on Discord Rich Presence, and update in one click from GitHub Releases.
+- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Toggle Instant Replay**, international layouts, Numpad, media keys), switch UI language (**English**, **Deutsch**, **Greek**), show live status on Discord Rich Presence, and update in one click from GitHub Releases.
 
 ## How Rewind Compares
 
@@ -86,7 +105,7 @@ OBS Studio                     ████████████████�
 3. Answer the quick first-run setup questions and follow the short interactive tour.
 
 > [!NOTE]
-> Windows SmartScreen may show an unknown-publisher warning on `Rewind-Setup-x64.exe` because the release binary is not yet code-signed.
+> Windows SmartScreen may show an unknown-publisher warning on `Rewind-Setup-x64.exe` because the release binary is not yet code-signed. Binaries are unsigned and updates are verified by SHA-256 digest only.
 
 **Requirements:** Windows 11 (x64) and a DirectX 11 GPU with hardware video encoding (`NVIDIA`, `AMD`, or `Intel`).
 
@@ -104,7 +123,7 @@ cargo build --release --bin Rewind-Setup
 Run tests with:
 
 ```powershell
-cargo test --lib --bins
+cargo test --workspace
 ```
 
 ## Code Signing Policy

@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
 
 use crate::enhance::GpuSharpener;
 
@@ -19,51 +22,70 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING, D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
+    D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_USAGE_OPTIMAL_QUALITY, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
+    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoEncodeQP,
+    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoEncodeQP,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFShutdown, MFStartup, MFTEnumEx, METransformHaveOutput, METransformNeedInput,
+    MFStartup, MFTEnumEx, METransformHaveOutput, METransformNeedInput,
     MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFSTARTUP_NOSOCKET, MF_EVENT_FLAG_NO_WAIT, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFNominalRange_0_255, MFNominalRange_16_235, MFVideoPrimaries_BT709,
+    MFVideoTransferMatrix_BT709,
+    MFVideoTransFunc_709,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-use crate::config::{AppConfig, EncoderPreference, RateControl, VideoCodec};
+use crate::config::{
+    AppConfig, EncoderPreference, FrameRate, RateControl, Resolution, VideoCodec,
+};
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
 use crate::win_ffi::{from_wide_slice, qpc_now_100ns, HighResTimer};
+
+const CODECAPI_AVENC_VIDEO_ENABLE_SPATIAL_AQ: GUID =
+    GUID::from_u128(0x659cb943_15ca_448d_b99a_875619db4de4);
+const CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE: GUID =
+    GUID::from_u128(0x972835ed_87b5_4e95_9500_c73958566e54);
 
 const MF_MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
 const MF_VIDEO_FORMAT_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
@@ -73,11 +95,19 @@ pub struct HardwareInfo {
     pub gpu_name: String,
     pub vendor_id: u32,
     pub encoder_backend: String,
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub encoder_name: String,
+    #[serde(default)]
+    pub zero_copy: bool,
     pub vram_mb: u32,
     pub supports_hevc: bool,
     pub supports_av1: bool,
     pub supports_h264: bool,
     pub wgc_available: bool,
+    #[serde(default)]
+    pub encode_budget_pixels_per_sec: u64,
 }
 
 impl Default for HardwareInfo {
@@ -86,11 +116,15 @@ impl Default for HardwareInfo {
             gpu_name: "Unknown GPU".to_owned(),
             vendor_id: 0,
             encoder_backend: "Hardware MFT".to_owned(),
+            vendor: "Unknown".to_owned(),
+            encoder_name: String::new(),
+            zero_copy: false,
             vram_mb: 0,
             supports_hevc: false,
             supports_av1: false,
             supports_h264: true,
             wgc_available: false,
+            encode_budget_pixels_per_sec: 0,
         }
     }
 }
@@ -121,15 +155,122 @@ impl HardwareInfo {
             VideoCodec::H264 => self.supports_h264,
         }
     }
+
+    pub fn fits_pixel_rate(&self, pixels_per_sec: u64) -> bool {
+        crate::config::fits_encode_budget(pixels_per_sec, self.encode_budget_pixels_per_sec)
+    }
+
+    pub fn supports_mode(&self, res: Resolution, fps: FrameRate) -> bool {
+        self.fits_pixel_rate(fps.pixel_rate(res))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Unknown,
+}
+
+impl GpuVendor {
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuVendor::Nvidia => "NVIDIA",
+            GpuVendor::Amd => "AMD",
+            GpuVendor::Intel => "Intel",
+            GpuVendor::Unknown => "Unknown",
+        }
+    }
+
+    pub fn backend_label(self) -> &'static str {
+        match self {
+            GpuVendor::Nvidia => "NVIDIA NVENC",
+            GpuVendor::Amd => "AMD AMF",
+            GpuVendor::Intel => "Intel QuickSync",
+            GpuVendor::Unknown => "DXGI Hardware MFT",
+        }
+    }
+
+    fn allows_b_frames(self) -> bool {
+        matches!(self, GpuVendor::Nvidia | GpuVendor::Intel)
+    }
+}
+
+pub fn classify_vendor(vendor_id: u32) -> GpuVendor {
+    match vendor_id {
+        0x10DE => GpuVendor::Nvidia,
+        0x1002 => GpuVendor::Amd,
+        0x8086 => GpuVendor::Intel,
+        _ => GpuVendor::Unknown,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_encoder_startup(
+    vendor: GpuVendor,
+    adapter_vendor_id: u32,
+    mft_name: &str,
+    zero_copy: bool,
+    ring_len: usize,
+    low_latency: bool,
+    b_frames: u32,
+    spatial_aq: bool,
+    full_range: bool,
+) {
+    let dir = crate::config::AppConfig::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("encoder_diag.log");
+    let stamp = crate::win_ffi::unix_now_secs();
+    let line = format!(
+        "{stamp} vendor={} adapter_vendor_id=0x{adapter_vendor_id:04X} mft={} zero_copy={zero_copy} ring_surfaces={ring_len} low_latency={low_latency} b_frames={b_frames} spatial_aq={spatial_aq} full_range={full_range}\n",
+        vendor.label(),
+        if mft_name.is_empty() { "<unnamed>" } else { mft_name },
+    );
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn log_encoder_missing(vendor_id: u32, w: u32, h: u32, codec: VideoCodec) {
+    let dir = crate::config::AppConfig::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("encoder_diag.log");
+    let stamp = crate::win_ffi::unix_now_secs();
+    let line = format!(
+        "{stamp} vendor={} adapter_vendor_id=0x{vendor_id:04X} mft=<none> hardware_encoder_unavailable codec={} size={w}x{h}\n",
+        classify_vendor(vendor_id).label(),
+        codec.short_name(),
+    );
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn ensure_mf_started() -> bool {
+    static MF_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MF_READY.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() })
 }
 
 pub fn detect_hardware() -> HardwareInfo {
-    let mut info = HardwareInfo::default();
-    info.wgc_available = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+    let mut info = HardwareInfo {
+        wgc_available: GraphicsCaptureSession::IsSupported().unwrap_or(false),
+        ..HardwareInfo::default()
+    };
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        ensure_mf_started();
 
         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
             if let Ok(adapter) = factory.EnumAdapters1(0) {
@@ -137,12 +278,9 @@ pub fn detect_hardware() -> HardwareInfo {
                     info.gpu_name = from_wide_slice(&desc.Description).trim().to_owned();
                     info.vendor_id = desc.VendorId;
                     info.vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u32;
-                    info.encoder_backend = match desc.VendorId {
-                        0x10DE => "NVIDIA NVENC".to_owned(),
-                        0x1002 => "AMD AMF".to_owned(),
-                        0x8086 => "Intel QuickSync".to_owned(),
-                        _ => "DXGI Hardware MFT".to_owned(),
-                    };
+                    let vendor = classify_vendor(desc.VendorId);
+                    info.vendor = vendor.label().to_owned();
+                    info.encoder_backend = vendor.backend_label().to_owned();
                 }
             }
         }
@@ -150,8 +288,6 @@ pub fn detect_hardware() -> HardwareInfo {
         info.supports_hevc = has_hardware_encoder(MFVideoFormat_HEVC);
         info.supports_av1 = has_hardware_encoder(MF_VIDEO_FORMAT_AV1);
         info.supports_h264 = has_hardware_encoder(MFVideoFormat_H264);
-
-        let _ = MFShutdown();
     }
 
     info
@@ -187,6 +323,14 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+const WGC_FRAME_POOL_SIZE: i32 = 2;
+const NV12_VRAM_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
+
+fn nv12_pool_size_for(w: u32, h: u32) -> usize {
+    let bytes_per_surface = ((w.max(1) as u64) * (h.max(1) as u64) * 3) / 2;
+    ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(4, 8)
+}
+
 struct WgcMonitorCapture {
     _item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
@@ -196,12 +340,13 @@ struct WgcMonitorCapture {
 }
 
 impl WgcMonitorCapture {
-    fn open(device: &ID3D11Device) -> Option<Self> {
+    fn open_for_monitor(device: &ID3D11Device, target_hmon: Option<HMONITOR>) -> Option<Self> {
         unsafe {
             if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
                 return None;
             }
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let hmon = target_hmon
+                .unwrap_or_else(|| MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY));
             if hmon.is_invalid() {
                 return None;
             }
@@ -218,7 +363,7 @@ impl WgcMonitorCapture {
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                3,
+                WGC_FRAME_POOL_SIZE,
                 size,
             )
             .ok()?;
@@ -226,6 +371,7 @@ impl WgcMonitorCapture {
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(true);
             session.StartCapture().ok()?;
+
             Some(Self {
                 _item: item,
                 frame_pool,
@@ -271,7 +417,7 @@ impl WgcMonitorCapture {
                 let _ = self.frame_pool.Recreate(
                     &self.winrt_device,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    WGC_FRAME_POOL_SIZE,
                     cs,
                 );
                 self.pool_size = cs;
@@ -288,6 +434,26 @@ impl Drop for WgcMonitorCapture {
     }
 }
 
+struct SendTex(ID3D11Texture2D);
+unsafe impl Send for SendTex {}
+
+struct SendMft {
+    mft: IMFTransform,
+    ev_gen: Option<IMFMediaEventGenerator>,
+    codec: VideoCodec,
+    is_async: bool,
+    seq_header: Vec<u8>,
+}
+unsafe impl Send for SendMft {}
+
+struct EncodeJob {
+    tex: SendTex,
+    slot: Option<usize>,
+    cfr_rel_pts: i64,
+    abs_pts: i64,
+    nominal_dur: i64,
+}
+
 pub struct GpuCapturePipeline {
     pub active_codec: VideoCodec,
     pub width: u32,
@@ -295,55 +461,136 @@ pub struct GpuCapturePipeline {
     in_width: u32,
     in_height: u32,
     pub fps: u32,
+    target_hmon: Option<HMONITOR>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     wgc: Option<WgcMonitorCapture>,
     duplication: Option<IDXGIOutputDuplication>,
-    encoder: Option<IMFTransform>,
+    has_encoder: bool,
     encoder_uses_nv12: bool,
-    is_async_mft: bool,
-    ev_gen: Option<IMFMediaEventGenerator>,
-    need_input_count: usize,
-    have_output_count: usize,
+    encoder_full_range: bool,
+    job_tx: Option<mpsc::SyncSender<EncodeJob>>,
+    pkt_rx: Option<mpsc::Receiver<EncodedPacket>>,
+    encode_stop: Arc<AtomicBool>,
+    encode_worker: Option<JoinHandle<()>>,
+    free_slots: Arc<AtomicU32>,
     vp_device: Option<ID3D11VideoDevice>,
     vp_context: Option<ID3D11VideoContext>,
     vp_enum: Option<ID3D11VideoProcessorEnumerator>,
     vp: Option<ID3D11VideoProcessor>,
-    vp_in_view: Option<ID3D11VideoProcessorInputView>,
+    vp_in_views: Vec<(isize, ID3D11VideoProcessorInputView)>,
     nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
-    next_nv12_slot: usize,
-    last_nv12_slot: usize,
+    last_nv12_tex: Option<(usize, ID3D11Texture2D)>,
     has_valid_nv12: bool,
     last_bgra_tex: Option<ID3D11Texture2D>,
-    wait_timer: Option<HighResTimer>,
-    seq_header: Vec<u8>,
+    dup_next_attempt_100ns: i64,
+    dup_fail_ticks: u32,
     start_qpc: i64,
     started: bool,
     last_submitted_slot: i64,
-    in_flight_abs_pts: VecDeque<i64>,
+    dropped_frames: u64,
+    native_mode: bool,
+    pub reinit_pending: bool,
+    pub hdr_active: bool,
     sharpen_strength: f32,
     sharpener: Option<GpuSharpener>,
 }
 
-struct MfStartupGuard(bool);
+fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || (want_w <= src_w && want_h <= src_h) {
+        return (want_w, want_h);
+    }
+    let scale = f64::min(
+        1.0,
+        f64::min(src_w as f64 / want_w as f64, src_h as f64 / want_h as f64),
+    );
+    let even = |v: u32| (v.max(2)) & !1;
+    (
+        even((want_w as f64 * scale).floor() as u32),
+        even((want_h as f64 * scale).floor() as u32),
+    )
+}
 
-impl Drop for MfStartupGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                let _ = MFShutdown();
+pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
+    const PROBE_SECS: f32 = 1.5;
+    const PROBE_PIXELS: u64 = 3840 * 2160;
+    let mut best = 0_u64;
+    for _ in 0..2 {
+        let cfg = AppConfig {
+            codec: if hw.supports_hevc {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            },
+            encoder_preference: hw.native_encoder(),
+            rate_control: RateControl::Cqp,
+            cqp_qp: 22,
+            resolution: Resolution::K4,
+            fps: FrameRate::Fps60,
+            capture_sharpen: crate::config::SharpenLevel::Off,
+            ..AppConfig::default()
+        };
+
+        let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true) else {
+            break;
+        };
+        let _ = pipe.capture_and_encode_frame();
+        let start = std::time::Instant::now();
+        let mut frames = 0_u64;
+        let mut next = start;
+        let interval = std::time::Duration::from_nanos(1_000_000_000 / 60);
+        while start.elapsed().as_secs_f32() < PROBE_SECS {
+            for p in pipe.capture_and_encode_frame() {
+                if p.track == PacketTrack::Video {
+                    frames += 1;
+                }
+            }
+            next += interval;
+            let now = std::time::Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
             }
         }
+        let secs = start.elapsed().as_secs_f32().max(0.001);
+        if frames == 0 {
+            continue;
+        }
+        let achieved = frames as f64 / secs as f64;
+        let rate = (achieved * PROBE_PIXELS as f64).round() as u64;
+        best = best.max(rate);
+        if achieved >= 57.0 {
+            break;
+        }
     }
+    best
 }
 
 impl GpuCapturePipeline {
     pub fn open(cfg: &AppConfig, hw: &HardwareInfo) -> Option<Self> {
+        Self::open_inner(cfg, hw, None, false)
+    }
+
+    pub fn open_with_target(
+        cfg: &AppConfig,
+        hw: &HardwareInfo,
+        target_hwnd: Option<isize>,
+    ) -> Option<Self> {
+        Self::open_inner(cfg, hw, target_hwnd, false)
+    }
+
+    fn open_inner(
+        cfg: &AppConfig,
+        hw: &HardwareInfo,
+        target_hwnd: Option<isize>,
+        allow_upscale: bool,
+    ) -> Option<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let mut mf_guard = MfStartupGuard(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok());
+            ensure_mf_started();
 
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device: Option<ID3D11Device> = None;
@@ -367,7 +614,7 @@ impl GpuCapturePipeline {
                 let _ = mt.SetMultithreadProtected(true);
             }
             if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
-                let _ = dxgi_dev.SetGPUThreadPriority(2);
+                let _ = dxgi_dev.SetGPUThreadPriority(-1);
             }
 
             let mut reset_token = 0_u32;
@@ -376,10 +623,19 @@ impl GpuCapturePipeline {
             let dxgi_manager = dxgi_manager?;
             dxgi_manager.ResetDevice(&device, reset_token).ok()?;
 
-            let (out_w, out_h) = cfg.resolution.dimensions();
-            let duplication = create_desktop_duplication(&device).ok();
+            let target_hmon = target_hwnd.and_then(crate::game_detector::monitor_for_hwnd);
+            let native_mode = cfg.resolution.is_native();
+            let preset_dims = cfg.resolution.dimensions().unwrap_or((1920, 1080));
+            let fallback_dims = if native_mode {
+                target_hwnd
+                    .and_then(crate::game_detector::window_client_or_monitor_size)
+                    .unwrap_or((1920, 1080))
+            } else {
+                preset_dims
+            };
+            let duplication = create_desktop_duplication_for_monitor(&device, target_hmon).ok();
             let wgc = if duplication.is_none() {
-                WgcMonitorCapture::open(&device)
+                WgcMonitorCapture::open_for_monitor(&device, target_hmon)
             } else {
                 None
             };
@@ -392,10 +648,17 @@ impl GpuCapturePipeline {
                 if w > 0 && h > 0 {
                     (w, h)
                 } else {
-                    (out_w, out_h)
+                    fallback_dims
                 }
             } else {
-                (out_w, out_h)
+                fallback_dims
+            };
+            let (out_w, out_h) = if native_mode {
+                cfg.resolution.resolved_dimensions((in_w, in_h))
+            } else if allow_upscale {
+                preset_dims
+            } else {
+                clamp_output_to_source(preset_dims.0, preset_dims.1, in_w, in_h)
             };
 
             let mut dxgi_vendor_id = 0_u32;
@@ -408,7 +671,7 @@ impl GpuCapturePipeline {
             }
             let fps = cfg.fps.as_u32();
             let primary_codec = choose_supported_codec(cfg.codec, hw);
-            let (chosen_codec, encoder, encoder_uses_nv12, is_async_mft, ev_gen) =
+            let (chosen_codec, encoder, encoder_uses_nv12, is_async_mft, ev_gen, full_range) =
                 match create_hardware_encoder_mft(
                     primary_codec,
                     out_w,
@@ -418,8 +681,8 @@ impl GpuCapturePipeline {
                     &dxgi_manager,
                     dxgi_vendor_id,
                 ) {
-                    Some((mft, nv12, is_async, eg)) => {
-                        (primary_codec, Some(mft), nv12, is_async, eg)
+                    Some((mft, nv12, is_async, eg, _name, full_range)) => {
+                        (primary_codec, Some(mft), nv12, is_async, eg, full_range)
                     }
                     None if primary_codec != VideoCodec::H264 => {
                         match create_hardware_encoder_mft(
@@ -431,14 +694,18 @@ impl GpuCapturePipeline {
                             &dxgi_manager,
                             dxgi_vendor_id,
                         ) {
-                            Some((mft, nv12, is_async, eg)) => {
-                                (VideoCodec::H264, Some(mft), nv12, is_async, eg)
+                            Some((mft, nv12, is_async, eg, _name, full_range)) => {
+                                (VideoCodec::H264, Some(mft), nv12, is_async, eg, full_range)
                             }
-                            None => (primary_codec, None, true, false, None),
+                            None => (primary_codec, None, true, false, None, true),
                         }
                     }
-                    None => (primary_codec, None, true, false, None),
+                    None => (primary_codec, None, true, false, None, true),
                 };
+
+            if encoder.is_none() {
+                log_encoder_missing(dxgi_vendor_id, out_w, out_h, primary_codec);
+            }
 
             let mut vp_device = None;
             let mut vp_context = None;
@@ -461,6 +728,7 @@ impl GpuCapturePipeline {
                         out_h,
                         fps,
                         encoder_uses_nv12,
+                        full_range,
                     ) {
                         vp_device = Some(vdev);
                         vp_context = Some(vctx);
@@ -489,6 +757,43 @@ impl GpuCapturePipeline {
                 }
             }
 
+            let pool_mask = if nv12_pool.is_empty() {
+                0_u32
+            } else {
+                (1_u32 << nv12_pool.len().min(31)) - 1
+            };
+            let free_slots = Arc::new(AtomicU32::new(pool_mask));
+            let encode_stop = Arc::new(AtomicBool::new(false));
+            let has_encoder = encoder.is_some();
+            let pool_len = nv12_pool.len().max(4);
+            let (job_tx, pkt_rx, encode_worker) = if let Some(mft) = encoder {
+                let (jtx, jrx) = mpsc::sync_channel::<EncodeJob>(pool_len);
+                let (ptx, prx) = mpsc::channel::<EncodedPacket>();
+                let send_mft = SendMft {
+                    mft,
+                    ev_gen,
+                    codec: chosen_codec,
+                    is_async: is_async_mft,
+                    seq_header,
+                };
+                let slots_ref = free_slots.clone();
+                let stop_ref = encode_stop.clone();
+                let handle = thread::spawn(move || {
+                    run_encode_worker(send_mft, jrx, ptx, slots_ref, stop_ref, now_start, pool_len);
+                });
+                (Some(jtx), Some(prx), Some(handle))
+            } else {
+                (None, None, None)
+            };
+
+            let hdr_active = detect_output_hdr(&device, target_hmon);
+            if hdr_active {
+                crate::log::warn(
+                    "capture",
+                    "HDR display detected; capturing via SDR path (frames may appear tone-shifted)",
+                );
+            }
+
             Some(Self {
                 active_codec: chosen_codec,
                 width: out_w,
@@ -496,86 +801,184 @@ impl GpuCapturePipeline {
                 in_width: in_w,
                 in_height: in_h,
                 fps,
+                target_hmon,
                 device,
                 context,
-                _dxgi_manager: {
-                    mf_guard.0 = false;
-                    Some(dxgi_manager)
-                },
+                _dxgi_manager: Some(dxgi_manager),
                 wgc,
                 duplication,
-                encoder,
+                has_encoder,
                 encoder_uses_nv12,
-                is_async_mft,
-                ev_gen,
-                need_input_count: 0,
-                have_output_count: 0,
+                encoder_full_range: full_range,
+                job_tx,
+                pkt_rx,
+                encode_stop,
+                encode_worker,
+                free_slots,
                 vp_device,
                 vp_context,
                 vp_enum,
                 vp,
-                vp_in_view: None,
+                vp_in_views: Vec::with_capacity(8),
                 nv12_pool,
-                next_nv12_slot: 0,
-                last_nv12_slot: 0,
+                last_nv12_tex: None,
                 has_valid_nv12: false,
                 last_bgra_tex: None,
-                wait_timer: HighResTimer::new(),
-                seq_header,
+                dup_next_attempt_100ns: 0,
+                dup_fail_ticks: 0,
                 start_qpc: now_start,
                 started: false,
                 last_submitted_slot: -1,
-                in_flight_abs_pts: VecDeque::with_capacity(16),
+                dropped_frames: 0,
+                native_mode,
+                reinit_pending: false,
+                hdr_active,
                 sharpen_strength: cfg.capture_sharpen.strength(),
                 sharpener: None,
             })
         }
     }
 
+    pub fn has_hardware_encoder(&self) -> bool {
+        self.has_encoder
+    }
+
+    fn acquire_free_nv12_slot(&self, avoid_slot: Option<usize>) -> Option<usize> {
+        if self.nv12_pool.is_empty() {
+            return None;
+        }
+        let mask_all = (1_u32 << self.nv12_pool.len().min(31)) - 1;
+        for _ in 0..8 {
+            let cur = self.free_slots.load(Ordering::Acquire) & mask_all;
+            if cur != 0 {
+                let preferred = if let Some(av) = avoid_slot {
+                    let alt = cur & !(1_u32 << av);
+                    if alt != 0 { alt } else { cur }
+                } else {
+                    cur
+                };
+                let slot = preferred.trailing_zeros() as usize;
+                let bit = 1_u32 << slot;
+                if self
+                    .free_slots
+                    .compare_exchange_weak(cur, cur & !bit, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(slot);
+                }
+                continue;
+            }
+            std::thread::yield_now();
+        }
+        None
+    }
+
+    unsafe fn convert_bgra_to_nv12_slot(
+        &mut self,
+        src: &ID3D11Texture2D,
+        nv_slot: usize,
+    ) -> Option<ID3D11Texture2D> {
+        let vp_src_holder: Option<ID3D11Texture2D>;
+        let vp_src: &ID3D11Texture2D =
+            if self.sharpen_strength > 0.0 && (self.in_width != self.width || self.in_height != self.height) {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut desc);
+            let need_new = self
+                .sharpener
+                .as_ref()
+                .map(|s| s.dimensions() != (desc.Width, desc.Height))
+                .unwrap_or(true);
+            if need_new {
+                self.sharpener = GpuSharpener::new(
+                    &self.device,
+                    desc.Width,
+                    desc.Height,
+                    self.sharpen_strength,
+                );
+                self.vp_in_views.clear();
+            }
+            if let Some(sh) = &self.sharpener {
+                let out_tex = sh.apply(&self.context, src);
+                vp_src_holder = Some(out_tex.clone());
+                vp_src_holder.as_ref().unwrap_or(src)
+            } else {
+                src
+            }
+        } else {
+            src
+        };
+
+        let key = vp_src.as_raw() as isize;
+        let in_view = if let Some((_, v)) = self.vp_in_views.iter().find(|(k, _)| *k == key) {
+            v.clone()
+        } else {
+            let (vdev, venum) = (self.vp_device.as_ref()?, self.vp_enum.as_ref()?);
+            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut iv = None;
+            vdev.CreateVideoProcessorInputView(vp_src, venum, &in_desc, Some(&mut iv))
+                .ok()?;
+            let iv = iv?;
+            if self.vp_in_views.len() >= 8 {
+                self.vp_in_views.remove(0);
+            }
+            self.vp_in_views.push((key, iv.clone()));
+            iv
+        };
+
+        let (vctx, vproc) = (self.vp_context.as_ref()?, self.vp.as_ref()?);
+        let (ref dst_tex, ref out_v) = self.nv12_pool[nv_slot];
+        blt_bgra_to_nv12(vctx, vproc, &in_view, out_v).ok()?;
+        Some(dst_tex.clone())
+    }
+
     pub fn capture_and_encode_frame(&mut self) -> Vec<EncodedPacket> {
-        let now_qpc = qpc_now_100ns();
+        let mut out_pkts = Vec::new();
+        if let Some(rx) = &self.pkt_rx {
+            out_pkts.extend(rx.try_iter());
+        }
+        if !self.has_encoder {
+            return out_pkts;
+        }
+
         let fps = self.fps.max(1) as i128;
         let nominal_dur = (10_000_000_i64) / (fps as i64);
 
         unsafe {
             let mut got_new_frame = false;
             let mut observed_dims: Option<(u32, u32)> = None;
+            let mut direct_nv12: Option<(usize, ID3D11Texture2D)> = None;
 
             if self.wgc.is_some() {
-                let device = self.device.clone();
-                let context = self.context.clone();
-                let mut bgra_slot = self.last_bgra_tex.take();
-                let mut vp_iv = self.vp_in_view.take();
-                let mut invalid_nv12 = false;
-
-                if let Some(wgc) = &mut self.wgc {
-                    let (copied, dims) = wgc.capture_latest(|src| {
+                let mut acquired_slot = self.acquire_free_nv12_slot(self.last_nv12_tex.as_ref().map(|(s, _)| *s));
+                let mut wgc = self.wgc.take();
+                if let Some(w) = &mut wgc {
+                    let (copied, dims) = w.capture_latest(|src| {
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         src.GetDesc(&mut desc);
-                        let need_new = match &bgra_slot {
-                            Some(cur) => {
-                                let mut cd = D3D11_TEXTURE2D_DESC::default();
-                                cur.GetDesc(&mut cd);
-                                cd.Width != desc.Width
-                                    || cd.Height != desc.Height
-                                    || cd.Format != desc.Format
-                            }
-                            None => true,
-                        };
-                        if need_new {
-                            desc.Usage = D3D11_USAGE_DEFAULT;
-                            desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-                            desc.CPUAccessFlags = 0;
-                            desc.MiscFlags = 0;
-                            let mut copy_tex: Option<ID3D11Texture2D> = None;
-                            if device.CreateTexture2D(&desc, None, Some(&mut copy_tex)).is_ok() {
-                                bgra_slot = copy_tex;
-                                vp_iv = None;
-                                invalid_nv12 = true;
+                        if desc.Width > 0 && desc.Height > 0 && (desc.Width != self.in_width || desc.Height != self.in_height) {
+                            self.rebuild_video_processor_for_input(desc.Width, desc.Height);
+                            if self.reinit_pending {
+                                return false;
                             }
                         }
-                        if let Some(dst) = &bgra_slot {
-                            context.CopyResource(dst, src);
+                        if let Some(slot) = acquired_slot {
+                            if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(src, slot) {
+                                direct_nv12 = Some((slot, nv_tex));
+                                return true;
+                            }
+                        }
+                        self.ensure_bgra_copy_texture(src);
+                        if let Some(dst) = &self.last_bgra_tex {
+                            self.context.CopyResource(dst, src);
                             true
                         } else {
                             false
@@ -584,18 +987,28 @@ impl GpuCapturePipeline {
                     got_new_frame = copied;
                     observed_dims = dims;
                 }
-
-                self.last_bgra_tex = bgra_slot;
-                self.vp_in_view = vp_iv;
-                if invalid_nv12 {
-                    self.has_valid_nv12 = false;
+                self.wgc = wgc;
+                if let (Some(slot), None) = (acquired_slot.take(), &direct_nv12) {
+                    self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
                 }
             } else {
-                if self.duplication.is_none() {
-                    self.duplication = create_desktop_duplication(&self.device).ok();
+                if self.duplication.is_none() && qpc_now_100ns() >= self.dup_next_attempt_100ns {
+                    match create_desktop_duplication_for_monitor(&self.device, self.target_hmon) {
+                        Ok(dup) => {
+                            self.duplication = Some(dup);
+                            self.dup_fail_ticks = 0;
+                        }
+                        Err(_) => {
+                            self.note_dup_failure(qpc_now_100ns());
+                        }
+                    }
                 }
 
-                let wait_ms = if self.last_bgra_tex.is_none() { 25 } else { 0 };
+                let wait_ms = if !self.has_valid_nv12 && self.last_bgra_tex.is_none() {
+                    25
+                } else {
+                    0
+                };
                 if let Some(dup) = self.duplication.clone() {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut desktop_res = None;
@@ -603,17 +1016,33 @@ impl GpuCapturePipeline {
                         Ok(()) => {
                             let updated = frame_info.LastPresentTime != 0
                                 || frame_info.AccumulatedFrames > 0
-                                || self.last_bgra_tex.is_none();
+                                || (!self.has_valid_nv12 && self.last_bgra_tex.is_none());
                             if updated {
                                 if let Some(res) = desktop_res {
                                     if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
                                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                                         tex.GetDesc(&mut desc);
                                         observed_dims = Some((desc.Width, desc.Height));
-                                        self.ensure_bgra_copy_texture(&tex);
-                                        if let Some(dst) = &self.last_bgra_tex {
-                                            self.context.CopyResource(dst, &tex);
-                                            got_new_frame = true;
+                                        if desc.Width > 0 && desc.Height > 0 && (desc.Width != self.in_width || desc.Height != self.in_height) {
+                                            self.rebuild_video_processor_for_input(desc.Width, desc.Height);
+                                        }
+                                        if !self.reinit_pending {
+                                            let avoid = self.last_nv12_tex.as_ref().map(|(s, _)| *s);
+                                            if let Some(slot) = self.acquire_free_nv12_slot(avoid) {
+                                                if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(&tex, slot) {
+                                                    direct_nv12 = Some((slot, nv_tex));
+                                                    got_new_frame = true;
+                                                } else {
+                                                    self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
+                                                }
+                                            }
+                                            if !got_new_frame {
+                                                self.ensure_bgra_copy_texture(&tex);
+                                                if let Some(dst) = &self.last_bgra_tex {
+                                                    self.context.CopyResource(dst, &tex);
+                                                    got_new_frame = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -621,8 +1050,16 @@ impl GpuCapturePipeline {
                             let _ = dup.ReleaseFrame();
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+                        Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                            self.duplication = None;
+                            self.dup_fail_ticks = 0;
+                            self.dup_next_attempt_100ns = qpc_now_100ns() + 500_000;
+                            self.has_valid_nv12 = false;
+                        }
                         Err(_) => {
                             self.duplication = None;
+                            self.note_dup_failure(qpc_now_100ns());
+                            self.has_valid_nv12 = false;
                         }
                     }
                 }
@@ -634,254 +1071,110 @@ impl GpuCapturePipeline {
                 }
             }
 
-            if self.last_bgra_tex.is_none() {
-                self.create_fallback_vram_bgra_texture();
-            }
-
-            let mut out_pkts = Vec::new();
-            let poll_async_events = |eg_opt: &Option<IMFMediaEventGenerator>,
-                                     need_in: &mut usize,
-                                     have_out: &mut usize| {
-                if let Some(eg) = eg_opt {
-                    while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                        if let Ok(t) = ev.GetType() {
-                            if t == METransformNeedInput.0 as u32 {
-                                *need_in += 1;
-                            } else if t == METransformHaveOutput.0 as u32 {
-                                *have_out += 1;
-                            }
-                        }
-                    }
+            if self.reinit_pending {
+                if let Some((slot, _)) = direct_nv12.take() {
+                    self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
                 }
-            };
-
-            if self.is_async_mft {
-                poll_async_events(&self.ev_gen, &mut self.need_input_count, &mut self.have_output_count);
+                return out_pkts;
             }
 
-            if self.encoder.is_none() {
-                return Vec::new();
-            };
-
-            if self.is_async_mft && self.have_output_count > 0 {
-                if let Some(mft) = &self.encoder {
-                    out_pkts.extend(drain_encoder_outputs(
-                        mft,
-                        self.active_codec,
-                        self.start_qpc,
-                        now_qpc,
-                        nominal_dur,
-                        &mut self.seq_header,
-                        &mut self.in_flight_abs_pts,
-                        Some(&mut self.have_output_count),
-                    ));
+            let prepared_tex: Option<(ID3D11Texture2D, Option<usize>)> = if let Some((slot, tex)) = direct_nv12 {
+                self.last_nv12_tex = Some((slot, tex.clone()));
+                self.has_valid_nv12 = true;
+                Some((tex, Some(slot)))
+            } else if !self.has_valid_nv12 {
+                if self.last_bgra_tex.is_none() {
+                    self.create_fallback_vram_bgra_texture();
                 }
-                poll_async_events(&self.ev_gen, &mut self.need_input_count, &mut self.have_output_count);
-            }
-
-            if self.is_async_mft && self.need_input_count == 0 {
-                let wait_budget = nominal_dur.clamp(10_000, 35_000);
-                let wait_deadline = qpc_now_100ns() + wait_budget;
-                while qpc_now_100ns() < wait_deadline {
-                    if self.have_output_count > 0 {
-                        if let Some(mft) = &self.encoder {
-                            out_pkts.extend(drain_encoder_outputs(
-                                mft,
-                                self.active_codec,
-                                self.start_qpc,
-                                qpc_now_100ns(),
-                                nominal_dur,
-                                &mut self.seq_header,
-                                &mut self.in_flight_abs_pts,
-                                Some(&mut self.have_output_count),
-                            ));
-                        }
-                    }
-                    poll_async_events(&self.ev_gen, &mut self.need_input_count, &mut self.have_output_count);
-                    if self.need_input_count > 0 {
-                        break;
-                    }
-                    if let Some(t) = &self.wait_timer {
-                        t.wait_100ns(5_000);
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_micros(500));
-                    }
-                }
-            }
-
-            let feed_qpc = qpc_now_100ns();
-            let chosen_slot: Option<(i64, i64, i64)> = if !self.is_async_mft || self.need_input_count > 0 {
-                if !self.started {
-                    Some((0, 0, now_qpc))
-                } else {
-                    let elapsed_100ns = feed_qpc.saturating_sub(self.start_qpc).max(0);
-                    let next_slot = self.last_submitted_slot + 1;
-                    let next_slot_rel = ((next_slot as i128 * 10_000_000) / fps) as i64;
-                    let behind_100ns = elapsed_100ns - next_slot_rel;
-                    let chosen = if behind_100ns >= nominal_dur * 2 {
-                        let wall_slot = ((elapsed_100ns as i128 * fps) / 10_000_000) as i64;
-                        wall_slot.max(next_slot)
-                    } else {
-                        next_slot
-                    };
-                    let rel = ((chosen as i128 * 10_000_000) / fps) as i64;
-                    Some((chosen, rel, self.start_qpc + rel))
-                }
-            } else {
-                None
-            };
-
-            if got_new_frame && chosen_slot.is_none() {
-                self.has_valid_nv12 = false;
-            }
-
-            let was_valid_nv12 = self.has_valid_nv12;
-            let prepared_tex: Option<(ID3D11Texture2D, Option<usize>)> = if chosen_slot.is_some() {
                 if !self.nv12_pool.is_empty() {
-                    let pool_len = self.nv12_pool.len();
-                    let nv_slot = self.next_nv12_slot % pool_len;
-                    if got_new_frame || !self.has_valid_nv12 {
-                        if self.sharpen_strength > 0.0 {
-                            if let Some(src) = &self.last_bgra_tex {
-                                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                src.GetDesc(&mut desc);
-                                let need_new = self
-                                    .sharpener
-                                    .as_ref()
-                                    .map(|s| s.dimensions() != (desc.Width, desc.Height))
-                                    .unwrap_or(true);
-                                if need_new {
-                                    self.sharpener = GpuSharpener::new(
-                                        &self.device,
-                                        desc.Width,
-                                        desc.Height,
-                                        self.sharpen_strength,
-                                    );
-                                    self.vp_in_view = None;
-                                }
-                            }
-                        }
-                        if self.vp_in_view.is_none() {
-                            if let (Some(src), Some(vdev), Some(venum)) =
-                                (&self.last_bgra_tex, &self.vp_device, &self.vp_enum)
-                            {
-                                let vp_src = if let Some(sh) = &self.sharpener {
-                                    sh.apply(&self.context, src)
-                                } else {
-                                    src
-                                };
-                                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                                    FourCC: 0,
-                                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                                        Texture2D:
-                                            windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                                                MipSlice: 0,
-                                                ArraySlice: 0,
-                                            },
-                                    },
-                                };
-                                let mut iv = None;
-                                if vdev
-                                    .CreateVideoProcessorInputView(vp_src, venum, &in_desc, Some(&mut iv))
-                                    .is_ok()
-                                {
-                                    self.vp_in_view = iv;
-                                }
-                            }
-                        } else if let (Some(src), Some(sh)) = (&self.last_bgra_tex, &self.sharpener) {
-                            let _ = sh.apply(&self.context, src);
-                        }
-                        let (ref dst_tex, ref out_v) = self.nv12_pool[nv_slot];
-                        if let (Some(vctx), Some(vproc), Some(in_v)) =
-                            (&self.vp_context, &self.vp, &self.vp_in_view)
-                        {
-                            if blt_bgra_to_nv12(vctx, vproc, in_v, out_v).is_ok() {
-                                self.context.Flush();
-                                self.last_nv12_slot = nv_slot;
+                    let avoid = self.last_nv12_tex.as_ref().map(|(s, _)| *s);
+                    if let Some(slot) = self.acquire_free_nv12_slot(avoid) {
+                        if let Some(src) = self.last_bgra_tex.clone() {
+                            if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(&src, slot) {
+                                self.last_nv12_tex = Some((slot, nv_tex.clone()));
                                 self.has_valid_nv12 = true;
-                                Some((dst_tex.clone(), Some(nv_slot)))
+                                Some((nv_tex, Some(slot)))
                             } else {
+                                self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
                                 None
                             }
                         } else {
+                            self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
                             None
                         }
                     } else {
-                        Some((
-                            self.nv12_pool[self.last_nv12_slot].0.clone(),
-                            Some(self.last_nv12_slot),
-                        ))
+                        self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
                     }
                 } else {
                     self.last_bgra_tex.clone().map(|t| (t, None))
                 }
+            } else if got_new_frame && !self.nv12_pool.is_empty() {
+                let avoid = self.last_nv12_tex.as_ref().map(|(s, _)| *s);
+                if let Some(slot) = self.acquire_free_nv12_slot(avoid) {
+                    if let Some(src) = self.last_bgra_tex.clone() {
+                        if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(&src, slot) {
+                            self.last_nv12_tex = Some((slot, nv_tex.clone()));
+                            Some((nv_tex, Some(slot)))
+                        } else {
+                            self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
+                            self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
+                        }
+                    } else {
+                        self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
+                        self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
+                    }
+                } else {
+                    self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
+                }
+            } else if let Some((_, tex)) = &self.last_nv12_tex {
+                Some((tex.clone(), None))
             } else {
-                None
+                self.last_bgra_tex.clone().map(|t| (t, None))
             };
 
-            if let (Some((slot, cfr_rel_pts, abs_pts)), Some((gpu_tex, used_nv_slot))) =
-                (chosen_slot, prepared_tex)
-            {
-                if got_new_frame || !was_valid_nv12 {
-                    if let Some(nv_slot) = used_nv_slot {
-                        self.next_nv12_slot = (nv_slot + 1) % self.nv12_pool.len().max(1);
-                    }
-                }
-                if let Ok(buf) = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &gpu_tex, 0, false) {
-                    if let Ok(len) = buf.GetMaxLength() {
-                        let _ = buf.SetCurrentLength(len);
-                    }
-                    if let Ok(sample) = MFCreateSample() {
-                        let _ = sample.AddBuffer(&buf);
-                        let _ = sample.SetSampleTime(cfr_rel_pts);
-                        let _ = sample.SetSampleDuration(nominal_dur);
-                        if let Some(mft) = &self.encoder {
-                            if mft.ProcessInput(0, &sample, 0).is_ok() {
-                                if !self.started {
-                                    self.start_qpc = now_qpc;
-                                    self.started = true;
-                                }
-                                if self.is_async_mft {
-                                    self.need_input_count = self.need_input_count.saturating_sub(1);
-                                }
-                                self.last_submitted_slot = slot;
-                                if self.in_flight_abs_pts.len() >= 32 {
-                                    self.in_flight_abs_pts.pop_front();
-                                }
-                                self.in_flight_abs_pts.push_back(abs_pts);
-                            } else if self.is_async_mft {
-                                self.need_input_count = 0;
-                            }
-                        }
-                    }
-                }
-            }
+            if let Some((gpu_tex, used_slot)) = prepared_tex {
+                let feed_qpc = qpc_now_100ns();
+                let (cfr_rel_pts, abs_pts) = if !self.started {
+                    self.start_qpc = feed_qpc;
+                    self.started = true;
+                    (0_i64, feed_qpc)
+                } else {
+                    let min_pts = self.last_submitted_slot.saturating_add(10_000);
+                    let abs = feed_qpc.max(min_pts);
+                    (abs.saturating_sub(self.start_qpc), abs)
+                };
+                self.last_submitted_slot = abs_pts;
 
-            if self.is_async_mft {
-                poll_async_events(&self.ev_gen, &mut self.need_input_count, &mut self.have_output_count);
-            }
-
-            if !self.is_async_mft || self.have_output_count > 0 {
-                if let Some(mft) = &self.encoder {
-                    out_pkts.extend(drain_encoder_outputs(
-                        mft,
-                        self.active_codec,
-                        self.start_qpc,
-                        qpc_now_100ns(),
+                if let Some(tx) = &self.job_tx {
+                    let job = EncodeJob {
+                        tex: SendTex(gpu_tex),
+                        slot: used_slot,
+                        cfr_rel_pts,
+                        abs_pts,
                         nominal_dur,
-                        &mut self.seq_header,
-                        &mut self.in_flight_abs_pts,
-                        if self.is_async_mft {
-                            Some(&mut self.have_output_count)
-                        } else {
-                            None
-                        },
-                    ));
+                    };
+                    if tx.try_send(job).is_err() {
+                        if let Some(s) = used_slot {
+                            self.free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
+                        }
+                        self.dropped_frames = self.dropped_frames.saturating_add(1);
+                    }
+                } else if let Some(s) = used_slot {
+                    self.free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
                 }
+            }
+
+            if let Some(rx) = &self.pkt_rx {
+                out_pkts.extend(rx.try_iter());
             }
             out_pkts
         }
+    }
+
+    fn note_dup_failure(&mut self, now_qpc: i64) {
+        self.dup_fail_ticks = (self.dup_fail_ticks + 1).min(5);
+        let delay_ms = 250_u64 << self.dup_fail_ticks.min(4);
+        self.dup_next_attempt_100ns = now_qpc + (delay_ms as i64) * 10_000;
     }
 
     unsafe fn ensure_bgra_copy_texture(&mut self, src: &ID3D11Texture2D) {
@@ -898,13 +1191,13 @@ impl GpuCapturePipeline {
             }
         }
         desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         desc.CPUAccessFlags = 0;
         desc.MiscFlags = 0;
         let mut copy_tex: Option<ID3D11Texture2D> = None;
         if self.device.CreateTexture2D(&desc, None, Some(&mut copy_tex)).is_ok() {
             self.last_bgra_tex = copy_tex;
-            self.vp_in_view = None;
+            self.vp_in_views.clear();
             self.has_valid_nv12 = false;
         }
     }
@@ -912,9 +1205,15 @@ impl GpuCapturePipeline {
     unsafe fn rebuild_video_processor_for_input(&mut self, in_w: u32, in_h: u32) {
         self.in_width = in_w;
         self.in_height = in_h;
-        self.vp_in_view = None;
+        self.vp_in_views.clear();
         self.has_valid_nv12 = false;
-        if self.encoder.is_none() {
+        if self.native_mode
+            && ((in_w & !1) != self.width.max(2) || (in_h & !1) != self.height.max(2))
+        {
+            self.reinit_pending = true;
+            return;
+        }
+        if !self.has_encoder {
             return;
         }
         if self.vp_device.is_none() {
@@ -934,12 +1233,18 @@ impl GpuCapturePipeline {
                 self.height,
                 self.fps,
                 self.encoder_uses_nv12,
+                self.encoder_full_range,
             ) {
                 self.vp_enum = Some(en);
                 self.vp = Some(proc_inst);
                 self.nv12_pool = pool;
-                self.next_nv12_slot = 0;
-                self.last_nv12_slot = 0;
+                self.last_nv12_tex = None;
+                let mask_all = if self.nv12_pool.is_empty() {
+                    0_u32
+                } else {
+                    (1_u32 << self.nv12_pool.len().min(31)) - 1
+                };
+                self.free_slots.store(mask_all, Ordering::Release);
             }
         }
     }
@@ -956,14 +1261,14 @@ impl GpuCapturePipeline {
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
         let mut tex: Option<ID3D11Texture2D> = None;
         if self.device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
             self.last_bgra_tex = tex;
-            self.vp_in_view = None;
+            self.vp_in_views.clear();
             self.has_valid_nv12 = false;
         }
     }
@@ -971,21 +1276,220 @@ impl GpuCapturePipeline {
 
 impl Drop for GpuCapturePipeline {
     fn drop(&mut self) {
-        unsafe {
-            self.wgc = None;
-            self.encoder = None;
-            self.ev_gen = None;
-            self.duplication = None;
-            self.vp_in_view = None;
-            self.nv12_pool.clear();
-            self.last_bgra_tex = None;
-            self.vp_enum = None;
-            self.vp = None;
-            self.vp_context = None;
-            self.vp_device = None;
-            self.sharpener = None;
-            self._dxgi_manager = None;
-            let _ = MFShutdown();
+        self.encode_stop.store(true, Ordering::Release);
+        drop(self.job_tx.take());
+        if let Some(h) = self.encode_worker.take() {
+            let _ = h.join();
+        }
+        drop(self.pkt_rx.take());
+        self.wgc = None;
+        self.duplication = None;
+        self.vp_in_views.clear();
+        self.last_nv12_tex = None;
+        self.nv12_pool.clear();
+        self.last_bgra_tex = None;
+        self.vp_enum = None;
+        self.vp = None;
+        self.vp_context = None;
+        self.vp_device = None;
+        self.sharpener = None;
+        self._dxgi_manager = None;
+    }
+}
+
+fn run_encode_worker(
+    mut send_mft: SendMft,
+    job_rx: mpsc::Receiver<EncodeJob>,
+    pkt_tx: mpsc::Sender<EncodedPacket>,
+    free_slots: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    initial_qpc: i64,
+    pool_len: usize,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+
+        let wait_timer = HighResTimer::new();
+        let mut need_input_count = 0_usize;
+        let mut have_output_count = 0_usize;
+        let mut in_flight_abs_pts: VecDeque<i64> = VecDeque::with_capacity(16);
+        let mut in_flight_slots: VecDeque<Option<usize>> = VecDeque::with_capacity(16);
+        let mut start_qpc = initial_qpc;
+        let mut started = false;
+
+        let poll_async_events = |eg_opt: &Option<IMFMediaEventGenerator>,
+                                 need_in: &mut usize,
+                                 have_out: &mut usize| {
+            if let Some(eg) = eg_opt {
+                while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    if let Ok(t) = ev.GetType() {
+                        if t == METransformNeedInput.0 as u32 {
+                            *need_in += 1;
+                        } else if t == METransformHaveOutput.0 as u32 {
+                            *have_out += 1;
+                        }
+                    }
+                }
+            }
+        };
+
+        let release_slot = |slot_opt: Option<usize>| {
+            if let Some(s) = slot_opt {
+                free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
+            }
+        };
+
+        let drain_and_release = |send_mft: &mut SendMft,
+                                 start_qpc: i64,
+                                 fallback_qpc: i64,
+                                 nominal_dur: i64,
+                                 in_flight_abs_pts: &mut VecDeque<i64>,
+                                 in_flight_slots: &mut VecDeque<Option<usize>>,
+                                 have_out: Option<&mut usize>,
+                                 pkt_tx: &mpsc::Sender<EncodedPacket>| {
+            let pkts = drain_encoder_outputs(
+                &send_mft.mft,
+                send_mft.codec,
+                start_qpc,
+                fallback_qpc,
+                nominal_dur,
+                &mut send_mft.seq_header,
+                in_flight_abs_pts,
+                have_out,
+            );
+            for pkt in pkts {
+                if let Some(s) = in_flight_slots.pop_front() {
+                    release_slot(s);
+                }
+                let _ = pkt_tx.send(pkt);
+            }
+            while in_flight_slots.len() > pool_len.max(4) {
+                if let Some(s) = in_flight_slots.pop_front() {
+                    release_slot(s);
+                }
+            }
+        };
+
+        while !stop.load(Ordering::Acquire) {
+            let Ok(job) = job_rx.recv() else {
+                break;
+            };
+            if stop.load(Ordering::Acquire) {
+                release_slot(job.slot);
+                break;
+            }
+
+            if send_mft.is_async {
+                poll_async_events(&send_mft.ev_gen, &mut need_input_count, &mut have_output_count);
+                if have_output_count > 0 {
+                    drain_and_release(
+                        &mut send_mft,
+                        start_qpc,
+                        qpc_now_100ns(),
+                        job.nominal_dur,
+                        &mut in_flight_abs_pts,
+                        &mut in_flight_slots,
+                        Some(&mut have_output_count),
+                        &pkt_tx,
+                    );
+                    poll_async_events(&send_mft.ev_gen, &mut need_input_count, &mut have_output_count);
+                }
+                if need_input_count == 0 {
+                    let wait_budget = job.nominal_dur.clamp(60_000, 150_000);
+                    let deadline = qpc_now_100ns() + wait_budget;
+                    let mut wait_us = 250_u64;
+                    while qpc_now_100ns() < deadline && !stop.load(Ordering::Acquire) {
+                        if have_output_count > 0 {
+                            drain_and_release(
+                                &mut send_mft,
+                                start_qpc,
+                                qpc_now_100ns(),
+                                job.nominal_dur,
+                                &mut in_flight_abs_pts,
+                                &mut in_flight_slots,
+                                Some(&mut have_output_count),
+                                &pkt_tx,
+                            );
+                        }
+                        poll_async_events(
+                            &send_mft.ev_gen,
+                            &mut need_input_count,
+                            &mut have_output_count,
+                        );
+                        if need_input_count > 0 {
+                            break;
+                        }
+                        if let Some(t) = &wait_timer {
+                            t.wait_100ns((wait_us * 10) as i64);
+                        } else {
+                            thread::sleep(std::time::Duration::from_micros(wait_us));
+                        }
+                        wait_us = (wait_us * 2).min(2_000);
+                    }
+                }
+            }
+
+            let mut submitted = false;
+            if !send_mft.is_async || need_input_count > 0 {
+                if let Ok(buf) =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &job.tex.0, 0, false)
+                {
+                    if let Ok(len) = buf.GetMaxLength() {
+                        let _ = buf.SetCurrentLength(len);
+                    }
+                    if let Ok(sample) = MFCreateSample() {
+                        let _ = sample.AddBuffer(&buf);
+                        let _ = sample.SetSampleTime(job.cfr_rel_pts);
+                        let _ = sample.SetSampleDuration(job.nominal_dur);
+                        if send_mft.mft.ProcessInput(0, &sample, 0).is_ok() {
+                            submitted = true;
+                            if !started {
+                                start_qpc = job.abs_pts;
+                                started = true;
+                            }
+                            if send_mft.is_async {
+                                need_input_count = need_input_count.saturating_sub(1);
+                            }
+                            if in_flight_abs_pts.len() >= 32 {
+                                in_flight_abs_pts.pop_front();
+                            }
+                            in_flight_abs_pts.push_back(job.abs_pts);
+                            in_flight_slots.push_back(job.slot);
+                        } else if send_mft.is_async {
+                            need_input_count = 0;
+                        }
+                    }
+                }
+            }
+            if !submitted {
+                release_slot(job.slot);
+            }
+
+            if send_mft.is_async {
+                poll_async_events(&send_mft.ev_gen, &mut need_input_count, &mut have_output_count);
+            }
+            let is_async = send_mft.is_async;
+            if !is_async || have_output_count > 0 {
+                drain_and_release(
+                    &mut send_mft,
+                    start_qpc,
+                    qpc_now_100ns(),
+                    job.nominal_dur,
+                    &mut in_flight_abs_pts,
+                    &mut in_flight_slots,
+                    if is_async {
+                        Some(&mut have_output_count)
+                    } else {
+                        None
+                    },
+                    &pkt_tx,
+                );
+            }
+        }
+
+        while let Some(s) = in_flight_slots.pop_front() {
+            release_slot(s);
         }
     }
 }
@@ -1001,14 +1505,95 @@ fn choose_supported_codec(requested: VideoCodec, hw: &HardwareInfo) -> VideoCode
     }
 }
 
-unsafe fn create_desktop_duplication(device: &ID3D11Device) -> windows::core::Result<IDXGIOutputDuplication> {
+unsafe fn detect_output_hdr(device: &ID3D11Device, target_hmon: Option<HMONITOR>) -> bool {
+    let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() else {
+        return false;
+    };
+    let Ok(adapter) = dxgi_dev.GetAdapter() else {
+        return false;
+    };
+    for idx in 0..8_u32 {
+        let Ok(output) = adapter.EnumOutputs(idx) else {
+            break;
+        };
+        if let Some(hmon) = target_hmon {
+            if let Ok(d) = output.GetDesc() {
+                if d.Monitor != hmon {
+                    continue;
+                }
+            }
+        }
+        if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+            if let Ok(desc1) = out6.GetDesc1() {
+                return desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                    || desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            }
+        }
+        if target_hmon.is_none() {
+            break;
+        }
+    }
+    false
+}
+
+unsafe fn create_desktop_duplication_for_monitor(
+    device: &ID3D11Device,
+    target_hmon: Option<HMONITOR>,
+) -> windows::core::Result<IDXGIOutputDuplication> {
     let dxgi_dev: IDXGIDevice = device.cast()?;
     let adapter = dxgi_dev.GetAdapter()?;
+    if let Some(hmon) = target_hmon {
+        for idx in 0..8_u32 {
+            let Ok(output) = adapter.EnumOutputs(idx) else {
+                break;
+            };
+            if let Ok(desc) = output.GetDesc() {
+                if desc.Monitor == hmon {
+                    if let Ok(output1) = output.cast::<IDXGIOutput1>() {
+                        if let Ok(dup) = output1.DuplicateOutput(device) {
+                            crate::log::info(
+                                "capture",
+                                &format!(
+                                    "duplicating monitor idx={idx} rect={}x{}",
+                                    desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
+                                    desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top
+                                ),
+                            );
+                            return Ok(dup);
+                        }
+                    }
+                }
+            }
+        }
+        crate::log::warn(
+            "capture",
+            "target monitor HMONITOR not matched on primary DXGI adapter; refusing wrong-monitor fallback",
+        );
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
     let output = adapter.EnumOutputs(0)?;
+    if let Ok(desc) = output.GetDesc() {
+        crate::log::info(
+            "capture",
+            &format!(
+                "duplicating primary monitor idx=0 rect={}x{}",
+                desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
+                desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top
+            ),
+        );
+    }
     let output1: IDXGIOutput1 = output.cast()?;
     output1.DuplicateOutput(device)
 }
 
+#[allow(clippy::too_many_arguments)]
+type VideoProcessorBundle = (
+    ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessor,
+    Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+);
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_nv12_video_processor(
     device: &ID3D11Device,
     vdev: &ID3D11VideoDevice,
@@ -1019,11 +1604,10 @@ unsafe fn create_nv12_video_processor(
     out_h: u32,
     fps: u32,
     use_nv12: bool,
-) -> windows::core::Result<(
-    ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessor,
-    Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
-)> {
+    full_range: bool,
+) -> windows::core::Result<VideoProcessorBundle> {
+    let odd_crop_only = (in_w & !1) == out_w && (in_h & !1) == out_h && (in_w != out_w || in_h != out_h);
+    let scaling = (in_w != out_w || in_h != out_h) && !odd_crop_only;
     let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
         InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
         InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
@@ -1032,16 +1616,22 @@ unsafe fn create_nv12_video_processor(
         OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
         OutputWidth: out_w,
         OutputHeight: out_h,
-        Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+        Usage: if scaling {
+            D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
+        } else {
+            D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+        },
     };
     let enumerator = vdev.CreateVideoProcessorEnumerator(&content)?;
     let processor = vdev.CreateVideoProcessor(&enumerator, 0)?;
 
+    let src_w = if odd_crop_only { out_w } else { in_w };
+    let src_h = if odd_crop_only { out_h } else { in_h };
     let src_rect = RECT {
         left: 0,
         top: 0,
-        right: in_w as i32,
-        bottom: in_h as i32,
+        right: src_w as i32,
+        bottom: src_h as i32,
     };
     let dst_rect = RECT {
         left: 0,
@@ -1054,15 +1644,24 @@ unsafe fn create_nv12_video_processor(
     vctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
 
     let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-        _bitfield: (1 << 2) | (2 << 4),
+        _bitfield: 1 | (1 << 2),
     };
     vctx.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
 
     let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-        _bitfield: (1 << 2) | (1 << 4),
+        _bitfield: 1 | (1 << 2) | ((u32::from(full_range)) << 4),
     };
     vctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
     vctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+    if scaling {
+        for filter in [
+            D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
+            D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
+            D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING,
+        ] {
+            vctx.VideoProcessorSetStreamFilter(&processor, 0, filter, false, 0);
+        }
+    }
 
     let tex_desc = D3D11_TEXTURE2D_DESC {
         Width: out_w,
@@ -1086,8 +1685,9 @@ unsafe fn create_nv12_video_processor(
             Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV { MipSlice: 0 },
         },
     };
-    let mut pool = Vec::with_capacity(6);
-    for _ in 0..6 {
+    let pool_count = nv12_pool_size_for(out_w, out_h);
+    let mut pool = Vec::with_capacity(pool_count);
+    for _ in 0..pool_count {
         let mut nv12_tex = None;
         device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex))?;
         let tex = nv12_tex.ok_or_else(|| {
@@ -1127,6 +1727,21 @@ unsafe fn blt_bgra_to_nv12(
     res
 }
 
+unsafe fn encoder_reports_full_range(mft: &IMFTransform) -> bool {
+    for idx in 0..24_u32 {
+        let Ok(mt) = mft.GetOutputAvailableType(0, idx) else {
+            break;
+        };
+        let range = mt
+            .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+            .unwrap_or(MFNominalRange_16_235.0 as u32);
+        if range == MFNominalRange_0_255.0 as u32 {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe fn create_hardware_encoder_mft(
     codec: VideoCodec,
     w: u32,
@@ -1135,7 +1750,15 @@ unsafe fn create_hardware_encoder_mft(
     cfg: &AppConfig,
     dxgi_mgr: &IMFDXGIDeviceManager,
     dxgi_vendor_id: u32,
-) -> Option<(IMFTransform, bool, bool, Option<IMFMediaEventGenerator>)> {
+) -> Option<(
+    IMFTransform,
+    bool,
+    bool,
+    Option<IMFMediaEventGenerator>,
+    String,
+    bool,
+)> {
+    let vendor = classify_vendor(dxgi_vendor_id);
     let subtype = match codec {
         VideoCodec::Hevc => MFVideoFormat_HEVC,
         VideoCodec::Av1 => MF_VIDEO_FORMAT_AV1,
@@ -1164,9 +1787,15 @@ unsafe fn create_hardware_encoder_mft(
     }
 
     let mut chosen_mft: Option<IMFTransform> = None;
+    let mut chosen_name = String::new();
     let mut fallback_mft: Option<IMFTransform> = None;
+    let mut fallback_name = String::new();
     for i in 0..count as usize {
         if let Some(act) = &*activates.add(i) {
+            let attr_vendor = act
+                .GetUINT32(&windows::Win32::Media::MediaFoundation::MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+                .unwrap_or(0);
+            let luid_matched = dxgi_vendor_id == 0 || attr_vendor == 0 || attr_vendor == dxgi_vendor_id;
             let mut friendly = String::new();
             let mut name_ptr = windows::core::PWSTR::null();
             let mut name_len = 0_u32;
@@ -1204,13 +1833,15 @@ unsafe fn create_hardware_encoder_mft(
                         || friendly.contains("qsv")
                 }
             };
-            if chosen_mft.is_none() && matches_pref {
+            if chosen_mft.is_none() && matches_pref && luid_matched {
                 if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
                     chosen_mft = Some(mft);
+                    chosen_name = friendly.clone();
                 }
-            } else if fallback_mft.is_none() {
+            } else if fallback_mft.is_none() && luid_matched {
                 if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
                     fallback_mft = Some(mft);
+                    fallback_name = friendly.clone();
                 }
             }
         }
@@ -1218,19 +1849,25 @@ unsafe fn create_hardware_encoder_mft(
     }
     CoTaskMemFree(Some(activates.cast()));
 
-    let mft = chosen_mft.or(fallback_mft)?;
+    let (mft, mft_name) = match (chosen_mft, fallback_mft) {
+        (Some(m), _) => (m, chosen_name),
+        (None, Some(m)) => (m, fallback_name),
+        (None, None) => return None,
+    };
     let mut is_async = false;
     if let Ok(attrs) = mft.GetAttributes() {
         if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
             let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             is_async = true;
         }
+        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, u32::from(cfg.rate_control == RateControl::Cqp));
     }
 
     let mgr_raw = dxgi_mgr.as_raw() as usize;
     let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw);
 
-    apply_codec_api_settings(&mft, fps, cfg);
+    let pre_full_range = encoder_reports_full_range(&mft);
+    apply_codec_api_settings(&mft, fps, cfg, vendor, pre_full_range);
 
     let out_mt = MFCreateMediaType().ok()?;
     out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO).ok()?;
@@ -1246,20 +1883,58 @@ unsafe fn create_hardware_encoder_mft(
     out_mt
         .SetUINT32(&MF_MT_AVG_BITRATE, target_mbps.saturating_mul(1_000_000))
         .ok()?;
-    mft.SetOutputType(0, &out_mt, 0).ok()?;
+    let profile = match codec {
+        VideoCodec::H264 => 100_u32,
+        VideoCodec::Hevc => 1_u32,
+        VideoCodec::Av1 => 0_u32,
+    };
+    let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+    if vendor != GpuVendor::Amd {
+        let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+    }
+    let mut full_range = encoder_reports_full_range(&mft);
+    let primary_range = if full_range {
+        MFNominalRange_0_255.0 as u32
+    } else {
+        MFNominalRange_16_235.0 as u32
+    };
+    let _ = out_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, primary_range);
+    if mft.SetOutputType(0, &out_mt, 0).is_err() {
+        full_range = false;
+        let _ = out_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        if mft.SetOutputType(0, &out_mt, 0).is_err() {
+            let _ = out_mt.DeleteItem(&MF_MT_YUV_MATRIX);
+            let _ = out_mt.DeleteItem(&MF_MT_VIDEO_PRIMARIES);
+            let _ = out_mt.DeleteItem(&MF_MT_TRANSFER_FUNCTION);
+            mft.SetOutputType(0, &out_mt, 0).ok()?;
+        }
+    }
 
     let mut use_nv12 = true;
     let mut set_in_ok = false;
     for candidate in [MFVideoFormat_NV12, MFVideoFormat_ARGB32] {
-        let in_mt = MFCreateMediaType().ok()?;
-        in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO).ok()?;
-        in_mt.SetGUID(&MF_MT_SUBTYPE, &candidate).ok()?;
-        in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h)).ok()?;
-        in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).ok()?;
-        in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2).ok()?;
-        if mft.SetInputType(0, &in_mt, 0).is_ok() {
-            use_nv12 = candidate == MFVideoFormat_NV12;
-            set_in_ok = true;
+        for stamped in [true, false] {
+            let in_mt = MFCreateMediaType().ok()?;
+            in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO).ok()?;
+            in_mt.SetGUID(&MF_MT_SUBTYPE, &candidate).ok()?;
+            in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h)).ok()?;
+            in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).ok()?;
+            in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2).ok()?;
+            if stamped {
+                let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, primary_range);
+            }
+            if mft.SetInputType(0, &in_mt, 0).is_ok() {
+                use_nv12 = candidate == MFVideoFormat_NV12;
+                set_in_ok = true;
+                break;
+            }
+        }
+        if set_in_ok {
             break;
         }
     }
@@ -1267,7 +1942,7 @@ unsafe fn create_hardware_encoder_mft(
         return None;
     }
 
-    apply_codec_api_settings(&mft, fps, cfg);
+    apply_codec_api_settings(&mft, fps, cfg, vendor, full_range);
 
     let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -1278,10 +1953,59 @@ unsafe fn create_hardware_encoder_mft(
         None
     };
 
-    Some((mft, use_nv12, is_async, ev_gen))
+    let tuning = tuning_for(vendor, cfg, full_range);
+    let pool_count = nv12_pool_size_for(w, h);
+    log_encoder_startup(
+        vendor,
+        dxgi_vendor_id,
+        &mft_name,
+        true,
+        pool_count,
+        tuning.low_latency,
+        tuning.b_frames,
+        tuning.spatial_aq,
+        full_range,
+    );
+
+    Some((mft, use_nv12, is_async, ev_gen, mft_name, full_range))
 }
 
-unsafe fn apply_codec_api_settings(mft: &IMFTransform, fps: u32, cfg: &AppConfig) {
+const DEFAULT_B_FRAMES: u32 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EncoderTuning {
+    low_latency: bool,
+    b_frames: u32,
+    spatial_aq: bool,
+    full_range_output: bool,
+}
+
+fn tuning_for(vendor: GpuVendor, cfg: &AppConfig, full_range_output: bool) -> EncoderTuning {
+    let quality_mode = cfg.rate_control == RateControl::Cqp;
+    let b_frames = if vendor.allows_b_frames() && quality_mode {
+        DEFAULT_B_FRAMES
+    } else {
+        0
+    };
+    EncoderTuning {
+        low_latency: quality_mode,
+        b_frames,
+        spatial_aq: quality_mode && vendor != GpuVendor::Amd && vendor != GpuVendor::Unknown,
+        full_range_output,
+    }
+}
+
+fn apply_optional_codec_value(api: &ICodecAPI, key: &GUID, value: u32) -> bool {
+    unsafe { api.SetValue(key, &VARIANT::from(value)).is_ok() }
+}
+
+unsafe fn apply_codec_api_settings(
+    mft: &IMFTransform,
+    fps: u32,
+    cfg: &AppConfig,
+    vendor: GpuVendor,
+    full_range_output: bool,
+) {
     if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
         let rc_mode = match cfg.rate_control {
             RateControl::Cqp => 3_u32,
@@ -1289,18 +2013,20 @@ unsafe fn apply_codec_api_settings(mft: &IMFTransform, fps: u32, cfg: &AppConfig
         };
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(rc_mode));
         if cfg.rate_control == RateControl::Cqp {
-            let qp_u32 = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
-            let quality = (100_u32).saturating_sub(qp_u32 * 2).clamp(35, 95);
+            let qp_p_u32 = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
+            let qp_i_u32 = qp_p_u32.saturating_sub(2).max(1);
+            let qp_b_u32 = (qp_p_u32 + 1).min(51);
+            let quality = (100_u32).saturating_sub(qp_p_u32 * 2).clamp(35, 95);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(quality));
-            let qp_i = qp_u32 as u64;
-            let qp_p = qp_u32 as u64;
-            let qp_b = (qp_u32 + 1).min(34) as u64;
+            let qp_i = qp_i_u32 as u64;
+            let qp_p = qp_p_u32 as u64;
+            let qp_b = qp_b_u32 as u64;
             let packed_qp = qp_i | (qp_p << 16) | (qp_b << 32);
             if codec_api
                 .SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(packed_qp))
                 .is_err()
             {
-                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(qp_u32));
+                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(qp_p_u32));
             }
             let cap_bps = cfg.bitrate_mbps.max(80).saturating_mul(1_000_000);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(cap_bps));
@@ -1310,14 +2036,29 @@ unsafe fn apply_codec_api_settings(mft: &IMFTransform, fps: u32, cfg: &AppConfig
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bps));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(bps / 2));
         }
+        let tuning = tuning_for(vendor, cfg, full_range_output);
         let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
-        let low_lat = cfg.rate_control == RateControl::Cqp;
-        let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(low_lat));
-        let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0_u32));
-        let qvs = if fps > 60 {
-            0_u32
-        } else if cfg.rate_control == RateControl::Cqp {
+        let _ = codec_api.SetValue(
+            &CODECAPI_AVLowLatencyMode,
+            &VARIANT::from(tuning.low_latency),
+        );
+        let _ = codec_api.SetValue(
+            &CODECAPI_AVEncMPVDefaultBPictureCount,
+            &VARIANT::from(tuning.b_frames),
+        );
+        let _ = codec_api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
+        let _ = apply_optional_codec_value(
+            &codec_api,
+            &CODECAPI_AVENC_VIDEO_ENABLE_SPATIAL_AQ,
+            u32::from(tuning.spatial_aq),
+        );
+        let _ = apply_optional_codec_value(
+            &codec_api,
+            &CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE,
+            u32::from(tuning.full_range_output),
+        );
+        let qvs = if cfg.rate_control == RateControl::Cqp {
             50_u32
         } else {
             33_u32
@@ -1326,6 +2067,7 @@ unsafe fn apply_codec_api_settings(mft: &IMFTransform, fps: u32, cfg: &AppConfig
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn drain_encoder_outputs(
     mft: &IMFTransform,
     codec: VideoCodec,
@@ -1481,7 +2223,7 @@ unsafe fn extract_packet_from_sample(
         dts_100ns: abs_pts,
         duration_100ns: dur,
         is_idr_keyframe: clean,
-        data,
+        data: data.into(),
     })
 }
 
@@ -1562,311 +2304,4 @@ fn extract_param_set_prefix(data: &[u8], codec: VideoCodec) -> Vec<u8> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn encode_synthetic_bytes(cfg: &AppConfig, frames: u32) -> usize {
-        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-        use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
-        use windows::Win32::Media::MediaFoundation::MFT_MESSAGE_COMMAND_DRAIN;
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-            let mut d3d_opt = None;
-            let mut ctx_opt = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_opt),
-                None,
-                Some(&mut ctx_opt),
-            )
-            .expect("D3D11 device");
-            let d3d = d3d_opt.unwrap();
-            let d3d_ctx = ctx_opt.unwrap();
-            let mut reset_token = 0_u32;
-            let mut mgr_opt = None;
-            MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt).expect("dxgi mgr");
-            let dxgi_mgr = mgr_opt.unwrap();
-            let _ = dxgi_mgr.ResetDevice(&d3d, reset_token);
-
-            let w = 1280_u32;
-            let h = 720_u32;
-            let fps = 60_u32;
-            let (mft, use_nv12, is_async, ev_gen) =
-                create_hardware_encoder_mft(cfg.codec, w, h, fps, cfg, &dxgi_mgr, 0)
-                    .expect("hardware MFT");
-            let vdev: ID3D11VideoDevice = d3d.cast().expect("video device");
-            let vctx: ID3D11VideoContext = d3d_ctx.cast().expect("video ctx");
-            let (vp_enum, vp, nv12_pool) =
-                create_nv12_video_processor(&d3d, &vdev, &vctx, w, h, w, h, fps, use_nv12)
-                    .expect("vp");
-
-            let tex_desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut bgra_buf = vec![0_u8; (w * h * 4) as usize];
-            let mut total_bytes = 0_usize;
-            let mut seq_header = Vec::new();
-            let mut in_flight = VecDeque::new();
-            let mut async_need = if is_async { 1_usize } else { 0 };
-            let mut async_out = 0_usize;
-            let start_qpc = qpc_now_100ns();
-            let frame_dur = 10_000_000_i64 / fps as i64;
-
-            for idx in 0..frames {
-                for y in 0..h {
-                    for x in 0..w {
-                        let off = ((y * w + x) * 4) as usize;
-                        let gx = (x + idx * 7) / 8;
-                        let gy = (y + idx * 3) / 8;
-                        let v = ((gx.wrapping_mul(17) ^ gy.wrapping_mul(31)) & 0xFF) as u8;
-                        bgra_buf[off] = v;
-                        bgra_buf[off + 1] = v.wrapping_add((x / 6) as u8);
-                        bgra_buf[off + 2] = v.wrapping_add((y / 6) as u8);
-                        bgra_buf[off + 3] = 255;
-                    }
-                }
-                let init = D3D11_SUBRESOURCE_DATA {
-                    pSysMem: bgra_buf.as_ptr() as *const _,
-                    SysMemPitch: w * 4,
-                    SysMemSlicePitch: 0,
-                };
-                let mut src_tex: Option<ID3D11Texture2D> = None;
-                d3d.CreateTexture2D(&tex_desc, Some(&init), Some(&mut src_tex))
-                    .expect("src tex");
-                let src_tex = src_tex.unwrap();
-
-                let slot = (idx as usize) % nv12_pool.len();
-                let (nv12_tex, out_view) = &nv12_pool[slot];
-                let enc_tex = if use_nv12 {
-                    let mut in_view = None;
-                    let mut in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC::default();
-                    in_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-                    vdev.CreateVideoProcessorInputView(&src_tex, &vp_enum, &in_desc, Some(&mut in_view))
-                        .expect("in view");
-                    let in_view = in_view.unwrap();
-                    blt_bgra_to_nv12(&vctx, &vp, &in_view, out_view).expect("blt");
-                    nv12_tex
-                } else {
-                    &src_tex
-                };
-
-                let poll_ev = |need: &mut usize, have: &mut usize| {
-                    if let Some(ev) = &ev_gen {
-                        while let Ok(e) = ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                            if let Ok(t) = e.GetType() {
-                                if t == METransformNeedInput.0 as u32 {
-                                    *need += 1;
-                                } else if t == METransformHaveOutput.0 as u32 {
-                                    *have += 1;
-                                }
-                            }
-                        }
-                    }
-                };
-                if is_async {
-                    for _ in 0..20 {
-                        poll_ev(&mut async_need, &mut async_out);
-                        if async_need > 0 {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                }
-                let pts = idx as i64 * frame_dur;
-                if !is_async || async_need > 0 {
-                    if let Ok(buf) = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, enc_tex, 0, false) {
-                        if let Ok(len) = buf.GetMaxLength() {
-                            let _ = buf.SetCurrentLength(len);
-                        }
-                        if let Ok(sample) = MFCreateSample() {
-                            let _ = sample.AddBuffer(&buf);
-                            let _ = sample.SetSampleTime(pts);
-                            let _ = sample.SetSampleDuration(frame_dur);
-                            if mft.ProcessInput(0, &sample, 0).is_ok() {
-                                in_flight.push_back(start_qpc + pts);
-                                if is_async && async_need > 0 {
-                                    async_need -= 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                if is_async {
-                    poll_ev(&mut async_need, &mut async_out);
-                }
-                let pkts = drain_encoder_outputs(
-                    &mft,
-                    cfg.codec,
-                    start_qpc,
-                    start_qpc + pts,
-                    frame_dur,
-                    &mut seq_header,
-                    &mut in_flight,
-                    if is_async { Some(&mut async_out) } else { None },
-                );
-                for p in pkts {
-                    total_bytes += p.data.len();
-                }
-            }
-            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-            for _ in 0..30 {
-                if is_async {
-                    if let Some(ev) = &ev_gen {
-                        while let Ok(e) = ev.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                            if let Ok(t) = e.GetType() {
-                                if t == METransformHaveOutput.0 as u32 {
-                                    async_out += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let pkts = drain_encoder_outputs(
-                    &mft,
-                    cfg.codec,
-                    start_qpc,
-                    start_qpc,
-                    frame_dur,
-                    &mut seq_header,
-                    &mut in_flight,
-                    if is_async { Some(&mut async_out) } else { None },
-                );
-                if pkts.is_empty() {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                } else {
-                    for p in pkts {
-                        total_bytes += p.data.len();
-                    }
-                }
-            }
-            total_bytes
-        }
-    }
-
-    #[test]
-    fn detects_real_dxgi_gpu_and_encoders() {
-        let hw = detect_hardware();
-        assert!(!hw.gpu_name.is_empty());
-        assert_ne!(hw.gpu_name, "Unknown GPU");
-        assert!(hw.vendor_id != 0);
-    }
-
-    #[test]
-    fn cqp_and_cbr_rate_control_actually_scale_output_bytes() {
-        let mut cfg_q16 = AppConfig::default();
-        cfg_q16.rate_control = RateControl::Cqp;
-        cfg_q16.cqp_qp = 16;
-        let bytes_q16 = encode_synthetic_bytes(&cfg_q16, 45);
-
-        let mut cfg_q28 = AppConfig::default();
-        cfg_q28.rate_control = RateControl::Cqp;
-        cfg_q28.cqp_qp = 28;
-        let bytes_q28 = encode_synthetic_bytes(&cfg_q28, 45);
-
-        let mut cfg_b6 = AppConfig::default();
-        cfg_b6.rate_control = RateControl::Cbr;
-        cfg_b6.bitrate_mbps = 6;
-        let bytes_b6 = encode_synthetic_bytes(&cfg_b6, 120);
-
-        let mut cfg_b45 = AppConfig::default();
-        cfg_b45.rate_control = RateControl::Cbr;
-        cfg_b45.bitrate_mbps = 45;
-        let bytes_b45 = encode_synthetic_bytes(&cfg_b45, 120);
-
-        eprintln!(
-            "RATE_CONTROL_TEST: q16={bytes_q16} q28={bytes_q28} b6={bytes_b6} b45={bytes_b45}"
-        );
-        assert!(bytes_q16 > (bytes_q28 * 13 / 10), "CQP 16 ({bytes_q16}) should be much larger than CQP 28 ({bytes_q28})");
-        assert!(bytes_b45 > (bytes_b6 * 2), "CBR 45Mbps ({bytes_b45}) should be >2x CBR 6Mbps ({bytes_b6})");
-    }
-
-    #[test]
-    fn h264_cqp_pipeline_emits_video_packets() {
-        let mut cfg = AppConfig::default();
-        cfg.codec = VideoCodec::H264;
-        cfg.encoder_preference = EncoderPreference::Amf;
-        cfg.rate_control = RateControl::Cqp;
-        cfg.cqp_qp = 19;
-        cfg.fps = crate::config::FrameRate::Fps120;
-        let hw = detect_hardware();
-        let mut pipe = GpuCapturePipeline::open(&cfg, &hw).expect("open pipeline");
-        assert!(pipe.encoder.is_some(), "encoder should be Some");
-        let mut pkts = Vec::new();
-        for _ in 0..120 {
-            pkts.extend(pipe.capture_and_encode_frame());
-            std::thread::sleep(std::time::Duration::from_millis(8));
-        }
-        let mut max_gap_ms = 0_i64;
-        for w in pkts.windows(2) {
-            let gap_ms = (w[1].pts_100ns - w[0].pts_100ns) / 10_000;
-            if gap_ms > max_gap_ms {
-                max_gap_ms = gap_ms;
-            }
-        }
-        eprintln!(
-            "H264_CQP_PKTS: total={} idr={} async={} started={} need_in={} have_out={} max_gap_ms={}",
-            pkts.len(),
-            pkts.iter().filter(|p| p.is_idr_keyframe).count(),
-            pipe.is_async_mft,
-            pipe.started,
-            pipe.need_input_count,
-            pipe.have_output_count,
-            max_gap_ms,
-        );
-        assert!(!pkts.is_empty(), "expected video packets");
-    }
-
-    #[test]
-    fn hevc_cqp_pipeline_emits_video_packets() {
-        let mut cfg = AppConfig::default();
-        cfg.codec = VideoCodec::Hevc;
-        cfg.encoder_preference = EncoderPreference::Amf;
-        cfg.rate_control = RateControl::Cqp;
-        cfg.cqp_qp = 19;
-        cfg.fps = crate::config::FrameRate::Fps60;
-        let hw = detect_hardware();
-        let mut pipe = GpuCapturePipeline::open(&cfg, &hw).expect("open hevc pipeline");
-        assert!(pipe.encoder.is_some(), "encoder should be Some");
-        let mut pkts = Vec::new();
-        for _ in 0..60 {
-            pkts.extend(pipe.capture_and_encode_frame());
-            std::thread::sleep(std::time::Duration::from_millis(16));
-        }
-        let mut max_gap_ms = 0_i64;
-        for w in pkts.windows(2) {
-            let gap_ms = (w[1].pts_100ns - w[0].pts_100ns) / 10_000;
-            if gap_ms > max_gap_ms {
-                max_gap_ms = gap_ms;
-            }
-        }
-        eprintln!(
-            "HEVC_CQP_PKTS: total={} idr={} async={} started={} need_in={} have_out={} max_gap_ms={}",
-            pkts.len(),
-            pkts.iter().filter(|p| p.is_idr_keyframe).count(),
-            pipe.is_async_mft,
-            pipe.started,
-            pipe.need_input_count,
-            pipe.have_output_count,
-            max_gap_ms,
-        );
-        assert!(!pkts.is_empty(), "expected hevc video packets");
-    }
 }

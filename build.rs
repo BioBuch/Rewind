@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -94,7 +94,7 @@ fn compress_lzms(data: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-fn embed_windows_metadata(out_dir: &PathBuf) {
+fn embed_windows_metadata(out_dir: &Path) {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -147,8 +147,10 @@ fn embed_windows_metadata(out_dir: &PathBuf) {
             ico.extend_from_slice(&0_u16.to_le_bytes());
             ico.extend_from_slice(&1_u16.to_le_bytes());
             ico.extend_from_slice(&1_u16.to_le_bytes());
-            ico.push(0); // 256px width
-            ico.push(0); // 256px height
+            ico.push(0);
+
+            ico.push(0);
+
             ico.push(0);
             ico.push(0);
             ico.extend_from_slice(&1_u16.to_le_bytes());

@@ -32,7 +32,7 @@
       "license": "https://www.gnu.org/licenses/gpl-3.0.html",
       "url": "https://biobuch.github.io/Rewind/",
       "downloadUrl": "https://github.com/BioBuch/Rewind/releases/latest/download/Rewind-Setup-x64.exe",
-      "softwareVersion": "1.3.2",
+      "softwareVersion": "1.4.0",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     }
   ]
@@ -109,7 +109,7 @@
     <section class="pt-16 pb-10 text-center">
       <div class="badge badge-outline border-zinc-800 bg-zinc-900/70 text-zinc-300 gap-2 py-3 px-3.5 text-xs font-medium">
         <span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]"></span>
-        <span id="version-badge">v1.3.2 • Windows 11 x64 • GPL-3.0</span>
+        <span id="version-badge">v1.4.0 • Windows 11 x64 • GPL-3.0</span>
       </div>
 
       <h1 class="mt-6 text-4xl sm:text-5xl md:text-6xl font-bold tracking-tight leading-[1.07] max-w-3xl mx-auto bg-gradient-to-b from-white via-zinc-100 to-zinc-400 bg-clip-text text-transparent">
@@ -140,7 +140,7 @@
       <div class="mt-10 stats stats-vertical sm:stats-horizontal w-full bg-zinc-900/60 border border-zinc-800/90 shadow-xl text-left">
         <div class="stat py-4 px-5 border-zinc-800/80">
           <div class="stat-title text-xs text-zinc-500">Idle Footprint</div>
-          <div class="stat-value text-base font-semibold text-emerald-400">~64 MB Daemon • 0 MB UI</div>
+          <div class="stat-value text-base font-semibold text-emerald-400">77.5 MB Daemon • 0 MB UI</div>
         </div>
         <div class="stat py-4 px-5 border-zinc-800/80">
           <div class="stat-title text-xs text-zinc-500">Capture Pipeline</div>
@@ -162,7 +162,7 @@
       <div role="tablist" aria-label="Rewind UI views" class="tabs tabs-boxed inline-flex flex-wrap justify-center bg-zinc-900/90 border border-zinc-800 p-1 rounded-xl mb-4">
         <button role="tab" class="tab tab-active rounded-lg text-xs sm:text-sm font-medium text-zinc-100 bg-zinc-950" data-shot="./screenshots/home.png" data-cap="Home &amp; Game Decks — Auto-organized by game with Blue accent &amp; custom wallpaper">Home &amp; Games</button>
         <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/library.png" data-cap="All Clips Library — Filter by game or favorites, sort, search, and tag resolutions">Clip Library</button>
-        <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/settings.png" data-cap="Capture &amp; Quality — NVENC / AMF / QuickSync, HEVC / AV1 / H.264, CQP, and GPU CAS Sharpening">Capture &amp; Quality</button>
+        <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/settings.png" data-cap="Capture &amp; Quality — NVENC / AMF / QuickSync, HEVC / AV1 / H.264, CQP, and optional GPU CAS Sharpening">Capture &amp; Quality</button>
         <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/audio.png" data-cap="Dual-Track Audio — Independent WASAPI loopback &amp; mic volumes plus separate audio tracks">Audio Tracks</button>
         <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/personalization.png" data-cap="Personalization — Display Name, custom Profile Picture, wallpapers, blur/brightness, accent colors &amp; SteamGridDB">Personalization</button>
       </div>
@@ -194,7 +194,7 @@
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">SSD Friendly</span>
             </div>
             <h3 class="font-semibold text-zinc-100">Zero-Lag RAM Ring Buffer</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Holds the last 15s to 5m in compressed RAM (64–768 MB) with optional +5s to +15s post-clip reaction buffer — no constant SSD temp writes.</p>
+            <p class="text-sm text-zinc-400 leading-relaxed">Holds 15s to 5m in RAM with an auto-sized budget from clip length, resolution, and codec (48 MB–4 GB, 270 MB at the 1080p60 HEVC 30s default) plus optional +5s to +15s post-clip buffer.</p>
           </div>
         </div>
 
@@ -207,7 +207,7 @@
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Zero-Copy GPU</span>
             </div>
             <h3 class="font-semibold text-zinc-100">NVENC, AMF &amp; QuickSync</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Zero-copy D3D11 GPU-to-encoder pipeline (WGC + DXGI with auto alt-tab recovery) encodes HEVC, AV1, or H.264 up to 4K 120fps in MP4 or MKV.</p>
+            <p class="text-sm text-zinc-400 leading-relaxed">Zero-copy D3D11 GPU-to-encoder pipeline (WGC + DXGI with auto alt-tab recovery) encodes HEVC, AV1, or H.264 up to 4K, 120 fps when the encoder supports it, in MP4 or MKV.</p>
           </div>
         </div>
 
@@ -220,7 +220,7 @@
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">D3D11 Shader</span>
             </div>
             <h3 class="font-semibold text-zinc-100">GPU CAS Sharpening</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Optional Contrast-Adaptive Sharpening compute shader (Light or Medium) sharpens frames on the GPU before encoding.</p>
+            <p class="text-sm text-zinc-400 leading-relaxed">Optional CAS sharpening (Off by default; Light or Medium), applied on the GPU only when downscaling.</p>
           </div>
         </div>
 
@@ -350,7 +350,7 @@
     <section id="memory" class="py-12 reveal">
       <div class="mb-6 reveal">
         <h2 class="text-2xl sm:text-3xl font-bold tracking-tight">Memory Footprint</h2>
-        <p class="mt-1.5 text-sm sm:text-base text-zinc-400 max-w-2xl">Rewind's split daemon + ephemeral UI stays around ~64 MB while capturing, and drops UI memory to 0 MB when closed.</p>
+        <p class="mt-1.5 text-sm sm:text-base text-zinc-400 max-w-2xl">Rewind's split daemon stays at 77.5 MB working set during 1080p60 HEVC desktop replay, and drops UI memory to 0 MB when closed.</p>
       </div>
 
       <div class="card bg-zinc-900/60 border border-zinc-800/90">
@@ -364,9 +364,9 @@
               <div class="text-xs text-zinc-500 mt-0.5">Measured • Tray daemon active</div>
             </div>
             <div class="w-full h-2.5 rounded-full bg-zinc-800 overflow-hidden">
-              <div class="h-full rounded-full bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.55)]" style="width: 6.5%;"></div>
+              <div class="h-full rounded-full bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.55)]" style="width: 7.8%;"></div>
             </div>
-            <div class="sm:text-right font-semibold text-emerald-400 tabular-nums">~64 MB</div>
+            <div class="sm:text-right font-semibold text-emerald-400 tabular-nums">77.5 MB</div>
           </div>
 
           <div class="ram-row grid grid-cols-1 sm:grid-cols-[230px_1fr_135px] items-center gap-2 sm:gap-4 text-sm">
@@ -436,7 +436,7 @@
           </div>
 
           <div class="pt-3 border-t border-zinc-800/80 text-xs text-zinc-500">
-            Rewind measured on Windows 11 x64 during active 1080p 60fps HEVC desktop capture (UI = 0 MB when closed). Competitor figures reflect typical user-reported idle/background ranges and vary by buffer length, resolution, and plugins.
+            Rewind measured on AMD Ryzen 5 5600X / Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30s ring buffer full (77.5 MB working set, 83.2 MB private; UI = 0 MB when closed). Competitor figures are user-reported ranges.
           </div>
         </div>
       </div>
@@ -482,7 +482,7 @@
             </tr>
             <tr class="hover:bg-zinc-800/25 border-zinc-800/80">
               <td class="font-medium text-zinc-200">RAM Ring Buffer (SSD-friendly)</td>
-              <td class="text-emerald-400 font-medium">Yes (64–768 MB)</td>
+              <td class="text-emerald-400 font-medium">Yes (48 MB–4 GB)</td>
               <td class="text-zinc-400">Disk writes</td>
               <td class="text-zinc-400">Disk writes</td>
               <td class="text-emerald-400 font-medium">Yes</td>

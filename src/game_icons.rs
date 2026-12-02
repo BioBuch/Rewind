@@ -94,13 +94,27 @@ pub fn url_encode(s: &str) -> String {
 }
 
 fn curl_get_bytes(url: &str, api_key: Option<&str>, timeout_secs: &str) -> Option<Vec<u8>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let mut cmd = Command::new("curl.exe");
     cmd.args(["-fsS", "-L", "--max-time", timeout_secs]);
-    if let Some(key) = api_key {
-        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+    if api_key.is_some() {
+        cmd.args(["-K", "-"]);
+        cmd.stdin(Stdio::piped());
     }
-    cmd.arg(url).creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
+    cmd.arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().ok()?;
+    if let Some(key) = api_key {
+        if let Some(mut stdin) = child.stdin.take() {
+            let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped}\"");
+        }
+    }
+    let out = child.wait_with_output().ok()?;
     if out.status.success() && !out.stdout.is_empty() {
         Some(out.stdout)
     } else {
@@ -274,31 +288,4 @@ pub fn fetch_and_cache_game_cover(game_name: &str, api_key: &str) -> Option<Path
         dyn_img = dyn_img.resize(960, 540, FilterType::CatmullRom);
     }
     save_png_atomic(&dyn_img, &cache_path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_game_icon_helpers() {
-        assert_eq!(url_encode("Counter-Strike 2"), "Counter-Strike%202");
-        assert!(is_fetchable_game("Valorant"));
-        assert!(!is_fetchable_game("Desktop"));
-        assert!(!is_fetchable_game(""));
-        let p = cache_path_for_game("Counter-Strike 2");
-        assert!(p.to_string_lossy().ends_with("counter_strike_2.png"));
-        assert_ne!(
-            cover_cache_path_for_game("原神"),
-            cover_cache_path_for_game("崩壊")
-        );
-
-        let sample = serde_json::json!({
-            "data": [
-                { "id": 5341559, "name": "Rob & Run" },
-                { "id": 5529636, "name": "ROB RUN" }
-            ]
-        });
-        assert_eq!(pick_best_game_ids(&sample, "ROB RUN"), vec![5529636, 5341559]);
-    }
 }

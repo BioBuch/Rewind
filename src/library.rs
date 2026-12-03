@@ -167,15 +167,34 @@ impl ClipLibrary {
             .ok_or_else(|| "Failed to retrieve inserted clip".to_owned())
     }
 
-    pub fn sync_folder(&self, clips_root: &Path) -> Result<(), String> {
+    pub fn prune_missing_clips(&self, clips_root: &Path) -> Result<usize, String> {
         if !clips_root.is_dir() {
-            return Err(format!("Clips folder unavailable: {}", clips_root.display()));
-        }
-        let thumb_dir = clips_root.join(".thumbnails");
-        if thumb_dir.exists() {
-            crate::win_ffi::hide_path(&thumb_dir);
+            return Ok(0);
         }
         let existing = self.list_all_including_deleted()?;
+        let (deleted, _) = self.prune_missing_from(clips_root, existing, None)?;
+        Ok(deleted)
+    }
+
+    pub fn prune_missing_clips_confirmed(
+        &self,
+        clips_root: &Path,
+        prev_missing: &mut std::collections::HashSet<i64>,
+    ) -> Result<usize, String> {
+        if !clips_root.is_dir() {
+            return Ok(0);
+        }
+        let existing = self.list_all_including_deleted()?;
+        let (deleted, _) = self.prune_missing_from(clips_root, existing, Some(prev_missing))?;
+        Ok(deleted)
+    }
+
+    fn prune_missing_from(
+        &self,
+        clips_root: &Path,
+        existing: Vec<ClipRecord>,
+        prev_missing: Option<&mut std::collections::HashSet<i64>>,
+    ) -> Result<(usize, Vec<ClipRecord>), String> {
         let root_norm = clips_root
             .to_string_lossy()
             .replace('/', "\\")
@@ -187,14 +206,14 @@ impl ClipLibrary {
         };
         let mut under_root_total = 0_usize;
         let mut missing_rows: Vec<(i64, String)> = Vec::new();
-        let mut present_rows: Vec<&ClipRecord> = Vec::new();
-        for rec in &existing {
+        let mut present_rows: Vec<ClipRecord> = Vec::new();
+        for rec in existing {
             if !is_under_root(&rec.file_path) {
                 continue;
             }
             under_root_total += 1;
             if !Path::new(&rec.file_path).exists() {
-                missing_rows.push((rec.id, rec.thumb_path.clone()));
+                missing_rows.push((rec.id, rec.thumb_path));
             } else {
                 present_rows.push(rec);
             }
@@ -207,7 +226,23 @@ impl ClipLibrary {
                 clips_root.display()
             ));
         }
-        for (id, thumb_path) in missing_rows {
+        let to_delete: Vec<(i64, String)> = if let Some(prev) = prev_missing {
+            let current_ids: std::collections::HashSet<i64> =
+                missing_rows.iter().map(|(id, _)| *id).collect();
+            let confirmed: Vec<(i64, String)> = missing_rows
+                .into_iter()
+                .filter(|(id, _)| prev.contains(id))
+                .collect();
+            *prev = current_ids;
+            for (id, _) in &confirmed {
+                prev.remove(id);
+            }
+            confirmed
+        } else {
+            missing_rows
+        };
+        let deleted = to_delete.len();
+        for (id, thumb_path) in to_delete {
             if !thumb_path.is_empty() {
                 let _ = fs::remove_file(&thumb_path);
             }
@@ -215,7 +250,73 @@ impl ClipLibrary {
                 .conn
                 .execute("DELETE FROM clips WHERE id = ?1", params![id]);
         }
-        for rec in present_rows {
+        Ok((deleted, present_rows))
+    }
+
+    pub fn sync_folder(&self, clips_root: &Path) -> Result<(), String> {
+        if !clips_root.is_dir() {
+            return Err(format!("Clips folder unavailable: {}", clips_root.display()));
+        }
+        let thumb_dir = clips_root.join(".thumbnails");
+        if thumb_dir.exists() {
+            crate::win_ffi::hide_path(&thumb_dir);
+        }
+        let existing = self.list_all_including_deleted()?;
+        let mut prune_err: Option<String> = None;
+        let present_rows = match self.prune_missing_from(clips_root, existing, None) {
+            Ok((_, present)) => present,
+            Err(e) => {
+                crate::log::warn("library", &format!("prune skipped: {e}"));
+                prune_err = Some(e);
+                Vec::new()
+            }
+        };
+        for rec in &present_rows {
+            if rec.duration_secs <= 0.0
+                || rec.width == 0
+                || rec.codec.is_empty()
+                || rec.codec == "UNKNOWN"
+                || (rec.size_bytes > 2_000_000 && rec.duration_secs < 1.5)
+            {
+                let p = Path::new(&rec.file_path);
+                if !p.is_file() {
+                    continue;
+                }
+                let is_mp4 = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+                if !is_mp4 {
+                    continue;
+                }
+                let size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                match probe_mp4_metadata(p) {
+                    Ok(m) => {
+                        let _ = self.update_clip_after_edit(
+                            rec.id,
+                            m.duration_secs,
+                            m.width,
+                            m.height,
+                            m.fps,
+                            &m.codec,
+                            size_bytes,
+                        );
+                        if rec.thumb_path.is_empty() || !Path::new(&rec.thumb_path).exists() {
+                            let tp = thumb_path_for(clips_root, p);
+                            let seek = (m.duration_secs * 0.15).clamp(0.2, 0.5);
+                            if extract_mp4_thumbnail_jpg(p, &tp, seek).is_ok() {
+                                let _ = self.conn.execute(
+                                    "UPDATE clips SET thumb_path = ?1 WHERE id = ?2",
+                                    params![tp.to_string_lossy().into_owned(), rec.id],
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => warn_probe_once(&rec.file_path, size_bytes, &e),
+                }
+            }
+        }
+        for rec in &present_rows {
             if rec.thumb_path.is_empty() || !Path::new(&rec.thumb_path).exists() {
                 let tp = thumb_path_for(clips_root, Path::new(&rec.file_path));
                 if extract_mp4_thumbnail_jpg(Path::new(&rec.file_path), &tp, 0.2).is_ok() {
@@ -228,32 +329,56 @@ impl ClipLibrary {
         }
 
         let disk_files = scan_media_files(clips_root);
+        let mut registered_new = 0_usize;
         for file in disk_files {
             let fp_str = file.to_string_lossy().into_owned();
             if self.get_by_path(&fp_str)?.is_some() {
                 continue;
             }
-            let meta = probe_mp4_metadata(&file).ok();
+            let meta_fs = fs::metadata(&file).ok();
+            let size_bytes = meta_fs.as_ref().map(|m| m.len()).unwrap_or(0);
+            let ext_upper = file
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "UNKNOWN".to_owned());
+            let (dur, w, h, fps, codec) = if ext_upper == "MP4" {
+                match probe_mp4_metadata(&file) {
+                    Ok(m) => (m.duration_secs, m.width, m.height, m.fps, m.codec),
+                    Err(e) => {
+                        warn_probe_once(&fp_str, size_bytes, &e);
+                        (0.0, 0, 0, 0, ext_upper)
+                    }
+                }
+            } else {
+                (0.0, 0, 0, 0, ext_upper)
+            };
             let title = file
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Captured Clip")
                 .to_owned();
             let game = infer_game_from_path(&file, clips_root);
-            let created = fs::metadata(&file)
-                .and_then(|m| m.modified())
-                .ok()
+            let created = meta_fs
+                .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or_else(unix_now_secs);
 
-            let (dur, w, h, fps, codec) = match meta {
-                Some(m) => (m.duration_secs, m.width, m.height, m.fps, m.codec),
-                None => (0.0, 0, 0, 0, "UNKNOWN".to_owned()),
-            };
-            let _ = self.register_clip(&file, clips_root, &title, &game, dur, w, h, fps, &codec, created);
+            if self
+                .register_clip(&file, clips_root, &title, &game, dur, w, h, fps, &codec, created)
+                .is_ok()
+            {
+                registered_new += 1;
+            }
         }
         self.prune_orphan_thumbnails(clips_root)?;
+        if let Some(e) = prune_err {
+            if registered_new == 0 {
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -468,14 +593,16 @@ impl ClipLibrary {
             .filter_map(Result::ok)
             .collect();
 
-        let count = targets.len();
+        let mut purged = 0_usize;
         for (id, fp, tp) in targets {
             if !remove_clip_and_thumb(&fp, &tp) {
-                break;
+                warn_purge_once(&fp);
+                continue;
             }
             let _ = self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id]);
+            purged += 1;
         }
-        Ok(count)
+        Ok(purged)
     }
 
     pub fn enforce_quota(
@@ -488,6 +615,7 @@ impl ClipLibrary {
         if !auto_delete_oldest || max_storage_bytes == 0 {
             return Ok(0);
         }
+        invalidate_disk_usage_cache();
         let mut used = total_disk_usage_bytes(clips_root);
         if used <= max_storage_bytes {
             return Ok(0);
@@ -524,14 +652,42 @@ impl ClipLibrary {
             removed += 1;
         }
         if removed > 0 {
+            invalidate_disk_usage_cache();
             let _ = total_disk_usage_bytes(clips_root);
         }
         Ok(removed)
     }
 }
 
+fn warn_probe_once(path: &str, bytes: u64, err: &str) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let key = format!("{path}|{bytes}");
+    let lock = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(key) {
+        crate::log::warn("library", &format!("probe failed: {path} ({bytes} bytes): {err}"));
+    }
+}
+
+fn warn_purge_once(path: &str) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let lock = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(path.to_owned()) {
+        crate::log::warn("library", &format!("purge skipped (file locked or undeletable): {path}"));
+    }
+}
+
 fn remove_clip_and_thumb(file_path: &str, thumb_path: &str) -> bool {
     let fp = Path::new(file_path);
+    if !fp.exists() {
+        if !thumb_path.is_empty() {
+            let _ = fs::remove_file(thumb_path);
+        }
+        return true;
+    }
     let del_res = crate::win_ffi::move_to_recycle_bin(fp);
     if del_res.is_err() && fp.exists() {
         return false;
@@ -606,12 +762,22 @@ fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
     sum
 }
 
+static DISK_USAGE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(PathBuf, std::time::Instant, u64)>>,
+> = std::sync::OnceLock::new();
+
+pub fn invalidate_disk_usage_cache() {
+    if let Some(lock) = DISK_USAGE_CACHE.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
 pub fn total_disk_usage_bytes(root: &Path) -> u64 {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, Instant, u64)>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let lock = DISK_USAGE_CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_root, at, bytes)) = guard.as_ref() {
@@ -940,8 +1106,17 @@ pub fn import_external_clips(
         .unwrap_or_else(|_| clips_root.to_path_buf())
         .to_string_lossy()
         .to_ascii_lowercase();
+    let mut existing_keys: std::collections::HashSet<(String, u64)> = scan_media_files(clips_root)
+        .into_iter()
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+            let len = fs::metadata(&p).ok()?.len();
+            Some((name, len))
+        })
+        .collect();
     let mut imported = 0_usize;
     let mut skipped = 0_usize;
+    let mut dup_skipped = 0_usize;
 
     for src_root in sources {
         if !src_root.is_dir() {
@@ -965,6 +1140,12 @@ pub fn import_external_clips(
             let src_len = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
             if src_len == 0 {
                 skipped += 1;
+                continue;
+            }
+            let key = (file_name.to_ascii_lowercase(), src_len);
+            if existing_keys.contains(&key) {
+                skipped += 1;
+                dup_skipped += 1;
                 continue;
             }
             let game = infer_import_game(&file, src_root);
@@ -1007,11 +1188,98 @@ pub fn import_external_clips(
                 fs::copy(&file, &dest).is_ok()
             };
             if ok {
+                existing_keys.insert(key);
                 imported += 1;
             } else {
                 skipped += 1;
             }
         }
     }
+    if dup_skipped > 0 {
+        crate::log::info(
+            "library",
+            &format!("import skipped {dup_skipped} already-present clip(s)"),
+        );
+    }
     Ok((imported, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::VideoCodec;
+    use crate::ring_buffer::{EncodedPacket, PacketTrack};
+
+    #[test]
+    fn corrupt_mp4_warns_once_mkv_not_unknown_and_import_dedups() {
+        let base = std::env::temp_dir().join(format!(
+            "rewind_lib_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let clips_root = base.join("clips");
+        let src_dir = base.join("import_src");
+        fs::create_dir_all(&clips_root).expect("mkdir clips");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let lib = ClipLibrary::open(&base.join("clips.db")).expect("open db");
+
+        let corrupt_mp4 = clips_root.join("corrupt.mp4");
+        fs::write(&corrupt_mp4, b"not a valid mp4").expect("write corrupt");
+        let mkv = clips_root.join("sample.mkv");
+        fs::write(&mkv, b"dummy mkv").expect("write mkv");
+
+        lib.sync_folder(&clips_root).expect("first sync");
+        lib.sync_folder(&clips_root).expect("second sync");
+
+        let mkv_rec = lib
+            .get_by_path(&mkv.to_string_lossy())
+            .expect("get mkv")
+            .expect("mkv registered");
+        assert_eq!(mkv_rec.codec, "MKV");
+
+        let valid_mp4 = src_dir.join("valid.mp4");
+        let pkt = EncodedPacket {
+            track: PacketTrack::Video,
+            pts_100ns: 0,
+            dts_100ns: 0,
+            duration_100ns: 166_667,
+            is_idr_keyframe: true,
+            data: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84].into(),
+        };
+        crate::remuxer::mux_packets_to_mp4(&valid_mp4, &[pkt], 1280, 720, 60, VideoCodec::H264, false)
+            .expect("mux valid mp4");
+
+        let (imp1, skip1) = import_external_clips(std::slice::from_ref(&src_dir), &clips_root, false).expect("import 1");
+        assert_eq!(imp1, 1);
+        assert_eq!(skip1, 0);
+        let (imp2, skip2) = import_external_clips(&[src_dir], &clips_root, false).expect("import 2");
+        assert_eq!(imp2, 0);
+        assert_eq!(skip2, 1);
+
+        lib.sync_folder(&clips_root).expect("sync after import");
+        let imported_mp4 = clips_root.join("import_src").join("valid.mp4");
+        let valid_rec = lib
+            .get_by_path(&imported_mp4.to_string_lossy())
+            .expect("get valid")
+            .expect("valid registered");
+        assert_eq!(valid_rec.width, 1280);
+        assert_eq!(valid_rec.codec, "H.264");
+
+        let heal_mp4 = clips_root.join("heal_me.mp4");
+        fs::copy(&valid_mp4, &heal_mp4).expect("copy heal mp4");
+        let broken = lib
+            .register_clip(&heal_mp4, &clips_root, "Heal", "Test", 0.0, 0, 0, 0, "UNKNOWN", 100)
+            .expect("register broken");
+        assert_eq!(broken.codec, "UNKNOWN");
+        lib.sync_folder(&clips_root).expect("sync heal");
+        let healed = lib
+            .get_by_id(broken.id)
+            .expect("get healed")
+            .expect("healed exists");
+        assert_eq!(healed.width, 1280);
+        assert_eq!(healed.codec, "H.264");
+        assert!(healed.duration_secs > 0.0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

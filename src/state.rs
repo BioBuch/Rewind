@@ -16,7 +16,8 @@ use rewind::game_icons::{
     fetch_and_cache_game_icon, is_fetchable_game,
 };
 use rewind::ipc::{
-    ensure_daemon_running_with_snapshot, send_request, DaemonSnapshot, IpcRequest, IpcResponse,
+    ensure_daemon_running_with_snapshot, send_request, send_request_with_timeout, DaemonSnapshot,
+    IpcRequest, IpcResponse,
 };
 use rewind::library::{ClipRecord, ExternalClipSource};
 use rewind::player::VideoDecoder;
@@ -284,10 +285,13 @@ pub struct RewindUiState {
     thumb_inflight: HashSet<String>,
     thumb_rx: Receiver<(String, Option<ColorImage>)>,
     thumb_tx: Sender<(String, Option<ColorImage>)>,
+    reveal_rx: Receiver<bool>,
+    pub reveal_tx: Sender<bool>,
 
     pub selected_clip_id: Option<i64>,
     pub modal_opened_at: f64,
     pub modal_fullscreen: bool,
+    pub app_fullscreen: bool,
     pub viewport_fullscreen_applied: bool,
     pub modal_blur_tex: Option<TextureHandle>,
     pub modal_blur_requested_at: Option<f64>,
@@ -418,15 +422,44 @@ impl RewindUiState {
         let (game_icon_tx, game_icon_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
         let (game_cover_tx, game_cover_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
         let (thumb_tx, thumb_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
+        let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
         let snapshot_inflight = Arc::new(AtomicBool::new(false));
         let ipc_mutations_inflight = Arc::new(AtomicU32::new(0));
         if spawn_ipc_worker {
             let inflight_bg = Arc::clone(&snapshot_inflight);
             let mutations_bg = Arc::clone(&ipc_mutations_inflight);
+            struct IpcFlagGuard {
+                is_snap: bool,
+                inflight: Arc<AtomicBool>,
+                mutations: Arc<AtomicU32>,
+                armed: bool,
+            }
+            impl Drop for IpcFlagGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        if self.is_snap {
+                            self.inflight.store(false, Ordering::Release);
+                        } else {
+                            self.mutations.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+            }
             thread::spawn(move || {
                 while let Ok(req) = req_rx.recv() {
                     let is_snap = matches!(req, IpcRequest::GetSnapshot);
-                    let res = send_request(&req);
+                    let mut guard = IpcFlagGuard {
+                        is_snap,
+                        inflight: Arc::clone(&inflight_bg),
+                        mutations: Arc::clone(&mutations_bg),
+                        armed: true,
+                    };
+                    let res = if matches!(req, IpcRequest::ImportExternalClips { .. }) {
+                        send_request_with_timeout(&req, 60_000)
+                    } else {
+                        send_request(&req)
+                    };
+                    guard.armed = false;
                     if is_snap {
                         inflight_bg.store(false, Ordering::Release);
                     } else {
@@ -467,10 +500,13 @@ impl RewindUiState {
             thumb_inflight: HashSet::new(),
             thumb_rx,
             thumb_tx,
+            reveal_rx,
+            reveal_tx,
 
             selected_clip_id: None,
             modal_opened_at: 0.0,
             modal_fullscreen: false,
+            app_fullscreen: false,
             viewport_fullscreen_applied: false,
             clip_context_menu: None,
             selected_clips: Vec::new(),
@@ -599,10 +635,11 @@ impl RewindUiState {
     }
 
     pub fn send_async(&self, req: IpcRequest) {
-        if !matches!(req, IpcRequest::GetSnapshot) {
+        let is_mutation = !matches!(req, IpcRequest::GetSnapshot);
+        if is_mutation {
             self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
         }
-        if self.ipc_tx.send(req).is_err() && !matches!(self.ipc_mutations_inflight.load(Ordering::Acquire), 0) {
+        if self.ipc_tx.send(req).is_err() && is_mutation {
             self.ipc_mutations_inflight.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -775,6 +812,19 @@ impl RewindUiState {
             && now_secs - self.daemon_restart_started_at > 12.0
         {
             self.restarting_from_pid = None;
+        }
+        while let Ok(ok) = self.reveal_rx.try_recv() {
+            if !ok {
+                self.status_banner = Some((
+                    rewind::i18n::tr_dyn(
+                        self.snapshot.config.language,
+                        "Couldn't open the folder — the file may have been moved",
+                    )
+                    .to_owned(),
+                    now_secs,
+                ));
+            }
+            ctx.request_repaint();
         }
         while let Ok((thumb_path, img_opt)) = self.thumb_rx.try_recv() {
             self.thumb_inflight.remove(&thumb_path);
@@ -1045,7 +1095,7 @@ impl RewindUiState {
         self.discord_encode_progress = Some(prog);
         self.discord_encode_cancel = Some(cancel);
         self.discord_encode_rx = Some(rx);
-        self.status_banner = Some(("Encoding for Discord (<10 MB)...".to_owned(), now_secs));
+        self.status_banner = Some(("Encoding for Discord (<20 MB)...".to_owned(), now_secs));
         thread::spawn(move || {
             let res = rewind::transcoder::encode_for_discord_with_mix(
                 &src_path,
@@ -1240,12 +1290,12 @@ impl RewindUiState {
         now_secs: f64,
         ctx_opt: Option<egui::Context>,
     ) {
+        self.modal_blur_tex = None;
+        self.modal_blur_requested_at = None;
         if self.selected_clip_id.is_none() {
-            self.modal_blur_tex = None;
-            self.modal_blur_requested_at = None;
+            self.modal_opened_at = now_secs;
         }
         self.selected_clip_id = Some(clip.id);
-        self.modal_opened_at = now_secs;
         self.player_pos_secs = 0.0;
         self.player_playing = true;
         self.player_speed = 1.0;

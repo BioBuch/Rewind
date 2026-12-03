@@ -44,12 +44,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, SHFileOperationW, DROPFILES, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, ILFree, SHFileOperationW, SHOpenFolderAndSelectItems,
+    SHParseDisplayName, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SetWindowPos, HWND_NOTOPMOST, HWND_TOP, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
+    GetClientRect, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
+    HWND_TOP, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_RESTORE,
 };
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -218,14 +219,41 @@ extern "system" {
     ) -> i32;
 }
 
+struct ThreadWndSearch {
+    best: isize,
+    best_area: i64,
+}
+
 unsafe extern "system" fn enum_thread_wnd_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    if IsWindowVisible(hwnd).as_bool() {
-        let out = lparam.0 as *mut isize;
-        if !out.is_null() {
-            *out = hwnd.0 as isize;
-        }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowLongW, GetWindowTextW, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+        WS_EX_TOOLWINDOW,
+    };
+    if !IsWindowVisible(hwnd).as_bool() {
+        return TRUE;
+    }
+    if GetWindow(hwnd, GW_OWNER).is_ok() {
+        return TRUE;
+    }
+    if ((GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOOLWINDOW.0) != 0 {
+        return TRUE;
+    }
+    let state = &mut *(lparam.0 as *mut ThreadWndSearch);
+    let mut buf = [0_u16; 64];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "Rewind" {
+        state.best = hwnd.0 as isize;
         return FALSE;
+    }
+    let mut cr = RECT::default();
+    let area = if GetClientRect(hwnd, &mut cr).is_ok() {
+        (cr.right - cr.left).max(0) as i64 * (cr.bottom - cr.top).max(0) as i64
+    } else {
+        0
+    };
+    if state.best == 0 || area > state.best_area {
+        state.best = hwnd.0 as isize;
+        state.best_area = area;
     }
     TRUE
 }
@@ -235,14 +263,17 @@ fn find_own_main_hwnd() -> Option<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
 
     unsafe {
-        let mut found: isize = 0;
+        let mut search = ThreadWndSearch {
+            best: 0,
+            best_area: -1,
+        };
         let _ = EnumThreadWindows(
             GetCurrentThreadId(),
             Some(enum_thread_wnd_cb),
-            LPARAM(&mut found as *mut isize as isize),
+            LPARAM(&mut search as *mut ThreadWndSearch as isize),
         );
-        if found != 0 {
-            Some(HWND(found as *mut _))
+        if search.best != 0 {
+            Some(HWND(search.best as *mut _))
         } else {
             None
         }
@@ -422,6 +453,25 @@ pub fn reveal_in_explorer(file_path: &str) -> bool {
         .or_else(|| file_path.strip_prefix(r"\\?\").map(str::to_owned))
         .unwrap_or_else(|| file_path.to_owned());
     if v_p.exists() {
+        let wide = to_wide_null(&plain);
+        let shell_ok = unsafe {
+            let hr_com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut pidl = std::ptr::null_mut();
+            let mut ok = false;
+            if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                && !pidl.is_null()
+            {
+                ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                ILFree(Some(pidl));
+            }
+            if hr_com.is_ok() {
+                CoUninitialize();
+            }
+            ok
+        };
+        if shell_ok {
+            return true;
+        }
         let arg = format!("/select,\"{plain}\"");
         Command::new("explorer.exe").raw_arg_compat(&arg).spawn().is_ok()
     } else if let Some(parent) = p.parent() {
@@ -671,6 +721,36 @@ impl Drop for HighResTimer {
 
 static SAVED_FS_RECT: Mutex<Option<RECT>> = Mutex::new(None);
 
+pub fn own_window_rect() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let hwnd = find_own_main_hwnd()?;
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn own_client_size() -> Option<(i32, i32)> {
+    unsafe {
+        let hwnd = find_own_main_hwnd()?;
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            Some((rc.right - rc.left, rc.bottom - rc.top))
+        } else {
+            None
+        }
+    }
+}
+
 pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
     let marker = crate::config::AppConfig::app_data_dir().join(".fullscreen_active");
     if fullscreen {
@@ -683,6 +763,9 @@ pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
             return false;
         };
         if fullscreen {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             if let Ok(mut guard) = SAVED_FS_RECT.lock() {
                 if guard.is_none() {
                     let mut cur = RECT::default();
@@ -706,8 +789,8 @@ pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
                 rc.left,
                 rc.top,
                 rc.right - rc.left,
-                (rc.bottom - rc.top) + 1,
-                SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                rc.bottom - rc.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             )
             .is_ok()
         } else {
@@ -720,7 +803,7 @@ pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
                     rc.top,
                     rc.right - rc.left,
                     rc.bottom - rc.top,
-                    SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
                 )
                 .is_ok()
             } else {

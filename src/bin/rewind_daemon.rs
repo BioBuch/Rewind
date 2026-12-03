@@ -67,6 +67,28 @@ fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
         };
     }
     cfg.buffer_mode = BufferMode::SystemRam;
+    cfg.downgrade_to_encode_budget(hw.encode_budget_pixels_per_sec);
+}
+
+static PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROBE_CAPTURE_IDLE: AtomicBool = AtomicBool::new(false);
+
+struct ProbePauseGuard;
+
+impl Drop for ProbePauseGuard {
+    fn drop(&mut self) {
+        PROBE_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn pause_capture_and_probe(hardware: &mut HardwareInfo, config: &mut AppConfig) -> bool {
+    PROBE_ACTIVE.store(true, Ordering::Release);
+    let _guard = ProbePauseGuard;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while !PROBE_CAPTURE_IDLE.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    measure_encode_budget(hardware, config)
 }
 
 fn apply_cached_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) {
@@ -76,9 +98,11 @@ fn apply_cached_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfi
 }
 
 fn measure_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) -> bool {
+    let prev_budget = hardware.encode_budget_pixels_per_sec;
     hardware.encode_budget_pixels_per_sec = 0;
     let measured = rewind::capture::probe_encode_budget(hardware);
     if measured == 0 {
+        hardware.encode_budget_pixels_per_sec = prev_budget;
         return false;
     }
     hardware.encode_budget_pixels_per_sec = measured;
@@ -217,11 +241,13 @@ struct DaemonCore {
     recording_target_name: Option<String>,
     recording_forced_desktop: bool,
     pending_finalizers: Vec<thread::JoinHandle<()>>,
-    cached_used_storage_bytes: u64,
+    disk_usage_bytes: Arc<AtomicU64>,
+    disk_usage_scan_inflight: Arc<AtomicBool>,
     last_disk_usage_scan: Option<Instant>,
     cached_clips: Vec<rewind::library::ClipRecord>,
     clips_dirty: bool,
     last_sync_library: Option<Instant>,
+    last_purge_check: Option<Instant>,
 }
 
 impl DaemonCore {
@@ -275,6 +301,7 @@ impl DaemonCore {
             }
         };
         let _ = library.sync_folder(Path::new(&config.clips_folder));
+        let _ = library.purge_expired_deletes(unix_now_secs(), 0);
 
         let ring_cap_bytes = config.ring_buffer_budget_bytes();
         let ring_buffer = CompressedRingBuffer::new(config.clip_length.seconds(), ring_cap_bytes);
@@ -344,11 +371,13 @@ impl DaemonCore {
             recording_target_name: None,
             recording_forced_desktop: false,
             pending_finalizers: Vec::new(),
-            cached_used_storage_bytes: 0,
+            disk_usage_bytes: Arc::new(AtomicU64::new(0)),
+            disk_usage_scan_inflight: Arc::new(AtomicBool::new(false)),
             last_disk_usage_scan: None,
             cached_clips: Vec::new(),
             clips_dirty: true,
             last_sync_library: None,
+            last_purge_check: None,
         }
     }
 
@@ -365,29 +394,43 @@ impl DaemonCore {
 
     fn snapshot(&mut self) -> DaemonSnapshot {
         let now = unix_now_secs();
-        if let Some((_, deleted_at)) = self.pending_undo {
-            if now - deleted_at >= 8 {
-                let _ = self.library.purge_expired_deletes(now, 8);
-                self.pending_undo = None;
+        if self
+            .last_purge_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.last_purge_check = Some(Instant::now());
+            if self.library.purge_expired_deletes(now, 8).unwrap_or(0) > 0 {
                 self.clips_dirty = true;
+            }
+            if self
+                .pending_undo
+                .is_some_and(|(_, deleted_at)| now - deleted_at >= 8)
+            {
+                self.pending_undo = None;
             }
         }
         if self.clips_dirty {
             self.cached_clips = self.library.list_active_clips().unwrap_or_default();
-            self.cached_used_storage_bytes =
-                self.cached_clips.iter().map(|c| c.size_bytes).sum();
+            let sum: u64 = self.cached_clips.iter().map(|c| c.size_bytes).sum();
+            self.disk_usage_bytes.store(sum, Ordering::Relaxed);
             self.clips_dirty = false;
         }
         let clips = self.cached_clips.clone();
         let need_scan = self
             .last_disk_usage_scan
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
-        if need_scan {
-            self.cached_used_storage_bytes =
-                total_disk_usage_bytes(Path::new(&self.config.clips_folder));
+        if need_scan && !self.disk_usage_scan_inflight.swap(true, Ordering::AcqRel) {
             self.last_disk_usage_scan = Some(Instant::now());
+            let clips_root = PathBuf::from(&self.config.clips_folder);
+            let out = Arc::clone(&self.disk_usage_bytes);
+            let inflight = Arc::clone(&self.disk_usage_scan_inflight);
+            thread::spawn(move || {
+                let bytes = total_disk_usage_bytes(&clips_root);
+                out.store(bytes, Ordering::Relaxed);
+                inflight.store(false, Ordering::Release);
+            });
         }
-        let used_storage_bytes = self.cached_used_storage_bytes;
+        let used_storage_bytes = self.disk_usage_bytes.load(Ordering::Relaxed);
         let rec_active = self.recording_active.load(Ordering::Relaxed);
         let rec_elapsed = if rec_active {
             let started = self.recording_started_at_secs.load(Ordering::Relaxed);
@@ -734,34 +777,18 @@ fn finalize_packets_to_library(
         .max(0.5);
     if let Ok(mut g) = core_bg.lock() {
         let clips_root = PathBuf::from(&g.config.clips_folder);
-        let reg_res = g
-            .library
-            .register_clip(
-                out_path,
-                &clips_root,
-                title,
-                game_name,
-                probed_dur,
-                w,
-                h,
-                fps,
-                codec.short_name(),
-                now,
-            )
-            .or_else(|_| {
-                g.library.register_clip(
-                    out_path,
-                    &clips_root,
-                    title,
-                    game_name,
-                    probed_dur,
-                    w,
-                    h,
-                    fps,
-                    codec.short_name(),
-                    now,
-                )
-            });
+        let reg_res = g.library.register_clip(
+            out_path,
+            &clips_root,
+            title,
+            game_name,
+            probed_dur,
+            w,
+            h,
+            fps,
+            codec.short_name(),
+            now,
+        );
         let saved_id = match reg_res {
             Ok(rec) => Some(rec.id),
             Err(e) => {
@@ -1086,7 +1113,7 @@ fn handle_ipc_request(
             let clips_root = PathBuf::from(&g.config.clips_folder);
             let auto_del = g.config.auto_delete_oldest;
             let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del, None);
-        g.clips_dirty = true;
+            g.clips_dirty = true;
 
             if new_accent != prev_accent {
                 let hwnd_val = TRAY_HWND.load(Ordering::Acquire);
@@ -1140,7 +1167,7 @@ fn handle_ipc_request(
                 };
                 (g.hardware.clone(), g.config.clone())
             };
-            let measured = measure_encode_budget(&mut hardware, &mut config);
+            let measured = pause_capture_and_probe(&mut hardware, &mut config);
             let (stop_rec, snap) = {
                 let Ok(mut g) = core.lock() else {
                     return IpcResponse::err("Daemon lock failed");
@@ -1210,11 +1237,7 @@ fn handle_ipc_request(
                 return IpcResponse::err("Daemon lock failed");
             };
             let now = unix_now_secs();
-            if let Some((prev_id, _)) = g.pending_undo.take() {
-                let _ = g.library.purge_expired_deletes(now + 100, 8);
-                g.clips_dirty = true;
-                let _ = prev_id;
-            }
+            g.pending_undo = None;
             match g.library.soft_delete_clip(id, now) {
                 Ok(()) => {
                     g.clips_dirty = true;
@@ -1437,9 +1460,17 @@ fn handle_ipc_request(
                     let Ok(mut g) = core.lock() else {
                         return IpcResponse::err("Daemon lock failed");
                     };
-                    let _ = g.library.sync_folder(&clips_root);
+                    let sync_failed = match g.library.sync_folder(&clips_root) {
+                        Ok(()) => false,
+                        Err(e) => {
+                            rewind::log::warn("daemon", &format!("import sync failed: {e}"));
+                            true
+                        }
+                    };
                     g.clips_dirty = true;
-                    let msg = if skipped > 0 {
+                    let msg = if sync_failed {
+                        format!("Imported {imported} clip(s) — library refresh failed, see log")
+                    } else if skipped > 0 {
                         format!("Imported {imported} clip(s) ({skipped} already present)")
                     } else {
                         format!("Imported {imported} clip(s) into Rewind")
@@ -1676,12 +1707,12 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     unsafe {
         use windows::Win32::System::Threading::{
             GetCurrentProcess, GetCurrentThread, SetPriorityClass, SetThreadPriority,
-            NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_BELOW_NORMAL,
+            NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_ABOVE_NORMAL,
         };
         let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
-    rewind::log::info("capture", "video capture thread priority=BELOW_NORMAL");
+    rewind::log::info("capture", "video capture thread priority=ABOVE_NORMAL");
     let packet_sink = loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -1728,6 +1759,13 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut pace_frame_count: u64 = 0;
     let mut empty_video_ticks: u32 = 0;
     while !stop.load(Ordering::Acquire) {
+        if PROBE_ACTIVE.load(Ordering::Acquire) {
+            pipeline = None;
+            PROBE_CAPTURE_IDLE.store(true, Ordering::Release);
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        PROBE_CAPTURE_IDLE.store(false, Ordering::Release);
         let refresh_due = if cached_cfg.is_none() {
             true
         } else if cached_should_capture {
@@ -2248,6 +2286,71 @@ fn main() {
         run_capture_loop(cap_core.clone(), cap_stop.clone());
     });
 
+    let prune_core = core.clone();
+    let prune_stop = stop.clone();
+    let prune_thread = spawn_supervised("library_prune", stop.clone(), move || {
+        let mut prev_missing = std::collections::HashSet::new();
+        let db_path = AppConfig::app_data_dir().join("clips.db");
+        while !prune_stop.load(Ordering::Acquire) {
+            for _ in 0..60 {
+                if prune_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+            let clips_root = match prune_core.lock() {
+                Ok(g) => PathBuf::from(&g.config.clips_folder),
+                Err(_) => continue,
+            };
+            if let Ok(lib) = ClipLibrary::open(&db_path) {
+                if lib
+                    .prune_missing_clips_confirmed(&clips_root, &mut prev_missing)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    if let Ok(mut g) = prune_core.lock() {
+                        g.clips_dirty = true;
+                    }
+                }
+            }
+        }
+    });
+
+    let needs_initial_probe = core
+        .lock()
+        .map(|g| g.hardware.encode_budget_pixels_per_sec == 0)
+        .unwrap_or(false);
+    if needs_initial_probe {
+        let probe_core = core.clone();
+        let probe_stop = stop.clone();
+        thread::spawn(move || {
+            for _ in 0..20 {
+                if probe_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let (mut hardware, mut config) = {
+                let Ok(g) = probe_core.lock() else {
+                    return;
+                };
+                (g.hardware.clone(), g.config.clone())
+            };
+            if pause_capture_and_probe(&mut hardware, &mut config) {
+                let stop_rec = {
+                    let Ok(mut g) = probe_core.lock() else {
+                        return;
+                    };
+                    apply_encode_budget(&mut g, hardware)
+                };
+                if let Some((spooler, target, cfg, dims)) = stop_rec {
+                    play_record_stop_chime();
+                    spawn_finalize_recording(&probe_core, spooler, target, cfg, dims);
+                }
+            }
+        });
+    }
+
     let ipc_core = core.clone();
     let ipc_stop = stop.clone();
     let ipc_thread = spawn_supervised("ipc_pipe", stop.clone(), move || {
@@ -2346,6 +2449,7 @@ fn main() {
     }
     let _ = ipc_thread.join();
     let _ = rpc_thread.join();
+    let _ = prune_thread.join();
     let pending: Vec<thread::JoinHandle<()>> = core
         .lock()
         .map(|mut g| std::mem::take(&mut g.pending_finalizers))

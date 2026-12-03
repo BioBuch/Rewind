@@ -76,7 +76,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 
 ### Audio, Editing & Sharing
 - **Mixed Audio + Opt-In Multi-Track Stems** — Captures WASAPI system loopback and microphone into a single mixed track (`Rewind Mix`) by default for consistent playback across Discord and players, with opt-in separate stems in **Settings → Audio**, independent volume sliders, and global mic-mute hotkey (`Ctrl+M`).
-- **1-Click Discord `< 10 MB` Export** — Automatically calculates bitrate, resolution, and framerate to compress any clip (or trimmed range) strictly under Discord's `10 MB` free upload limit.
+- **1-Click Discord `< 20 MB` Export** — Automatically calculates bitrate, resolution, and framerate to compress any clip (or trimmed range) strictly under Discord's `20 MB` limit.
 - **Lossless Quick Trim, Clip Editor & `9:16` Vertical** — Hardware-decoded clip player with frame scrubbing, instant lossless IDR-keyframe MP4 trimming (non-blocking so live replay keeps recording), an opt-in **Clip Editor** (**Settings → Clipping**) to split/cut segments and mute separate `Game Audio` / `Mic` tracks, and a `9:16` vertical export option.
 
 ### Library, Design & Zero Bloat
@@ -94,7 +94,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 | **Audio Tracks (Game + Mic)** | ✅ Mix + opt-in stems | ⚠️ | ✅ | ✅ |
 | **No Electron / Overwolf Bloat** | ✅ Native Rust | ❌ | ✅ | ✅ |
 | **RAM Ring Buffer + Manual Recording** | ✅ | ⚠️ Disk-only | ✅ | ✅ |
-| **1-Click Discord `< 10 MB` Export** | ✅ | ❌ Paid / Cloud | ❌ | ❌ |
+| **1-Click Discord `< 20 MB` Export** | ✅ | ❌ Paid / Cloud | ❌ | ❌ |
 | **Built-in Library & Lossless Trim** | ✅ | ✅ | ⚠️ Basic | ❌ |
 | **No DLL / Overlay Injection** | ✅ | ❌ | ⚠️ Overlay | ⚠️ Game Capture |
 

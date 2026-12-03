@@ -244,7 +244,7 @@ impl VoiceTriggerManager {
     pub fn sync_with_lang(
         &mut self,
         enabled: bool,
-        _phrase: &str,
+        phrase: &str,
         mic_device: &str,
         language: AppLanguage,
         on_trigger: Arc<dyn Fn() + Send + Sync>,
@@ -253,7 +253,20 @@ impl VoiceTriggerManager {
             self.stop();
             return;
         }
-        let target = "rewind clip that".to_owned();
+        let cleaned: String = phrase
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let target = if cleaned.is_empty() {
+            "rewind clip that".to_owned()
+        } else {
+            cleaned
+        };
         if self.enabled
             && self.phrase == target
             && self.mic_device == mic_device

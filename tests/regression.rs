@@ -235,6 +235,12 @@ fn library_unmounted_drive_breaker_negative_dims_and_quota_exclusion() {
     let _ = lib.enforce_quota(&clips_root, 1, true, Some(keep_id));
     assert!(lib.list_active_clips().expect("list").iter().any(|c| c.id == keep_id));
 
+    let mut prev_missing = std::collections::HashSet::new();
+    let first_pass = lib
+        .prune_missing_clips_confirmed(&clips_root, &mut prev_missing)
+        .unwrap_or(0);
+    assert_eq!(first_pass, 0);
+
     let _ = fs::remove_dir_all(&dir);
 }
 

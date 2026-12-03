@@ -57,7 +57,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFSTARTUP_NOSOCKET, MF_EVENT_FLAG_NO_WAIT, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MFSTARTUP_NOSOCKET, MF_EVENT_FLAG_NO_WAIT, MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
@@ -599,7 +599,7 @@ impl GpuCapturePipeline {
                 let _ = mt.SetMultithreadProtected(true);
             }
             if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
-                let _ = dxgi_dev.SetGPUThreadPriority(-1);
+                let _ = dxgi_dev.SetGPUThreadPriority(0);
             }
 
             let mut reset_token = 0_u32;
@@ -2069,6 +2069,8 @@ unsafe fn drain_encoder_outputs(
     };
     let mft_allocates = (stream_info.dwFlags & 0x0000_0100) != 0;
 
+    let mut out_buf_sz = stream_info.cbSize.max(512 * 1024);
+    const MAX_OUT_BUF_SZ: u32 = 32 * 1024 * 1024;
     let mut stream_change_retries = 0_u32;
     loop {
         if let Some(cnt) = async_have_output.as_ref() {
@@ -2081,8 +2083,7 @@ unsafe fn drain_encoder_outputs(
             None
         } else {
             let Ok(s) = MFCreateSample() else { break };
-            let buf_sz = stream_info.cbSize.max(512 * 1024);
-            let Ok(b) = MFCreateMemoryBuffer(buf_sz) else { break };
+            let Ok(b) = MFCreateMemoryBuffer(out_buf_sz) else { break };
             let _ = s.AddBuffer(&b);
             Some(s)
         };
@@ -2143,6 +2144,10 @@ unsafe fn drain_encoder_outputs(
                         }
                     }
                 }
+                continue;
+            }
+            Err(e) if e.code() == MF_E_BUFFERTOOSMALL && out_buf_sz < MAX_OUT_BUF_SZ => {
+                out_buf_sz = out_buf_sz.saturating_mul(2).min(MAX_OUT_BUF_SZ);
                 continue;
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {

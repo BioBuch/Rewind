@@ -391,13 +391,13 @@ fn tr_ui(s: &str) -> &str {
     rewind::i18n::tr_dyn(ui_lang(), s)
 }
 
-fn reveal_clip_with_toast(state: &mut RewindUiState, file_path: &str, now_secs: f64) {
-    if !rewind::win_ffi::reveal_in_explorer(file_path) {
-        state.status_banner = Some((
-            tr_ui("Couldn't open the folder — the file may have been moved").to_owned(),
-            now_secs,
-        ));
-    }
+fn reveal_clip_with_toast(state: &mut RewindUiState, file_path: &str, _now_secs: f64) {
+    let path = file_path.to_owned();
+    let tx = state.reveal_tx.clone();
+    std::thread::spawn(move || {
+        let ok = rewind::win_ffi::reveal_in_explorer(&path);
+        let _ = tx.send(ok);
+    });
 }
 
 pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
@@ -405,6 +405,22 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     let now_secs = ctx.input(|i| i.time);
     state.poll_background_ipc(ctx, now_secs);
     handle_ui_key_rebind(ctx, state, now_secs);
+    if !ctx.wants_keyboard_input() {
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            state.app_fullscreen = !state.app_fullscreen;
+            set_active_window_borderless_fullscreen(state.app_fullscreen);
+            state.viewport_fullscreen_applied = state.app_fullscreen;
+        } else if ctx.input(|i| i.key_pressed(Key::Escape))
+            && state.app_fullscreen
+            && state.selected_clip_id.is_none()
+            && !state.modal_editor_open
+            && !state.show_import_modal
+        {
+            state.app_fullscreen = false;
+            set_active_window_borderless_fullscreen(false);
+            state.viewport_fullscreen_applied = false;
+        }
+    }
     if state.restarting_from_pid.is_some() {
         ctx.request_repaint();
     }
@@ -424,7 +440,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         state.show_close_recording_notice = true;
     }
-    if state.selected_clip_id.is_none() && state.viewport_fullscreen_applied {
+    if state.selected_clip_id.is_none() && !state.app_fullscreen && state.viewport_fullscreen_applied {
         set_active_window_borderless_fullscreen(false);
         state.viewport_fullscreen_applied = false;
     }
@@ -954,12 +970,26 @@ fn render_top_bar(
                     state.active_popup == ActivePopup::CaptureSource,
                     166.0,
                 );
-                if src_resp.clicked() {
+                let src_rect = src_resp.rect;
+                let src_raw_click = ui.input(|i| {
+                    i.pointer.any_click()
+                        && i.pointer.interact_pos().is_some_and(|p| src_rect.contains(p))
+                });
+                if src_resp.clicked() || src_raw_click {
+                    rewind::log::info(
+                        "ui",
+                        &format!(
+                            "topbar click src={} pill={:?} ptr={:?}",
+                            state.active_popup == ActivePopup::CaptureSource,
+                            src_rect,
+                            ctx.input(|i| i.pointer.interact_pos())
+                        ),
+                    );
                     state.toggle_popup(ActivePopup::CaptureSource);
                     pop.toggled_this_frame = true;
                 }
                 if state.active_popup == ActivePopup::CaptureSource {
-                    pop.anchor = Some(src_resp.rect);
+                    pop.anchor = Some(src_rect);
                 }
 
                 let clip_label = state.snapshot.config.clip_length.short_label();
@@ -973,10 +1003,24 @@ fn render_top_bar(
                     accent.color(),
                     flash_alpha,
                 );
+                let len_raw_click = !save_clicked
+                    && ui.input(|i| {
+                        i.pointer.any_click()
+                            && i.pointer.interact_pos().is_some_and(|p| split_rect.contains(p))
+                    });
                 if save_clicked {
                     state.dispatch_ipc(IpcRequest::SaveClipNow, now_secs);
                 }
-                if len_clicked {
+                if len_clicked || len_raw_click {
+                    rewind::log::info(
+                        "ui",
+                        &format!(
+                            "topbar click len={} pill={:?} ptr={:?}",
+                            state.active_popup == ActivePopup::ClipLength,
+                            split_rect,
+                            ctx.input(|i| i.pointer.interact_pos())
+                        ),
+                    );
                     state.toggle_popup(ActivePopup::ClipLength);
                     pop.toggled_this_frame = true;
                 }
@@ -993,13 +1037,31 @@ fn render_top_bar(
                     state.active_popup == ActivePopup::VideoQuality,
                     104.0,
                 );
-                if qual_resp.clicked() {
+                let qual_rect = qual_resp.rect;
+                let qual_raw_click = ui.input(|i| {
+                    i.pointer.any_click()
+                        && i.pointer.interact_pos().is_some_and(|p| qual_rect.contains(p))
+                });
+                if qual_resp.clicked() || qual_raw_click {
+                    rewind::log::info(
+                        "ui",
+                        &format!(
+                            "topbar click qual={} pill={:?} ptr={:?}",
+                            state.active_popup == ActivePopup::VideoQuality,
+                            qual_rect,
+                            ctx.input(|i| i.pointer.interact_pos())
+                        ),
+                    );
                     state.toggle_popup(ActivePopup::VideoQuality);
                     pop.toggled_this_frame = true;
                 }
                 if state.active_popup == ActivePopup::VideoQuality {
-                    pop.anchor = Some(qual_resp.rect);
+                    pop.anchor = Some(qual_rect);
                 }
+
+                let pills_right = qual_rect.right();
+                let pill_row_top = qual_rect.top();
+                let pill_row_bottom = qual_rect.bottom();
 
                 let rec_active =
                     state.restarting_from_pid.is_none() && state.snapshot.recording_active;
@@ -1008,7 +1070,14 @@ fn render_top_bar(
                 let drag_w = (ui.available_width() - right_cluster_w).max(0.0);
                 let drag_resp = ui.allocate_response(Vec2::new(drag_w, 32.0), Sense::click_and_drag());
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    let on_pill_row = ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .is_some_and(|p| {
+                            p.x <= pills_right && p.y >= pill_row_top && p.y <= pill_row_bottom
+                        });
+                    if !on_pill_row {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
                 }
                 if drag_resp.double_clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
@@ -3483,6 +3552,33 @@ fn render_settings(
                                         state.snapshot.hardware.encode_budget_pixels_per_sec,
                                         &state.snapshot.config,
                                     );
+                                    let budget =
+                                        state.snapshot.hardware.encode_budget_pixels_per_sec;
+                                    if budget > 0 {
+                                        let mpix = budget as f64 / 1_000_000.0;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Encoder capacity ≈ {mpix:.0} Mpix/s"
+                                            ))
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(tr_ui("Re-check"))
+                                                    .size(11.5)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .fill(icon_box_bg())
+                                            .stroke(Stroke::new(1.0_f32, border_col()))
+                                            .rounding(Rounding::same(6.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.send_async(IpcRequest::ReprobeEncoder);
+                                    }
                                 });
                             },
                         );
@@ -5083,7 +5179,7 @@ fn render_active_popover(
         ActivePopup::SettingsClipLength => (144.0, true),
         ActivePopup::SettingsPostClipTail => (144.0, true),
         ActivePopup::SettingsResolution => (292.0, true),
-        ActivePopup::SettingsFps => (188.0, true),
+        ActivePopup::SettingsFps => (228.0, true),
         ActivePopup::SettingsCodec => (160.0, true),
         ActivePopup::SettingsEncoder => (172.0, true),
         ActivePopup::SettingsRateControl => (150.0, true),
@@ -5417,13 +5513,23 @@ fn render_active_popover(
                             }
                         }
                         ActivePopup::SettingsResolution => {
+                            let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
                             for res in Resolution::ALL {
-                                if popover_check_item(
+                                let mut test_cfg = state.snapshot.config.clone();
+                                test_cfg.resolution = res;
+                                let fits = budget == 0 || test_cfg.fits_encode_budget(budget);
+                                let sub = if !fits {
+                                    Some("Exceeds encoder capacity")
+                                } else {
+                                    res.sublabel()
+                                };
+                                if popover_check_item_enabled(
                                     ui,
                                     res.label(),
-                                    res.sublabel(),
+                                    sub,
                                     state.snapshot.config.resolution == res,
                                     accent,
+                                    fits,
                                 ) {
                                     state.snapshot.config.resolution = res;
                                     state.push_config_update(now_secs);
@@ -5432,14 +5538,28 @@ fn render_active_popover(
                             }
                         }
                         ActivePopup::SettingsFps => {
+                            let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
                             for fps in FrameRate::ALL {
+                                let h264_120 = state.snapshot.config.codec == VideoCodec::H264
+                                    && fps == FrameRate::Fps120;
+                                let mut test_cfg = state.snapshot.config.clone();
+                                test_cfg.fps = fps;
+                                let fits = budget == 0 || test_cfg.fits_encode_budget(budget);
+                                let enabled = !h264_120 && fits;
+                                let sub = if h264_120 {
+                                    Some("Requires HEVC or AV1")
+                                } else if !fits {
+                                    Some("Exceeds encoder capacity")
+                                } else {
+                                    None
+                                };
                                 if popover_check_item_enabled(
                                     ui,
                                     fps.label(),
-                                    None,
+                                    sub,
                                     state.snapshot.config.fps == fps,
                                     accent,
-                                    true,
+                                    enabled,
                                 ) {
                                     state.snapshot.config.fps = fps;
                                     state.push_config_update(now_secs);
@@ -5689,14 +5809,23 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
     let accent = ThemeAccent::from_config(&state.snapshot.config);
     let ac = accent.color();
 
-    let (prev_clip, next_clip) = {
+    let (prev_clip_id, next_clip_id) = {
         let filtered = state.filtered_clips();
         let cur_pos = filtered.iter().position(|c| c.id == clip_id);
-        let prev = cur_pos.and_then(|i| if i > 0 { Some((*filtered[i - 1]).clone()) } else { None });
-        let next = cur_pos.and_then(|i| filtered.get(i + 1).map(|c| (*c).clone()));
-        (prev, next)
+        (
+            cur_pos.and_then(|i| if i > 0 { Some(filtered[i - 1].id) } else { None }),
+            cur_pos.and_then(|i| filtered.get(i + 1).map(|c| c.id)),
+        )
     };
+    let has_unsaved_edits = state.trim_start_secs > 0.05
+        || (dur - state.trim_end_secs) > 0.05
+        || !state.edit_muted_tracks.is_empty()
+        || !state.edit_cut_ranges.is_empty()
+        || !state.edit_audio_mute_ranges.is_empty()
+        || !state.edit_track_volumes.is_empty()
+        || state.edit_solo_track.is_some();
 
+    let modal_blocked = state.edit_discard_prompt_open || state.trim_replace_confirm.is_some();
     let wants_kb = ctx.wants_keyboard_input();
     if !wants_kb {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -5710,16 +5839,18 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         if ctx.input(|i| i.key_pressed(Key::F)) {
             state.modal_fullscreen = !state.modal_fullscreen;
         }
-        if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && !state.modal_fullscreen {
-            if let Some(p) = &prev_clip {
-                state.open_clip_modal_with_ctx(ctx, p, now_secs);
-                return;
+        if !modal_blocked && ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+            if let Some(pid) = prev_clip_id {
+                if try_nav_clip_id(ctx, state, pid, now_secs, has_unsaved_edits) {
+                    return;
+                }
             }
         }
-        if ctx.input(|i| i.key_pressed(Key::ArrowRight)) && !state.modal_fullscreen {
-            if let Some(n) = &next_clip {
-                state.open_clip_modal_with_ctx(ctx, n, now_secs);
-                return;
+        if !modal_blocked && ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+            if let Some(nid) = next_clip_id {
+                if try_nav_clip_id(ctx, state, nid, now_secs, has_unsaved_edits) {
+                    return;
+                }
             }
         }
         if ctx.input(|i| i.key_pressed(Key::Delete)) && !state.modal_fullscreen {
@@ -5742,9 +5873,10 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         }
     }
 
-    if state.viewport_fullscreen_applied != state.modal_fullscreen {
-        set_active_window_borderless_fullscreen(state.modal_fullscreen);
-        state.viewport_fullscreen_applied = state.modal_fullscreen;
+    let want_fs = state.modal_fullscreen || state.app_fullscreen;
+    if state.viewport_fullscreen_applied != want_fs {
+        set_active_window_borderless_fullscreen(want_fs);
+        state.viewport_fullscreen_applied = want_fs;
     }
 
     let gain = if state.player_muted { 0.0 } else { state.player_volume };
@@ -5941,6 +6073,20 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             Vec2::new(content_w_est, video_h_est),
         )
     };
+    let fs_nav_band = Rect::from_min_max(
+        Pos2::new(screen.left(), screen.center().y - 170.0),
+        Pos2::new(screen.right(), screen.center().y + 170.0),
+    );
+    let edge_nav_hover = state.modal_fullscreen
+        && ctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .map(|p| {
+                    fs_nav_band.contains(p)
+                        && (p.x < screen.left() + 150.0 || p.x > screen.right() - 150.0)
+                })
+                .unwrap_or(false)
+        });
 
     let hud_id = Id::new(("player_hud_active", clip.id));
     let mut hud_last_active =
@@ -5962,7 +6108,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         ctx.data_mut(|d| d.insert_temp(hud_id, hud_last_active));
     }
     let hud_age = (now_secs - hud_last_active).max(0.0) as f32;
-    let hud_on = hud_age < 2.0;
+    let hud_on = hud_age < 2.0 || edge_nav_hover;
     let hud_alpha = ctx.animate_bool_with_time(
         Id::new(("player_hud_vis", clip.id)),
         hud_on,
@@ -6037,18 +6183,60 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 }
 
                 render_player_controls_overlay(ui, state, screen, video_rect, dur, ac, hud_alpha);
+                if hud_alpha > 0.01 && !modal_blocked {
+                    let btn = Vec2::new(36.0, 52.0);
+                    let cy = screen.center().y;
+                    let left_rect =
+                        Rect::from_center_size(Pos2::new(screen.left() + 14.0, cy), btn)
+                            .intersect(screen);
+                    let right_rect =
+                        Rect::from_center_size(Pos2::new(screen.right() - 14.0, cy), btn)
+                            .intersect(screen);
+                    let prev_tip = tr_ui("Previous clip").to_owned();
+                    let next_tip = tr_ui("Next clip").to_owned();
+                    if nav_chevron_button_at(
+                        ui,
+                        "fs_nav_prev",
+                        left_rect,
+                        false,
+                        &prev_tip,
+                        prev_clip_id.is_some(),
+                        hud_alpha,
+                        screen,
+                    ) {
+                        if let Some(pid) = prev_clip_id {
+                            let _ = try_nav_clip_id(ctx, state, pid, now_secs, has_unsaved_edits);
+                        }
+                    }
+                    if nav_chevron_button_at(
+                        ui,
+                        "fs_nav_next",
+                        right_rect,
+                        true,
+                        &next_tip,
+                        next_clip_id.is_some(),
+                        hud_alpha,
+                        screen,
+                    ) {
+                        if let Some(nid) = next_clip_id {
+                            let _ = try_nav_clip_id(ctx, state, nid, now_secs, has_unsaved_edits);
+                        }
+                    }
+                }
             });
         return;
     }
 
     let prev_rect = Rect::from_center_size(
-        Pos2::new(modal_rect.left() - 28.0, modal_rect.center().y),
-        Vec2::splat(36.0),
-    );
+        Pos2::new(screen.left() + 14.0, screen.center().y),
+        Vec2::new(36.0, 52.0),
+    )
+    .intersect(screen);
     let next_rect = Rect::from_center_size(
-        Pos2::new(modal_rect.right() + 28.0, modal_rect.center().y),
-        Vec2::splat(36.0),
-    );
+        Pos2::new(screen.right() - 14.0, screen.center().y),
+        Vec2::new(36.0, 52.0),
+    )
+    .intersect(screen);
 
     let now_unix = rewind::win_ffi::unix_now_secs();
     let mut should_close = false;
@@ -6081,14 +6269,36 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 );
             }
 
-            if nav_chevron_button_at(ui, prev_rect, UiIcon::ChevronLeft, prev_clip.is_some()) {
-                if let Some(p) = &prev_clip {
-                    state.open_clip_modal_with_ctx(ctx, p, now_secs);
+            let prev_tip = tr_ui("Previous clip").to_owned();
+            let next_tip = tr_ui("Next clip").to_owned();
+            if nav_chevron_button_at(
+                ui,
+                "modal_nav_prev",
+                prev_rect,
+                false,
+                &prev_tip,
+                prev_clip_id.is_some(),
+                1.0,
+                screen,
+            ) && !modal_blocked
+            {
+                if let Some(pid) = prev_clip_id {
+                    let _ = try_nav_clip_id(ctx, state, pid, now_secs, has_unsaved_edits);
                 }
             }
-            if nav_chevron_button_at(ui, next_rect, UiIcon::ChevronRight, next_clip.is_some()) {
-                if let Some(n) = &next_clip {
-                    state.open_clip_modal_with_ctx(ctx, n, now_secs);
+            if nav_chevron_button_at(
+                ui,
+                "modal_nav_next",
+                next_rect,
+                true,
+                &next_tip,
+                next_clip_id.is_some(),
+                1.0,
+                screen,
+            ) && !modal_blocked
+            {
+                if let Some(nid) = next_clip_id {
+                    let _ = try_nav_clip_id(ctx, state, nid, now_secs, has_unsaved_edits);
                 }
             }
 
@@ -7336,7 +7546,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     dur
                                 };
                                 let over_60s = sel_dur > 60.5;
-                                let disc_lbl = if enc_busy { "Encoding..." } else { "Discord 10MB" };
+                                let disc_lbl = if enc_busy { "Encoding..." } else { "Discord 20MB" };
                                 let disc_fg = if enc_busy {
                                     contrasting_fg(ac)
                                 } else if over_60s {
@@ -7367,7 +7577,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     disc_icon,
                                     !enc_busy && !over_60s,
                                     if over_60s {
-                                        Some("Only clips up to 60s can be encoded for Discord (<10 MB) because quality would be bad. Trim to 60s or less first.")
+                                        Some("Only clips up to 60s can be encoded for Discord (<20 MB) because quality would be bad. Trim to 60s or less first.")
                                     } else {
                                         None
                                     },
@@ -7513,12 +7723,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             }
         });
 
-    let has_unsaved_edits = state.trim_start_secs > 0.05
-        || (dur - state.trim_end_secs) > 0.05
-        || !state.edit_muted_tracks.is_empty()
-        || !state.edit_cut_ranges.is_empty()
-        || !state.edit_audio_mute_ranges.is_empty();
-
     if force_close {
         state.close_clip_modal();
         return;
@@ -7641,6 +7845,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             .show(ctx, |ui| {
                 ui.set_min_size(screen.size());
                 ui.set_max_size(screen.size());
+                let _ = ui.interact(screen, Id::new("edit_discard_backdrop"), Sense::click());
                 ui.painter().rect_filled(
                     screen,
                     Rounding::ZERO,
@@ -8156,54 +8361,117 @@ fn modal_action_pill_sized(
     }
 }
 
-fn nav_chevron_button_at(ui: &mut Ui, rect: Rect, icon: UiIcon, enabled: bool) -> bool {
+fn try_nav_clip_id(
+    ctx: &egui::Context,
+    state: &mut RewindUiState,
+    target_id: i64,
+    now_secs: f64,
+    has_unsaved_edits: bool,
+) -> bool {
+    if state.edit_discard_prompt_open || state.trim_replace_confirm.is_some() {
+        return false;
+    }
+    if has_unsaved_edits {
+        state.edit_discard_prompt_open = true;
+        return false;
+    }
+    let Some(target) = state
+        .snapshot
+        .clips
+        .iter()
+        .find(|c| c.id == target_id)
+        .cloned()
+    else {
+        return false;
+    };
+    let keep_fs = state.modal_fullscreen;
+    state.open_clip_modal_with_ctx(ctx, &target, now_secs);
+    state.modal_fullscreen = keep_fs;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nav_chevron_button_at(
+    ui: &mut Ui,
+    id: &str,
+    rect: Rect,
+    is_next: bool,
+    tip: &str,
+    enabled: bool,
+    alpha: f32,
+    screen: Rect,
+) -> bool {
     let resp = ui.interact(
         rect,
-        Id::new(("modal_nav", icon as u8)),
+        Id::new(id),
         if enabled { Sense::click() } else { Sense::hover() },
     );
-    let hov_t = ui.ctx().animate_bool_with_time(
-        Id::new(("modal_nav_hov", icon as u8)),
+    let hov = ui.ctx().animate_bool_with_time(
+        Id::new((id, "hov")),
         enabled && resp.hovered(),
-        0.14,
+        0.12,
     );
-    let bg = if enabled {
-        lerp_color(
-            Color32::from_rgba_unmultiplied(20, 22, 28, 178),
-            Color32::from_rgba_unmultiplied(35, 38, 48, 217),
-            hov_t,
-        )
+    let ease = 1.0 - (1.0 - hov) * (1.0 - hov);
+    let glyph_alpha = if enabled {
+        (0.80 + 0.20 * ease) * alpha
     } else {
-        Color32::from_rgba_unmultiplied(20, 22, 28, 110)
+        0.30 * alpha
     };
-    let radius = 17.0 + hov_t * 1.5;
-    let border_a = if enabled {
-        (20.0 + hov_t * 14.0) as u8
-    } else {
-        12
-    };
-    ui.painter().circle_filled(rect.center(), radius, bg);
-    ui.painter().circle_stroke(
-        rect.center(),
-        radius,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, border_a)),
+    let col = Color32::from_rgba_unmultiplied(
+        242,
+        242,
+        244,
+        (glyph_alpha * 255.0).clamp(0.0, 255.0) as u8,
     );
-    let ic_col = if enabled {
-        Color32::from_rgba_unmultiplied(
-            TEXT_PRIMARY.r(),
-            TEXT_PRIMARY.g(),
-            TEXT_PRIMARY.b(),
-            (178.0 + hov_t * 77.0) as u8,
-        )
+    let c = rect.center();
+    let pts = if is_next {
+        vec![
+            Pos2::new(c.x - 6.0, c.y - 11.0),
+            Pos2::new(c.x + 6.0, c.y),
+            Pos2::new(c.x - 6.0, c.y + 11.0),
+        ]
     } else {
-        Color32::from_rgba_unmultiplied(TEXT_DIM.r(), TEXT_DIM.g(), TEXT_DIM.b(), 120)
+        vec![
+            Pos2::new(c.x + 6.0, c.y - 11.0),
+            Pos2::new(c.x - 6.0, c.y),
+            Pos2::new(c.x + 6.0, c.y + 11.0),
+        ]
     };
-    paint_icon(
-        ui.painter(),
-        rect.shrink(10.0 - hov_t * 0.8),
-        icon,
-        ic_col,
-    );
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(2.0_f32, col)));
+    if enabled && resp.hovered() && alpha > 0.05 {
+        let layer = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("nav_arrow_tip")));
+        let galley = ui.fonts(|f| {
+            f.layout_no_wrap(
+                tip.to_owned(),
+                egui::FontId::proportional(12.5),
+                Color32::WHITE,
+            )
+        });
+        let tip_w = galley.size().x + 24.0;
+        let tip_h = galley.size().y + 12.0;
+        let tip_bottom = c.y - 11.0 - 12.0;
+        let max_tip_left = (screen.right() - 8.0 - tip_w).max(screen.left() + 8.0);
+        let tip_left = if is_next {
+            (screen.right() - 8.0 - tip_w).clamp(screen.left() + 8.0, max_tip_left)
+        } else {
+            (screen.left() + 8.0).clamp(screen.left() + 8.0, max_tip_left)
+        };
+        let tip_top = (tip_bottom - tip_h).max(screen.top() + 8.0);
+        let tip_rect = Rect::from_min_size(Pos2::new(tip_left, tip_top), Vec2::new(tip_w, tip_h));
+        layer.rect_filled(
+            tip_rect,
+            Rounding::same(8.0),
+            Color32::from_rgba_unmultiplied(14, 26, 33, (235.0 * alpha).clamp(0.0, 255.0) as u8),
+        );
+        layer.galley(
+            Pos2::new(tip_rect.left() + 12.0, tip_rect.top() + 6.0),
+            galley,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha).clamp(0.0, 255.0) as u8),
+        );
+    }
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
     } else {
@@ -8228,7 +8496,7 @@ fn render_undo_or_status_toast(
 
     let (msg_opt, banner_age) = if let Some(pct) = enc_pct {
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
-        (Some(format!("Encoding for Discord (<10 MB)... {pct}%")), None)
+        (Some(format!("Encoding for Discord (<20 MB)... {pct}%")), None)
     } else if let Some((msg, t)) = &state.status_banner {
         let age = (now_secs - *t).max(0.0) as f32;
         (Some(msg.clone()), Some(age))
@@ -9600,11 +9868,11 @@ fn render_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState, now_
                     if context_menu_item_ex(
                         ui,
                         UiIcon::Codec,
-                        "Discord (<10 MB)",
+                        "Discord (<20 MB)",
                         if over_60s { TEXT_DIM } else { TEXT_PRIMARY },
                         !over_60s,
                         if over_60s {
-                            Some("Only clips up to 60s can be encoded for Discord (<10 MB) because longer clips would have bad quality. Open the clip and trim to 60s or less.")
+                            Some("Only clips up to 60s can be encoded for Discord (<20 MB) because longer clips would have bad quality. Open the clip and trim to 60s or less.")
                         } else {
                             None
                         },
@@ -10578,8 +10846,8 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
             ),
             2 => (
                 first_clip_rect,
-                "Clip Editor & Discord (<10 MB)",
-                "Click any clip to trim frame-by-frame or export to Discord (<10 MB) for clips up to 60 seconds.",
+                "Clip Editor & Discord (<20 MB)",
+                "Click any clip to trim frame-by-frame or export to Discord (<20 MB) for clips up to 60 seconds.",
             ),
             _ => (
                 Rect::from_min_max(

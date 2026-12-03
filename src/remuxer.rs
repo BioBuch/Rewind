@@ -259,9 +259,7 @@ impl Drop for RemuxTmpGuard {
     ftyp.extend_from_slice(b"isomiso2avc1mp41");
     write_box(&mut f, *b"ftyp", &ftyp).map_err(|e| format!("write ftyp: {e}"))?;
 
-    let mdat_pos = f.stream_position().map_err(|e| e.to_string())?;
-    f.write_all(&0_u32.to_be_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(b"mdat").map_err(|e| e.to_string())?;
+    let mdat_pos = begin_mdat(&mut f)?;
 
     let mut vid_samples = Vec::with_capacity(converted_video.len());
     let mut vid_total_ticks: u64 = 0;
@@ -324,15 +322,7 @@ impl Drop for RemuxTmpGuard {
         }
     }
 
-    let mdat_end = f.stream_position().map_err(|e| e.to_string())?;
-    let mdat_size = (mdat_end - mdat_pos) as u32;
-    f.flush().map_err(|e| e.to_string())?;
-    {
-        let inner = f.get_mut();
-        inner.seek(SeekFrom::Start(mdat_pos)).map_err(|e| e.to_string())?;
-        inner.write_all(&mdat_size.to_be_bytes()).map_err(|e| e.to_string())?;
-        inner.seek(SeekFrom::Start(mdat_end)).map_err(|e| e.to_string())?;
-    }
+    finish_mdat(&mut f, mdat_pos)?;
 
     let movie_timescale = 1000_u32;
     let movie_dur_ms = ((vid_total_ticks * movie_timescale as u64) / video_timescale as u64).max(1) as u32;
@@ -1441,17 +1431,65 @@ struct ParsedTrack {
     width: u32,
     height: u32,
     timescale: u32,
+    mdhd_duration: u64,
     stsd_box: Vec<u8>,
     codec_label: String,
     handler_name: String,
     samples: Vec<MuxedSample>,
 }
 
+fn begin_mdat(f: &mut BufWriter<File>) -> Result<u64, String> {
+    let mdat_pos = f.stream_position().map_err(|e| e.to_string())?;
+    f.write_all(&8_u32.to_be_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(b"free").map_err(|e| e.to_string())?;
+    f.write_all(&0_u32.to_be_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(b"mdat").map_err(|e| e.to_string())?;
+    Ok(mdat_pos)
+}
+
+fn finish_mdat(f: &mut BufWriter<File>, mdat_pos: u64) -> Result<(), String> {
+    let mdat_end = f.stream_position().map_err(|e| e.to_string())?;
+    let mdat_32_size = mdat_end - (mdat_pos + 8);
+    f.flush().map_err(|e| e.to_string())?;
+    let inner = f.get_mut();
+    if let Ok(sz32) = u32::try_from(mdat_32_size) {
+        inner
+            .seek(SeekFrom::Start(mdat_pos + 8))
+            .map_err(|e| e.to_string())?;
+        inner
+            .write_all(&sz32.to_be_bytes())
+            .map_err(|e| e.to_string())?;
+    } else {
+        let total_64 = mdat_end - mdat_pos;
+        inner
+            .seek(SeekFrom::Start(mdat_pos))
+            .map_err(|e| e.to_string())?;
+        inner
+            .write_all(&1_u32.to_be_bytes())
+            .map_err(|e| e.to_string())?;
+        inner.write_all(b"mdat").map_err(|e| e.to_string())?;
+        inner
+            .write_all(&total_64.to_be_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    inner
+        .seek(SeekFrom::Start(mdat_end))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn read_and_parse_mp4_moov(path: &Path) -> Result<(u32, u32, Vec<ParsedTrack>), String> {
+    let mut file = File::open(path).map_err(|e| format!("open mp4: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat mp4: {e}"))?
+        .len();
+    let moov = read_moov_bytes(&mut file, file_len)?;
+    parse_moov_bytes(&moov)
+}
+
 pub fn probe_mp4_audio_track_names(path: &Path) -> Vec<String> {
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    let Ok((_, _, tracks)) = parse_mp4_tracks(&bytes) else {
+    let Ok((_, _, tracks)) = read_and_parse_mp4_moov(path) else {
         return Vec::new();
     };
     tracks
@@ -1513,15 +1551,6 @@ fn iter_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
     out
 }
 
-fn find_moov_bytes(file_data: &[u8]) -> Option<&[u8]> {
-    for (tag, body) in iter_boxes(file_data) {
-        if &tag == b"moov" {
-            return Some(body);
-        }
-    }
-    None
-}
-
 fn read_moov_bytes(file: &mut File, file_len: u64) -> Result<Vec<u8>, String> {
     let mut pos = 0_u64;
     let mut hdr = [0_u8; 8];
@@ -1564,8 +1593,14 @@ fn parse_moov_bytes(moov: &[u8]) -> Result<(u32, u32, Vec<ParsedTrack>), String>
 
     for (tag, body) in iter_boxes(moov) {
         if &tag == b"mvhd" && body.len() >= 20 {
-            movie_timescale = be_u32(body, 12).max(1);
-            movie_duration = be_u32(body, 16);
+            let v = body[0];
+            if v == 0 {
+                movie_timescale = be_u32(body, 12).max(1);
+                movie_duration = (be_u32(body, 16) as u64).min(u32::MAX as u64) as u32;
+            } else if v == 1 && body.len() >= 32 {
+                movie_timescale = be_u32(body, 20).max(1);
+                movie_duration = be_u64(body, 24).min(u32::MAX as u64) as u32;
+            }
         } else if &tag == b"trak" {
             if let Some(t) = parse_single_trak(body) {
                 tracks.push(t);
@@ -1577,11 +1612,6 @@ fn parse_moov_bytes(moov: &[u8]) -> Result<(u32, u32, Vec<ParsedTrack>), String>
         return Err("No valid tracks in MP4".to_owned());
     }
     Ok((movie_timescale, movie_duration, tracks))
-}
-
-fn parse_mp4_tracks(file_data: &[u8]) -> Result<(u32, u32, Vec<ParsedTrack>), String> {
-    let moov = find_moov_bytes(file_data).ok_or_else(|| "Missing moov atom".to_owned())?;
-    parse_moov_bytes(moov)
 }
 
 fn copy_src_sample(
@@ -1617,6 +1647,7 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
     let mut width = 0_u32;
     let mut height = 0_u32;
     let mut timescale = 90_000_u32;
+    let mut mdhd_duration = 0_u64;
     let mut is_video = false;
     let mut stsd_box = Vec::new();
     let mut codec_label = String::new();
@@ -1634,7 +1665,14 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
         } else if &tag == b"mdia" {
             for (mtag, mbody) in iter_boxes(body) {
                 if &mtag == b"mdhd" && mbody.len() >= 20 {
-                    timescale = be_u32(mbody, 12).max(1);
+                    let v = mbody[0];
+                    if v == 0 {
+                        timescale = be_u32(mbody, 12).max(1);
+                        mdhd_duration = be_u32(mbody, 16) as u64;
+                    } else if v == 1 && mbody.len() >= 32 {
+                        timescale = be_u32(mbody, 20).max(1);
+                        mdhd_duration = be_u64(mbody, 24);
+                    }
                 } else if &mtag == b"hdlr" && mbody.len() >= 12 {
                     is_video = &mbody[8..12] == b"vide";
                     if mbody.len() > 24 {
@@ -1789,6 +1827,7 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
         width,
         height,
         timescale,
+        mdhd_duration,
         stsd_box,
         codec_label,
         handler_name,
@@ -1797,20 +1836,41 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
 }
 
 pub fn probe_mp4_metadata(path: &Path) -> Result<Mp4Metadata, String> {
-    let data = fs::read(path).map_err(|e| format!("read mp4: {e}"))?;
-    let (movie_ts, movie_dur, tracks) = parse_mp4_tracks(&data)?;
+    let (movie_ts, movie_dur, tracks) = read_and_parse_mp4_moov(path)?;
     let vid = tracks
         .iter()
         .find(|t| t.is_video)
         .ok_or_else(|| "No video track in MP4".to_owned())?;
 
-    let vid_ticks: u64 = vid.samples.iter().map(|s| s.duration_ticks as u64).sum();
-    let duration_secs = if vid_ticks > 0 {
-        vid_ticks as f32 / vid.timescale as f32
+    let sample_ticks: u64 = vid.samples.iter().map(|s| s.duration_ticks as u64).sum();
+    let duration_secs = if vid.mdhd_duration > 0 {
+        vid.mdhd_duration as f32 / vid.timescale as f32
+    } else if sample_ticks > 0 {
+        sample_ticks as f32 / vid.timescale as f32
     } else {
         movie_dur as f32 / movie_ts as f32
     };
-    let fps = if vid.samples.len() >= 2 {
+    if vid.mdhd_duration > 0 && sample_ticks > 0 {
+        let header_secs = vid.mdhd_duration as f64 / vid.timescale as f64;
+        let sample_secs = sample_ticks as f64 / vid.timescale as f64;
+        if header_secs > 0.0 && ((header_secs - sample_secs).abs() / header_secs) > 0.20 {
+            crate::log::warn(
+                "remuxer",
+                &format!(
+                    "duration mismatch for {} ({}): mdhd={:.2}s stts={:.2}s",
+                    path.display(),
+                    vid.codec_label,
+                    header_secs,
+                    sample_secs
+                ),
+            );
+        }
+    }
+    let fps = if vid.mdhd_duration > 0 && !vid.samples.is_empty() && duration_secs > 0.05 {
+        (vid.samples.len() as f32 / duration_secs)
+            .round()
+            .clamp(1.0, 240.0) as u32
+    } else if vid.samples.len() >= 2 {
         let mut ticks: Vec<u32> = vid.samples[..vid.samples.len() - 1]
             .iter()
             .map(|s| s.duration_ticks.max(1))
@@ -1821,7 +1881,9 @@ pub fn probe_mp4_metadata(path: &Path) -> Result<Mp4Metadata, String> {
             .round()
             .clamp(1.0, 240.0) as u32
     } else if duration_secs > 0.05 {
-        (vid.samples.len() as f32 / duration_secs).round().clamp(1.0, 240.0) as u32
+        (vid.samples.len() as f32 / duration_secs)
+            .round()
+            .clamp(1.0, 240.0) as u32
     } else {
         60
     };
@@ -2008,9 +2070,7 @@ pub fn edit_mp4_lossless(
     ftyp.extend_from_slice(b"isomiso2avc1mp41");
     write_box(&mut f, *b"ftyp", &ftyp).map_err(|e| e.to_string())?;
 
-    let mdat_pos = f.stream_position().map_err(|e| e.to_string())?;
-    f.write_all(&0_u32.to_be_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(b"mdat").map_err(|e| e.to_string())?;
+    let mdat_pos = begin_mdat(&mut f)?;
 
     let silent_aac: Option<Vec<u8>> = if !spec.audio_mute_ranges.is_empty() {
         encode_silent_aac_frame()
@@ -2266,15 +2326,7 @@ pub fn edit_mp4_lossless(
         out_tracks_samples.push((t_idx, copied, total_ticks));
     }
 
-    let mdat_end = f.stream_position().map_err(|e| e.to_string())?;
-    let mdat_size = (mdat_end - mdat_pos) as u32;
-    f.flush().map_err(|e| e.to_string())?;
-    {
-        let inner = f.get_mut();
-        inner.seek(SeekFrom::Start(mdat_pos)).map_err(|e| e.to_string())?;
-        inner.write_all(&mdat_size.to_be_bytes()).map_err(|e| e.to_string())?;
-        inner.seek(SeekFrom::Start(mdat_end)).map_err(|e| e.to_string())?;
-    }
+    finish_mdat(&mut f, mdat_pos)?;
 
     let movie_timescale = 1000_u32;
     let vid_ticks_out = out_tracks_samples

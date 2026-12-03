@@ -2,15 +2,21 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
 
+const SPOOL_CHANNEL_CAPACITY: usize = 512;
+const MAX_SPOOL_PACKET_BYTES: usize = 64 * 1024 * 1024;
+
 pub struct RecordingSpooler {
     spool_path: PathBuf,
-    tx: Option<Sender<EncodedPacket>>,
+    tx: Option<SyncSender<EncodedPacket>>,
     writer_handle: Option<JoinHandle<Result<u64, String>>>,
+    dropped_packets: Arc<AtomicU64>,
     finished: bool,
 }
 
@@ -21,7 +27,8 @@ impl RecordingSpooler {
         }
         let file =
             File::create(&spool_path).map_err(|e| format!("create spool file failed: {e}"))?;
-        let (tx, rx) = mpsc::channel::<EncodedPacket>();
+        let (tx, rx) = mpsc::sync_channel::<EncodedPacket>(SPOOL_CHANNEL_CAPACITY);
+        let dropped_packets = Arc::new(AtomicU64::new(0));
         let writer_handle = thread::spawn(move || -> Result<u64, String> {
             let mut w = BufWriter::with_capacity(256 * 1024, file);
             let mut seen_idr = false;
@@ -59,19 +66,35 @@ impl RecordingSpooler {
             spool_path,
             tx: Some(tx),
             writer_handle: Some(writer_handle),
+            dropped_packets,
             finished: false,
         })
     }
 
     pub fn push(&self, pkt: EncodedPacket) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(pkt);
+            if let Err(TrySendError::Full(_)) = tx.try_send(pkt) {
+                let prev = self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                if prev == 0 || prev.is_multiple_of(60) {
+                    crate::log::warn(
+                        "recorder",
+                        &format!("recording spool full; dropped {} packet(s)", prev + 1),
+                    );
+                }
+            }
         }
     }
 
     pub fn finish(mut self) -> Result<(PathBuf, Vec<EncodedPacket>), String> {
         self.finished = true;
         drop(self.tx.take());
+        let dropped = self.dropped_packets.load(Ordering::Relaxed);
+        if dropped > 0 {
+            crate::log::warn(
+                "recorder",
+                &format!("recording spool dropped {dropped} packet(s) under disk backpressure"),
+            );
+        }
         let mut writer_err: Option<String> = None;
         if let Some(h) = self.writer_handle.take() {
             match h.join() {
@@ -140,15 +163,21 @@ fn write_packet(w: &mut BufWriter<File>, pkt: &EncodedPacket) -> Result<(), Stri
 
 pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
     let file = File::open(path).map_err(|e| format!("open spool failed: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat spool failed: {e}"))?
+        .len();
     let mut r = BufReader::with_capacity(256 * 1024, file);
     let mut out = Vec::new();
     let mut hdr = [0_u8; 30];
+    let mut pos = 0_u64;
     loop {
         match r.read_exact(&mut hdr) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(format!("read spool header failed: {e}")),
         }
+        pos += 30;
         let track = match hdr[0] {
             0 => PacketTrack::Video,
             1 => PacketTrack::GameAudio,
@@ -166,10 +195,18 @@ pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
             hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23], hdr[24],
         ]);
         let is_idr_keyframe = hdr[25] != 0;
-        let len = u32::from_le_bytes([hdr[26], hdr[27], hdr[28], hdr[29]]) as usize;
+        let len_u64 = u32::from_le_bytes([hdr[26], hdr[27], hdr[28], hdr[29]]) as u64;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| format!("invalid spool packet length {len_u64} at offset {pos}"))?;
+        if len > MAX_SPOOL_PACKET_BYTES || pos.saturating_add(len_u64) > file_len {
+            return Err(format!(
+                "corrupt spool packet length {len_u64} at offset {pos} (file size {file_len})"
+            ));
+        }
         let mut data = vec![0_u8; len];
         r.read_exact(&mut data)
             .map_err(|e| format!("read spool payload failed: {e}"))?;
+        pos += len_u64;
         out.push(EncodedPacket {
             track,
             pts_100ns,

@@ -29,8 +29,8 @@ use crate::config::AppConfig;
 use crate::library::sanitize_filename;
 use crate::win_ffi::to_wide_null;
 
-pub const DISCORD_LIMIT_BYTES: u64 = 10_400_000;
-const DISCORD_TARGET_BYTES: u64 = 10_050_000;
+pub const DISCORD_LIMIT_BYTES: u64 = 20_000_000;
+const DISCORD_TARGET_BYTES: u64 = 19_650_000;
 
 const MF_MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
 const MF_MEDIATYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
@@ -271,15 +271,25 @@ fn encode_for_discord_inner(
         .map_err(|e| format!("read output size: {e}"))?
         .len();
 
-    if actual_size > DISCORD_LIMIT_BYTES {
-        let scaled_bps = ((plan.video_bps as u128 * 9_500_000) / (actual_size as u128))
-            .clamp(80_000, plan.video_bps as u128) as u32;
+    for attempt in 0..3 {
+        if actual_size <= DISCORD_LIMIT_BYTES {
+            break;
+        }
+        let scaled_bps = ((plan.video_bps as u128 * (DISCORD_TARGET_BYTES as u128 * 94 / 100))
+            / (actual_size as u128))
+            .clamp(80_000, plan.video_bps.saturating_sub(10_000).max(80_000) as u128)
+            as u32;
         plan.video_bps = scaled_bps;
-        if plan.video_bps < 400_000 && plan.out_h > 480 {
+        if (plan.video_bps < 400_000 || attempt >= 1) && plan.out_h > 480 {
             let scale = 480.0 / (plan.out_h as f64);
             plan.out_w = (((plan.out_w as f64 * scale).round() as u32) & !1).max(16);
             plan.out_h = 480;
             plan.target_fps = plan.target_fps.min(24);
+        } else if attempt >= 2 && plan.out_h > 360 {
+            let scale = 360.0 / (plan.out_h as f64);
+            plan.out_w = (((plan.out_w as f64 * scale).round() as u32) & !1).max(16);
+            plan.out_h = 360;
+            plan.target_fps = plan.target_fps.min(20);
         }
         run_with_fallbacks(
             src_path,
@@ -297,6 +307,14 @@ fn encode_for_discord_inner(
         actual_size = fs::metadata(&tmp_path)
             .map_err(|e| format!("read retry output size: {e}"))?
             .len();
+    }
+
+    if actual_size > DISCORD_LIMIT_BYTES {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Exported clip ({:.1} MB) still exceeds the 20 MB Discord limit",
+            actual_size as f64 / 1_000_000.0
+        ));
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -1216,5 +1234,36 @@ fn scale_nv12_frame(
             dst[d_row + px * 2] = ((sum_u + half) / cnt) as u8;
             dst[d_row + px * 2 + 1] = ((sum_v + half) / cnt) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_30s_clip_under_20mb() {
+        let src = PathBuf::from(r"C:\Users\Administrator\Videos\Rewind\Fortnite\Replay 2026-11-17 15-14-51.mp4");
+        if !src.is_file() {
+            return;
+        }
+        let out = std::env::temp_dir().join("rewind_discord_30s_test.mp4");
+        let _ = fs::remove_file(&out);
+        let pct = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (path, bytes) = encode_for_discord_with_mix(
+            &src,
+            &out,
+            Some((0.0, 30.0)),
+            30.0,
+            &pct,
+            &cancel,
+            None,
+        )
+        .expect("30s discord export");
+        assert!(bytes <= DISCORD_LIMIT_BYTES, "bytes={bytes}");
+        let mb = (bytes as f64) / 1_000_000.0;
+        println!("DISCORD_EXPORT_RESULT bytes={bytes} banner=\"Discord clip ready ({mb:.2} MB) — press Ctrl+V in Discord\"");
+        let _ = fs::remove_file(&path);
     }
 }

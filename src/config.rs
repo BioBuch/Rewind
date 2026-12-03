@@ -555,7 +555,7 @@ impl Default for AppConfig {
             hotkey_toggle_replay: default_hotkey_toggle_replay(),
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
             max_storage_gb: 100,
-            auto_delete_oldest: true,
+            auto_delete_oldest: false,
             accent_color: AccentColor::Blue,
             replay_on: true,
             auto_start_capture: false,
@@ -675,6 +675,9 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
         }
     }
     cfg.excluded_apps = dedup_excluded;
+    if cfg.codec == VideoCodec::H264 && cfg.fps == FrameRate::Fps120 {
+        cfg.fps = FrameRate::Fps60;
+    }
     cfg
 }
 
@@ -825,6 +828,37 @@ impl AppConfig {
         )
     }
 
+    pub fn downgrade_to_encode_budget(&mut self, budget_pixels_per_sec: u64) -> bool {
+        let mut changed = false;
+        if self.codec == VideoCodec::H264 && self.fps == FrameRate::Fps120 {
+            self.fps = FrameRate::Fps60;
+            changed = true;
+        }
+        if budget_pixels_per_sec > 0 && !self.fits_encode_budget(budget_pixels_per_sec) {
+            let candidates = [
+                (Resolution::P1440, FrameRate::Fps60),
+                (Resolution::P1080, FrameRate::Fps120),
+                (Resolution::P1080, FrameRate::Fps60),
+            ];
+            let picked = candidates
+                .into_iter()
+                .find(|&(res, fps)| {
+                    !(self.codec == VideoCodec::H264 && fps == FrameRate::Fps120)
+                        && crate::config::fits_encode_budget(
+                            fps.pixel_rate(res),
+                            budget_pixels_per_sec,
+                        )
+                })
+                .unwrap_or((Resolution::P1080, FrameRate::Fps60));
+            if picked != (self.resolution, self.fps) {
+                self.resolution = picked.0;
+                self.fps = picked.1;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn effective_accent_color(&self) -> Color32 {
         if let Some([r, g, b]) = self.custom_accent_rgb {
             return Color32::from_rgb(r, g, b);
@@ -875,5 +909,55 @@ pub fn default_clips_folder() -> PathBuf {
         PathBuf::from(profile).join("Videos").join("Rewind")
     } else {
         PathBuf::from(".").join("RewindClips")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downgrade_4k60_at_250_mpix_budget() {
+        let mut cfg = AppConfig {
+            codec: VideoCodec::Hevc,
+            resolution: Resolution::K4,
+            fps: FrameRate::Fps60,
+            ..AppConfig::default()
+        };
+        assert!(cfg.downgrade_to_encode_budget(250_000_000));
+        assert_eq!(cfg.resolution, Resolution::P1440);
+        assert_eq!(cfg.fps, FrameRate::Fps60);
+    }
+
+    #[test]
+    fn downgrade_keeps_modes_that_fit() {
+        let mut cfg = AppConfig {
+            codec: VideoCodec::Hevc,
+            resolution: Resolution::P1080,
+            fps: FrameRate::Fps60,
+            ..AppConfig::default()
+        };
+        assert!(!cfg.downgrade_to_encode_budget(250_000_000));
+        assert_eq!(cfg.resolution, Resolution::P1080);
+        assert_eq!(cfg.fps, FrameRate::Fps60);
+    }
+
+    #[test]
+    fn h264_120fps_falls_back_to_60fps() {
+        let mut cfg = AppConfig {
+            codec: VideoCodec::H264,
+            resolution: Resolution::P1080,
+            fps: FrameRate::Fps120,
+            ..AppConfig::default()
+        };
+        assert!(cfg.downgrade_to_encode_budget(0));
+        assert_eq!(cfg.fps, FrameRate::Fps60);
+
+        let loaded = normalize_loaded_config(AppConfig {
+            codec: VideoCodec::H264,
+            fps: FrameRate::Fps120,
+            ..AppConfig::default()
+        });
+        assert_eq!(loaded.fps, FrameRate::Fps60);
     }
 }

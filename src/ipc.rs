@@ -156,10 +156,22 @@ impl IpcResponse {
 }
 
 pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
-    send_request_on_pipe(PIPE_NAME, req)
+    send_request_with_timeout(req, 3000)
+}
+
+pub fn send_request_with_timeout(req: &IpcRequest, timeout_ms: u32) -> Result<IpcResponse, String> {
+    send_request_on_pipe_with_timeout(PIPE_NAME, req, timeout_ms)
 }
 
 pub fn send_request_on_pipe(pipe_name: &str, req: &IpcRequest) -> Result<IpcResponse, String> {
+    send_request_on_pipe_with_timeout(pipe_name, req, 3000)
+}
+
+fn send_request_on_pipe_with_timeout(
+    pipe_name: &str,
+    req: &IpcRequest,
+    timeout_ms: u32,
+) -> Result<IpcResponse, String> {
     let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
     payload.push('\n');
     let wide = to_wide_null(pipe_name);
@@ -201,7 +213,7 @@ pub fn send_request_on_pipe(pipe_name: &str, req: &IpcRequest) -> Result<IpcResp
         }
         let mut reader = PipeLineReader::new(handle);
         let line = reader
-            .next_line(3000)
+            .next_line(timeout_ms)
             .ok_or_else(|| "read ipc response timed out".to_owned())?;
         serde_json::from_str::<IpcResponse>(line.trim())
             .map_err(|e| format!("parse ipc response: {e}"))
@@ -425,10 +437,24 @@ where
                 }
             }
 
-            if connected && !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+            const MAX_PIPE_CLIENTS: usize = 8;
+            static ACTIVE_PIPE_CLIENTS: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            struct PipeClientGuard;
+            impl Drop for PipeClientGuard {
+                fn drop(&mut self) {
+                    ACTIVE_PIPE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+            if connected
+                && !stop_flag.load(std::sync::atomic::Ordering::Acquire)
+                && ACTIVE_PIPE_CLIENTS.load(std::sync::atomic::Ordering::Acquire) < MAX_PIPE_CLIENTS
+            {
+                ACTIVE_PIPE_CLIENTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let h_raw = handle.0 as isize;
                 let h_ref = &handler;
                 scope.spawn(move || {
+                    let _client_guard = PipeClientGuard;
                     let h = HANDLE(h_raw as *mut std::ffi::c_void);
                     let mut reader = PipeLineReader::new(h);
                     while let Some(line) = reader.next_line(5000) {

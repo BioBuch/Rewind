@@ -10,14 +10,17 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
     MFTranscodeContainerType_MPEG4, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32, MFNominalRange_16_235,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_MEDIASOURCE,
@@ -851,6 +854,10 @@ fn transcode_pass(
             vid_out_mt
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
                 .map_err(|e| e.to_string())?;
+            let _ = vid_out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = vid_out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = vid_out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = vid_out_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
             let sink_vid_idx = writer
                 .AddStream(&vid_out_mt)
                 .map_err(|e| format!("add H264 stream: {e}"))?;
@@ -877,6 +884,10 @@ fn transcode_pass(
             vid_in_mt
                 .SetUINT32(&MF_MT_DEFAULT_STRIDE, plan.out_w)
                 .map_err(|e| e.to_string())?;
+            let _ = vid_in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = vid_in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = vid_in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = vid_in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 
             let max_bps = (plan.video_bps as u64 * 2).min(14_000_000) as u32;
             let buf_sz = (plan.video_bps / 2).max(200_000);
@@ -1222,11 +1233,8 @@ fn scale_nv12_frame(
     dst: &mut [u8],
 ) {
     let stride = src_stride.max(src_w).max(1);
-    let plane_h = if src_coded_h >= src_h && stride * src_coded_h * 3 / 2 <= src.len() {
-        src_coded_h
-    } else {
-        ((src.len() * 2) / (3 * stride)).max(src_h)
-    };
+    let buf_h = ((src.len() * 2) / (3 * stride)) & !1;
+    let plane_h = buf_h.max(src_coded_h).max(src_h);
     let src_uv_base = stride * plane_h;
     let dst_uv_base = dst_w * dst_h;
     let src_len = src.len();
@@ -1339,11 +1347,8 @@ fn p010_to_nv12(
     } else {
         src_stride.max(coded_w) * 2
     };
-    let plane_h = if coded_h >= vis_h && stride * coded_h * 3 / 2 <= src.len() {
-        coded_h
-    } else {
-        ((src.len() * 2) / (3 * stride.max(1))).max(vis_h)
-    };
+    let buf_h = ((src.len() * 2) / (3 * stride.max(1))) & !1;
+    let plane_h = buf_h.max(coded_h).max(vis_h);
     let src_uv_base = stride * plane_h;
     let src_len = src.len();
 
@@ -1477,5 +1482,20 @@ mod tests {
         let mb = (bytes as f64) / 1_000_000.0;
         println!("DISCORD_EXPORT_RESULT bytes={bytes} banner=\"Discord clip ready ({mb:.2} MB) — press Ctrl+V in Discord\"");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nv12_1440x1080_padded_plane_h_uses_real_uv_offset() {
+        let w = 1440_usize;
+        let h = 1080_usize;
+        let coded_h = 1088_usize;
+        let mut src = vec![16_u8; w * coded_h * 3 / 2];
+        src[..w * h].fill(200);
+        src[w * coded_h..].fill(128);
+        let mut dst = vec![0_u8; w * h * 3 / 2];
+        scale_nv12_frame(&src, w, h, w, h, w, h, &mut dst);
+        assert_eq!(dst[0], 200);
+        assert_eq!(dst[w * h], 128);
+        assert_eq!(dst[w * h + 1], 128);
     }
 }

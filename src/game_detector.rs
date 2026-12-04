@@ -89,14 +89,29 @@ pub fn detect_foreground_game(
         let title = read_window_title(hwnd);
         let class_name = read_window_class(hwnd);
         let is_fullscreen = is_window_fullscreen(hwnd);
-        classify_game_window(
+        if let Some(dg) = classify_game_window(
             hwnd.0 as isize,
             &class_name,
             &title,
             is_fullscreen,
             custom_games,
             ignored_games,
-        )
+        ) {
+            return Some(dg);
+        }
+        if !ignored_games
+            .iter()
+            .any(|e| e.to_ascii_lowercase().contains("roblox"))
+            && (crate::win_ffi::is_hwnd_process_exe(hwnd, "RobloxPlayerBeta.exe")
+                || crate::win_ffi::is_hwnd_process_exe(hwnd, "RobloxPlayer.exe"))
+        {
+            return Some(DetectedGame {
+                hwnd: hwnd.0 as isize,
+                exe_name: "RobloxPlayerBeta.exe".to_owned(),
+                display_name: "Roblox".to_owned(),
+            });
+        }
+        None
     }
 }
 
@@ -344,7 +359,7 @@ pub fn classify_game_window(
         "MozillaWindowClass",
         "TaskManagerWindow",
     ];
-    if NON_GAME_CLASSES.contains(&class_name) {
+    if NON_GAME_CLASSES.contains(&class_name) && lower_title != "roblox" {
         return None;
     }
 
@@ -393,7 +408,9 @@ pub fn classify_game_window(
         "LWJGL",
         "WINDOWSCLIENT",
     ];
-    let engine = ENGINE_CLASSES.contains(&class_name);
+    let engine = ENGINE_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(class_name));
 
     let display = match known {
         Some(name) => name,

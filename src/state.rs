@@ -454,10 +454,12 @@ impl RewindUiState {
                         mutations: Arc::clone(&mutations_bg),
                         armed: true,
                     };
-                    let res = if matches!(req, IpcRequest::ImportExternalClips { .. }) {
-                        send_request_with_timeout(&req, 60_000)
-                    } else {
-                        send_request(&req)
+                    let res = match &req {
+                        IpcRequest::ImportExternalClips { .. } => {
+                            send_request_with_timeout(&req, 60_000)
+                        }
+                        IpcRequest::TrimClip { .. } => send_request_with_timeout(&req, 180_000),
+                        _ => send_request(&req),
                     };
                     guard.armed = false;
                     if is_snap {
@@ -904,7 +906,10 @@ impl RewindUiState {
                         self.external_preview_idx = None;
                     }
                     if let Some(msg) = resp.message {
-                        if msg.contains("Trimmed") || msg.contains("Saved edits to") {
+                        if msg.contains("Trimmed")
+                            || msg.contains("Saved edits to")
+                            || msg.contains("Library updated:")
+                        {
                             self.thumb_cache.clear();
                             self.thumb_lru.clear();
                             self.thumb_inflight.clear();

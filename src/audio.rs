@@ -1367,6 +1367,7 @@ pub struct AudioCaptureManager {
     last_session_scan: std::time::Instant,
     last_cfg_sig: u64,
     cached_apps: Vec<String>,
+    pub audio_fallback_warned: bool,
 }
 
 impl Default for AudioCaptureManager {
@@ -1395,6 +1396,7 @@ impl AudioCaptureManager {
             last_session_scan: std::time::Instant::now() - std::time::Duration::from_secs(5),
             last_cfg_sig: 0,
             cached_apps: Vec::new(),
+            audio_fallback_warned: false,
         }
     }
 
@@ -1497,8 +1499,12 @@ impl AudioCaptureManager {
                         self.game_streams.push(s);
                     } else {
                         log_audio_diag(&format!(
-                            "ExcludeSingleTree({pid}) failed; keeping GameAudio isolated without system loopback fallback"
+                            "ExcludeSingleTree({pid}) failed; falling back to system loopback"
                         ));
+                        if let Some(s) = WasapiTrackStream::open_loopback(&cfg.game_audio_device) {
+                            self.game_streams.push(s);
+                            self.audio_fallback_warned = true;
+                        }
                     }
                 }
                 GameAudioRoute::IncludeTrees(pids) => {
@@ -1513,8 +1519,12 @@ impl AudioCaptureManager {
                     }
                     if self.game_streams.is_empty() && !pids.is_empty() {
                         log_audio_diag(
-                            "IncludeTrees failed for all target pids; keeping GameAudio isolated without system loopback fallback",
+                            "IncludeTrees failed for all target pids; falling back to system loopback",
                         );
+                        if let Some(s) = WasapiTrackStream::open_loopback(&cfg.game_audio_device) {
+                            self.game_streams.push(s);
+                            self.audio_fallback_warned = true;
+                        }
                     }
                 }
             }

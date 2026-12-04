@@ -107,6 +107,25 @@ pub fn is_window_alive(hwnd: isize) -> bool {
     unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
 }
 
+pub fn capture_mode_token(hwnd: Option<isize>) -> i32 {
+    let Some(h) = hwnd else { return 0 };
+    if !is_window_alive(h) {
+        return 0;
+    }
+    unsafe {
+        let w = HWND(h as *mut _);
+        if !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(w).as_bool()
+            || windows::Win32::UI::WindowsAndMessaging::IsIconic(w).as_bool()
+        {
+            return 1;
+        }
+        if is_window_fullscreen(w) {
+            return 1;
+        }
+    }
+    2
+}
+
 pub fn monitor_for_hwnd(hwnd: isize) -> Option<HMONITOR> {
     if hwnd == 0 {
         return None;
@@ -342,7 +361,7 @@ pub fn classify_game_window(
         return None;
     }
 
-    const KNOWN: [(&str, &str); 13] = [
+    const KNOWN: [(&str, &str); 14] = [
         ("valorant", "Valorant"),
         ("fortnite", "Fortnite"),
         ("counter-strike 2", "CS2"),
@@ -356,13 +375,14 @@ pub fn classify_game_window(
         ("gta v", "GTA V"),
         ("elden ring", "Elden Ring"),
         ("cyberpunk 2077", "Cyberpunk 2077"),
+        ("roblox", "Roblox"),
     ];
     let known = KNOWN
         .iter()
         .find(|(needle, _)| lower_title.contains(needle))
         .map(|(_, name)| (*name).to_owned());
 
-    const ENGINE_CLASSES: [&str; 8] = [
+    const ENGINE_CLASSES: [&str; 9] = [
         "UnrealWindow",
         "UnityWndClass",
         "RiotWindowClass",
@@ -371,6 +391,7 @@ pub fn classify_game_window(
         "GLFW30",
         "CryENGINE",
         "LWJGL",
+        "WINDOWSCLIENT",
     ];
     let engine = ENGINE_CLASSES.contains(&class_name);
 

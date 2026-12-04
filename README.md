@@ -68,7 +68,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 
 ### Capture & Performance
 - **Zero-Lag RAM Ring Buffer** — Keeps `15 s`–`5 min` in RAM, with the budget sized automatically from clip length, resolution, and codec (`48 MB–4 GB`, `270 MB` at the 1080p60 HEVC 30 s default) so your SSD isn't constantly worn down by temp writes.
-- **Zero-Copy GPU Capture & Encoding** — Captures via **Windows Graphics Capture (`WGC`)** and **DXGI Desktop Duplication** with automatic alt-tab/display recovery, keeping frames on the GPU (`D3D11` → `Media Foundation`, zero CPU readback) with `OPTIMAL_QUALITY` color conversion for **NVIDIA (`NVENC`)**, **AMD (`AMF`)**, and **Intel (`QuickSync`)** in `HEVC`, `AV1`, or `H.264` up to `4K`, `120 fps` when the encoder supports it.
+- **Zero-Copy GPU Capture & Encoding** — Captures fullscreen or windowed games via **Windows Graphics Capture (`WGC`)** and **DXGI Desktop Duplication** with automatic alt-tab/minimize recovery, keeping frames on the GPU (`D3D11` → `Media Foundation`, zero CPU readback) with `OPTIMAL_QUALITY` color conversion for **NVIDIA (`NVENC`)**, **AMD (`AMF`)**, and **Intel (`QuickSync`)** in `HEVC`, `AV1`, or `H.264` up to `4K`, `120 fps` when the encoder supports it.
 - **GPU CAS Sharpening** — Optional Contrast-Adaptive Sharpening (`Off` by default; `Light` / `Medium` options), applied on the GPU only when downscaling (`1:1` skipped).
 - **Toggle Manual Game & Screen Recording** — Start/stop continuous recording anytime from the top bar (`Rec`), global hotkey (`F10`), or tray menu with rising/falling start/stop audio chimes. Packets spool directly to disk so long recordings keep RAM usage flat.
 - **Post-Clip Reaction Buffer** — Add `+5s`, `+10s`, or `+15s` after pressing your save hotkey so you never cut off your friends' reactions.
@@ -77,7 +77,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 ### Audio, Editing & Sharing
 - **Mixed Audio + Opt-In Multi-Track Stems** — Captures WASAPI system loopback and microphone into a single mixed track (`Rewind Mix`) by default for consistent playback across Discord and players, with opt-in separate stems in **Settings → Audio**, independent volume sliders, and global mic-mute hotkey (`Ctrl+M`).
 - **1-Click Discord `< 20 MB` Export** — Automatically calculates bitrate, resolution, and framerate to compress any clip (or trimmed range) strictly under Discord's `20 MB` limit.
-- **Lossless Quick Trim, Clip Editor & `9:16` Vertical** — Hardware-decoded clip player with frame scrubbing, instant lossless IDR-keyframe MP4 trimming (non-blocking so live replay keeps recording), an opt-in **Clip Editor** (**Settings → Clipping**) to split/cut segments and mute separate `Game Audio` / `Mic` tracks, and a `9:16` vertical export option.
+- **Lossless Quick Trim, Clip Editor & `9:16` Vertical** — Hardware-decoded clip player with playhead-snapping trim handles, live preview scrubbing while dragging handles, instant lossless IDR-keyframe MP4 trimming (non-blocking so live replay keeps recording), an opt-in **Clip Editor** (**Settings → Clipping**) to split/cut segments and mute separate `Game Audio` / `Mic` tracks, and a `9:16` vertical export option.
 
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.

@@ -10,7 +10,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFShutdown, MFStartup,
     MFTranscodeContainerType_MPEG4, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
@@ -743,16 +743,45 @@ fn transcode_pass(
                 .SetStreamSelection(vid_idx, true)
                 .map_err(|e| format!("select video: {e}"))?;
 
+            let native_fourcc = reader
+                .GetNativeMediaType(vid_idx, 0)
+                .ok()
+                .and_then(|mt| mt.GetGUID(&MF_MT_SUBTYPE).ok())
+                .map(|g| g.data1)
+                .unwrap_or(0);
+            crate::log::info(
+                "transcode",
+                &format!(
+                    "src={} subtype={}",
+                    src_path.display(),
+                    fourcc_str(native_fourcc)
+                ),
+            );
+
             let reader_vid_mt = MFCreateMediaType().map_err(|e| format!("vid mt: {e}"))?;
             reader_vid_mt
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO)
                 .map_err(|e| e.to_string())?;
-            reader_vid_mt
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-                .map_err(|e| e.to_string())?;
-            reader
-                .SetCurrentMediaType(vid_idx, None, &reader_vid_mt)
-                .map_err(|e| format!("set reader NV12: {e}"))?;
+            let mut active_subtype = MFVideoFormat_NV12;
+            let mut set_ok = false;
+            for cand in [MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32] {
+                reader_vid_mt
+                    .SetGUID(&MF_MT_SUBTYPE, &cand)
+                    .map_err(|e| e.to_string())?;
+                if reader.SetCurrentMediaType(vid_idx, None, &reader_vid_mt).is_ok() {
+                    active_subtype = cand;
+                    set_ok = true;
+                    break;
+                }
+            }
+            if !set_ok {
+                return Err(format!(
+                    "No video decoder available for {} ({}). Install the AV1, HEVC, or H.264 Video Extension.",
+                    src_path.display(),
+                    fourcc_str(native_fourcc)
+                ));
+            }
+            let mut scratch_nv12: Vec<u8> = Vec::new();
 
             let cur_vid_mt = reader
                 .GetCurrentMediaType(vid_idx)
@@ -976,6 +1005,9 @@ fn transcode_pass(
 
                 if (flags & 0x10) != 0 && actual_stream == vid_idx {
                     if let Ok(mt) = reader.GetCurrentMediaType(vid_idx) {
+                        if let Ok(sub) = mt.GetGUID(&MF_MT_SUBTYPE) {
+                            active_subtype = sub;
+                        }
                         let (cw, ch) = unpack_u32_pair(
                             mt.GetUINT64(&MF_MT_FRAME_SIZE)
                                 .unwrap_or(pack_u32_pair(src_coded_w, src_coded_h)),
@@ -1042,7 +1074,8 @@ fn transcode_pass(
 
                     let write_res = if !ptr.is_null() && cur_len > 0 {
                         let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
-                        let exact_match = src_vis_w == plan.out_w
+                        let exact_match = active_subtype == MFVideoFormat_NV12
+                            && src_vis_w == plan.out_w
                             && src_vis_h == plan.out_h
                             && src_stride == plan.out_w
                             && raw.len() == out_nv12_bytes;
@@ -1063,16 +1096,57 @@ fn transcode_pass(
                                 .map_err(|e| e.to_string())?;
                             if !dst_ptr.is_null() {
                                 let dst = std::slice::from_raw_parts_mut(dst_ptr, out_nv12_bytes);
-                                scale_nv12_frame(
-                                    raw,
-                                    src_stride as usize,
-                                    src_coded_h as usize,
-                                    src_vis_w as usize,
-                                    src_vis_h as usize,
-                                    plan.out_w as usize,
-                                    plan.out_h as usize,
-                                    dst,
-                                );
+                                if active_subtype == MFVideoFormat_P010 {
+                                    p010_to_nv12(
+                                        raw,
+                                        src_stride as usize,
+                                        src_coded_w as usize,
+                                        src_coded_h as usize,
+                                        src_vis_w as usize,
+                                        src_vis_h as usize,
+                                        &mut scratch_nv12,
+                                    );
+                                    scale_nv12_frame(
+                                        &scratch_nv12,
+                                        src_vis_w as usize,
+                                        src_vis_h as usize,
+                                        src_vis_w as usize,
+                                        src_vis_h as usize,
+                                        plan.out_w as usize,
+                                        plan.out_h as usize,
+                                        dst,
+                                    );
+                                } else if active_subtype == MFVideoFormat_RGB32 {
+                                    bgra_to_nv12(
+                                        raw,
+                                        src_stride as usize,
+                                        src_coded_w as usize,
+                                        src_vis_w as usize,
+                                        src_vis_h as usize,
+                                        &mut scratch_nv12,
+                                    );
+                                    scale_nv12_frame(
+                                        &scratch_nv12,
+                                        src_vis_w as usize,
+                                        src_vis_h as usize,
+                                        src_vis_w as usize,
+                                        src_vis_h as usize,
+                                        plan.out_w as usize,
+                                        plan.out_h as usize,
+                                        dst,
+                                    );
+                                } else {
+                                    scale_nv12_frame(
+                                        raw,
+                                        src_stride as usize,
+                                        src_coded_h as usize,
+                                        src_vis_w as usize,
+                                        src_vis_h as usize,
+                                        plan.out_w as usize,
+                                        plan.out_h as usize,
+                                        dst,
+                                    );
+                                }
                             }
                             let _ = out_buf.Unlock();
                             let _ = out_buf.SetCurrentLength(out_nv12_bytes as u32);
@@ -1233,6 +1307,144 @@ fn scale_nv12_frame(
             let half = cnt >> 1;
             dst[d_row + px * 2] = ((sum_u + half) / cnt) as u8;
             dst[d_row + px * 2 + 1] = ((sum_v + half) / cnt) as u8;
+        }
+    }
+}
+
+fn fourcc_str(code: u32) -> String {
+    let bytes = code.to_le_bytes();
+    if bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b' ' || *b == b'_')
+    {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        format!("0x{code:08X}")
+    }
+}
+
+fn p010_to_nv12(
+    src: &[u8],
+    src_stride: usize,
+    coded_w: usize,
+    coded_h: usize,
+    vis_w: usize,
+    vis_h: usize,
+    dst: &mut Vec<u8>,
+) {
+    let dst_len = vis_w * vis_h * 3 / 2;
+    dst.resize(dst_len, 0);
+    let stride = if src_stride >= coded_w * 2 {
+        src_stride
+    } else {
+        src_stride.max(coded_w) * 2
+    };
+    let plane_h = if coded_h >= vis_h && stride * coded_h * 3 / 2 <= src.len() {
+        coded_h
+    } else {
+        ((src.len() * 2) / (3 * stride.max(1))).max(vis_h)
+    };
+    let src_uv_base = stride * plane_h;
+    let src_len = src.len();
+
+    for y in 0..vis_h {
+        let s_row = y * stride;
+        let d_row = y * vis_w;
+        if s_row + vis_w * 2 > src_len {
+            dst[d_row..d_row + vis_w].fill(16);
+            continue;
+        }
+        for x in 0..vis_w {
+            let v10 = u16::from_le_bytes([src[s_row + x * 2], src[s_row + x * 2 + 1]]) >> 6;
+            dst[d_row + x] = (v10 >> 2) as u8;
+        }
+    }
+
+    let uv_h = vis_h / 2;
+    let dst_uv_base = vis_w * vis_h;
+    for y in 0..uv_h {
+        let s_row = src_uv_base + y * stride;
+        let d_row = dst_uv_base + y * vis_w;
+        if s_row + vis_w * 2 > src_len {
+            dst[d_row..d_row + vis_w].fill(128);
+            continue;
+        }
+        for x in 0..vis_w {
+            let v10 = u16::from_le_bytes([src[s_row + x * 2], src[s_row + x * 2 + 1]]) >> 6;
+            dst[d_row + x] = (v10 >> 2) as u8;
+        }
+    }
+}
+
+fn bgra_to_nv12(
+    src: &[u8],
+    src_stride: usize,
+    coded_w: usize,
+    vis_w: usize,
+    vis_h: usize,
+    dst: &mut Vec<u8>,
+) {
+    let dst_len = vis_w * vis_h * 3 / 2;
+    dst.resize(dst_len, 0);
+    let stride = if src_stride >= coded_w * 4 {
+        src_stride
+    } else {
+        src_stride.max(coded_w) * 4
+    };
+    let src_len = src.len();
+
+    for y in 0..vis_h {
+        let s_row = y * stride;
+        let d_row = y * vis_w;
+        if s_row + vis_w * 4 > src_len {
+            dst[d_row..d_row + vis_w].fill(16);
+            continue;
+        }
+        for x in 0..vis_w {
+            let off = s_row + x * 4;
+            let b = src[off] as i32;
+            let g = src[off + 1] as i32;
+            let r = src[off + 2] as i32;
+            dst[d_row + x] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+        }
+    }
+
+    let uv_h = vis_h / 2;
+    let uv_pairs = vis_w / 2;
+    let dst_uv_base = vis_w * vis_h;
+    for py in 0..uv_h {
+        let r0 = (py * 2) * stride;
+        let r1 = (py * 2 + 1) * stride;
+        let d_row = dst_uv_base + py * vis_w;
+        if r1 + vis_w * 4 > src_len {
+            dst[d_row..d_row + vis_w].fill(128);
+            continue;
+        }
+        for px in 0..uv_pairs {
+            let x0 = px * 8;
+            let x1 = x0 + 4;
+            let b = (src[r0 + x0] as i32
+                + src[r0 + x1] as i32
+                + src[r1 + x0] as i32
+                + src[r1 + x1] as i32
+                + 2)
+                >> 2;
+            let g = (src[r0 + x0 + 1] as i32
+                + src[r0 + x1 + 1] as i32
+                + src[r1 + x0 + 1] as i32
+                + src[r1 + x1 + 1] as i32
+                + 2)
+                >> 2;
+            let r = (src[r0 + x0 + 2] as i32
+                + src[r0 + x1 + 2] as i32
+                + src[r1 + x0 + 2] as i32
+                + src[r1 + x1 + 2] as i32
+                + 2)
+                >> 2;
+            let cb = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            let cr = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            dst[d_row + px * 2] = cb;
+            dst[d_row + px * 2 + 1] = cr;
         }
     }
 }

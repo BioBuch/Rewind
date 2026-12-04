@@ -5796,6 +5796,16 @@ fn preview_fit_and_filter(avail: Rect, tw: usize, th: usize, ppp: f32) -> (Rect,
     )
 }
 
+const TRIM_SNAP_PX: f32 = 7.0;
+
+fn snap_secs_to_playhead(t: f32, playhead: f32, px_per_sec: f32) -> f32 {
+    if px_per_sec > 0.0 && (t - playhead).abs() * px_per_sec <= TRIM_SNAP_PX {
+        playhead
+    } else {
+        t
+    }
+}
+
 fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
     let Some(clip_id) = state.selected_clip_id else {
         return;
@@ -5885,9 +5895,22 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         .as_ref()
         .map(|d| d.preload_progress())
         .unwrap_or((true, 1.0));
+    let scrub_id = Id::new(("trim_scrub_drag", clip_id));
+    let was_scrubbing = ctx.data(|d| d.get_temp::<bool>(scrub_id)).unwrap_or(false);
+    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    let scrubbing = was_scrubbing && pointer_down;
+    if was_scrubbing && !scrubbing {
+        ctx.data_mut(|d| d.insert_temp(scrub_id, false));
+        if let Some(dec) = &state.decoder {
+            dec.seek(state.player_pos_secs.clamp(0.0, dur));
+        }
+    }
     if let Some(dec) = &state.decoder {
         dec.set_audio_gain(gain);
-        dec.set_playing(state.player_playing);
+        dec.set_playing(state.player_playing && !scrubbing);
+        if scrubbing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         if let Some(img) = dec.take_latest_frame(&mut state.player_frame_seq) {
             if let Some(prev_arc) = state.last_player_frame.take() {
                 if let Ok(prev_img) = std::sync::Arc::try_unwrap(prev_arc) {
@@ -6730,7 +6753,13 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                                 let t_val = frac * dur;
                                                 match mode {
                                                     1 => {
-                                                        state.trim_start_secs = t_val
+                                                        let px_per_sec = inner_w / dur.max(0.001);
+                                                        let t_snap = snap_secs_to_playhead(
+                                                            t_val,
+                                                            state.player_pos_secs.clamp(0.0, dur),
+                                                            px_per_sec,
+                                                        );
+                                                        state.trim_start_secs = t_snap
                                                             .min((state.trim_end_secs - 0.2).max(0.0));
                                                         if state.player_pos_secs < state.trim_start_secs {
                                                             state.player_pos_secs = state.trim_start_secs;
@@ -6738,14 +6767,50 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                                                 dec.seek(state.trim_start_secs);
                                                             }
                                                         }
+                                                        let scrub_t = state.trim_start_secs;
+                                                        ctx.data_mut(|d| d.insert_temp(scrub_id, true));
+                                                        if let Some(dec) = &state.decoder {
+                                                            let seek_id = Id::new("trim_scrub_seek");
+                                                            let last = ctx.data(|d| d.get_temp::<(f64, f32)>(seek_id));
+                                                            let send = match last {
+                                                                Some((ts, tv)) => now_secs - ts >= 0.05 || (tv - scrub_t).abs() >= 0.02,
+                                                                None => true,
+                                                            };
+                                                            if send {
+                                                                ctx.data_mut(|d| d.insert_temp(seek_id, (now_secs, scrub_t)));
+                                                                dec.seek(scrub_t.max(0.0));
+                                                                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                                                            }
+                                                        }
                                                     }
                                                     2 => {
-                                                        state.trim_end_secs = t_val
+                                                        let px_per_sec = inner_w / dur.max(0.001);
+                                                        let t_snap = snap_secs_to_playhead(
+                                                            t_val,
+                                                            state.player_pos_secs.clamp(0.0, dur),
+                                                            px_per_sec,
+                                                        );
+                                                        state.trim_end_secs = t_snap
                                                             .max((state.trim_start_secs + 0.2).min(dur));
                                                         if state.player_pos_secs > state.trim_end_secs {
                                                             state.player_pos_secs = state.trim_end_secs;
                                                             if let Some(dec) = &state.decoder {
                                                                 dec.seek(state.trim_end_secs);
+                                                            }
+                                                        }
+                                                        let scrub_t = state.trim_end_secs;
+                                                        ctx.data_mut(|d| d.insert_temp(scrub_id, true));
+                                                        if let Some(dec) = &state.decoder {
+                                                            let seek_id = Id::new("trim_scrub_seek");
+                                                            let last = ctx.data(|d| d.get_temp::<(f64, f32)>(seek_id));
+                                                            let send = match last {
+                                                                Some((ts, tv)) => now_secs - ts >= 0.05 || (tv - scrub_t).abs() >= 0.02,
+                                                                None => true,
+                                                            };
+                                                            if send {
+                                                                ctx.data_mut(|d| d.insert_temp(seek_id, (now_secs, scrub_t)));
+                                                                dec.seek(scrub_t.max(0.0));
+                                                                ctx.request_repaint_after(std::time::Duration::from_millis(16));
                                                             }
                                                         }
                                                     }
@@ -7167,7 +7232,9 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                                 let h_resp = ui.interact(h_rect.expand(3.0), Id::new(("ed_trim_h", is_start)), Sense::drag());
                                                 if h_resp.dragged() {
                                                     if let Some(pos) = h_resp.interact_pointer_pos() {
-                                                        let t_val = (((pos.x - vt_r.left()) / vw.max(1.0)).clamp(0.0, 1.0)) * dur;
+                                                        let px_per_sec = vw / dur.max(0.001);
+                                                        let t_raw = (((pos.x - vt_r.left()) / vw.max(1.0)).clamp(0.0, 1.0)) * dur;
+                                                        let t_val = snap_secs_to_playhead(t_raw, state.player_pos_secs.clamp(0.0, dur), px_per_sec);
                                                         if is_start {
                                                             state.trim_start_secs = t_val.min((state.trim_end_secs - 0.2).max(0.0));
                                                             if state.player_pos_secs < state.trim_start_secs {
@@ -7183,6 +7250,21 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                                                 if let Some(d) = &state.decoder {
                                                                     d.seek(state.trim_end_secs);
                                                                 }
+                                                            }
+                                                        }
+                                                        let scrub_t = if is_start { state.trim_start_secs } else { state.trim_end_secs };
+                                                        ctx.data_mut(|d| d.insert_temp(scrub_id, true));
+                                                        if let Some(dec) = &state.decoder {
+                                                            let seek_id = Id::new("trim_scrub_seek");
+                                                            let last = ctx.data(|d| d.get_temp::<(f64, f32)>(seek_id));
+                                                            let send = match last {
+                                                                Some((ts, tv)) => now_secs - ts >= 0.05 || (tv - scrub_t).abs() >= 0.02,
+                                                                None => true,
+                                                            };
+                                                            if send {
+                                                                ctx.data_mut(|d| d.insert_temp(seek_id, (now_secs, scrub_t)));
+                                                                dec.seek(scrub_t.max(0.0));
+                                                                ctx.request_repaint_after(std::time::Duration::from_millis(16));
                                                             }
                                                         }
                                                     }

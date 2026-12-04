@@ -1309,6 +1309,14 @@ fn handle_ipc_request(
                     .unwrap_or_else(|| Path::new("."))
                     .join(format!("{stem}_{suffix}_{created_unix}.mp4"))
             };
+            rewind::log::info(
+                "trim",
+                &format!(
+                    "id={id} start={start_secs:.2} end={end_secs:.2} overwrite={overwrite} src={} dst={}",
+                    src_path.display(),
+                    dst_path.display()
+                ),
+            );
 
             let spec = rewind::remuxer::ClipEditSpec {
                 start_secs,
@@ -1332,10 +1340,18 @@ fn handle_ipc_request(
                         let _ = rewind::player::extract_mp4_thumbnail_jpg(&dst_path, &thumb_path, seek);
                     }
                     let size_bytes = std::fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(0);
+                    rewind::log::info(
+                        "trim",
+                        &format!(
+                            "ok dst={} bytes={size_bytes} dur={:.2}",
+                            dst_path.display(),
+                            meta.duration_secs
+                        ),
+                    );
                     let Ok(mut g) = core.lock() else {
                         return IpcResponse::err("Daemon lock failed");
                     };
-                    let msg = if overwrite {
+                    if overwrite {
                         let _ = g.library.update_clip_after_edit(
                             id,
                             meta.duration_secs,
@@ -1347,7 +1363,10 @@ fn handle_ipc_request(
                         );
                         g.clips_dirty = true;
                         g.push_event(format!("Saved edits to {}", src_rec.title));
-                        format!("Saved edits to {}", src_rec.title)
+                        IpcResponse::ok_snapshot(
+                            g.snapshot(),
+                            Some(format!("Saved edits to {}", src_rec.title)),
+                        )
                     } else {
                         let new_title = if vertical_9_16 {
                             format!("{} (9:16)", src_rec.title)
@@ -1356,7 +1375,7 @@ fn handle_ipc_request(
                         } else {
                             format!("{} (Trim)", src_rec.title)
                         };
-                        let _ = g.library.register_clip(
+                        match g.library.register_clip(
                             &dst_path,
                             &clips_folder,
                             &new_title,
@@ -1367,14 +1386,29 @@ fn handle_ipc_request(
                             meta.fps,
                             &meta.codec,
                             created_unix,
-                        );
-                        g.clips_dirty = true;
-                        g.push_event(format!("Exported edited clip: {new_title}"));
-                        format!("Saved {new_title}")
-                    };
-                    IpcResponse::ok_snapshot(g.snapshot(), Some(msg))
+                        ) {
+                            Ok(rec) => {
+                                g.clips_dirty = true;
+                                g.push_event(format!("Exported edited clip: {}", rec.title));
+                                IpcResponse::ok_snapshot(
+                                    g.snapshot(),
+                                    Some(format!("Saved {}", rec.title)),
+                                )
+                            }
+                            Err(e) => IpcResponse::err(format!(
+                                "Trimmed file written to {} but could not be added to the library: {e}",
+                                dst_path.display()
+                            )),
+                        }
+                    }
                 }
-                Err(e) => IpcResponse::err(e),
+                Err(e) => {
+                    rewind::log::warn("trim", &format!("failed dst={}: {e}", dst_path.display()));
+                    if dst_path != src_path && dst_path.exists() {
+                        let _ = std::fs::remove_file(&dst_path);
+                    }
+                    IpcResponse::err(e)
+                }
             }
         }
         IpcRequest::PickFolder => {
@@ -1660,10 +1694,16 @@ fn run_audio_capture_loop(
         }
 
         let device_lost = audio_mgr.refresh_and_rebind(cfg, false);
+        let fallback_warned = std::mem::take(&mut audio_mgr.audio_fallback_warned);
         let active_apps = audio_mgr.active_audio_apps();
         if let Ok(mut g) = core.try_lock() {
             if device_lost {
                 g.push_event("Audio device disconnected — switched to default");
+            }
+            if fallback_warned {
+                g.push_event(
+                    "Game audio: per-app capture unavailable, using system audio for this session",
+                );
             }
             if g.active_audio_apps != active_apps {
                 g.active_audio_apps = active_apps.to_vec();
@@ -1744,6 +1784,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         rewind::config::EncoderPreference,
         rewind::config::SharpenLevel,
         Option<isize>,
+        i32,
     )> = None;
     let mut last_video_retry = Instant::now() - Duration::from_secs(35);
     let mut last_reinit_at = Instant::now() - Duration::from_secs(5);
@@ -1841,6 +1882,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             cfg.encoder_preference,
             cfg.capture_sharpen,
             cached_hwnd,
+            rewind::game_detector::capture_mode_token(cached_hwnd),
         );
         let format_changed = active_video_cfg
             .as_ref()
@@ -2303,13 +2345,13 @@ fn main() {
                 Err(_) => continue,
             };
             if let Ok(lib) = ClipLibrary::open(&db_path) {
-                if lib
+                let n = lib
                     .prune_missing_clips_confirmed(&clips_root, &mut prev_missing)
-                    .unwrap_or(0)
-                    > 0
-                {
+                    .unwrap_or(0);
+                if n > 0 {
                     if let Ok(mut g) = prune_core.lock() {
                         g.clips_dirty = true;
+                        g.push_event(format!("Library updated: {n} missing clip(s) removed"));
                     }
                 }
             }

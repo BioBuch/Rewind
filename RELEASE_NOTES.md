@@ -1,12 +1,9 @@
-# Rewind v1.4.2
+# Rewind v1.4.3
 
 ## What's New
-- **Clip Navigation & Fullscreen**: Added clean left/right clip navigation arrows (with localized hover tooltips) in both modal and fullscreen playback, `ArrowLeft`/`ArrowRight` navigation in fullscreen, `F11`/`Esc` borderless app fullscreen, unsaved-edits guard across clip switches, and smooth cross-clip switching without backdrop blur flicker.
-- **Discord 20 MB Export**: Raised the Discord export cap from 10 MB to 20 MB with automatic multi-pass bitrate and resolution scaling.
-- **Reliable Window & Top-Bar Controls**: Fixed header pill click handling, outer window position vs client-size persistence, `SPI_GETWORKAREA` bounds clamping, and minimized/fullscreen exit guards.
-- **Fast Explorer Reveal**: **Show in folder** now selects clips directly via `SHOpenFolderAndSelectItems` off the UI thread.
-- **Import, Metadata & Auto-Prune**: Fixed library imports when >20% of rows are missing, added version-1 `mvhd`/`mdhd` duration parsing and automatic metadata healing, skipped probing non-MP4 files, deduplicated repeated folder imports, raised import IPC timeout to 60 s, and added background auto-pruning of deleted clips.
-- **Capture, Storage & Installer**: Added 64-bit `mdat` (>4 GiB clips), `MF_E_BUFFERTOOSMALL` retry, `moov`-only metadata probing, bounded recording spool (`512` packets) with validated reads, active GPU encoder capacity probing/gating with a **Re-check** button, `ABOVE_NORMAL` capture thread priority, wired custom voice-trigger phrases, turned **Auto-Delete Oldest Clips** off by default, and added `--silent`/`--quiet`/`/S` installer flags (ready for `winget`).
+- **Save Trim & Trim Editor**: Raised `TrimClip` IPC timeout to 180 s with library registration error reporting and failed-output cleanup, added 7 px playhead magnet snapping on trim handles, and added live video preview scrubbing (with playback pause during hold) while dragging trim handles.
+- **Windowed Game Capture**: Added direct Windows Graphics Capture window capture when playing in windowed mode, with automatic monitor fallback on minimize/fullscreen and pipeline reopen on window close.
+- **Discord Export, AV1 & Audio Fallback**: Added `P010` and `RGB32` (`BGRA`) decode fallbacks in the Discord transcoder, gated `AV1` hardware support on having both hardware encoder and decoder, replaced the >20% library prune abort with an all-missing check plus thumbnail cache invalidation, and added automatic system-audio fallback when per-app game audio capture is unavailable.
 
 ## Installation & Verification
 - Download and run **`Rewind-Setup-x64.exe`** below to install or update (or `Rewind-Setup-x64.exe --silent` for unattended install).

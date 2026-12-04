@@ -204,21 +204,35 @@ impl ClipLibrary {
             let norm = p.replace('/', "\\").to_ascii_lowercase();
             norm == root_norm || norm.starts_with(&format!("{root_norm}\\"))
         };
+        let soft_deleted_ids: std::collections::HashSet<i64> = self
+            .conn
+            .prepare("SELECT id FROM clips WHERE deleted_at_unix IS NOT NULL")
+            .and_then(|mut s| {
+                let rows = s.query_map([], |r| r.get::<_, i64>(0))?;
+                Ok(rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
         let mut under_root_total = 0_usize;
+        let mut immediate_delete: Vec<(i64, String)> = Vec::new();
         let mut missing_rows: Vec<(i64, String)> = Vec::new();
         let mut present_rows: Vec<ClipRecord> = Vec::new();
         for rec in existing {
             if !is_under_root(&rec.file_path) {
                 continue;
             }
-            under_root_total += 1;
             if !Path::new(&rec.file_path).exists() {
-                missing_rows.push((rec.id, rec.thumb_path));
+                if soft_deleted_ids.contains(&rec.id) {
+                    immediate_delete.push((rec.id, rec.thumb_path));
+                } else {
+                    under_root_total += 1;
+                    missing_rows.push((rec.id, rec.thumb_path));
+                }
             } else {
+                under_root_total += 1;
                 present_rows.push(rec);
             }
         }
-        if under_root_total >= 5 && missing_rows.len() * 5 > under_root_total {
+        if under_root_total >= 5 && missing_rows.len() == under_root_total {
             return Err(format!(
                 "Sync aborted: {} of {} clips missing under {} (drive unmounted or moved?)",
                 missing_rows.len(),
@@ -226,7 +240,7 @@ impl ClipLibrary {
                 clips_root.display()
             ));
         }
-        let to_delete: Vec<(i64, String)> = if let Some(prev) = prev_missing {
+        let mut to_delete: Vec<(i64, String)> = if let Some(prev) = prev_missing {
             let current_ids: std::collections::HashSet<i64> =
                 missing_rows.iter().map(|(id, _)| *id).collect();
             let confirmed: Vec<(i64, String)> = missing_rows
@@ -241,6 +255,7 @@ impl ClipLibrary {
         } else {
             missing_rows
         };
+        to_delete.extend(immediate_delete);
         let deleted = to_delete.len();
         for (id, thumb_path) in to_delete {
             if !thumb_path.is_empty() {

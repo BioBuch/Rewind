@@ -14,7 +14,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, POINT, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -52,8 +52,9 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFStartup, MFTEnumEx, METransformHaveOutput, METransformNeedInput,
-    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_ENUM_FLAG,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -75,6 +76,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::config::{
     AppConfig, EncoderPreference, FrameRate, RateControl, Resolution, VideoCodec,
@@ -271,7 +273,8 @@ pub fn detect_hardware() -> HardwareInfo {
         }
 
         info.supports_hevc = has_hardware_encoder(MFVideoFormat_HEVC);
-        info.supports_av1 = has_hardware_encoder(MF_VIDEO_FORMAT_AV1);
+        info.supports_av1 =
+            has_hardware_encoder(MF_VIDEO_FORMAT_AV1) && has_hardware_decoder(MF_VIDEO_FORMAT_AV1);
         info.supports_h264 = has_hardware_encoder(MFVideoFormat_H264);
     }
 
@@ -283,13 +286,43 @@ unsafe fn has_hardware_encoder(subtype: GUID) -> bool {
         guidMajorType: MF_MEDIATYPE_VIDEO,
         guidSubtype: subtype,
     };
-    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count = 0_u32;
-    let res = MFTEnumEx(
+    has_mft(
         MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         None,
         Some(&out_type),
+    )
+}
+
+unsafe fn has_hardware_decoder(subtype: GUID) -> bool {
+    let in_type = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MF_MEDIATYPE_VIDEO,
+        guidSubtype: subtype,
+    };
+    has_mft(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_HARDWARE
+            | MFT_ENUM_FLAG_ASYNCMFT
+            | MFT_ENUM_FLAG_SYNCMFT
+            | MFT_ENUM_FLAG_SORTANDFILTER,
+        Some(&in_type),
+        None,
+    )
+}
+
+unsafe fn has_mft(
+    category: GUID,
+    flags: MFT_ENUM_FLAG,
+    in_type: Option<&MFT_REGISTER_TYPE_INFO>,
+    out_type: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> bool {
+    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0_u32;
+    let res = MFTEnumEx(
+        category,
+        flags,
+        in_type.map(|t| t as *const _),
+        out_type.map(|t| t as *const _),
         &mut activates,
         &mut count,
     );
@@ -316,7 +349,7 @@ fn nv12_pool_size_for(w: u32, h: u32) -> usize {
     ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(4, 8)
 }
 
-struct WgcMonitorCapture {
+struct WgcCapture {
     _item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -324,7 +357,7 @@ struct WgcMonitorCapture {
     pool_size: SizeInt32,
 }
 
-impl WgcMonitorCapture {
+impl WgcCapture {
     fn open_for_monitor(device: &ID3D11Device, target_hmon: Option<HMONITOR>) -> Option<Self> {
         unsafe {
             if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
@@ -357,6 +390,46 @@ impl WgcMonitorCapture {
             let _ = session.SetIsCursorCaptureEnabled(true);
             session.StartCapture().ok()?;
 
+            Some(Self {
+                _item: item,
+                frame_pool,
+                session,
+                winrt_device,
+                pool_size: size,
+            })
+        }
+    }
+
+    fn open_for_window(device: &ID3D11Device, target_hwnd: isize) -> Option<Self> {
+        unsafe {
+            if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+                return None;
+            }
+            let window = HWND(target_hwnd as *mut _);
+            if !IsWindow(window).as_bool() {
+                return None;
+            }
+            let dxgi_dev: IDXGIDevice = device.cast().ok()?;
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev).ok()?;
+            let winrt_device: IDirect3DDevice = inspectable.cast().ok()?;
+            let interop: IGraphicsCaptureItemInterop =
+                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
+            let item: GraphicsCaptureItem = interop.CreateForWindow(window).ok()?;
+            let size = item.Size().ok()?;
+            if size.Width <= 0 || size.Height <= 0 {
+                return None;
+            }
+            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                WGC_FRAME_POOL_SIZE,
+                size,
+            )
+            .ok()?;
+            let session = frame_pool.CreateCaptureSession(&item).ok()?;
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(true);
+            session.StartCapture().ok()?;
             Some(Self {
                 _item: item,
                 frame_pool,
@@ -412,7 +485,7 @@ impl WgcMonitorCapture {
     }
 }
 
-impl Drop for WgcMonitorCapture {
+impl Drop for WgcCapture {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
@@ -447,10 +520,11 @@ pub struct GpuCapturePipeline {
     in_height: u32,
     pub fps: u32,
     target_hmon: Option<HMONITOR>,
+    target_hwnd: Option<isize>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
-    wgc: Option<WgcMonitorCapture>,
+    wgc: Option<WgcCapture>,
     duplication: Option<IDXGIOutputDuplication>,
     has_encoder: bool,
     encoder_uses_nv12: bool,
@@ -618,9 +692,18 @@ impl GpuCapturePipeline {
             } else {
                 preset_dims
             };
-            let duplication = create_desktop_duplication_for_monitor(&device, target_hmon).ok();
-            let wgc = if duplication.is_none() {
-                WgcMonitorCapture::open_for_monitor(&device, target_hmon)
+            let window_target =
+                target_hwnd.filter(|h| crate::game_detector::capture_mode_token(Some(*h)) == 2);
+            let window_capture = window_target.and_then(|h| WgcCapture::open_for_window(&device, h));
+            let duplication = if window_capture.is_some() {
+                None
+            } else {
+                create_desktop_duplication_for_monitor(&device, target_hmon).ok()
+            };
+            let wgc = if window_capture.is_some() {
+                window_capture
+            } else if duplication.is_none() {
+                WgcCapture::open_for_monitor(&device, target_hmon)
             } else {
                 None
             };
@@ -638,6 +721,7 @@ impl GpuCapturePipeline {
             } else {
                 fallback_dims
             };
+            let (in_w, in_h) = (in_w.max(2) & !1, in_h.max(2) & !1);
             let (out_w, out_h) = if native_mode {
                 cfg.resolution.resolved_dimensions((in_w, in_h))
             } else if allow_upscale {
@@ -645,6 +729,24 @@ impl GpuCapturePipeline {
             } else {
                 clamp_output_to_source(preset_dims.0, preset_dims.1, in_w, in_h)
             };
+            crate::log::info(
+                "capture",
+                &format!(
+                    "capture target mode={} hwnd={:?} in={}x{} out={}x{}",
+                    if wgc.is_some() && duplication.is_none() && target_hwnd.is_some() {
+                        2
+                    } else if target_hwnd.is_some() {
+                        1
+                    } else {
+                        0
+                    },
+                    target_hwnd,
+                    in_w,
+                    in_h,
+                    out_w,
+                    out_h
+                ),
+            );
 
             let mut dxgi_vendor_id = 0_u32;
             if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
@@ -787,6 +889,7 @@ impl GpuCapturePipeline {
                 in_height: in_h,
                 fps,
                 target_hmon,
+                target_hwnd,
                 device,
                 context,
                 _dxgi_manager: Some(dxgi_manager),
@@ -973,6 +1076,11 @@ impl GpuCapturePipeline {
                     observed_dims = dims;
                 }
                 self.wgc = wgc;
+                if let Some(h) = self.target_hwnd {
+                    if !crate::game_detector::is_window_alive(h) {
+                        self.reinit_pending = true;
+                    }
+                }
                 if let (Some(slot), None) = (acquired_slot.take(), &direct_nv12) {
                     self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
                 }

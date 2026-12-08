@@ -103,11 +103,11 @@ fn compute_encode_plan(
 
     let (out_w, out_h) = if src_h > max_h && src_h > 0 {
         let scale = max_h as f64 / src_h as f64;
-        let w = (((src_w as f64 * scale).round() as u32) & !1).max(16);
-        let h = (max_h & !1).max(16);
+        let w = (((src_w as f64 * scale).round() as u32) & !1).clamp(16, 16384);
+        let h = (max_h & !1).clamp(16, 16384);
         (w, h)
     } else {
-        ((src_w & !1).max(16), (src_h & !1).max(16))
+        ((src_w & !1).clamp(16, 16384), (src_h & !1).clamp(16, 16384))
     };
 
     let target_fps = src_fps.clamp(15, 240).min(max_fps).max(15);
@@ -489,7 +489,6 @@ fn decode_mixed_audio(
             return Vec::new();
         }
         let mut tracks: Vec<(Vec<u8>, f32)> = Vec::with_capacity(selected.len());
-        let hint = end_secs.max(start_secs) + 0.5;
         for (stem_idx, idx) in selected {
             if cancel.load(Ordering::Acquire) {
                 break;
@@ -501,7 +500,14 @@ fn decode_mixed_audio(
             if gain <= 0.001 {
                 continue;
             }
-            if let Some(pcm) = crate::player::decode_single_audio_stream(src_path, idx, hint, cancel) {
+            if let Some(pcm) = crate::player::decode_single_audio_stream_window(
+                src_path,
+                idx,
+                start_secs,
+                end_secs,
+                true,
+                cancel,
+            ) {
                 if !pcm.is_empty() {
                     tracks.push((pcm, gain));
                 }
@@ -511,7 +517,7 @@ fn decode_mixed_audio(
         if com_ok {
             CoUninitialize();
         }
-        mix_segment_weighted(&tracks, start_secs, end_secs)
+        mix_segment_weighted(&tracks, 0.0, (end_secs - start_secs).max(0.05))
     }
 }
 
@@ -661,12 +667,11 @@ fn run_with_fallbacks(
         [(false, true), (false, false)]
     };
     let mut last_err = String::from("Transcode failed");
-    for (idx, &(use_hevc, use_hw)) in attempts.iter().enumerate() {
+    for &(use_hevc, use_hw) in attempts.iter() {
         let _ = fs::remove_file(tmp_path);
         if cancel.load(Ordering::Acquire) {
             return Err("Cancelled".to_owned());
         }
-        let start_pct = progress_pct.load(Ordering::Acquire);
         match transcode_pass(
             src_path,
             tmp_path,
@@ -689,9 +694,6 @@ fn run_with_fallbacks(
                     return Err("Cancelled".to_owned());
                 }
                 last_err = e;
-                if idx == 0 && progress_pct.load(Ordering::Acquire) > start_pct {
-                    break;
-                }
             }
         }
     }
@@ -1098,14 +1100,17 @@ fn transcode_pass(
                             let _ = sample.SetSampleDuration(frame_dur_100ns);
                             writer.WriteSample(sink_vid_idx, &sample)
                         } else {
+                            let out_buf_u32 = u32::try_from(out_nv12_bytes)
+                                .map_err(|_| "output frame buffer size overflow".to_owned())?;
                             let out_sample = MFCreateSample().map_err(|e| e.to_string())?;
-                            let out_buf = MFCreateMemoryBuffer(out_nv12_bytes as u32)
+                            let out_buf = MFCreateMemoryBuffer(out_buf_u32)
                                 .map_err(|e| e.to_string())?;
+                            let max_len = out_buf.GetMaxLength().unwrap_or(0) as usize;
                             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
                             out_buf
                                 .Lock(&mut dst_ptr, None, None)
                                 .map_err(|e| e.to_string())?;
-                            if !dst_ptr.is_null() {
+                            if !dst_ptr.is_null() && max_len >= out_nv12_bytes {
                                 let dst = std::slice::from_raw_parts_mut(dst_ptr, out_nv12_bytes);
                                 if active_subtype == MFVideoFormat_P010 {
                                     p010_to_nv12(
@@ -1234,7 +1239,11 @@ fn scale_nv12_frame(
 ) {
     let stride = src_stride.max(src_w).max(1);
     let buf_h = ((src.len() * 2) / (3 * stride)) & !1;
-    let plane_h = buf_h.max(src_coded_h).max(src_h);
+    let plane_h = if src_coded_h > 0 && stride * src_coded_h * 3 / 2 <= src.len() {
+        src_coded_h.max(src_h)
+    } else {
+        buf_h.max(src_coded_h).max(src_h)
+    };
     let src_uv_base = stride * plane_h;
     let dst_uv_base = dst_w * dst_h;
     let src_len = src.len();
@@ -1348,7 +1357,11 @@ fn p010_to_nv12(
         src_stride.max(coded_w) * 2
     };
     let buf_h = ((src.len() * 2) / (3 * stride.max(1))) & !1;
-    let plane_h = buf_h.max(coded_h).max(vis_h);
+    let plane_h = if coded_h > 0 && stride * coded_h * 3 / 2 <= src.len() {
+        coded_h.max(vis_h)
+    } else {
+        buf_h.max(coded_h).max(vis_h)
+    };
     let src_uv_base = stride * plane_h;
     let src_len = src.len();
 

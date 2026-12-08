@@ -363,7 +363,7 @@ pub fn classify_game_window(
         return None;
     }
 
-    const NON_GAME_TITLES: [&str; 7] = [
+    const NON_GAME_TITLES: [&str; 9] = [
         "visual studio",
         "antigravity",
         "discord",
@@ -371,6 +371,8 @@ pub fn classify_game_window(
         "epic games launcher",
         "riot client",
         "obs studio",
+        "bloxstrap",
+        "fishstrap",
     ];
     if lower_title == "steam" || NON_GAME_TITLES.iter().any(|t| lower_title.contains(t)) {
         return None;

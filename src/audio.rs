@@ -246,9 +246,22 @@ pub fn enumerate_active_audio_apps() -> Vec<String> {
 struct SendAudioClient(Option<IAudioClient>);
 unsafe impl Send for SendAudioClient {}
 
+struct EventHandleGuard(HANDLE);
+unsafe impl Send for EventHandleGuard {}
+unsafe impl Sync for EventHandleGuard {}
+impl Drop for EventHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
 struct LoopbackActivateHandler {
-    event: HANDLE,
+    event: Arc<EventHandleGuard>,
     result: Arc<Mutex<SendAudioClient>>,
 }
 
@@ -275,7 +288,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for LoopbackActivateHandler_I
             }
         }
         unsafe {
-            let _ = SetEvent(self.event);
+            let _ = SetEvent(self.event.0);
         }
         Ok(())
     }
@@ -501,10 +514,11 @@ impl WasapiTrackStream {
             let Ok(done_event) = CreateEventW(None, false, false, None) else {
                 return None;
             };
+            let done_event = Arc::new(EventHandleGuard(done_event));
             let result_slot: Arc<Mutex<SendAudioClient>> =
                 Arc::new(Mutex::new(SendAudioClient(None)));
             let handler_impl = LoopbackActivateHandler {
-                event: done_event,
+                event: done_event.clone(),
                 result: result_slot.clone(),
             };
             let handler: IActivateAudioInterfaceCompletionHandler = handler_impl.into();
@@ -537,14 +551,12 @@ impl WasapiTrackStream {
                 &handler,
             );
             let Ok(op) = op_res else {
-                let _ = CloseHandle(done_event);
                 log_audio_diag(&format!(
                     "process_loopback ActivateAudioInterfaceAsync failed pid={target_pid} include={include_tree}"
                 ));
                 return None;
             };
-            let wait_res = WaitForSingleObject(done_event, 3_000);
-            let _ = CloseHandle(done_event);
+            let wait_res = WaitForSingleObject(done_event.0, 3_000);
             drop(op);
             if wait_res != WAIT_OBJECT_0 {
                 log_audio_diag(&format!(
@@ -1047,6 +1059,7 @@ impl WasapiTrackStream {
         let gain = if muted { 0.0 } else { (volume_pct.min(100) as f32) / 100.0 };
         let fmt = self.fmt;
         let ch = fmt.channels.max(1) as usize;
+        let start_len = self.scratch_pcm.len();
         unsafe {
             loop {
                 let Ok(pkt_frames) = self.capture_client.GetNextPacketSize() else {
@@ -1099,6 +1112,16 @@ impl WasapiTrackStream {
                 }
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
             }
+        }
+        if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
+            let slice = &mut self.scratch_pcm[start_len..];
+            let mut peak_l = 0_i32;
+            let mut peak_r = 0_i32;
+            for stereo in slice.as_chunks::<4>().0 {
+                peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
+                peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
+            }
+            mirror_silent_mic_channel(slice, peak_l, peak_r);
         }
         &self.scratch_pcm
     }
@@ -1536,7 +1559,7 @@ impl AudioCaptureManager {
             .active_plan
             .as_ref()
             .is_none_or(|p| p.voice_trees != plan.voice_trees);
-        if voice_plan_changed || voice_lost {
+        if voice_plan_changed || voice_lost || (!plan.voice_trees.is_empty() && self.voice_streams.is_empty() && retry_due) {
             self.voice_streams.clear();
             for &pid in &plan.voice_trees {
                 if let Some(s) = WasapiTrackStream::open_process_loopback(
@@ -1554,7 +1577,7 @@ impl AudioCaptureManager {
             .active_plan
             .as_ref()
             .is_none_or(|p| p.music_trees != plan.music_trees);
-        if music_plan_changed || music_lost {
+        if music_plan_changed || music_lost || (!plan.music_trees.is_empty() && self.music_streams.is_empty() && retry_due) {
             self.music_streams.clear();
             for &pid in &plan.music_trees {
                 if let Some(s) = WasapiTrackStream::open_process_loopback(
@@ -1819,6 +1842,16 @@ pub fn play_record_start_chime() {
 pub fn play_record_stop_chime() {
     static REC_STOP_WAV: OnceLock<Vec<u8>> = OnceLock::new();
     play_cached_wav(&REC_STOP_WAV, || build_two_tone_wav(783.99, 523.25));
+}
+
+pub fn play_mic_unmute_chime() {
+    static MIC_UNMUTE_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    play_cached_wav(&MIC_UNMUTE_WAV, || build_two_tone_wav(440.0, 659.25));
+}
+
+pub fn play_mic_mute_chime() {
+    static MIC_MUTE_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    play_cached_wav(&MIC_MUTE_WAV, || build_two_tone_wav(659.25, 440.0));
 }
 
 fn play_cached_wav(cell: &OnceLock<Vec<u8>>, build: fn() -> Vec<u8>) {

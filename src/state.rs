@@ -459,6 +459,10 @@ impl RewindUiState {
                             send_request_with_timeout(&req, 60_000)
                         }
                         IpcRequest::TrimClip { .. } => send_request_with_timeout(&req, 180_000),
+                        IpcRequest::ReprobeEncoder | IpcRequest::UpdateConfig(_) => {
+                            send_request_with_timeout(&req, 15_000)
+                        }
+                        IpcRequest::PickFolder => send_request_with_timeout(&req, 120_000),
                         _ => send_request(&req),
                     };
                     guard.armed = false;
@@ -859,21 +863,25 @@ impl RewindUiState {
             });
             self.game_cover_cache.insert(game_name, tex);
         }
-        let bulk_done = self
-            .bulk_export_rx
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok());
-        if let Some((ok, fail)) = bulk_done {
-            self.bulk_export_rx = None;
-            ctx.request_repaint();
-            self.status_banner = Some((
-                if fail == 0 {
-                    format!("Copied {ok} clips to folder")
-                } else {
-                    format!("Copied {ok} clips, {fail} failed")
-                },
-                now_secs,
-            ));
+        let bulk_state = self.bulk_export_rx.as_ref().map(|rx| rx.try_recv());
+        match bulk_state {
+            Some(Ok((ok, fail))) => {
+                self.bulk_export_rx = None;
+                ctx.request_repaint();
+                self.status_banner = Some((
+                    if fail == 0 {
+                        format!("Copied {ok} clips to folder")
+                    } else {
+                        format!("Copied {ok} clips, {fail} failed")
+                    },
+                    now_secs,
+                ));
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.bulk_export_rx = None;
+                ctx.request_repaint();
+            }
+            _ => {}
         }
 
         while let Ok(res) = self.ipc_rx.try_recv() {
@@ -1014,13 +1022,7 @@ impl RewindUiState {
                 }
             }
         }
-        let poll_interval = if self.restarting_from_pid.is_some() {
-            0.25
-        } else if self.snapshot.recording_active {
-            0.5
-        } else {
-            2.0
-        };
+        let poll_interval = 0.25;
         if now_secs - self.last_poll_secs >= poll_interval
             && !self.snapshot_inflight.swap(true, Ordering::AcqRel)
         {
@@ -1030,9 +1032,9 @@ impl RewindUiState {
         let repaint_ms = if !self.daemon_connected || self.restarting_from_pid.is_some() {
             80
         } else if self.snapshot.recording_active {
-            200
+            150
         } else {
-            400
+            200
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
     }
@@ -1466,9 +1468,7 @@ impl RewindUiState {
             self.profile_avatar_texture = None;
             return;
         }
-        if self.profile_avatar_path.as_deref() == Some(path.as_str())
-            && self.profile_avatar_texture.is_some()
-        {
+        if self.profile_avatar_path.as_deref() == Some(path.as_str()) {
             return;
         }
         if !Path::new(&path).exists() {

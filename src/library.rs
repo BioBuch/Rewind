@@ -764,6 +764,9 @@ fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let p = entry.path();
+            if is_reparse_point(&p) {
+                continue;
+            }
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if name != ".thumbnails" {
@@ -807,11 +810,25 @@ pub fn total_disk_usage_bytes(root: &Path) -> u64 {
     sum
 }
 
+fn is_reparse_point(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match fs::symlink_metadata(p) {
+        Ok(m) => m.file_type().is_symlink() || (m.file_attributes() & 0x0400) != 0,
+        Err(_) => false,
+    }
+}
+
 fn scan_media_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if is_reparse_point(root) {
+        return out;
+    }
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let p = entry.path();
+            if is_reparse_point(&p) {
+                continue;
+            }
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if !name.starts_with('.') {

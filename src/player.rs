@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -442,9 +442,9 @@ impl DxvaVideoBlitter {
 
         let wu = out_w as usize;
         let hu = out_h as usize;
-        let ok = if !mapped.pData.is_null() {
+        let pitch = mapped.RowPitch as usize;
+        let ok = if !mapped.pData.is_null() && wu <= 16384 && hu <= 16384 && pitch >= wu * 4 {
             let mut pixels = pool.take(wu * hu);
-            let pitch = mapped.RowPitch as usize;
             let base = mapped.pData as *const u8;
             for y in 0..hu {
                 let row = std::slice::from_raw_parts(base.add(y * pitch), wu * 4);
@@ -524,6 +524,7 @@ struct HwVideoReader {
     yuv_matrix_bit: u32,
     nominal_range: u32,
     is_nv12: bool,
+    com_ok: bool,
 }
 
 impl HwVideoReader {
@@ -532,8 +533,13 @@ impl HwVideoReader {
             return Err("Video file does not exist".to_owned());
         }
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))?;
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                if com_ok {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+                return Err(format!("MFStartup: {e}"));
+            }
 
             let wide = to_wide_null(&path.to_string_lossy());
             let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -573,6 +579,7 @@ impl HwVideoReader {
                     yuv_matrix_bit: 1,
                     nominal_range: 1,
                     is_nv12: true,
+                    com_ok,
                 };
                 me.refresh_media_type();
                 Some(me)
@@ -643,6 +650,7 @@ impl HwVideoReader {
                         yuv_matrix_bit: 1,
                         nominal_range: 1,
                         is_nv12: false,
+                        com_ok,
                     };
                     me.refresh_media_type();
                     return Ok(me);
@@ -661,6 +669,7 @@ impl HwVideoReader {
                     yuv_matrix_bit: 1,
                     nominal_range: 1,
                     is_nv12: true,
+                    com_ok,
                 };
                 me.refresh_media_type();
                 Ok(me)
@@ -668,6 +677,9 @@ impl HwVideoReader {
 
             if sw_attempt.is_err() {
                 let _ = MFShutdown();
+                if com_ok {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
             }
             sw_attempt
         }
@@ -766,8 +778,14 @@ impl HwVideoReader {
             let out = if !ptr.is_null() && len > 0 {
                 let raw = std::slice::from_raw_parts(ptr, len as usize);
                 if self.is_nv12 {
-                    let need = (self.stride as usize) * (self.coded_height as usize) * 3 / 2;
-                    if raw.len() >= need {
+                    let need = (self.stride as usize)
+                        .checked_mul(self.coded_height as usize)
+                        .and_then(|v| v.checked_mul(3))
+                        .map(|v| v / 2);
+                    if self.width <= 16384
+                        && self.height <= 16384
+                        && need.is_some_and(|n| raw.len() >= n)
+                    {
                         Some(nv12_to_full_color_image(
                             raw,
                             self.stride,
@@ -781,10 +799,16 @@ impl HwVideoReader {
                         None
                     }
                 } else {
-                    let expected = (self.width as usize) * (self.height as usize) * 4;
-                    if raw.len() >= expected {
+                    let expected = (self.width as usize)
+                        .checked_mul(self.height as usize)
+                        .and_then(|v| v.checked_mul(4));
+                    if self.width <= 16384
+                        && self.height <= 16384
+                        && expected.is_some_and(|exp| raw.len() >= exp)
+                    {
+                        let exp = expected.unwrap_or(0);
                         Some(bgra_to_full_color_image(
-                            &raw[..expected],
+                            &raw[..exp],
                             self.width,
                             self.height,
                             pool,
@@ -844,6 +868,7 @@ impl HwVideoReader {
         target_secs: f32,
         pool: &FrameBufferPool,
         cancel: &AtomicBool,
+        seek_seq: Option<(&AtomicU64, u64)>,
     ) -> Option<(f32, ColorImage)> {
         self.seek(target_secs);
         let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -852,7 +877,9 @@ impl HwVideoReader {
 
         unsafe {
             for _ in 0..1200 {
-                if cancel.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire)
+                    || seek_seq.is_some_and(|(seq, expected)| seq.load(Ordering::Acquire) != expected)
+                {
                     return None;
                 }
                 let mut flags = 0_u32;
@@ -900,6 +927,9 @@ impl Drop for HwVideoReader {
     fn drop(&mut self) {
         unsafe {
             let _ = MFShutdown();
+            if self.com_ok {
+                windows::Win32::System::Com::CoUninitialize();
+            }
         }
     }
 }
@@ -928,6 +958,17 @@ pub(crate) fn decode_single_audio_stream(
     dur_hint: f32,
     cancel: &AtomicBool,
 ) -> Option<Vec<u8>> {
+    decode_single_audio_stream_window(path, stream_idx, 0.0, dur_hint.max(1.0) + 1.0, false, cancel)
+}
+
+pub(crate) fn decode_single_audio_stream_window(
+    path: &Path,
+    stream_idx: u32,
+    start_secs: f32,
+    end_secs: f32,
+    bounded_end: bool,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
     unsafe {
         let wide = to_wide_null(&path.to_string_lossy());
         let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
@@ -938,16 +979,38 @@ pub(crate) fn decode_single_audio_stream(
             return None;
         }
 
+        let start_100ns = (start_secs.max(0.0) as f64 * 10_000_000.0).round() as i64;
+        let end_100ns = (end_secs.max(start_secs) as f64 * 10_000_000.0).round() as i64;
+        if start_secs > 0.01 {
+            let pv = RawI64PropVariant {
+                vt: 20,
+                w1: 0,
+                w2: 0,
+                w3: 0,
+                val: start_100ns,
+                _pad: 0,
+            };
+            let _ = reader.SetCurrentPosition(
+                &GUID::zeroed(),
+                &pv as *const _ as *const windows::core::PROPVARIANT,
+            );
+        }
+
         let max_pcm_bytes: usize = 128 * 1024 * 1024;
-        let est_bytes = (((dur_hint.max(1.0) + 1.0) * 48_000.0 * 4.0) as usize)
-            .clamp(48_000 * 4, max_pcm_bytes);
+        let span_hint = if bounded_end {
+            (end_secs - start_secs).max(1.0) + 1.0
+        } else {
+            end_secs.max(1.0)
+        };
+        let est_bytes = ((span_hint * 48_000.0 * 4.0) as usize).clamp(48_000 * 4, max_pcm_bytes);
         let mut out = Vec::new();
         if out.try_reserve_exact(est_bytes).is_ok() {
             out.resize(est_bytes, 0);
             commit_u8_pages(&mut out);
             out.clear();
         }
-        loop {
+
+    loop {
             if cancel.load(Ordering::Acquire) {
                 return Some(out);
             }
@@ -969,6 +1032,12 @@ pub(crate) fn decode_single_audio_stream(
             }
             if (flags & 0x02) != 0 {
                 break;
+            }
+            if bounded_end && ts > end_100ns {
+                break;
+            }
+            if start_secs > 0.01 && ts < start_100ns {
+                continue;
             }
             let Some(s) = sample else {
                 continue;
@@ -1213,6 +1282,7 @@ struct SyncMfReader {
     stride: u32,
     nominal_range: u32,
     is_nv12: bool,
+    com_ok: bool,
 }
 
 impl SyncMfReader {
@@ -1221,8 +1291,13 @@ impl SyncMfReader {
             return Err("Video file does not exist".to_owned());
         }
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup: {e}"))?;
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                if com_ok {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+                return Err(format!("MFStartup: {e}"));
+            }
 
             let wide = to_wide_null(&path.to_string_lossy());
             let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -1261,6 +1336,7 @@ impl SyncMfReader {
                     stride,
                     nominal_range,
                     is_nv12: true,
+                    com_ok,
                 });
             }
 
@@ -1291,18 +1367,28 @@ impl SyncMfReader {
                     .GetUINT64(&MF_MT_FRAME_SIZE)
                     .unwrap_or(((1280_u64) << 32) | 720);
                 let (w, h) = unpack_u32_pair(packed);
+                let w = w.max(1);
+                let h = h.max(1);
+                let raw_stride = cur_mt
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .unwrap_or(w.saturating_mul(4)) as i32;
+                let stride = raw_stride.unsigned_abs().max(w.saturating_mul(4)).max(4);
                 Ok(Self {
                     reader,
-                    width: w.max(1),
-                    height: h.max(1),
-                    stride: w.max(1),
+                    width: w,
+                    height: h,
+                    stride,
                     nominal_range: 1,
                     is_nv12: false,
+                    com_ok,
                 })
             })();
 
             if res.is_err() {
                 let _ = MFShutdown();
+                if com_ok {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
             }
             res
         }
@@ -1357,7 +1443,12 @@ impl SyncMfReader {
                         }
                         if let Ok(st) = cur_mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
                             let signed = st as i32;
-                            self.stride = signed.unsigned_abs().max(self.width);
+                            let min_st = if self.is_nv12 {
+                                self.width
+                            } else {
+                                self.width.saturating_mul(4)
+                            };
+                            self.stride = signed.unsigned_abs().max(min_st);
                         }
                     }
                 }
@@ -1376,8 +1467,14 @@ impl SyncMfReader {
                     let out = if !ptr.is_null() && len > 0 {
                         let raw = std::slice::from_raw_parts(ptr, len as usize);
                         if self.is_nv12 {
-                            let need = (self.stride as usize) * (self.height as usize) * 3 / 2;
-                            if raw.len() >= need {
+                            let need = (self.stride as usize)
+                                .checked_mul(self.height as usize)
+                                .and_then(|v| v.checked_mul(3))
+                                .map(|v| v / 2);
+                            if self.width <= 16384
+                                && self.height <= 16384
+                                && need.is_some_and(|n| raw.len() >= n)
+                            {
                                 Some(nv12_to_display_rgba(
                                     raw,
                                     self.stride,
@@ -1390,12 +1487,19 @@ impl SyncMfReader {
                                 None
                             }
                         } else {
-                            let expected = (self.width as usize) * (self.height as usize) * 4;
-                            if raw.len() >= expected {
+                            let byte_stride = (self.stride as usize)
+                                .max((self.width as usize).saturating_mul(4));
+                            let expected = byte_stride.checked_mul(self.height as usize);
+                            if self.width <= 16384
+                                && self.height <= 16384
+                                && expected.is_some_and(|exp| raw.len() >= exp)
+                            {
+                                let exp = expected.unwrap_or(0);
                                 Some(bgra_to_display_rgba(
-                                    &raw[..expected],
+                                    &raw[..exp],
                                     self.width,
                                     self.height,
+                                    byte_stride,
                                     max_w,
                                 ))
                             } else {
@@ -1421,6 +1525,9 @@ impl Drop for SyncMfReader {
     fn drop(&mut self) {
         unsafe {
             let _ = MFShutdown();
+            if self.com_ok {
+                windows::Win32::System::Com::CoUninitialize();
+            }
         }
     }
 }
@@ -1551,6 +1658,7 @@ pub struct VideoDecoder {
     cmd_tx: Sender<PlayerCmd>,
     shared: Arc<Mutex<PlayerShared>>,
     cancel: Arc<AtomicBool>,
+    seek_seq: Arc<AtomicU64>,
     last_playing: AtomicBool,
     last_gain_bits: AtomicU32,
     pool: FrameBufferPool,
@@ -1587,17 +1695,29 @@ impl VideoDecoder {
             audio_tracks: Vec::new(),
         }));
         let cancel = Arc::new(AtomicBool::new(false));
+        let seek_seq = Arc::new(AtomicU64::new(0));
         let pool = FrameBufferPool::new();
         let shared_w = shared.clone();
         let cancel_w = cancel.clone();
+        let seek_seq_w = seek_seq.clone();
         let pool_w = pool.clone();
         let worker = thread::spawn(move || {
-            run_player_worker(path_owned, dur_hint, cmd_rx, shared_w, cancel_w, pool_w, ctx)
+            run_player_worker(
+                path_owned,
+                dur_hint,
+                cmd_rx,
+                shared_w,
+                cancel_w,
+                seek_seq_w,
+                pool_w,
+                ctx,
+            )
         });
         Ok(Self {
             cmd_tx,
             shared,
             cancel,
+            seek_seq,
             last_playing: AtomicBool::new(true),
             last_gain_bits: AtomicU32::new(0.85_f32.to_bits()),
             pool,
@@ -1616,6 +1736,7 @@ impl VideoDecoder {
     }
 
     pub fn seek(&self, secs: f32) {
+        self.seek_seq.fetch_add(1, Ordering::AcqRel);
         let _ = self.cmd_tx.send(PlayerCmd::Seek(secs.max(0.0)));
     }
 
@@ -1726,6 +1847,7 @@ fn run_player_worker(
     cmd_rx: Receiver<PlayerCmd>,
     shared: Arc<Mutex<PlayerShared>>,
     cancel: Arc<AtomicBool>,
+    seek_seq: Arc<AtomicU64>,
     pool: FrameBufferPool,
     ctx: Option<egui::Context>,
 ) {
@@ -1858,7 +1980,8 @@ fn run_player_worker(
         let t = seek_t.clamp(0.0, total_dur);
         drain_queue_to_pool(&mut queue, &pool);
         eof = false;
-        if let Some((pts, image)) = video.seek_and_land(t, &pool, &cancel) {
+        let my_seq = seek_seq.load(Ordering::Acquire);
+        if let Some((pts, image)) = video.seek_and_land(t, &pool, &cancel, Some((seek_seq.as_ref(), my_seq))) {
             push_frame_to_shared(&shared, image, Some(t.max(pts)), &pool, ctx.as_ref());
         }
     } else if !first_frame_pushed {
@@ -1879,6 +2002,8 @@ fn run_player_worker(
     } else {
         None
     };
+
+    let mut last_seek_at: Option<Instant> = None;
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -1984,7 +2109,8 @@ fn run_player_worker(
         };
 
         if !playing && seek_req.is_none() {
-            if !eof && queue.len() < buffer_cap {
+            let prefill_ready = last_seek_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
+            if !eof && queue.len() < buffer_cap && prefill_ready {
                 while let Ok(c) = cmd_rx.try_recv() {
                     handle_cmd(
                         c,
@@ -2013,6 +2139,28 @@ fn run_player_worker(
                         Ok(None) | Err(()) => eof = true,
                     }
                     continue;
+                }
+            } else if !eof && queue.len() < buffer_cap {
+                match cmd_rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(c) => handle_cmd(
+                        c,
+                        &mut playing,
+                        &mut audio_gain,
+                        &mut seek_req,
+                        &mut stop,
+                        &mut mute_flushed,
+                        &mut edit_dirty,
+                        &mut muted_tracks,
+                        &mut track_volumes,
+                        &mut audio_mute_ranges,
+                        &mut cut_ranges,
+                        &mut wave_out,
+                        &mut play_anchor,
+                        &shared,
+                        total_dur,
+                    ),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
                 match cmd_rx.recv() {
@@ -2076,7 +2224,9 @@ fn run_player_worker(
             audio_cursor = (((t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
-            if let Some((_pts, image)) = video.seek_and_land(t, &pool, &cancel) {
+            let my_seq = seek_seq.load(Ordering::Acquire);
+            last_seek_at = Some(Instant::now());
+            if let Some((_pts, image)) = video.seek_and_land(t, &pool, &cancel, Some((seek_seq.as_ref(), my_seq))) {
                 push_frame_to_shared(&shared, image, Some(t), &pool, ctx.as_ref());
             } else if let Ok(mut g) = shared.lock() {
                 g.pos_secs = t;
@@ -2113,7 +2263,7 @@ fn run_player_worker(
             audio_cursor = (((t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
-            if let Some((_pts, image)) = video.seek_and_land(t, &pool, &cancel) {
+            if let Some((_pts, image)) = video.seek_and_land(t, &pool, &cancel, None) {
                 push_frame_to_shared(&shared, image, Some(t), &pool, ctx.as_ref());
             } else if let Ok(mut g) = shared.lock() {
                 g.pos_secs = t;
@@ -2128,7 +2278,7 @@ fn run_player_worker(
             audio_cursor = 0;
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
-            if let Some((_pts, image)) = video.seek_and_land(0.0, &pool, &cancel) {
+            if let Some((_pts, image)) = video.seek_and_land(0.0, &pool, &cancel, None) {
                 push_frame_to_shared(&shared, image, Some(0.0), &pool, ctx.as_ref());
             } else if let Ok(mut g) = shared.lock() {
                 g.pos_secs = 0.0;
@@ -2427,16 +2577,17 @@ fn bgra_to_display_rgba(
     bgra: &[u8],
     src_w: u32,
     src_h: u32,
+    src_byte_stride: usize,
     max_w: u32,
 ) -> (u32, u32, Vec<u8>) {
+    let stride = src_byte_stride.max((src_w as usize) * 4);
     let step = ((src_w as usize) / (max_w as usize).max(1)).max(1);
     if step > 1 && (src_w as usize) >= step && (src_h as usize) >= step {
         let dst_w = (src_w as usize) / step;
         let dst_h = (src_h as usize) / step;
-        let stride = (src_w as usize) * 4;
         let mut rgba = vec![255_u8; dst_w * dst_h * 4];
         for y in 0..dst_h {
-            let src_row = &bgra[(y * step * stride)..((y * step + 1) * stride)];
+            let src_row = &bgra[(y * step * stride)..(y * step * stride + (src_w as usize) * 4)];
             let dst_row = &mut rgba[(y * dst_w * 4)..((y + 1) * dst_w * 4)];
             for x in 0..dst_w {
                 let sp = x * step * 4;
@@ -2449,12 +2600,18 @@ fn bgra_to_display_rgba(
         }
         (dst_w as u32, dst_h as u32, rgba)
     } else {
-        let mut rgba = vec![255_u8; (src_w as usize) * (src_h as usize) * 4];
-        for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
+        let w = src_w as usize;
+        let h = src_h as usize;
+        let mut rgba = vec![255_u8; w * h * 4];
+        for y in 0..h {
+            let src_row = &bgra[(y * stride)..(y * stride + w * 4)];
+            let dst_row = &mut rgba[(y * w * 4)..((y + 1) * w * 4)];
+            for (src, dst) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
         }
         (src_w, src_h, rgba)
     }

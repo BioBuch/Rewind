@@ -11,29 +11,41 @@ use rewind::discord_rpc::{build_activity_strings, DiscordRpcClient};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    MOD_WIN, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use rewind::app_icon::render_icon_rgba;
 use rewind::audio::{
     enumerate_active_audio_apps, enumerate_input_devices, enumerate_output_devices,
-    play_clip_chime, play_record_start_chime, play_record_stop_chime, AudioCaptureManager,
+    play_clip_chime, play_mic_mute_chime, play_mic_unmute_chime, play_record_start_chime,
+    play_record_stop_chime, AudioCaptureManager,
     WasapiTrackStream,
 };
 use rewind::voice_trigger::VoiceTriggerManager;
@@ -609,9 +621,18 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
         }
     }
 
+    let mut fallback_dims: Option<(u32, u32)> = None;
     let packets = if packets.iter().filter(|p| p.track == PacketTrack::Video).count() == 0 {
-        let mut temp_pipe = GpuCapturePipeline::open(&cfg, &hw)
+        let active_hwnd = core.lock().ok().and_then(|g| {
+            if g.manual_source.as_deref() == Some("Desktop") {
+                None
+            } else {
+                g.active_hwnd
+            }
+        });
+        let mut temp_pipe = GpuCapturePipeline::open_with_target(&cfg, &hw, active_hwnd)
             .ok_or_else(|| "Unable to open D3D11/DXGI capture pipeline".to_owned())?;
+        fallback_dims = Some((temp_pipe.width, temp_pipe.height));
         let mut temp_ga = WasapiTrackStream::open_loopback(&cfg.game_audio_device);
         let mut temp_ma = WasapiTrackStream::open_microphone(&cfg.mic_device);
         let mut live_pkts = Vec::new();
@@ -640,7 +661,9 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
     let est_bytes: u64 = packets.iter().map(|p| p.data.len() as u64).sum();
     check_free_space_for_save(Path::new(&cfg.clips_folder), est_bytes)?;
     let cfg_dims = cfg.resolution.dimensions().unwrap_or((1920, 1080));
-    let (w, h) = if capture_dims.0 >= 2 && capture_dims.1 >= 2 {
+    let (w, h) = if let Some((fw, fh)) = fallback_dims.filter(|&(w, h)| w >= 2 && h >= 2) {
+        (fw, fh)
+    } else if capture_dims.0 >= 2 && capture_dims.1 >= 2 {
         capture_dims
     } else {
         cfg_dims
@@ -992,6 +1015,21 @@ fn handle_ipc_request(
             g.push_event(if on { "Instant Replay enabled" } else { "Instant Replay paused" });
             IpcResponse::ok_snapshot(g.snapshot(), None)
         }
+        IpcRequest::SetMicEnabled(enabled) => {
+            let Ok(mut g) = core.lock() else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            g.config.mic_enabled = enabled;
+            let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+            let snap = g.snapshot();
+            drop(g);
+            if enabled {
+                play_mic_unmute_chime();
+            } else {
+                play_mic_mute_chime();
+            }
+            IpcResponse::ok_snapshot(snap, None)
+        }
         IpcRequest::SetCaptureSource(src) => {
             let mut stop_rec = None;
             {
@@ -1101,7 +1139,9 @@ fn handle_ipc_request(
             let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
             if prev_start_win != new_start_win {
                 if let Ok(exe) = std::env::current_exe() {
-                    set_start_with_windows(new_start_win, &exe);
+                    if let Err(e) = set_start_with_windows(new_start_win, &exe) {
+                        g.push_event(e);
+                    }
                 }
             }
             if folder_changed {
@@ -1996,10 +2036,47 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let _ = sink_thread.join();
 }
 
+static RAW_HOTKEY_BINDINGS: OnceLock<Mutex<Vec<(i32, u32, u32)>>> = OnceLock::new();
+static RAW_KEY_STATE: OnceLock<Mutex<RawKeyState>> = OnceLock::new();
+static HOTKEY_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_HOTKEY_MS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+struct RawKeyState {
+    mods: u32,
+    down: [bool; 256],
+}
+
+impl Default for RawKeyState {
+    fn default() -> Self {
+        Self {
+            mods: 0,
+            down: [false; 256],
+        }
+    }
+}
+
+unsafe fn register_raw_keyboard_input(hwnd: HWND) {
+    let rid = [RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x06,
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    }];
+    let _ = RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+}
+
 unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING, HK_ID_TOGGLE_REPLAY] {
         let _ = UnregisterHotKey(hwnd, id);
     }
+    let mut raw_list = Vec::with_capacity(5);
+    let mod_mask = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
     for (id, combo) in [
         (HK_ID_SAVE, cfg.hotkey_save_clip.as_str()),
         (HK_ID_MIC, cfg.hotkey_toggle_mic.as_str()),
@@ -2008,7 +2085,9 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         (HK_ID_TOGGLE_REPLAY, cfg.hotkey_toggle_replay.as_str()),
     ] {
         if let Some((mods, vk)) = parse_hotkey_combo(combo) {
+            raw_list.push((id, mods & mod_mask, vk));
             if let Err(e) = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk) {
+                rewind::log::warn("hotkeys", &format!("hotkey \"{combo}\" failed to register: {e}"));
                 if let Some(core) = TRAY_CORE.get() {
                     if let Ok(mut g) = core.lock() {
                         g.push_event(format!("Hotkey \"{combo}\" failed to register: {e}"));
@@ -2016,6 +2095,187 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
                 }
             }
         }
+    }
+    let store = RAW_HOTKEY_BINDINGS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = store.lock() {
+        *guard = raw_list;
+    }
+}
+
+fn dispatch_hotkey_action(id: i32) {
+    let slot_idx = match id {
+        HK_ID_SAVE => 0,
+        HK_ID_MIC => 1,
+        HK_ID_BOOKMARK => 2,
+        HK_ID_TOGGLE_RECORDING => 3,
+        HK_ID_TOGGLE_REPLAY => 4,
+        _ => return,
+    };
+    let epoch = HOTKEY_EPOCH.get_or_init(Instant::now);
+    let now_ms = epoch.elapsed().as_millis() as u64 + 1;
+    let prev_ms = LAST_HOTKEY_MS[slot_idx].load(Ordering::Acquire);
+    if now_ms.saturating_sub(prev_ms) < 250 {
+        return;
+    }
+    if LAST_HOTKEY_MS[slot_idx]
+        .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    match id {
+        HK_ID_SAVE => {
+            if let Some(core) = TRAY_CORE.get() {
+                let core_c = core.clone();
+                thread::spawn(move || {
+                    let _ = trigger_save_clip(&core_c);
+                });
+            }
+        }
+        HK_ID_MIC => {
+            let mut enabled_opt = None;
+            if let Some(core) = TRAY_CORE.get() {
+                if let Ok(mut g) = core.lock() {
+                    g.config.mic_enabled = !g.config.mic_enabled;
+                    let enabled = g.config.mic_enabled;
+                    let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+                    let state_str = if enabled { "unmuted" } else { "muted" };
+                    g.push_event(format!("Microphone {state_str}"));
+                    enabled_opt = Some(enabled);
+                }
+            }
+            if let Some(enabled) = enabled_opt {
+                if enabled {
+                    play_mic_unmute_chime();
+                } else {
+                    play_mic_mute_chime();
+                }
+            }
+        }
+        HK_ID_BOOKMARK => {
+            if let Some(core) = TRAY_CORE.get() {
+                if let Ok(mut g) = core.lock() {
+                    g.push_event("Highlight bookmark added to ring buffer");
+                }
+            }
+        }
+        HK_ID_TOGGLE_RECORDING => {
+            if let Some(core) = TRAY_CORE.get() {
+                std::thread::spawn(move || {
+                    let _ = toggle_recording(core);
+                });
+            }
+        }
+        HK_ID_TOGGLE_REPLAY => {
+            if let Some(core) = TRAY_CORE.get() {
+                if let Ok(mut g) = core.lock() {
+                    g.config.replay_on = !g.config.replay_on;
+                    let on = g.config.replay_on;
+                    let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+                    if let Ok(mut sink) = g.packet_sink.lock() {
+                        sink.keep_replay = on;
+                        if !on {
+                            sink.ring_buffer.clear();
+                            sink.sync_stats();
+                        }
+                    }
+                    g.push_event(if on {
+                        "Instant Replay turned On (hotkey)"
+                    } else {
+                        "Instant Replay turned Off (hotkey)"
+                    });
+                }
+                play_clip_chime();
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn handle_raw_input(lparam: LPARAM) {
+    // One RAWINPUT holds any keyboard packet, so a single fixed-size read is
+    // enough and avoids the usual two-call size negotiation.
+    let mut raw: RAWINPUT = std::mem::zeroed();
+    let hdr_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let copied = GetRawInputData(
+        HRAWINPUT(lparam.0 as *mut _),
+        RID_INPUT,
+        Some(&mut raw as *mut _ as *mut core::ffi::c_void),
+        &mut size,
+        hdr_sz,
+    );
+    if copied == u32::MAX || copied < hdr_sz || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return;
+    }
+    let kb = raw.data.keyboard;
+    let vk = kb.VKey as u32;
+    if vk == 0 || vk >= 256 {
+        return;
+    }
+    let is_up = (kb.Flags as u32 & RI_KEY_BREAK) != 0;
+    let mod_bit = if vk == VK_SHIFT.0 as u32 || vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32 {
+        Some(MOD_SHIFT.0)
+    } else if vk == VK_CONTROL.0 as u32 || vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32 {
+        Some(MOD_CONTROL.0)
+    } else if vk == VK_MENU.0 as u32 || vk == VK_LMENU.0 as u32 || vk == VK_RMENU.0 as u32 {
+        Some(MOD_ALT.0)
+    } else if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
+        Some(MOD_WIN.0)
+    } else {
+        None
+    };
+
+    let state = RAW_KEY_STATE.get_or_init(|| Mutex::new(RawKeyState::default()));
+    let mut matched_id = None;
+    if let Ok(mut ks) = state.lock() {
+        if let Some(bit) = mod_bit {
+            ks.down[vk as usize] = !is_up;
+            let still_down = match bit {
+                x if x == MOD_SHIFT.0 => {
+                    ks.down[VK_SHIFT.0 as usize]
+                        || ks.down[VK_LSHIFT.0 as usize]
+                        || ks.down[VK_RSHIFT.0 as usize]
+                }
+                x if x == MOD_CONTROL.0 => {
+                    ks.down[VK_CONTROL.0 as usize]
+                        || ks.down[VK_LCONTROL.0 as usize]
+                        || ks.down[VK_RCONTROL.0 as usize]
+                }
+                x if x == MOD_ALT.0 => {
+                    ks.down[VK_MENU.0 as usize]
+                        || ks.down[VK_LMENU.0 as usize]
+                        || ks.down[VK_RMENU.0 as usize]
+                }
+                _ => ks.down[VK_LWIN.0 as usize] || ks.down[VK_RWIN.0 as usize],
+            };
+            if still_down {
+                ks.mods |= bit;
+            } else {
+                ks.mods &= !bit;
+            }
+        } else if is_up {
+            ks.down[vk as usize] = false;
+        } else {
+            let was_down = ks.down[vk as usize];
+            ks.down[vk as usize] = true;
+            if !was_down {
+                if let Some(bindings) = RAW_HOTKEY_BINDINGS.get() {
+                    if let Ok(list) = bindings.lock() {
+                        for &(id, req_mods, req_vk) in list.iter() {
+                            if ks.mods == req_mods && vk == req_vk {
+                                matched_id = Some(id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(id) = matched_id {
+        dispatch_hotkey_action(id);
     }
 }
 
@@ -2164,64 +2424,11 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         return LRESULT(0);
     } else if msg == WM_HOTKEY {
-        match wparam.0 as i32 {
-            HK_ID_SAVE => {
-                if let Some(core) = TRAY_CORE.get() {
-                    let core_c = core.clone();
-                    thread::spawn(move || {
-                        let _ = trigger_save_clip(&core_c);
-                    });
-                }
-            }
-            HK_ID_MIC => {
-                if let Some(core) = TRAY_CORE.get() {
-                    if let Ok(mut g) = core.lock() {
-                        g.config.mic_enabled = !g.config.mic_enabled;
-                        let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
-                        let state_str = if g.config.mic_enabled { "unmuted" } else { "muted" };
-                        g.push_event(format!("Microphone {state_str}"));
-                    }
-                }
-            }
-            HK_ID_BOOKMARK => {
-                if let Some(core) = TRAY_CORE.get() {
-                    if let Ok(mut g) = core.lock() {
-                        g.push_event("Highlight bookmark added to ring buffer");
-                    }
-                }
-            }
-            HK_ID_TOGGLE_RECORDING => {
-                if let Some(core) = TRAY_CORE.get() {
-                    std::thread::spawn(move || {
-                        let _ = toggle_recording(core);
-                    });
-                }
-            }
-            HK_ID_TOGGLE_REPLAY => {
-                if let Some(core) = TRAY_CORE.get() {
-                    if let Ok(mut g) = core.lock() {
-                        g.config.replay_on = !g.config.replay_on;
-                        let on = g.config.replay_on;
-                        let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
-                        if let Ok(mut sink) = g.packet_sink.lock() {
-                            sink.keep_replay = on;
-                            if !on {
-                                sink.ring_buffer.clear();
-                                sink.sync_stats();
-                            }
-                        }
-                        g.push_event(if on {
-                            "Instant Replay turned On (hotkey)"
-                        } else {
-                            "Instant Replay turned Off (hotkey)"
-                        });
-                    }
-                    play_clip_chime();
-                }
-            }
-            _ => {}
-        }
+        dispatch_hotkey_action(wparam.0 as i32);
         return LRESULT(0);
+    } else if msg == WM_INPUT {
+        handle_raw_input(lparam);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     } else if msg == WM_REBIND_HOTKEYS {
         if let Some(core) = TRAY_CORE.get() {
             let cfg = core.lock().ok().map(|g| g.config.clone());
@@ -2237,8 +2444,103 @@ unsafe extern "system" fn tray_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn daemon_singleton_exists() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+    let name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
+    unsafe {
+        match OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(name.as_ptr()),
+        ) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+fn relaunch_elevated() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_w = to_wide_null(&exe.to_string_lossy());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args_w = if args.is_empty() {
+        None
+    } else {
+        let quoted = args
+            .iter()
+            .map(|a| {
+                if a.contains(' ') {
+                    format!("\"{a}\"")
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(to_wide_null(&quoted))
+    };
+    let verb_w = to_wide_null("runas");
+    unsafe {
+        let result = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(exe_w.as_ptr()),
+            args_w
+                .as_ref()
+                .map(|a| PCWSTR(a.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        result.0 as isize > 32
+    }
+}
+
 fn main() {
+    rewind::win_ffi::harden_dll_search_order();
     let is_restart = std::env::args().any(|a| a == "--restart");
+
+    // Windows UIPI drops keyboard input for a medium-integrity process while an
+    // elevated window (VALORANT, most anti-cheat protected games) has focus, which
+    // makes RegisterHotKey and the raw-input fallback silently never fire. The
+    // daemon has to run at the game's integrity level for clip hotkeys to work.
+    //
+    // Only prompt when nothing is serving the singleton yet: a redundant launch
+    // must not pop UAC for the instance that is already running (and elevated).
+    let mut elevation_declined = false;
+    if !is_process_elevated() && !daemon_singleton_exists() {
+        if relaunch_elevated() {
+            return;
+        }
+        elevation_declined = true;
+    }
+
     let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
     let mutex_handle = unsafe {
         let mut acquired = None;
@@ -2265,6 +2567,12 @@ fn main() {
 
     rewind::log::install_panic_hook("rewind-daemon");
     rewind::log::info("daemon", "rewind-daemon starting");
+    if elevation_declined {
+        rewind::log::warn(
+            "daemon",
+            "running unelevated: hotkeys will not fire while an elevated game has focus",
+        );
+    }
 
     let core = Arc::new(Mutex::new(DaemonCore::new()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -2273,6 +2581,17 @@ fn main() {
     let _ = TRAY_STOP.set(stop.clone());
 
     let _fg_hook = install_foreground_hook();
+
+    // Migrate any legacy HKCU Run entry to the highest-privilege logon task, and
+    // make sure the task matches the persisted setting on every start.
+    if let Ok(exe) = std::env::current_exe() {
+        let start_win = core
+            .lock()
+            .ok()
+            .map(|g| g.config.start_with_windows)
+            .unwrap_or(false);
+        let _ = set_start_with_windows(start_win, &exe);
+    }
 
     fn spawn_supervised<F>(
         name: &'static str,
@@ -2439,6 +2758,7 @@ fn main() {
         if let Some(cfg) = &init_cfg {
             register_all_hotkeys(hwnd, cfg);
         }
+        register_raw_keyboard_input(hwnd);
         sync_voice_trigger(&core);
         let init_accent = init_cfg
             .as_ref()
@@ -2496,7 +2816,7 @@ fn main() {
         .lock()
         .map(|mut g| std::mem::take(&mut g.pending_finalizers))
         .unwrap_or_default();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     for h in pending {
         while !h.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));

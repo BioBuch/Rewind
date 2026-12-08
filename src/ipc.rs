@@ -1,6 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -18,16 +16,19 @@ use windows::Win32::Security::{
     TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenMutexW, OpenProcessToken, WaitForSingleObject,
-    SYNCHRONIZATION_ACCESS_RIGHTS,
+    CreateEventW, GetCurrentProcess, OpenMutexW, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -86,6 +87,7 @@ pub struct DaemonSnapshot {
 pub enum IpcRequest {
     GetSnapshot,
     SetReplay(bool),
+    SetMicEnabled(bool),
     SetCaptureSource(Option<String>),
     SaveClipNow,
     ToggleRecording,
@@ -226,29 +228,8 @@ fn send_request_on_pipe_with_timeout(
 }
 
 pub fn try_get_snapshot_once() -> (bool, Option<DaemonSnapshot>) {
-    let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(PIPE_NAME) else {
-        return (false, None);
-    };
-    let Ok(payload) = serde_json::to_string(&IpcRequest::GetSnapshot) else {
-        return (false, None);
-    };
-    if pipe.write_all(payload.as_bytes()).is_err()
-        || pipe.write_all(b"\n").is_err()
-        || pipe.flush().is_err()
-    {
-        return (false, None);
-    }
-    const MAX_IPC_LINE: u64 = 2 * 1024 * 1024;
-    let mut reader = BufReader::new(pipe).take(MAX_IPC_LINE);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return (false, None);
-    }
-    if line.len() as u64 >= MAX_IPC_LINE && !line.ends_with('\n') {
-        return (false, None);
-    }
-    match serde_json::from_str::<IpcResponse>(line.trim()) {
-        Ok(resp) => (true, resp.snapshot),
+    match send_request_on_pipe_with_timeout(PIPE_NAME, &IpcRequest::GetSnapshot, 1000) {
+        Ok(resp) => (resp.ok, resp.snapshot),
         Err(_) => (false, None),
     }
 }
@@ -300,8 +281,8 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
         }
     }
 
-    for _ in 0..25 {
-        thread::sleep(Duration::from_millis(80));
+    for _ in 0..150 {
+        thread::sleep(Duration::from_millis(100));
         if let Ok(resp) = send_request(&IpcRequest::GetSnapshot) {
             return (true, resp.snapshot);
         }
@@ -345,7 +326,13 @@ impl PipeSecurity {
             let sid_str = sid_w.to_string().ok();
             let _ = LocalFree(HLOCAL(sid_w.0.cast()));
             let sid_str = sid_str?;
-            let sddl = to_wide_null(&format!("D:(A;;GA;;;SY)(A;;GA;;;{sid_str})"));
+            // The elevated daemon would label the pipe High, which makes every
+            // request from the medium-integrity UI fail with access denied. An
+            // explicit Medium no-write-up label keeps the UI (medium) able to use
+            // it while still blocking lower-integrity processes from writing.
+            let sddl = to_wide_null(&format!(
+                "D:(A;;GA;;;SY)(A;;GA;;;{sid_str})S:(ML;;NW;;;ME)"
+            ));
             let mut sd = PSECURITY_DESCRIPTOR::default();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR(sddl.as_ptr()),
@@ -380,56 +367,129 @@ impl Drop for PipeSecurity {
     }
 }
 
+fn is_trusted_pipe_client(handle: HANDLE) -> bool {
+    let mut pid = 0_u32;
+    unsafe {
+        if GetNamedPipeClientProcessId(handle, &mut pid).is_err() || pid == 0 {
+            return false;
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0_u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+        let client_path = std::path::Path::new(&path_str);
+        let name = client_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let client_canon =
+            std::fs::canonicalize(client_path).unwrap_or_else(|_| client_path.to_path_buf());
+        let same_dir = std::env::current_exe()
+            .ok()
+            .and_then(|me| {
+                me.parent()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            })
+            .is_some_and(|my_dir| client_canon.parent() == Some(my_dir.as_path()));
+        if same_dir {
+            matches!(
+                name.as_str(),
+                "rewind.exe"
+                    | "rewind-daemon.exe"
+                    | "rewind-setup.exe"
+                    | "rewind-setup-x64.exe"
+                    | "rewind-uninstall.exe"
+            )
+        } else {
+            matches!(name.as_str(), "rewind-setup.exe" | "rewind-setup-x64.exe")
+        }
+    }
+}
+
 pub fn run_pipe_server<F>(pipe_name: &str, stop_flag: &std::sync::atomic::AtomicBool, handler: F)
 where
     F: Fn(IpcRequest) -> IpcResponse + Send + Sync,
 {
     let wide = to_wide_null(pipe_name);
     let ev = unsafe { CreateEventW(None, true, false, None).ok() };
-    let mut pipe_sec = PipeSecurity::current_user_and_system();
+    let Some(mut pipe_sec) = PipeSecurity::current_user_and_system() else {
+        return;
+    };
+    let mut first_instance = true;
     std::thread::scope(|scope| {
         while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-            let mut sa = pipe_sec.as_mut().map(PipeSecurity::as_attributes);
-            let sa_ptr = sa.as_mut().map(|s| s as *const SECURITY_ATTRIBUTES);
+            let mut sa = pipe_sec.as_attributes();
+            let open_mode = PIPE_ACCESS_DUPLEX
+                | FILE_FLAG_OVERLAPPED
+                | if first_instance {
+                    FILE_FLAG_FIRST_PIPE_INSTANCE
+                } else {
+                    FILE_FLAGS_AND_ATTRIBUTES(0)
+                };
             let handle: HANDLE = unsafe {
                 CreateNamedPipeW(
                     PCWSTR(wide.as_ptr()),
-                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    open_mode,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     256 * 1024,
                     64 * 1024,
                     0,
-                    sa_ptr,
+                    Some(&mut sa as *const SECURITY_ATTRIBUTES),
                 )
             };
             if handle == INVALID_HANDLE_VALUE {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
+            first_instance = false;
 
             let mut connected = false;
-            if let Some(ev_h) = ev {
+            let Some(ev_h) = ev else {
                 unsafe {
-                    let mut ov = OVERLAPPED {
-                        hEvent: ev_h,
-                        ..Default::default()
-                    };
-                    match ConnectNamedPipe(handle, Some(&mut ov)) {
-                        Ok(()) => connected = true,
-                        Err(_) => {
-                            let err = GetLastError();
-                            if err == ERROR_PIPE_CONNECTED {
-                                connected = true;
-                            } else if err == ERROR_IO_PENDING {
-                                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                                    if WaitForSingleObject(ev_h, 100) == WAIT_OBJECT_0 {
-                                        let mut unused = 0_u32;
-                                        connected =
-                                            GetOverlappedResult(handle, &ov, &mut unused, false)
-                                                .is_ok();
-                                        break;
-                                    }
+                    let _ = CloseHandle(handle);
+                }
+                break;
+            };
+            unsafe {
+                let mut ov = OVERLAPPED {
+                    hEvent: ev_h,
+                    ..Default::default()
+                };
+                match ConnectNamedPipe(handle, Some(&mut ov)) {
+                    Ok(()) => connected = true,
+                    Err(_) => {
+                        let err = GetLastError();
+                        if err == ERROR_PIPE_CONNECTED {
+                            connected = true;
+                        } else if err == ERROR_IO_PENDING {
+                            loop {
+                                if WaitForSingleObject(ev_h, 100) == WAIT_OBJECT_0 {
+                                    let mut unused = 0_u32;
+                                    connected =
+                                        GetOverlappedResult(handle, &ov, &mut unused, false)
+                                            .is_ok();
+                                    break;
+                                }
+                                if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    let _ = CancelIoEx(handle, Some(&ov));
+                                    let mut unused = 0_u32;
+                                    let _ = GetOverlappedResult(handle, &ov, &mut unused, true);
+                                    break;
                                 }
                             }
                         }
@@ -456,24 +516,26 @@ where
                 scope.spawn(move || {
                     let _client_guard = PipeClientGuard;
                     let h = HANDLE(h_raw as *mut std::ffi::c_void);
-                    let mut reader = PipeLineReader::new(h);
-                    while let Some(line) = reader.next_line(5000) {
-                        let resp = if line.trim().is_empty() {
-                            IpcResponse::err("Empty IPC request")
-                        } else {
-                            match serde_json::from_str::<IpcRequest>(line.trim()) {
-                                Ok(req) => h_ref(req),
-                                Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
-                            }
-                        };
-                        if let Ok(mut json) = serde_json::to_string(&resp) {
-                            json.push('\n');
-                            if !write_pipe_all(h, json.as_bytes()) {
-                                break;
+                    if is_trusted_pipe_client(h) {
+                        let mut reader = PipeLineReader::new(h);
+                        while let Some(line) = reader.next_line(5000) {
+                            let resp = if line.trim().is_empty() {
+                                IpcResponse::err("Empty IPC request")
+                            } else {
+                                match serde_json::from_str::<IpcRequest>(line.trim()) {
+                                    Ok(req) => h_ref(req),
+                                    Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
+                                }
+                            };
+                            if let Ok(mut json) = serde_json::to_string(&resp) {
+                                json.push('\n');
+                                if !write_pipe_all(h, json.as_bytes()) {
+                                    break;
+                                }
                             }
                         }
+                        drop(reader);
                     }
-                    drop(reader);
                     unsafe {
                         let _ = FlushFileBuffers(h);
                         let _ = DisconnectNamedPipe(h);
@@ -511,6 +573,7 @@ impl PipeLineReader {
     }
 
     fn next_line(&mut self, timeout_ms: u32) -> Option<String> {
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
             if let Some(pos) = self.carry.iter().position(|&b| b == b'\n') {
                 let line = String::from_utf8_lossy(&self.carry[..pos]).into_owned();
@@ -521,8 +584,15 @@ impl PipeLineReader {
                 self.carry.clear();
                 return None;
             }
+            let rem_ms = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .map(|d| d.as_millis() as u32)
+                .unwrap_or(0);
+            if rem_ms == 0 {
+                return None;
+            }
             let mut buf = [0_u8; 4096];
-            let read_bytes = self.read_chunk(&mut buf, timeout_ms)?;
+            let read_bytes = self.read_chunk(&mut buf, rem_ms)?;
             if read_bytes == 0 {
                 if self.carry.is_empty() {
                     return None;
@@ -590,8 +660,14 @@ fn write_pipe_all(handle: HANDLE, mut data: &[u8]) -> bool {
                 match WriteFile(handle, Some(data), Some(&mut written), Some(&mut ov)) {
                     Ok(()) => true,
                     Err(_) if GetLastError() == ERROR_IO_PENDING => {
-                        WaitForSingleObject(ev_h, 5000) == WAIT_OBJECT_0
-                            && GetOverlappedResult(handle, &ov, &mut written, false).is_ok()
+                        if WaitForSingleObject(ev_h, 5000) == WAIT_OBJECT_0 {
+                            GetOverlappedResult(handle, &ov, &mut written, false).is_ok()
+                        } else {
+                            let _ = CancelIoEx(handle, Some(&ov));
+                            let mut unused = 0_u32;
+                            let _ = GetOverlappedResult(handle, &ov, &mut unused, true);
+                            false
+                        }
                     }
                     Err(_) => false,
                 }

@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::{IUnknown, Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE};
 use windows::Win32::Media::Speech::{
     ISpObjectToken, ISpObjectTokenCategory, ISpRecoResult, ISpRecognizer, SpInprocRecognizer,
     SpObjectToken, SpObjectTokenCategory, SPCAT_AUDIOIN, SPEI_RECOGNITION, SPEVENT, SPPHRASE,
@@ -494,7 +494,7 @@ fn model_files_ready(model_dir: &Path) -> bool {
 }
 
 fn archive_paths_are_safe(tar_path: &Path) -> bool {
-    let Ok(out) = Command::new("tar.exe")
+    let Ok(out) = Command::new(crate::win_ffi::system_exe("tar.exe"))
         .args(["-tjf", &tar_path.to_string_lossy()])
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()
@@ -538,10 +538,15 @@ fn download_and_extract_tar_bz2(
     tar_path: &Path,
     dest_dir: &Path,
     status: &Arc<Mutex<Option<String>>>,
+    stop: &AtomicBool,
 ) -> bool {
-    let dl_ok = Command::new("curl.exe")
+    let mut child = match Command::new(crate::win_ffi::system_exe("curl.exe"))
         .args([
             "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--retry",
             "3",
             "--retry-delay",
@@ -552,11 +557,31 @@ fn download_and_extract_tar_bz2(
             "Rewind-VoiceTrigger",
             "-o",
             &tar_path.to_string_lossy(),
+            "--",
             url,
         ])
         .creation_flags(CREATE_NO_WINDOW.0)
-        .status()
-        .is_ok_and(|s| s.success());
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let dl_ok = loop {
+        if stop.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    };
     if !dl_ok {
         return false;
     }
@@ -580,7 +605,7 @@ fn download_and_extract_tar_bz2(
         set_status(status, "Voice model archive rejected (unsafe path)");
         return false;
     }
-    Command::new("tar.exe")
+    Command::new(crate::win_ffi::system_exe("tar.exe"))
         .args([
             "-xjf",
             &tar_path.to_string_lossy(),
@@ -617,6 +642,7 @@ fn ensure_sherpa_kws_assets(
                 &rt_tar,
                 &kws_root,
                 status,
+                stop,
             );
         }
         let _ = std::fs::remove_file(&rt_tar);
@@ -630,6 +656,7 @@ fn ensure_sherpa_kws_assets(
             &md_tar,
             &kws_root,
             status,
+            stop,
         );
         let _ = std::fs::remove_file(&md_tar);
     }
@@ -790,20 +817,15 @@ fn run_sherpa_kws_loop(
 
     let mut mic_opt = WasapiTrackStream::open_microphone(mic_device);
     if mic_opt.is_none() {
-        set_status(status, "Microphone busy or unavailable");
-        unsafe {
-            (api.destroy_stream)(stream);
-            (api.destroy_kws)(kws);
-        }
-        return true;
+        set_status(status, "Microphone busy or unavailable — retrying");
+    } else {
+        let status_msg = match language {
+            AppLanguage::Deutsch => "Bereit für \"Rewind, clip das\" / \"Rewind, clip that\" (Neural KWS)",
+            AppLanguage::Greek => "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)",
+            AppLanguage::English => "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)",
+        };
+        set_status(status, status_msg);
     }
-
-    let status_msg = match language {
-        AppLanguage::Deutsch => "Bereit für \"Rewind, clip das\" / \"Rewind, clip that\" (Neural KWS)",
-        AppLanguage::Greek => "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)",
-        AppLanguage::English => "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)",
-    };
-    set_status(status, status_msg);
     let _ = phrase;
     let mut gate = VoiceTriggerGate::new_for_lang(language);
     let mut mono_16k: Vec<f32> = Vec::with_capacity(2048);
@@ -1060,7 +1082,7 @@ fn run_sapi_worker(
 
         while !stop.load(Ordering::Acquire) {
             let wait = WaitForMultipleObjects(&handles, false, INFINITE);
-            if stop.load(Ordering::Acquire) || wait == WAIT_OBJECT_0 {
+            if stop.load(Ordering::Acquire) || (wait.0 != 0 && wait.0 != 1) {
                 break;
             }
             let mut events = [SPEVENT::default(); 8];
@@ -1073,14 +1095,13 @@ fn run_sapi_worker(
                 for ev in events.iter().take(fetched as usize) {
                     let ev_id = (ev._bitfield as u32) & 0xFFFF;
                     let el_type = ((ev._bitfield as u32) >> 16) & 0xFFFF;
-                    if ev_id == SPEI_RECOGNITION.0 as u32 && ev.lParam.0 != 0 {
-                        let raw_ptr = ev.lParam.0 as *mut core::ffi::c_void;
-                        let unk_opt = if el_type == 2 {
-                            Some(IUnknown::from_raw(raw_ptr))
-                        } else {
-                            None
-                        };
-                        if let Some(unk) = unk_opt {
+                    if ev.lParam.0 == 0 {
+                        continue;
+                    }
+                    let raw_ptr = ev.lParam.0 as *mut core::ffi::c_void;
+                    if el_type == 2 {
+                        let unk = IUnknown::from_raw(raw_ptr);
+                        if ev_id == SPEI_RECOGNITION.0 as u32 {
                             if let Ok(reco_res) = unk.cast::<ISpRecoResult>() {
                                 if let Ok(phrase_ptr) = reco_res.GetPhrase() {
                                     if !phrase_ptr.is_null() {
@@ -1123,6 +1144,8 @@ fn run_sapi_worker(
                                 }
                             }
                         }
+                    } else if el_type == 1 || el_type == 3 {
+                        CoTaskMemFree(Some(raw_ptr));
                     }
                 }
                 fetched = 0;

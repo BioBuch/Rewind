@@ -810,7 +810,11 @@ impl AppConfig {
     pub fn ring_buffer_budget_bytes(&self) -> usize {
         let clip_mb = self.estimated_clip_mb() as u64;
         let audio_mb = (self.clip_length.seconds() as u64 * 384) / 1024;
-        let with_headroom = (clip_mb.saturating_mul(115) / 100) + audio_mb + 16;
+        let headroom_pct = match self.rate_control {
+            RateControl::Cqp => 300,
+            RateControl::Cbr => 125,
+        };
+        let with_headroom = (clip_mb.saturating_mul(headroom_pct) / 100) + audio_mb + 16;
         with_headroom.clamp(48, 4096) as usize * 1024 * 1024
     }
 

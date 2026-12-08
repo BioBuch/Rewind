@@ -9,6 +9,32 @@ pub const RELEASES_API_URL: &str = "https://api.github.com/repos/BioBuch/Rewind/
 pub const RELEASES_PAGE_URL: &str = "https://github.com/BioBuch/Rewind/releases";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn is_trusted_github_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let rest = &trimmed["https://".len()..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let (host_no_port, port_ok) = match authority.split_once(':') {
+        Some((h, p)) => (h, !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        None => (authority, true),
+    };
+    if !port_ok {
+        return false;
+    }
+    matches!(
+        host_no_port.to_ascii_lowercase().as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub tag_name: String,
@@ -46,9 +72,13 @@ pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
 }
 
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let output = Command::new("curl.exe")
+    let output = Command::new(crate::win_ffi::system_exe("curl.exe"))
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             "8",
             "-H",
@@ -101,6 +131,7 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if !dl.is_empty()
+                && is_trusted_github_url(dl)
                 && (name.eq_ignore_ascii_case("Rewind-Setup-x64.exe")
                     || name.to_ascii_lowercase().ends_with(".exe"))
             {
@@ -121,7 +152,7 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if dl.is_empty() {
+            if dl.is_empty() || !is_trusted_github_url(dl) {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
@@ -141,7 +172,11 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
     Ok(Some(ReleaseInfo {
         tag_name: tag_name.to_owned(),
         version,
-        html_url,
+        html_url: if is_trusted_github_url(&html_url) {
+            html_url
+        } else {
+            RELEASES_PAGE_URL.to_owned()
+        },
         installer_url,
         installer_sha256,
         checksum_url,
@@ -267,9 +302,16 @@ pub fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
 }
 
 fn fetch_expected_sha256_from_url(url: &str, installer_name: &str) -> Result<String, String> {
-    let out = Command::new("curl.exe")
+    if !is_trusted_github_url(url) {
+        return Err("Untrusted checksum URL".to_owned());
+    }
+    let out = Command::new(crate::win_ffi::system_exe("curl.exe"))
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--retry",
             "3",
             "--retry-delay",
@@ -278,6 +320,7 @@ fn fetch_expected_sha256_from_url(url: &str, installer_name: &str) -> Result<Str
             "15",
             "-A",
             "Rewind-Updater",
+            "--",
             url,
         ])
         .creation_flags(CREATE_NO_WINDOW)
@@ -287,6 +330,7 @@ fn fetch_expected_sha256_from_url(url: &str, installer_name: &str) -> Result<Str
         return Err("Failed to download release checksum file".to_owned());
     }
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut fallback_exe_hex: Option<String> = None;
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if let Some(first) = parts.first() {
@@ -295,16 +339,16 @@ fn fetch_expected_sha256_from_url(url: &str, installer_name: &str) -> Result<Str
                     return Ok(hex);
                 }
                 let fname = parts[1].trim_start_matches('*');
-                if installer_name.is_empty()
-                    || fname.eq_ignore_ascii_case(installer_name)
-                    || fname.to_ascii_lowercase().ends_with(".exe")
-                {
+                if installer_name.is_empty() || fname.eq_ignore_ascii_case(installer_name) {
                     return Ok(hex);
+                }
+                if fallback_exe_hex.is_none() && fname.to_ascii_lowercase().ends_with(".exe") {
+                    fallback_exe_hex = Some(hex);
                 }
             }
         }
     }
-    Err("No matching SHA-256 entry in release checksum file".to_owned())
+    fallback_exe_hex.ok_or_else(|| "No matching SHA-256 entry in release checksum file".to_owned())
 }
 
 #[repr(C)]
@@ -345,7 +389,7 @@ fn verify_authenticode_if_signed(path: &std::path::Path) -> AuthenticodeOutcome 
 
     const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
     const WTD_UI_NONE: u32 = 2;
-    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_REVOKE_WHOLECHAIN: u32 = 1;
     const WTD_CHOICE_FILE: u32 = 1;
     const WTD_STATEACTION_VERIFY: u32 = 1;
     const WTD_STATEACTION_CLOSE: u32 = 2;
@@ -379,7 +423,7 @@ fn verify_authenticode_if_signed(path: &std::path::Path) -> AuthenticodeOutcome 
             p_policy_callback_data: std::ptr::null_mut(),
             p_sip_client_data: std::ptr::null_mut(),
             dw_ui_choice: WTD_UI_NONE,
-            fdw_revocation_checks: WTD_REVOKE_NONE,
+            fdw_revocation_checks: WTD_REVOKE_WHOLECHAIN,
             dw_union_choice: WTD_CHOICE_FILE,
             p_file: &mut file_info,
             dw_state_action: WTD_STATEACTION_VERIFY,
@@ -406,6 +450,9 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
         open_url(&info.html_url);
         return Err("No installer .exe found on release; opened Releases page.".to_owned());
     };
+    if !is_trusted_github_url(url) {
+        return Err("Untrusted installer download URL".to_owned());
+    }
 
     let safe_ver: String = info
         .version
@@ -418,13 +465,22 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
             }
         })
         .collect();
-    let dst = std::env::temp_dir().join(format!("Rewind-Setup-{safe_ver}.exe"));
+    let updates_dir = crate::config::AppConfig::app_data_dir().join("updates");
+    let _ = std::fs::create_dir_all(&updates_dir);
+    let dst = updates_dir.join(format!(
+        "Rewind-Setup-{safe_ver}-{}.exe",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&dst);
 
     let dst_str = dst.to_string_lossy().into_owned();
-    let status = Command::new("curl.exe")
+    let status = Command::new(crate::win_ffi::system_exe("curl.exe"))
         .args([
             "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--retry",
             "3",
             "--retry-delay",
@@ -435,6 +491,7 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
             "Rewind-Updater",
             "-o",
             &dst_str,
+            "--",
             url,
         ])
         .creation_flags(CREATE_NO_WINDOW)
@@ -520,7 +577,7 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
 
 pub fn open_url(url: &str) {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    if !trimmed.starts_with("https://") || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return;
     }
     use std::os::windows::ffi::OsStrExt;

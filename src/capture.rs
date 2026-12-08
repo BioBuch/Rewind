@@ -47,7 +47,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoEncodeQP,
+    CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
@@ -507,6 +507,7 @@ unsafe impl Send for SendMft {}
 struct EncodeJob {
     tex: SendTex,
     slot: Option<usize>,
+    pool_epoch: u64,
     cfr_rel_pts: i64,
     abs_pts: i64,
     nominal_dur: i64,
@@ -534,6 +535,7 @@ pub struct GpuCapturePipeline {
     encode_stop: Arc<AtomicBool>,
     encode_worker: Option<JoinHandle<()>>,
     free_slots: Arc<AtomicU32>,
+    pool_epoch: Arc<std::sync::atomic::AtomicU64>,
     vp_device: Option<ID3D11VideoDevice>,
     vp_context: Option<ID3D11VideoContext>,
     vp_enum: Option<ID3D11VideoProcessorEnumerator>,
@@ -850,6 +852,7 @@ impl GpuCapturePipeline {
                 (1_u32 << nv12_pool.len().min(31)) - 1
             };
             let free_slots = Arc::new(AtomicU32::new(pool_mask));
+            let pool_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let encode_stop = Arc::new(AtomicBool::new(false));
             let has_encoder = encoder.is_some();
             let pool_len = nv12_pool.len().max(4);
@@ -864,9 +867,21 @@ impl GpuCapturePipeline {
                     seq_header,
                 };
                 let slots_ref = free_slots.clone();
+                let epoch_ref = pool_epoch.clone();
                 let stop_ref = encode_stop.clone();
+                let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);
                 let handle = thread::spawn(move || {
-                    run_encode_worker(send_mft, jrx, ptx, slots_ref, stop_ref, now_start, pool_len);
+                    run_encode_worker(
+                        send_mft,
+                        jrx,
+                        ptx,
+                        slots_ref,
+                        epoch_ref,
+                        stop_ref,
+                        now_start,
+                        pool_len,
+                        gop_frames,
+                    );
                 });
                 (Some(jtx), Some(prx), Some(handle))
             } else {
@@ -903,6 +918,7 @@ impl GpuCapturePipeline {
                 encode_stop,
                 encode_worker,
                 free_slots,
+                pool_epoch,
                 vp_device,
                 vp_context,
                 vp_enum,
@@ -1057,6 +1073,7 @@ impl GpuCapturePipeline {
                             if self.reinit_pending {
                                 return false;
                             }
+                            acquired_slot = self.acquire_free_nv12_slot(None);
                         }
                         if let Some(slot) = acquired_slot {
                             if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(src, slot) {
@@ -1239,9 +1256,11 @@ impl GpuCapturePipeline {
                 self.last_submitted_slot = abs_pts;
 
                 if let Some(tx) = &self.job_tx {
+                    let cur_epoch = self.pool_epoch.load(Ordering::Acquire);
                     let job = EncodeJob {
                         tex: SendTex(gpu_tex),
                         slot: used_slot,
+                        pool_epoch: cur_epoch,
                         cfr_rel_pts,
                         abs_pts,
                         nominal_dur,
@@ -1332,6 +1351,7 @@ impl GpuCapturePipeline {
                 self.vp = Some(proc_inst);
                 self.nv12_pool = pool;
                 self.last_nv12_tex = None;
+                self.pool_epoch.fetch_add(1, Ordering::AcqRel);
                 let mask_all = if self.nv12_pool.is_empty() {
                     0_u32
                 } else {
@@ -1395,19 +1415,24 @@ fn run_encode_worker(
     job_rx: mpsc::Receiver<EncodeJob>,
     pkt_tx: mpsc::Sender<EncodedPacket>,
     free_slots: Arc<AtomicU32>,
+    pool_epoch: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     initial_qpc: i64,
     pool_len: usize,
+    gop_frames: u32,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 
+        let codec_api = send_mft.mft.cast::<ICodecAPI>().ok();
+        let mut submitted_frames = 0_u64;
+        let gop_interval = (gop_frames as u64).max(1);
         let wait_timer = HighResTimer::new();
         let mut need_input_count = 0_usize;
         let mut have_output_count = 0_usize;
         let mut in_flight_abs_pts: VecDeque<i64> = VecDeque::with_capacity(16);
-        let mut in_flight_slots: VecDeque<Option<usize>> = VecDeque::with_capacity(16);
+        let mut in_flight_slots: VecDeque<(Option<usize>, u64)> = VecDeque::with_capacity(16);
         let mut start_qpc = initial_qpc;
         let mut started = false;
 
@@ -1427,9 +1452,11 @@ fn run_encode_worker(
             }
         };
 
-        let release_slot = |slot_opt: Option<usize>| {
-            if let Some(s) = slot_opt {
-                free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
+        let release_slot = |slot_info: (Option<usize>, u64)| {
+            if let (Some(s), job_epoch) = slot_info {
+                if job_epoch == pool_epoch.load(Ordering::Acquire) {
+                    free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
+                }
             }
         };
 
@@ -1438,7 +1465,7 @@ fn run_encode_worker(
                                  fallback_qpc: i64,
                                  nominal_dur: i64,
                                  in_flight_abs_pts: &mut VecDeque<i64>,
-                                 in_flight_slots: &mut VecDeque<Option<usize>>,
+                                 in_flight_slots: &mut VecDeque<(Option<usize>, u64)>,
                                  have_out: Option<&mut usize>,
                                  pkt_tx: &mpsc::Sender<EncodedPacket>| {
             let pkts = drain_encoder_outputs(
@@ -1469,7 +1496,7 @@ fn run_encode_worker(
                 break;
             };
             if stop.load(Ordering::Acquire) {
-                release_slot(job.slot);
+                release_slot((job.slot, job.pool_epoch));
                 break;
             }
 
@@ -1535,8 +1562,17 @@ fn run_encode_worker(
                         let _ = sample.AddBuffer(&buf);
                         let _ = sample.SetSampleTime(job.cfr_rel_pts);
                         let _ = sample.SetSampleDuration(job.nominal_dur);
+                        if submitted_frames > 0 && submitted_frames % gop_interval == 0 {
+                            if let Some(api) = &codec_api {
+                                let _ = api.SetValue(
+                                    &CODECAPI_AVEncVideoForceKeyFrame,
+                                    &VARIANT::from(1_u32),
+                                );
+                            }
+                        }
                         if send_mft.mft.ProcessInput(0, &sample, 0).is_ok() {
                             submitted = true;
+                            submitted_frames += 1;
                             if !started {
                                 start_qpc = job.abs_pts;
                                 started = true;
@@ -1548,7 +1584,7 @@ fn run_encode_worker(
                                 in_flight_abs_pts.pop_front();
                             }
                             in_flight_abs_pts.push_back(job.abs_pts);
-                            in_flight_slots.push_back(job.slot);
+                            in_flight_slots.push_back((job.slot, job.pool_epoch));
                         } else if send_mft.is_async {
                             need_input_count = 0;
                         }
@@ -1556,7 +1592,7 @@ fn run_encode_worker(
                 }
             }
             if !submitted {
-                release_slot(job.slot);
+                release_slot((job.slot, job.pool_epoch));
             }
 
             if send_mft.is_async {

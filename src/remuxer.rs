@@ -409,7 +409,7 @@ fn place_track_on_timeline(pkts: &[&EncodedPacket], v_start: i64, total_frames: 
         let pkt_frames = raw_frames - skip_frames;
         let rel_100ns = (p.pts_100ns - v_start).max(0);
         let target_frame = ((rel_100ns as i128 * 48_000) / 10_000_000) as usize;
-        if !initialized || (target_frame as isize - cursor_frame as isize).abs() > 2400 {
+        if !initialized || (target_frame as isize - cursor_frame as isize).abs() > 48 {
             cursor_frame = target_frame;
             initialized = true;
         }
@@ -553,6 +553,9 @@ fn encode_pcm_to_aac_with_bitrate(
         .ok()?;
 
         if count == 0 || activates.is_null() {
+            if !activates.is_null() {
+                CoTaskMemFree(Some(activates as *const _));
+            }
             return None;
         }
 
@@ -1571,17 +1574,24 @@ fn read_moov_bytes(file: &mut File, file_len: u64) -> Result<Vec<u8>, String> {
         } else {
             (8_u64, size32)
         };
-        if box_len < hdr_len || pos + box_len > file_len {
+        let Some(end_pos) = pos.checked_add(box_len) else {
+            break;
+        };
+        if box_len < hdr_len || end_pos > file_len {
             break;
         }
         if &tag == b"moov" {
-            let body_len = usize::try_from(box_len - hdr_len)
+            let body_u64 = box_len - hdr_len;
+            if body_u64 > 64 * 1024 * 1024 {
+                return Err("moov atom exceeds 64 MB limit".to_owned());
+            }
+            let body_len = usize::try_from(body_u64)
                 .map_err(|_| "moov atom exceeds addressable memory".to_owned())?;
             let mut moov = vec![0_u8; body_len];
             file.read_exact(&mut moov).map_err(|e| format!("read moov atom: {e}"))?;
             return Ok(moov);
         }
-        pos += box_len;
+        pos = end_pos;
     }
     Err("Missing moov atom".to_owned())
 }
@@ -1817,7 +1827,7 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
                 cts_offset: 0,
                 is_sync,
             });
-            off += sz as u64;
+            off = off.checked_add(sz as u64)?;
             sample_idx += 1;
         }
     }
@@ -2013,13 +2023,15 @@ pub fn edit_mp4_lossless(
         let mut acc = 0_u64;
         let mut start_sample_idx = min_next_sample;
         let mut actual_start_ticks = 0_u64;
+        let mut found_sync = false;
         let mut end_sample_idx = vid.samples.len();
 
         for (i, s) in vid.samples.iter().enumerate() {
-            if i >= min_next_sample && s.is_sync && acc <= target_start_ticks {
+            if i >= min_next_sample && s.is_sync && (acc <= target_start_ticks || (!found_sync && acc < target_end_ticks)) {
                 start_sample_idx = i;
                 actual_start_ticks = acc;
-            } else if i == min_next_sample && acc > actual_start_ticks {
+                found_sync = true;
+            } else if i == min_next_sample && !found_sync {
                 actual_start_ticks = acc;
             }
             acc += s.duration_ticks as u64;
@@ -2027,6 +2039,9 @@ pub fn edit_mp4_lossless(
                 end_sample_idx = i + 1;
                 break;
             }
+        }
+        if !found_sync {
+            continue;
         }
         if start_sample_idx >= end_sample_idx {
             if min_next_sample < vid.samples.len() {
@@ -2214,16 +2229,20 @@ pub fn edit_mp4_lossless(
 
             let mut copied = Vec::new();
             let mut total_ticks = 0_u64;
+            let mut cum_target_ticks = 0_u64;
             for &(_, _, actual_start_secs, actual_end_secs) in &vid_segments {
                 let t_start = (actual_start_secs * tr.timescale as f32) as u64;
-                let t_end = (actual_end_secs * tr.timescale as f32) as u64;
+                let seg_dur_ticks =
+                    ((actual_end_secs - actual_start_secs).max(0.0) * tr.timescale as f32).round() as u64;
+                cum_target_ticks += seg_dur_ticks;
+                let t_end = t_start.saturating_add(cum_target_ticks.saturating_sub(total_ticks));
                 let mut a = 0_u64;
                 let mut from_i = tr.samples.len();
                 let mut to_i = tr.samples.len();
                 let mut found_from = false;
                 let mut from_ticks = 0_u64;
                 for (i, s) in tr.samples.iter().enumerate() {
-                    if !found_from && a >= t_start {
+                    if !found_from && a + s.duration_ticks as u64 > t_start {
                         from_i = i;
                         from_ticks = a;
                         found_from = true;
@@ -2344,12 +2363,10 @@ pub fn edit_mp4_lossless(
         (tracks.len() + extra_master + 1) as u32,
     ));
 
-    let (out_w, out_h) = if spec.vertical_9_16 {
-        let w = ((vid.height * 9) / 16) & !1;
-        (w.max(360), vid.height.max(640))
-    } else {
-        (vid.width, vid.height)
-    };
+    if spec.vertical_9_16 {
+        return Err("9:16 vertical crop requires transcoding".to_owned());
+    }
+    let (out_w, out_h) = (vid.width, vid.height);
 
     let mut next_tid = 1_u32;
     let out_audio_count = out_tracks_samples
@@ -2417,6 +2434,7 @@ pub fn edit_mp4_lossless(
     f.flush().map_err(|e| e.to_string())?;
     drop(f);
 
+    drop(src_reader);
     probe_mp4_metadata(&tmp_dst).map_err(|e| format!("verify trimmed mp4: {e}"))?;
     let bak_path = std::path::PathBuf::from(format!("{}.bak", dst_path.to_string_lossy()));
     let mut moved_to_bak = false;

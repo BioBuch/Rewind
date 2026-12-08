@@ -60,7 +60,7 @@ fn detect_existing_install() -> Option<(String, bool)> {
             candidates.push(dir.to_path_buf());
         }
     }
-    if let Ok(out) = Command::new("reg")
+    if let Ok(out) = Command::new(rewind::win_ffi::system_exe("reg.exe"))
         .args(["query", UNINSTALL_KEY, "/v", "InstallLocation"])
         .creation_flags(0x0800_0000)
         .output()
@@ -166,8 +166,11 @@ fn write_with_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 fn graceful_stop_rewind() {
-    let _ = rewind::ipc::send_request(&rewind::ipc::IpcRequest::ShutdownDaemon);
-    for _ in 0..15 {
+    let shutdown_res = rewind::ipc::send_request(&rewind::ipc::IpcRequest::ShutdownDaemon);
+    if matches!(&shutdown_res, Ok(r) if !r.ok) {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    for _ in 0..120 {
         if rewind::ipc::send_request(&rewind::ipc::IpcRequest::GetSnapshot).is_err() {
             break;
         }
@@ -197,10 +200,29 @@ fn graceful_stop_rewind() {
 }
 
 fn force_stop_rewind_fallback() {
-    let _ = Command::new("taskkill")
+    let taskkill = rewind::win_ffi::system_exe("taskkill.exe");
+    let ok = Command::new(&taskkill)
         .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-daemon.exe"])
         .creation_flags(0x0800_0000)
-        .output();
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let mut msg_w = rewind::win_ffi::to_wide_null("runas");
+        let exe_w = rewind::win_ffi::to_wide_null(&taskkill.to_string_lossy());
+        let args_w = rewind::win_ffi::to_wide_null("/F /IM rewind.exe /IM rewind-daemon.exe");
+        unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                None,
+                windows::core::PCWSTR(msg_w.as_mut_ptr()),
+                windows::core::PCWSTR(exe_w.as_ptr()),
+                windows::core::PCWSTR(args_w.as_ptr()),
+                windows::core::PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
     std::thread::sleep(std::time::Duration::from_millis(250));
 }
 
@@ -363,7 +385,7 @@ fn create_shortcut(target_exe: &Path, lnk_path: &Path, work_dir: &Path, icon_pat
         work_dir.to_string_lossy().replace('\'', "''"),
         icon_path.to_string_lossy().replace('\'', "''"),
     );
-    let _ = Command::new("powershell")
+    let _ = Command::new(rewind::win_ffi::system_exe("WindowsPowerShell\\v1.0\\powershell.exe"))
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
         .creation_flags(0x0800_0000)
         .output();
@@ -1003,14 +1025,14 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Rewind";
 
 fn reg_add(key: &str, name: &str, value: &str) {
-    let _ = Command::new("reg")
+    let _ = Command::new(rewind::win_ffi::system_exe("reg.exe"))
         .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"])
         .creation_flags(0x0800_0000)
         .output();
 }
 
 fn reg_add_dword(key: &str, name: &str, value: u32) {
-    let _ = Command::new("reg")
+    let _ = Command::new(rewind::win_ffi::system_exe("reg.exe"))
         .args(["add", key, "/v", name, "/t", "REG_DWORD", "/d", &value.to_string(), "/f"])
         .creation_flags(0x0800_0000)
         .output();
@@ -1114,11 +1136,23 @@ fn remove_shortcuts_and_registry() {
                 .join("Rewind"),
         );
     }
-    let _ = Command::new("reg")
+    let _ = Command::new(rewind::win_ffi::system_exe("reg.exe"))
         .args(["delete", RUN_KEY, "/v", "RewindCaptureDaemon", "/f"])
         .creation_flags(0x0800_0000)
         .output();
-    let _ = Command::new("reg")
+    // The logon task is created with highest privileges, so removing it from an
+    // unelevated uninstaller may be denied; leaving it behind only costs a failed
+    // task run at the next logon, never a reinstall of Rewind.
+    let _ = Command::new(rewind::win_ffi::system_exe("schtasks.exe"))
+        .args([
+            "/delete",
+            "/tn",
+            rewind::win_ffi::STARTUP_TASK_NAME,
+            "/f",
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    let _ = Command::new(rewind::win_ffi::system_exe("reg.exe"))
         .args(["delete", UNINSTALL_KEY, "/f"])
         .creation_flags(0x0800_0000)
         .output();
@@ -1168,12 +1202,26 @@ fn wipe_existing_rewind_data(target: &Path) {
     remove_shortcuts_and_registry();
 }
 
+fn is_reparse_point(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match fs::symlink_metadata(p) {
+        Ok(m) => m.file_type().is_symlink() || (m.file_attributes() & 0x0400) != 0,
+        Err(_) => false,
+    }
+}
+
 fn remove_clips_recursive(dir: &Path) {
+    if is_reparse_point(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        if is_reparse_point(&p) {
+            continue;
+        }
         if p.is_dir() {
             remove_clips_recursive(&p);
             let _ = fs::remove_dir(&p);
@@ -1199,25 +1247,12 @@ fn run_uninstall() {
     force_stop_rewind_fallback();
     remove_shortcuts_and_registry();
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        let is_dedicated_rewind_dir = dir.parent().is_some()
-            && dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.eq_ignore_ascii_case("Rewind"))
-                .unwrap_or(false);
-        let cmd = if is_dedicated_rewind_dir {
-            format!(
-                "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"",
-                dir.to_string_lossy()
-            )
-        } else {
-            let d = dir.to_string_lossy();
-            format!(
-                "ping -n 3 127.0.0.1 >nul & del /f /q \"{d}\\rewind.exe\" \"{d}\\rewind-daemon.exe\" \"{d}\\rewind.ico\" \"{d}\\portable.flag\" \"{d}\\Rewind-Uninstall.exe\" & rmdir /s /q \"{d}\\data\" 2>nul"
-            )
-        };
-        let _ = Command::new("cmd")
-            .args(["/C", &cmd])
+        let escaped_dir = dir.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "$d='{escaped_dir}';Start-Sleep -Seconds 2;foreach($f in @('rewind.exe','rewind-daemon.exe','rewind.ico','portable.flag','Rewind-Uninstall.exe')){{Remove-Item -LiteralPath (Join-Path $d $f) -Force -ErrorAction SilentlyContinue}};Remove-Item -LiteralPath (Join-Path $d 'data') -Recurse -Force -ErrorAction SilentlyContinue"
+        );
+        let _ = Command::new(rewind::win_ffi::system_exe("WindowsPowerShell\\v1.0\\powershell.exe"))
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
             .current_dir(std::env::temp_dir())
             .creation_flags(0x0800_0000)
             .spawn();
@@ -1225,6 +1260,7 @@ fn run_uninstall() {
 }
 
 fn main() -> eframe::Result<()> {
+    rewind::win_ffi::harden_dll_search_order();
     if std::env::args().any(|a| a == "--uninstall") {
         run_uninstall();
         return Ok(());

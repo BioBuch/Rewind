@@ -93,17 +93,67 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+fn is_trusted_steamgriddb_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let rest = &trimmed["https://".len()..];
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "steamgriddb.com"
+        || host.ends_with(".steamgriddb.com")
+        || host == "discord.com"
+        || host == "cdn.discordapp.com"
+}
+
+fn decode_bounded_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 fn curl_get_bytes(url: &str, api_key: Option<&str>, timeout_secs: &str) -> Option<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
 
-    let mut cmd = Command::new("curl.exe");
-    cmd.args(["-fsS", "-L", "--max-time", timeout_secs]);
-    if api_key.is_some() {
+    if !is_trusted_steamgriddb_url(url) {
+        return None;
+    }
+    let mut cmd = Command::new(crate::win_ffi::system_exe("curl.exe"));
+    cmd.args([
+        "-fsS",
+        "-L",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-filesize",
+        "10485760",
+        "--max-time",
+        timeout_secs,
+    ]);
+    if let Some(key) = api_key {
+        if key.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return None;
+        }
         cmd.args(["-K", "-"]);
         cmd.stdin(Stdio::piped());
     }
-    cmd.arg(url)
+    cmd.arg("--")
+        .arg(url)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
@@ -115,7 +165,7 @@ fn curl_get_bytes(url: &str, api_key: Option<&str>, timeout_secs: &str) -> Optio
         }
     }
     let out = child.wait_with_output().ok()?;
-    if out.status.success() && !out.stdout.is_empty() {
+    if out.status.success() && !out.stdout.is_empty() && out.stdout.len() <= 10 * 1024 * 1024 {
         Some(out.stdout)
     } else {
         None
@@ -134,12 +184,12 @@ fn pick_icon_url(json_bytes: &[u8]) -> Option<String> {
         let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let thumb = item.get("thumb").and_then(|v| v.as_str()).unwrap_or("");
         if mime.contains("x-icon") || mime.contains("microsoft.icon") {
-            if !thumb.is_empty() {
+            if is_trusted_steamgriddb_url(thumb) {
                 return Some(thumb.to_owned());
             }
-        } else if !url.is_empty() {
+        } else if is_trusted_steamgriddb_url(url) {
             return Some(url.to_owned());
-        } else if !thumb.is_empty() {
+        } else if is_trusted_steamgriddb_url(thumb) {
             return Some(thumb.to_owned());
         }
     }
@@ -247,7 +297,7 @@ pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathB
     let img_url = resolve_game_art_url(game_name, api_key)?;
 
     let img_bytes = curl_get_bytes(&img_url, None, "10")?;
-    let dyn_img = image::load_from_memory(&img_bytes).ok()?;
+    let dyn_img = decode_bounded_image(&img_bytes)?;
     let rgba = dyn_img.to_rgba8();
     let (rw, rh) = rgba.dimensions();
     let side = rw.min(rh);
@@ -306,7 +356,7 @@ pub fn fetch_and_cache_game_cover(game_name: &str, api_key: &str) -> Option<Path
     let img_url = img_url?;
 
     let img_bytes = curl_get_bytes(&img_url, None, "10")?;
-    let mut dyn_img = image::load_from_memory(&img_bytes).ok()?;
+    let mut dyn_img = decode_bounded_image(&img_bytes)?;
     if dyn_img.width() > 960 || dyn_img.height() > 540 {
         dyn_img = dyn_img.resize(960, 540, FilterType::CatmullRom);
     }

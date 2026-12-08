@@ -1,6 +1,6 @@
 [package]
 name = "rewind"
-version = "1.4.4"
+version = "1.4.5"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Lightweight Windows 11 native instant-replay capture daemon and ephemeral UI host"
@@ -60,6 +60,7 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_Speech",
     "Win32_UI_Accessibility",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

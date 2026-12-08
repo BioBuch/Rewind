@@ -365,7 +365,7 @@ fn contrasting_fg(bg: Color32) -> Color32 {
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 248);
 const TEXT_MUTED: Color32 = Color32::from_rgb(134, 145, 165);
-const TEXT_DIM: Color32 = Color32::from_rgb(96, 107, 126);
+const TEXT_DIM: Color32 = Color32::from_rgb(122, 134, 154);
 const STAR_GOLD: Color32 = Color32::from_rgb(250, 204, 21);
 const REPLAY_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 
@@ -385,6 +385,19 @@ fn set_ui_lang(lang: rewind::config::AppLanguage) {
 
 fn ui_lang() -> rewind::config::AppLanguage {
     UI_LANG.with(|cell| cell.get())
+}
+
+fn friendly_clip_title(raw: &str, game: &str) -> String {
+    let raw_prefix = format!("{game} Clip ");
+    if raw.starts_with(&raw_prefix)
+        && raw[raw_prefix.len()..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '_')
+    {
+        format!("{game} Clip")
+    } else {
+        raw.to_owned()
+    }
 }
 
 fn tr_ui(s: &str) -> &str {
@@ -508,15 +521,15 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         toggled_this_frame: false,
     };
 
-    render_top_bar(ctx, state, &mut pop, now_secs, flash_alpha);
-    render_sidebar(ctx, state);
-
     let modal_blocking = state.selected_clip_id.is_some()
         || state.rename_modal_clip.is_some()
         || state.show_close_recording_notice
         || state.show_import_modal
         || !state.snapshot.config.onboarding_completed
         || state.tour_step.is_some();
+
+    render_top_bar(ctx, state, &mut pop, now_secs, flash_alpha, modal_blocking);
+    render_sidebar(ctx, state);
 
     egui::CentralPanel::default()
         .frame(
@@ -566,6 +579,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     render_onboarding_and_tour(ctx, state, now_secs);
 
     if !pop.toggled_this_frame && state.active_popup != ActivePopup::None {
+        let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
         let clicked_outside = ctx.input(|i| {
             if !i.pointer.any_pressed() {
                 return false;
@@ -576,7 +590,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
                 true
             }
         });
-        if clicked_outside {
+        if esc_pressed || clicked_outside {
             state.active_popup = ActivePopup::None;
         }
     }
@@ -872,6 +886,7 @@ fn render_top_bar(
     pop: &mut PopoverLayout,
     now_secs: f64,
     flash_alpha: f32,
+    modal_blocking: bool,
 ) {
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let accent = ThemeAccent::from_config(&state.snapshot.config);
@@ -913,6 +928,7 @@ fn render_top_bar(
                     UiIcon::ChevronLeft,
                     if state.can_go_back() { TEXT_PRIMARY } else { TEXT_DIM },
                     Color32::TRANSPARENT,
+                    state.can_go_back(),
                 );
                 if state.can_go_back() && back_resp.clicked() {
                     state.go_back();
@@ -924,6 +940,7 @@ fn render_top_bar(
                     UiIcon::ChevronRight,
                     if state.can_go_forward() { TEXT_PRIMARY } else { TEXT_DIM },
                     Color32::TRANSPARENT,
+                    state.can_go_forward(),
                 );
                 if state.can_go_forward() && fwd_resp.clicked() {
                     state.go_forward();
@@ -962,19 +979,21 @@ fn render_top_bar(
                     )
                 };
 
+                let source_display = truncate_text(&source_text, 24);
                 let src_resp = dropdown_pill(
                     ui,
-                    &source_text,
+                    &source_display,
                     Some(dot_color),
                     None,
                     state.active_popup == ActivePopup::CaptureSource,
-                    166.0,
+                    148.0,
                 );
                 let src_rect = src_resp.rect;
-                let src_raw_click = ui.input(|i| {
-                    i.pointer.any_click()
-                        && i.pointer.interact_pos().is_some_and(|p| src_rect.contains(p))
-                });
+                let src_raw_click = !modal_blocking
+                    && ui.input(|i| {
+                        i.pointer.any_click()
+                            && i.pointer.interact_pos().is_some_and(|p| src_rect.contains(p))
+                    });
                 if src_resp.clicked() || src_raw_click {
                     rewind::log::info(
                         "ui",
@@ -1003,7 +1022,8 @@ fn render_top_bar(
                     accent.color(),
                     flash_alpha,
                 );
-                let len_raw_click = !save_clicked
+                let len_raw_click = !modal_blocking
+                    && !save_clicked
                     && ui.input(|i| {
                         i.pointer.any_click()
                             && i.pointer.interact_pos().is_some_and(|p| split_rect.contains(p))
@@ -1066,7 +1086,7 @@ fn render_top_bar(
                 let rec_active =
                     state.restarting_from_pid.is_none() && state.snapshot.recording_active;
                 let rec_w_est = if rec_active { 92.0 } else { 58.0 };
-                let right_cluster_w = if state.search_open { 456.0 } else { 316.0 } + rec_w_est;
+                let right_cluster_w = if state.search_open { 548.0 } else { 408.0 } + rec_w_est;
                 let drag_w = (ui.available_width() - right_cluster_w).max(0.0);
                 let drag_resp = ui.allocate_response(Vec2::new(drag_w, 32.0), Sense::click_and_drag());
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
@@ -1240,14 +1260,87 @@ fn render_top_bar(
                     );
                     if rec_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(if rec_active {
+                        .on_hover_text(tr_ui(if rec_active {
                             "Stop manual recording and save to library"
                         } else {
                             "Start manual recording (game or screen)"
-                        })
+                        }))
                         .clicked()
                     {
                         state.dispatch_ipc(IpcRequest::ToggleRecording, now_secs);
+                    }
+
+                    let mic_on = state.snapshot.config.mic_enabled;
+                    let mic_text = tr_ui(if mic_on { "Mic On" } else { "Mic Muted" });
+                    let mic_text_w = ui
+                        .painter()
+                        .layout_no_wrap(mic_text.to_owned(), FontId::proportional(12.0), TEXT_PRIMARY)
+                        .size()
+                        .x;
+                    let mic_w = (mic_text_w + 36.0).max(76.0);
+                    let (mic_rect, mic_resp) =
+                        ui.allocate_exact_size(Vec2::new(mic_w, 28.0), Sense::click());
+                    mic_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, mic_text)
+                    });
+                    let (mic_bg, mic_border, mic_ic_col, mic_fg) = if mic_on {
+                        (
+                            if mic_resp.hovered() {
+                                card_hover()
+                            } else {
+                                pill_bg()
+                            },
+                            border_col(),
+                            REPLAY_GREEN,
+                            TEXT_PRIMARY,
+                        )
+                    } else {
+                        (
+                            Color32::from_rgba_unmultiplied(239, 68, 68, if mic_resp.hovered() { 44 } else { 30 }),
+                            Color32::from_rgb(153, 45, 45),
+                            Color32::from_rgb(248, 113, 113),
+                            Color32::from_rgb(254, 202, 202),
+                        )
+                    };
+                    ui.painter().rect_filled(mic_rect, Rounding::same(7.0), mic_bg);
+                    ui.painter().rect_stroke(
+                        mic_rect,
+                        Rounding::same(7.0),
+                        Stroke::new(1.0_f32, mic_border),
+                    );
+                    let mic_ic_rect = Rect::from_center_size(
+                        Pos2::new(mic_rect.left() + 14.0, mic_rect.center().y),
+                        Vec2::splat(13.0),
+                    );
+                    paint_icon(ui.painter(), mic_ic_rect, UiIcon::Mic, mic_ic_col);
+                    if !mic_on {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(mic_ic_rect.left() + 1.5, mic_ic_rect.bottom() - 1.5),
+                                Pos2::new(mic_ic_rect.right() - 1.5, mic_ic_rect.top() + 1.5),
+                            ],
+                            Stroke::new(1.4_f32, mic_ic_col),
+                        );
+                    }
+                    ui.painter().text(
+                        Pos2::new(mic_rect.left() + 25.0, mic_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        mic_text,
+                        FontId::proportional(12.0),
+                        mic_fg,
+                    );
+                    let mic_tip = tr_ui(if mic_on {
+                        "Microphone recording enabled globally (click to mute)"
+                    } else {
+                        "Microphone recording muted globally (click to unmute)"
+                    });
+                    if mic_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(mic_tip)
+                        .clicked()
+                    {
+                        state.snapshot.config.mic_enabled = !mic_on;
+                        state.dispatch_ipc(IpcRequest::SetMicEnabled(!mic_on), now_secs);
                     }
 
                     if state.search_open {
@@ -1308,6 +1401,13 @@ fn render_top_bar(
                         }
                     } else {
                         let (s_rect, s_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                        s_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                tr_ui("Search clips or games..."),
+                            )
+                        });
                         if s_resp.hovered() {
                             ui.painter().rect_filled(s_rect, Rounding::same(6.0), pill_bg());
                         }
@@ -1360,6 +1460,9 @@ fn render_sidebar(ctx: &egui::Context, state: &mut RewindUiState) {
                 for (tab, icon, badge, tip) in items {
                     let active = state.active_tab == tab;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip)
+                    });
                     let local_ac = sweep_color(rect.center(), accent.color());
                     if active {
                         ui.painter().rect_filled(
@@ -1415,15 +1518,15 @@ fn render_sidebar(ctx: &egui::Context, state: &mut RewindUiState) {
                 }
 
                 let avail = ui.available_height();
-                if avail > 112.0 {
-                    ui.add_space(avail - 112.0);
+                if avail > 116.0 {
+                    ui.add_space(avail - 116.0);
                 }
 
-                let (ring_rect, ring_resp) = ui.allocate_exact_size(Vec2::new(42.0, 56.0), Sense::click());
-                let ring_center = Pos2::new(ring_rect.center().x, ring_rect.top() + 15.0);
-                let ring_r = 11.5;
+                let (ring_rect, ring_resp) = ui.allocate_exact_size(Vec2::new(44.0, 60.0), Sense::click());
+                let ring_center = Pos2::new(ring_rect.center().x, ring_rect.top() + 16.0);
+                let ring_r = 12.5;
                 ui.painter()
-                    .circle_stroke(ring_center, ring_r, Stroke::new(2.6_f32, track_bg()));
+                    .circle_stroke(ring_center, ring_r, Stroke::new(2.8_f32, track_bg()));
 
                 let used_gb = state.used_storage_gb();
                 let max_gb = state.snapshot.config.max_storage_gb.max(1) as f32;
@@ -1454,24 +1557,29 @@ fn render_sidebar(ctx: &egui::Context, state: &mut RewindUiState) {
                 };
                 let max_lbl = format!("{} GB", state.snapshot.config.max_storage_gb);
                 ui.painter().text(
-                    Pos2::new(ring_rect.center().x, ring_rect.top() + 36.0),
+                    Pos2::new(ring_rect.center().x, ring_rect.top() + 38.0),
                     egui::Align2::CENTER_CENTER,
-                    used_lbl,
-                    FontId::proportional(9.5),
+                    &used_lbl,
+                    FontId::proportional(10.5),
                     TEXT_PRIMARY,
                 );
                 ui.painter().text(
-                    Pos2::new(ring_rect.center().x, ring_rect.top() + 47.5),
+                    Pos2::new(ring_rect.center().x, ring_rect.top() + 50.5),
                     egui::Align2::CENTER_CENTER,
-                    max_lbl,
-                    FontId::proportional(8.5),
-                    TEXT_DIM,
+                    &max_lbl,
+                    FontId::proportional(9.5),
+                    TEXT_MUTED,
                 );
+                let storage_tip = format!("{used_lbl} / {max_lbl} — {}", tr_ui("Open Storage Settings"));
+                ring_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &storage_tip)
+                });
                 if ring_resp
-                    .on_hover_text(tr_ui("Open Storage Settings"))
+                    .on_hover_text(storage_tip)
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
+                    state.settings_category = SettingsCategory::Storage;
                     state.navigate(NavTab::Settings);
                 }
 
@@ -1725,10 +1833,16 @@ fn render_home(
                             tr_ui(if game.clip_count == 1 { "clip" } else { "clips" }),
                             RewindUiState::format_relative_unix(game.latest_unix)
                         );
+                        let sub_fit = fit_text_width(
+                            ui.painter(),
+                            &sub,
+                            FontId::proportional(11.0),
+                            (footer_rect.right() - icon_rect.right() - 18.0).max(40.0),
+                        );
                         ui.painter().text(
                             Pos2::new(icon_rect.right() + 10.0, footer_rect.top() + 33.0),
                             egui::Align2::LEFT_CENTER,
-                            sub,
+                            sub_fit,
                             FontId::proportional(11.0),
                             TEXT_MUTED,
                         );
@@ -1926,8 +2040,16 @@ fn render_empty_library_state(ui: &mut Ui, state: &mut RewindUiState, now_secs: 
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cta_label = tr_ui("Capture Instant Clip Now");
+                    let cta_w = (ui
+                        .painter()
+                        .layout_no_wrap(cta_label.to_owned(), FontId::proportional(12.5), Color32::WHITE)
+                        .size()
+                        .x
+                        + 28.0)
+                        .max(150.0);
                     let (btn_r, btn_resp) =
-                        ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(cta_w, 28.0), Sense::click());
                     ui.painter().rect_filled(
                         btn_r,
                         Rounding::same(8.0),
@@ -1945,10 +2067,10 @@ fn render_empty_library_state(ui: &mut Ui, state: &mut RewindUiState, now_secs: 
                     ui.painter().text(
                         btn_r.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Capture Instant Clip Now",
+                        cta_label,
                         FontId::proportional(12.5),
                         if btn_resp.hovered() {
-                            Color32::WHITE
+                            contrasting_fg(accent.color())
                         } else {
                             accent.color()
                         },
@@ -2111,13 +2233,27 @@ fn render_filter_bar(ui: &mut Ui, state: &mut RewindUiState, pop: &mut PopoverLa
             (FilterPill::AllClips, tr_ui("All Clips").to_owned(), false, false),
             (FilterPill::Favorites, tr_ui("Favorites").to_owned(), true, false),
         ];
-        for g in games.iter().take(6) {
-            pills.push((FilterPill::Game(g.name.clone()), g.name.clone(), false, true));
+        if state.active_tab != NavTab::Home || games.is_empty() {
+            for g in games.iter().take(6) {
+                pills.push((FilterPill::Game(g.name.clone()), g.name.clone(), false, true));
+            }
+        } else if let FilterPill::Game(ref active_game) = state.filter_pill {
+            pills.push((
+                FilterPill::Game(active_game.clone()),
+                active_game.clone(),
+                false,
+                true,
+            ));
         }
 
         for (pill, label, is_star, is_game) in pills {
             let active = state.filter_pill == pill;
-            let text_w = label.chars().count() as f32 * 6.4;
+            let disp_label = truncate_text(&label, 14);
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(disp_label, FontId::proportional(12.0), TEXT_PRIMARY)
+                .size()
+                .x;
             let extra = if is_game {
                 23.0
             } else if is_star {
@@ -2125,9 +2261,10 @@ fn render_filter_bar(ui: &mut Ui, state: &mut RewindUiState, pop: &mut PopoverLa
             } else {
                 0.0
             };
-            let w = (text_w + extra + 22.0).min(156.0);
+            let w = (text_w + extra + 24.0).min(156.0);
 
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
             let bg = if active {
                 Color32::WHITE
             } else if resp.hovered() {
@@ -2464,6 +2601,19 @@ fn render_clips_collection(
                         .data_mut(|d| d.insert_temp(Id::new("tour_first_clip_rect"), card_rect));
                 }
                 let hovered = card_resp.hovered();
+                let hover_t = ui.ctx().animate_bool_with_time(
+                    Id::new(("clip_card_hov", clip.id)),
+                    hovered,
+                    0.14,
+                );
+                let card_shadow = Shadow {
+                    offset: Vec2::new(0.0, 4.0 + hover_t * 4.0),
+                    blur: 12.0 + hover_t * 8.0,
+                    spread: 0.0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, (68.0 + hover_t * 52.0) as u8),
+                };
+                ui.painter()
+                    .add(card_shadow.as_shape(card_rect, Rounding::same(10.0)));
 
                 let thumb_rect = Rect::from_min_max(
                     card_rect.left_top(),
@@ -2501,6 +2651,22 @@ fn render_clips_collection(
                     Pos2::new(card_rect.left(), card_rect.top() + thumb_h),
                     card_rect.right_bottom(),
                 );
+                let vig_h = (thumb_h * 0.34).min(46.0);
+                let vig_rect = Rect::from_min_max(
+                    Pos2::new(thumb_rect.left(), thumb_rect.bottom() - vig_h),
+                    thumb_rect.right_bottom(),
+                );
+                let mut vig_mesh = egui::Mesh::default();
+                let top_c = Color32::TRANSPARENT;
+                let bot_c = Color32::from_rgba_unmultiplied(8, 10, 14, 145);
+                vig_mesh.colored_vertex(vig_rect.left_top(), top_c);
+                vig_mesh.colored_vertex(vig_rect.right_top(), top_c);
+                vig_mesh.colored_vertex(vig_rect.right_bottom(), bot_c);
+                vig_mesh.colored_vertex(vig_rect.left_bottom(), bot_c);
+                vig_mesh.add_triangle(0, 1, 2);
+                vig_mesh.add_triangle(0, 2, 3);
+                ui.painter().with_clip_rect(thumb_rect).add(Shape::mesh(vig_mesh));
+
                 ui.painter().rect_filled(
                     footer_rect,
                     Rounding {
@@ -2511,11 +2677,16 @@ fn render_clips_collection(
                     },
                     if selected {
                         Color32::from_rgb(24, 24, 27)
-                    } else if hovered {
-                        card_hover()
                     } else {
-                        card_bg()
+                        lerp_color(card_bg(), card_hover(), hover_t)
                     },
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(thumb_rect.left() + 1.0, thumb_rect.bottom()),
+                        Pos2::new(thumb_rect.right() - 1.0, thumb_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
                 );
                 ui.painter().rect_stroke(
                     card_rect.shrink(if selected { 0.75 } else { 0.0 }),
@@ -2524,10 +2695,12 @@ fn render_clips_collection(
                         if selected { 1.5_f32 } else { 1.0_f32 },
                         if selected {
                             Color32::from_rgb(250, 250, 250)
-                        } else if hovered {
-                            border_bright()
                         } else {
-                            border_col()
+                            lerp_color(
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                border_bright(),
+                                hover_t,
+                            )
                         },
                     ),
                 );
@@ -2553,20 +2726,33 @@ fn render_clips_collection(
                 }
                 let cb_clicked = cb_resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
 
+                let dur_str = clip.duration_str();
+                let dur_w = (ui
+                    .painter()
+                    .layout_no_wrap(dur_str.clone(), FontId::proportional(10.5), TEXT_PRIMARY)
+                    .size()
+                    .x
+                    + 12.0)
+                    .max(34.0);
                 let dur_r = Rect::from_min_size(
-                    Pos2::new(thumb_rect.right() - 40.0, thumb_rect.bottom() - 23.0),
-                    Vec2::new(32.0, 17.0),
+                    Pos2::new(thumb_rect.right() - dur_w - 8.0, thumb_rect.bottom() - 24.0),
+                    Vec2::new(dur_w, 18.0),
                 );
                 ui.painter().rect_filled(
                     dur_r,
-                    Rounding::same(4.0),
-                    Color32::from_rgba_unmultiplied(10, 13, 18, 215),
+                    Rounding::same(5.0),
+                    Color32::from_rgba_unmultiplied(10, 12, 16, 220),
+                );
+                ui.painter().rect_stroke(
+                    dur_r,
+                    Rounding::same(5.0),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
                 );
                 ui.painter().text(
                     dur_r.center(),
                     egui::Align2::CENTER_CENTER,
-                    clip.duration_str(),
-                    FontId::proportional(10.0),
+                    dur_str,
+                    FontId::proportional(10.5),
                     TEXT_PRIMARY,
                 );
 
@@ -2622,9 +2808,10 @@ fn render_clips_collection(
                     );
                 }
 
+                let display_title = friendly_clip_title(&clip.title, &clip.game);
                 let title = fit_text_width(
                     ui.painter(),
-                    &clip.title,
+                    &display_title,
                     FontId::proportional(13.0),
                     (card_w - 36.0).max(40.0),
                 );
@@ -2682,20 +2869,22 @@ fn render_clips_collection(
                 );
 
                 let res_badge = clip.resolution_badge();
-                let res_w = if res_badge.len() <= 2 { 26.0 } else { 38.0 };
-                let res_r = Rect::from_min_size(
-                    Pos2::new(footer_rect.right() - res_w - 10.0, footer_rect.top() + 31.0),
-                    Vec2::new(res_w, 18.0),
-                );
-                ui.painter()
-                    .rect_filled(res_r, Rounding::same(4.0), Color32::from_rgb(34, 34, 38));
-                ui.painter().text(
-                    res_r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    res_badge,
-                    FontId::proportional(10.0),
-                    TEXT_MUTED,
-                );
+                if hovered || res_badge != "1080p" {
+                    let res_w = if res_badge.len() <= 2 { 26.0 } else { 38.0 };
+                    let res_r = Rect::from_min_size(
+                        Pos2::new(footer_rect.right() - res_w - 10.0, footer_rect.top() + 31.0),
+                        Vec2::new(res_w, 18.0),
+                    );
+                    ui.painter()
+                        .rect_filled(res_r, Rounding::same(4.0), Color32::from_rgb(34, 34, 38));
+                    ui.painter().text(
+                        res_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        res_badge,
+                        FontId::proportional(10.0),
+                        TEXT_MUTED,
+                    );
+                }
 
                 let ptr_pos = ui
                     .ctx()
@@ -2859,8 +3048,14 @@ fn bulk_bar_divider(ui: &mut Ui) {
 
 fn bulk_bar_button(ui: &mut Ui, label: &str, destructive: bool) -> bool {
     let label = tr_ui(label);
-    let w = (label.chars().count() as f32 * 6.5 + 20.0).max(52.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), TEXT_PRIMARY)
+        .size()
+        .x;
+    let w = (text_w + 22.0).max(52.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let hovered = resp.hovered();
     let (fill, stroke, text_col) = if destructive {
         (
@@ -4154,14 +4349,16 @@ fn render_settings(
                             },
                         );
                         ui.add_space(6.0);
-                        if volume_row(
-                            ui,
-                            "mic_vol_slider",
-                            &mut state.snapshot.config.mic_volume,
-                            accent.color(),
-                        ) {
-                            cfg_changed = true;
-                        }
+                        ui.add_enabled_ui(state.snapshot.config.mic_enabled, |ui| {
+                            if volume_row(
+                                ui,
+                                "mic_vol_slider",
+                                &mut state.snapshot.config.mic_volume,
+                                accent.color(),
+                            ) {
+                                cfg_changed = true;
+                            }
+                        });
 
                         settings_divider(ui);
 
@@ -4169,7 +4366,7 @@ fn render_settings(
                             ui,
                             UiIcon::AudioTracks,
                             TEXT_MUTED,
-                            tr_ui("Export separate audio tracks (advanced — most players use the mixed track)"),
+                            tr_ui("Separate Audio Tracks"),
                             tr_ui("Rewind Mix + isolated Game, Voice, Music, and Microphone tracks"),
                             |ui| {
                                 if toggle_switch(
@@ -4247,14 +4444,16 @@ fn render_settings(
                                     },
                                 );
                                 ui.add_space(6.0);
-                                if volume_row(
-                                    ui,
-                                    "voice_vol_slider",
-                                    &mut state.snapshot.config.voice_audio_volume,
-                                    accent.color(),
-                                ) {
-                                    cfg_changed = true;
-                                }
+                                ui.add_enabled_ui(state.snapshot.config.voice_track_enabled, |ui| {
+                                    if volume_row(
+                                        ui,
+                                        "voice_vol_slider",
+                                        &mut state.snapshot.config.voice_audio_volume,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                });
 
                                 settings_divider(ui);
 
@@ -4301,14 +4500,16 @@ fn render_settings(
                                     },
                                 );
                                 ui.add_space(6.0);
-                                if volume_row(
-                                    ui,
-                                    "music_vol_slider",
-                                    &mut state.snapshot.config.music_audio_volume,
-                                    accent.color(),
-                                ) {
-                                    cfg_changed = true;
-                                }
+                                ui.add_enabled_ui(state.snapshot.config.music_track_enabled, |ui| {
+                                    if volume_row(
+                                        ui,
+                                        "music_vol_slider",
+                                        &mut state.snapshot.config.music_audio_volume,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                });
                             };
 
                             if multi_anim >= 0.999 {
@@ -4467,7 +4668,7 @@ fn render_settings(
                                     TEXT_PRIMARY,
                                 );
                                 if b_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    state.send_sync(IpcRequest::PickFolder, now_secs);
+                                    state.dispatch_ipc(IpcRequest::PickFolder, now_secs);
                                 }
                             },
                         );
@@ -5839,14 +6040,17 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
     let wants_kb = ctx.wants_keyboard_input();
     if !wants_kb {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if state.modal_fullscreen {
+            if modal_blocked {
+                state.edit_discard_prompt_open = false;
+                state.trim_replace_confirm = None;
+            } else if state.modal_fullscreen {
                 state.modal_fullscreen = false;
             } else {
                 state.close_clip_modal();
             }
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::F)) {
+        if !modal_blocked && ctx.input(|i| i.key_pressed(Key::F)) {
             state.modal_fullscreen = !state.modal_fullscreen;
         }
         if !modal_blocked && ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
@@ -5863,13 +6067,13 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 }
             }
         }
-        if ctx.input(|i| i.key_pressed(Key::Delete)) && !state.modal_fullscreen {
+        if !modal_blocked && ctx.input(|i| i.key_pressed(Key::Delete)) && !state.modal_fullscreen {
             state.close_clip_modal();
             state.dispatch_ipc(IpcRequest::DeleteClip { id: clip.id }, now_secs);
             return;
         }
         let mut space_toggled = false;
-        if ctx.input(|i| i.key_pressed(Key::Space)) {
+        if !modal_blocked && ctx.input(|i| i.key_pressed(Key::Space)) {
             state.player_playing = !state.player_playing;
             if let Some(dec) = &state.decoder {
                 dec.set_playing(state.player_playing);
@@ -6332,23 +6536,16 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 color: Color32::from_rgba_unmultiplied(0, 0, 0, 175),
             };
             ui.painter()
-                .add(modal_shadow.as_shape(modal_rect, Rounding::same(8.0)));
+                .add(modal_shadow.as_shape(modal_rect, Rounding::same(10.0)));
             ui.painter().rect_filled(
                 modal_rect,
-                Rounding::same(8.0),
-                Color32::from_rgb(17, 18, 22),
+                Rounding::same(10.0),
+                card_bg(),
             );
             ui.painter().rect_stroke(
                 modal_rect,
-                Rounding::same(8.0),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(modal_rect.left() + 8.0, modal_rect.top() + 1.0),
-                    Pos2::new(modal_rect.right() - 8.0, modal_rect.top() + 1.0),
-                ],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                Rounding::same(10.0),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
             );
 
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
@@ -6364,18 +6561,34 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
 
-                            let g_w = (clip.game.len() as f32 * 6.8 + 18.0).clamp(54.0, 130.0);
+                            let game_lbl = format!("{}  •  {}", clip.game, clip.relative_time(now_unix));
+                            let g_text_w = ui
+                                .painter()
+                                .layout_no_wrap(game_lbl.clone(), FontId::proportional(11.0), TEXT_MUTED)
+                                .size()
+                                .x;
+                            let g_w = (g_text_w + 34.0).clamp(72.0, 210.0);
                             let (g_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(g_w, 22.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(g_w, 24.0), Sense::hover());
                             ui.painter().rect_filled(
                                 g_rect,
-                                Rounding::same(8.0),
-                                Color32::from_rgb(25, 27, 34),
+                                Rounding::same(6.0),
+                                pill_bg(),
                             );
+                            ui.painter().rect_stroke(
+                                g_rect,
+                                Rounding::same(6.0),
+                                Stroke::new(1.0_f32, border_col()),
+                            );
+                            let g_icon_r = Rect::from_min_size(
+                                Pos2::new(g_rect.left() + 6.0, g_rect.center().y - 7.0),
+                                Vec2::splat(14.0),
+                            );
+                            paint_game_badge(ui, state, g_icon_r, &clip.game, ac);
                             ui.painter().text(
-                                g_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                &clip.game,
+                                Pos2::new(g_icon_r.right() + 6.0, g_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                game_lbl,
                                 FontId::proportional(11.0),
                                 TEXT_MUTED,
                             );
@@ -6418,8 +6631,9 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     }
                                 }
                             } else {
+                                let disp_title = friendly_clip_title(&clip.title, &clip.game);
                                 let galley = ui.painter().layout_no_wrap(
-                                    clip.title.clone(),
+                                    disp_title,
                                     FontId::proportional(15.0),
                                     TEXT_PRIMARY,
                                 );
@@ -6436,8 +6650,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 if hov {
                                     ui.painter().rect_filled(
                                         t_rect,
-                                        Rounding::same(8.0),
-                                        Color32::from_rgb(25, 27, 34),
+                                        Rounding::same(6.0),
+                                        pill_bg(),
                                     );
                                 }
                                 ui.painter().galley(
@@ -6475,9 +6689,9 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 fr,
                                 Rounding::same(6.0),
                                 if fresp.hovered() {
-                                    Color32::from_rgb(32, 35, 44)
+                                    card_hover()
                                 } else {
-                                    Color32::from_rgb(20, 22, 28)
+                                    pill_bg()
                                 },
                             );
                             paint_icon(
@@ -6582,16 +6796,24 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                         ui.painter(),
                                         tex.id(),
                                         fit_rect,
-                                        Rounding::same(8.0),
+                                        Rounding::same(10.0),
                                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                         Color32::WHITE,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        fit_rect,
+                                        Rounding::same(10.0),
+                                        Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                        ),
                                     );
                                 }
                             } else {
                                 paint_empty_thumb_surface(
                                     ui.painter(),
                                     video_rect,
-                                    Rounding::same(8.0),
+                                    Rounding::same(10.0),
                                 );
                             }
 
@@ -7109,6 +7331,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                                 if has_any
                                                     && ui
                                                         .small_button(RichText::new(tr_ui("Reset")).size(11.0).color(TEXT_MUTED))
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
                                                         .clicked()
                                                 {
                                                     state.edit_split_points.clear();
@@ -8583,7 +8806,7 @@ fn render_undo_or_status_toast(
         let age = (now_secs - *t).max(0.0) as f32;
         (Some(msg.clone()), Some(age))
     } else if undo_id.is_some() {
-        (Some("Clip moved to trash".to_owned()), None)
+        (Some(tr_ui("Clip moved to trash").to_owned()), None)
     } else {
         (None, None)
     };
@@ -8595,7 +8818,7 @@ fn render_undo_or_status_toast(
     };
 
     let (y_offset, alpha) = if let Some(age) = banner_age {
-        let exit_start = 1.25_f32;
+        let exit_start = 3.5_f32;
         let exiting = undo_id.is_none() && age >= exit_start;
         let y_target = if exiting { 52.0_f32 } else { active_y_target };
         let (stiffness, damping) = if exiting {
@@ -8908,12 +9131,25 @@ fn dropdown_pill(
     min_w: f32,
 ) -> Response {
     let label = tr_ui(label);
-    let text_w = label.chars().count() as f32 * 6.4;
-    let keycap_w = keycap.map(|k| k.chars().count() as f32 * 6.4 + 18.0).unwrap_or(0.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), TEXT_PRIMARY)
+        .size()
+        .x;
+    let keycap_w = keycap
+        .map(|k| {
+            ui.painter()
+                .layout_no_wrap(k.to_owned(), FontId::proportional(10.0), TEXT_PRIMARY)
+                .size()
+                .x
+                + 18.0
+        })
+        .unwrap_or(0.0);
     let dot_w = if dot_color.is_some() { 14.0 } else { 0.0 };
     let w = (text_w + keycap_w + dot_w + 34.0).max(min_w);
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     paint_swept_pill_box(ui.painter(), rect, 7.0, active || resp.hovered(), active);
 
     let mut x = rect.left() + 10.0;
@@ -8938,14 +9174,26 @@ fn dropdown_pill(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn icon_button(ui: &mut Ui, size: Vec2, icon: UiIcon, color: Color32, bg: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let draw_bg = if resp.hovered() { card_hover() } else { bg };
+fn icon_button(
+    ui: &mut Ui,
+    size: Vec2,
+    icon: UiIcon,
+    color: Color32,
+    bg: Color32,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let draw_bg = if enabled && resp.hovered() { card_hover() } else { bg };
     if draw_bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, Rounding::same(6.0), draw_bg);
     }
     paint_icon(ui.painter(), rect.shrink(6.0), icon, color);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 fn window_ctrl_button(ui: &mut Ui, icon: UiIcon, is_close: bool) -> Response {
@@ -10090,14 +10338,14 @@ fn render_close_notice_modal(ctx: &egui::Context, state: &mut RewindUiState) {
                             )
                         };
                         ui.label(
-                            RichText::new(notice_title)
+                            RichText::new(tr_ui(notice_title))
                                 .size(16.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(notice_body)
+                            RichText::new(tr_ui(notice_body))
                                 .size(13.0)
                                 .color(TEXT_MUTED),
                         );
@@ -10134,7 +10382,7 @@ fn render_close_notice_modal(ctx: &egui::Context, state: &mut RewindUiState) {
                             ui.painter().text(
                                 Pos2::new(box_r.right() + 8.0, c_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                "Don't remind me again",
+                                tr_ui("Don't remind me again"),
                                 FontId::proportional(12.0),
                                 TEXT_MUTED,
                             );
@@ -10615,14 +10863,6 @@ fn render_external_import_body(
                         FontId::proportional(13.0),
                         Color32::from_rgb(250, 250, 250),
                     );
-                    ui.painter().text(
-                        Pos2::new(text_x, row_rect.top() + 36.0),
-                        egui::Align2::LEFT_CENTER,
-                        src.folder.to_string_lossy().as_ref(),
-                        FontId::proportional(11.0),
-                        Color32::from_rgb(113, 113, 122),
-                    );
-
                     let badge_txt = format!(
                         "{} clips • {}",
                         src.clip_count,
@@ -10632,6 +10872,19 @@ fn render_external_import_body(
                     let badge_rect = Rect::from_center_size(
                         Pos2::new(prev_rect.left() - badge_w * 0.5 - 8.0, row_rect.center().y),
                         Vec2::new(badge_w, 24.0),
+                    );
+                    let folder_fit = fit_text_width(
+                        ui.painter(),
+                        src.folder.to_string_lossy().as_ref(),
+                        FontId::proportional(11.0),
+                        (badge_rect.left() - text_x - 8.0).max(40.0),
+                    );
+                    ui.painter().text(
+                        Pos2::new(text_x, row_rect.top() + 36.0),
+                        egui::Align2::LEFT_CENTER,
+                        folder_fit,
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(161, 161, 170),
                     );
                     ui.painter().rect_filled(
                         badge_rect,
@@ -10696,7 +10949,7 @@ fn render_external_import_body(
                                             ui.label(
                                                 RichText::new(format_bytes_human(clip.size_bytes))
                                                     .size(11.0)
-                                                    .color(Color32::from_rgb(113, 113, 122)),
+                                                    .color(Color32::from_rgb(161, 161, 170)),
                                             );
                                             ui.add_space(6.0);
                                             ui.label(
@@ -10815,6 +11068,10 @@ fn render_external_import_body(
 
 fn render_import_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
     if !state.show_import_modal {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.show_import_modal = false;
         return;
     }
     let accent = ThemeAccent::from_config(&state.snapshot.config);
@@ -10942,7 +11199,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
         };
 
         let card_w = 348.0_f32;
-        let card_h = 176.0_f32;
+        let card_h = 204.0_f32;
         let card_pos = match tour_idx {
             0 => Pos2::new(
                 (target_rect.center().x - card_w * 0.5)
@@ -11009,7 +11266,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("TOUR  {} / 4", tour_idx + 1))
+                                    RichText::new(format!("{}  {} / 4", tr_ui("TOUR"), tour_idx + 1))
                                         .size(11.0)
                                         .strong()
                                         .color(ac),
@@ -11032,9 +11289,9 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
                                 });
                             });
                             ui.add_space(6.0);
-                            ui.label(RichText::new(title).size(16.0).strong().color(TEXT_PRIMARY));
+                            ui.label(RichText::new(tr_ui(title)).size(16.0).strong().color(TEXT_PRIMARY));
                             ui.add_space(6.0);
-                            ui.label(RichText::new(body).size(13.0).color(TEXT_MUTED));
+                            ui.label(RichText::new(tr_ui(body)).size(13.0).color(TEXT_MUTED));
                             ui.add_space(16.0);
                             ui.horizontal(|ui| {
                                 for i in 0..4 {
@@ -11094,7 +11351,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
         0.24,
     );
     let card_w = 460.0_f32.min(screen.width() - 48.0);
-    let card_h = if step == 0 { 424.0_f32 } else { 356.0_f32 };
+    let card_h = if step == 0 { 452.0_f32 } else { 380.0_f32 };
     let card_center = screen.center() + Vec2::new(0.0, (1.0 - t) * 16.0);
     let card_rect = Rect::from_center_size(card_center, Vec2::new(card_w, card_h));
 
@@ -11401,9 +11658,9 @@ fn onboarding_question_toggle(
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_max_width(ui.available_width() - 48.0);
-                    ui.label(RichText::new(title).size(13.0).strong().color(TEXT_PRIMARY));
+                    ui.label(RichText::new(tr_ui(title)).size(13.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(2.0);
-                    ui.label(RichText::new(subtitle).size(12.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(tr_ui(subtitle)).size(12.0).color(TEXT_MUTED));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_switch(ui, id, val, accent) {
@@ -11416,8 +11673,15 @@ fn onboarding_question_toggle(
 }
 
 fn onboarding_pill(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> bool {
-    let w = (label.len() as f32 * 7.2 + 28.0).max(80.0);
+    let label = tr_ui(label);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), TEXT_PRIMARY)
+        .size()
+        .x;
+    let w = (text_w + 30.0).max(80.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let hov = resp.hovered();
     let fill = if primary {
         if hov { accent.gamma_multiply(1.12) } else { accent }

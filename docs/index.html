@@ -32,7 +32,7 @@
       "license": "https://www.gnu.org/licenses/gpl-3.0.html",
       "url": "https://biobuch.github.io/Rewind/",
       "downloadUrl": "https://github.com/BioBuch/Rewind/releases/latest/download/Rewind-Setup-x64.exe",
-      "softwareVersion": "1.4.4",
+      "softwareVersion": "1.4.5",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     }
   ]
@@ -62,9 +62,12 @@
         radial-gradient(ellipse 80% 50% at 50% -18%, rgba(76, 141, 255, 0.16), transparent),
         radial-gradient(ellipse 55% 35% at 85% 18%, rgba(16, 185, 129, 0.08), transparent);
       color: #fafafa;
-      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
       -webkit-font-smoothing: antialiased;
     }
+
+    h1 { font-size: 2.75rem; }
+    h2 { font-size: 1.75rem; }
 
     .reveal {
       opacity: 0;
@@ -84,6 +87,7 @@
   </style>
 </head>
 <body class="min-h-screen antialiased selection:bg-blue-500/30 selection:text-white">
+  <a href="#main" class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-lg focus:bg-zinc-100 focus:text-zinc-950 focus:text-xs focus:font-semibold">Skip to content</a>
   <header class="sticky top-0 z-40 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-xl">
     <div class="navbar max-w-6xl mx-auto px-4 min-h-14">
       <div class="navbar-start">
@@ -98,21 +102,21 @@
         <a href="#memory" class="btn btn-ghost btn-sm text-zinc-400 hover:text-zinc-100 font-medium hidden sm:inline-flex">RAM</a>
         <a href="#compare" class="btn btn-ghost btn-sm text-zinc-400 hover:text-zinc-100 font-medium hidden sm:inline-flex">Compare</a>
         <a href="https://github.com/BioBuch/Rewind" target="_blank" rel="noopener" class="btn btn-ghost btn-sm text-zinc-400 hover:text-zinc-100 font-medium">GitHub</a>
-        <a href="https://discord.gg/HfXe7dwFXV" target="_blank" rel="noopener" class="btn btn-ghost btn-sm text-zinc-400 hover:text-zinc-100 font-medium">Discord</a>
-        <a href="https://ko-fi.com/rewindapp" target="_blank" rel="noopener" class="btn btn-ghost btn-sm text-zinc-400 hover:text-zinc-100 font-medium">Ko-fi</a>
+        <a href="https://discord.gg/HfXe7dwFXV" target="_blank" rel="noopener" class="btn btn-ghost btn-sm text-zinc-400 hover:text-zinc-100 font-medium hidden sm:inline-flex">Discord</a>
+        <a href="https://ko-fi.com/rewindapp" target="_blank" rel="noopener" class="btn btn-ghost btn-sm text-zinc-400 hover:text-zinc-100 font-medium hidden sm:inline-flex">Ko-fi</a>
       </div>
     </div>
   </header>
 
-  <main class="max-w-6xl mx-auto px-4 sm:px-6">
+  <main id="main" class="max-w-6xl mx-auto px-4 sm:px-6">
     <!-- Hero -->
     <section class="pt-16 pb-10 text-center">
       <div class="badge badge-outline border-zinc-800 bg-zinc-900/70 text-zinc-300 gap-2 py-3 px-3.5 text-xs font-medium">
         <span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]"></span>
-        <span id="version-badge">v1.4.4 • Windows 11 x64 • GPL-3.0</span>
+        <span id="version-badge">v1.4.5 • Windows 11 x64 • GPL-3.0</span>
       </div>
 
-      <h1 class="mt-6 text-4xl sm:text-5xl md:text-6xl font-bold tracking-tight leading-[1.07] max-w-3xl mx-auto bg-gradient-to-b from-white via-zinc-100 to-zinc-400 bg-clip-text text-transparent">
+      <h1 class="mt-6 text-4xl sm:text-5xl md:text-6xl font-bold tracking-tight leading-[1.07] max-w-3xl mx-auto text-zinc-50">
         Instant gameplay replay without the bloat.
       </h1>
 
@@ -122,36 +126,39 @@
 
       <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
         <a id="dl-btn" href="https://github.com/BioBuch/Rewind/releases/latest/download/Rewind-Setup-x64.exe" class="btn bg-zinc-100 hover:bg-white text-zinc-950 border-none px-6 font-semibold shadow-lg shadow-white/5">
-          Download Rewind-Setup-x64.exe
+          Download for Windows 11
         </a>
         <a href="https://github.com/BioBuch/Rewind" target="_blank" rel="noopener" class="btn btn-outline border-zinc-800 hover:bg-zinc-900 hover:border-zinc-700 text-zinc-200 px-5 font-medium">
-          Star on GitHub
-        </a>
-        <a href="https://discord.gg/HfXe7dwFXV" target="_blank" rel="noopener" class="btn btn-outline border-zinc-800 hover:bg-zinc-900 hover:border-zinc-700 text-zinc-200 px-5 font-medium">
-          Join Discord
+          View on GitHub
         </a>
       </div>
 
-      <p class="mt-4 text-xs text-zinc-500">
-        Windows 11 (x64) • NVIDIA NVENC, AMD AMF, or Intel QuickSync • No accounts, no ads, no telemetry.
+      <p class="mt-4 text-xs text-zinc-400">
+        Windows 11 (x64) • NVIDIA, AMD, or Intel GPU • No accounts, no ads, no telemetry.
       </p>
+      <details class="mt-2 max-w-md mx-auto text-xs text-zinc-400">
+        <summary class="cursor-pointer hover:text-zinc-200 transition inline-block">Unsigned .exe — Windows SmartScreen prompt?</summary>
+        <p class="mt-1.5 text-zinc-400 leading-relaxed">
+          Binaries are unsigned until SignPath OSS signing is active, so SmartScreen may ask before running. Click <strong class="text-zinc-200">More info → Run anyway</strong> or verify the <a href="https://github.com/BioBuch/Rewind/releases/latest" target="_blank" rel="noopener" class="underline hover:text-zinc-200">SHA-256 checksum</a> on GitHub Releases.
+        </p>
+      </details>
 
       <!-- Stats Strip -->
       <div class="mt-10 stats stats-vertical sm:stats-horizontal w-full bg-zinc-900/60 border border-zinc-800/90 shadow-xl text-left">
         <div class="stat py-4 px-5 border-zinc-800/80">
-          <div class="stat-title text-xs text-zinc-500">Idle Footprint</div>
+          <div class="stat-title text-xs text-zinc-400">Idle Footprint</div>
           <div class="stat-value text-base font-semibold text-emerald-400">77.5 MB Daemon • 0 MB UI</div>
         </div>
         <div class="stat py-4 px-5 border-zinc-800/80">
-          <div class="stat-title text-xs text-zinc-500">Capture Pipeline</div>
-          <div class="stat-value text-base font-semibold text-zinc-100">WGC / DXGI + GPU MFT</div>
+          <div class="stat-title text-xs text-zinc-400">Capture Pipeline</div>
+          <div class="stat-value text-base font-semibold text-zinc-100">Zero-Copy GPU Capture</div>
         </div>
         <div class="stat py-4 px-5 border-zinc-800/80">
-          <div class="stat-title text-xs text-zinc-500">Audio</div>
-          <div class="stat-value text-base font-semibold text-zinc-100">WASAPI Mix + Opt-In Stems</div>
+          <div class="stat-title text-xs text-zinc-400">Audio</div>
+          <div class="stat-value text-base font-semibold text-zinc-100">Game + Mic Audio Tracks</div>
         </div>
         <div class="stat py-4 px-5 border-zinc-800/80">
-          <div class="stat-title text-xs text-zinc-500">Discord Export</div>
+          <div class="stat-title text-xs text-zinc-400">Discord Export</div>
           <div class="stat-value text-base font-semibold text-zinc-100">1-Click &lt; 20 MB</div>
         </div>
       </div>
@@ -160,18 +167,20 @@
     <!-- Interactive Screenshot Preview -->
     <section id="preview" class="pb-12 text-center reveal">
       <div role="tablist" aria-label="Rewind UI views" class="tabs tabs-boxed inline-flex flex-wrap justify-center bg-zinc-900/90 border border-zinc-800 p-1 rounded-xl mb-4">
-        <button role="tab" class="tab tab-active rounded-lg text-xs sm:text-sm font-medium text-zinc-100 bg-zinc-950" data-shot="./screenshots/home.png" data-cap="Home &amp; Game Decks — Auto-organized by game with Blue accent &amp; custom wallpaper">Home &amp; Games</button>
-        <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/library.png" data-cap="All Clips Library — Filter by game or favorites, sort, search, and tag resolutions">Clip Library</button>
-        <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/settings.png" data-cap="Capture &amp; Quality — NVENC / AMF / QuickSync, HEVC / AV1 / H.264, CQP, and optional GPU CAS Sharpening">Capture &amp; Quality</button>
-        <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/audio.png" data-cap="Dual-Track Audio — Independent WASAPI loopback &amp; mic volumes plus separate audio tracks">Audio Tracks</button>
-        <button role="tab" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/personalization.png" data-cap="Personalization — Display Name, custom Profile Picture, wallpapers, blur/brightness, accent colors &amp; SteamGridDB">Personalization</button>
+        <button role="tab" aria-selected="true" aria-controls="shot-panel" tabindex="0" class="tab tab-active rounded-lg text-xs sm:text-sm font-medium text-zinc-100 bg-zinc-950" data-shot="./screenshots/home.png" data-cap="Home &amp; Game Decks — Auto-organized by game with Blue accent &amp; custom wallpaper">Home &amp; Games</button>
+        <button role="tab" aria-selected="false" aria-controls="shot-panel" tabindex="-1" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/library.png" data-cap="All Clips Library — Filter by game or favorites, sort, search, and tag resolutions">Clip Library</button>
+        <button role="tab" aria-selected="false" aria-controls="shot-panel" tabindex="-1" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/settings.png" data-cap="Capture &amp; Quality — NVENC / AMF / QuickSync, HEVC / AV1 / H.264, CQP, and optional GPU CAS Sharpening">Capture &amp; Quality</button>
+        <button role="tab" aria-selected="false" aria-controls="shot-panel" tabindex="-1" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/audio.png" data-cap="Dual-Track Audio — Independent WASAPI loopback &amp; mic volumes plus separate audio tracks">Audio Tracks</button>
+        <button role="tab" aria-selected="false" aria-controls="shot-panel" tabindex="-1" class="tab rounded-lg text-xs sm:text-sm font-medium text-zinc-400 hover:text-zinc-200" data-shot="./screenshots/personalization.png" data-cap="Personalization — Display Name, custom Profile Picture, wallpapers, blur/brightness, accent colors &amp; SteamGridDB">Personalization</button>
       </div>
 
-      <div class="rounded-xl border border-zinc-800 bg-zinc-900/70 overflow-hidden shadow-2xl shadow-black/70 text-left">
-        <img id="shot-img" src="./screenshots/home.png" alt="Rewind app screenshot" class="w-full h-auto block" />
+      <div id="shot-panel" role="tabpanel" class="rounded-xl border border-zinc-800 bg-zinc-900/70 overflow-hidden shadow-2xl shadow-black/70 text-left">
+        <div class="aspect-[16/10] w-full bg-zinc-950/60 overflow-hidden">
+          <img id="shot-img" src="./screenshots/home.png" alt="Home &amp; Game Decks — Auto-organized by game with Blue accent &amp; custom wallpaper" class="w-full h-full object-contain block transition-opacity duration-150" />
+        </div>
         <div class="px-4 py-3 border-t border-zinc-800/80 bg-zinc-950/70 flex flex-wrap justify-between items-center gap-2 text-xs text-zinc-400">
           <span id="shot-cap">Home &amp; Game Decks — Auto-organized by game with Blue accent &amp; custom wallpaper</span>
-          <span id="release-note-link"><a href="https://github.com/BioBuch/Rewind/releases" target="_blank" rel="noopener" class="hover:text-zinc-200 transition">View Release Notes →</a></span>
+          <span id="release-note-link"><a id="release-note-anchor" href="https://github.com/BioBuch/Rewind/releases" target="_blank" rel="noopener" class="hover:text-zinc-200 transition">View Release Notes →</a></span>
         </div>
       </div>
     </section>
@@ -183,13 +192,13 @@
         <p class="mt-1.5 text-sm sm:text-base text-zinc-400 max-w-2xl">No Electron, no Overwolf, and no bundled 100 MB FFmpeg binary — just native Windows APIs and Rust.</p>
       </div>
 
-      <div class="text-xs font-semibold uppercase tracking-wider text-zinc-500 mb-3">Capture &amp; Performance</div>
+      <div class="text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-3">Capture &amp; Performance</div>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-        <div class="card bg-zinc-900/60 border border-zinc-800/90 hover:border-zinc-700 transition">
+        <div class="card bg-zinc-900/80 border border-zinc-700/80 hover:border-zinc-600 transition">
           <div class="card-body p-5 gap-2.5">
             <div class="flex items-center justify-between">
               <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>
               </span>
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">SSD Friendly</span>
             </div>
@@ -198,7 +207,7 @@
           </div>
         </div>
 
-        <div class="card bg-zinc-900/60 border border-zinc-800/90 hover:border-zinc-700 transition">
+        <div class="card bg-zinc-900/80 border border-zinc-700/80 hover:border-zinc-600 transition">
           <div class="card-body p-5 gap-2.5">
             <div class="flex items-center justify-between">
               <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
@@ -259,27 +268,27 @@
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Split Architecture</span>
             </div>
             <h3 class="font-semibold text-zinc-100">Ephemeral UI + Tiny Daemon</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Close the window and the egui interface exits completely (0 MB UI RAM) while the lightweight tray daemon keeps capturing.</p>
+            <p class="text-sm text-zinc-400 leading-relaxed">Close the window and the desktop window exits completely (0 MB UI RAM) while the lightweight tray daemon keeps capturing.</p>
           </div>
         </div>
       </div>
 
-      <div class="text-xs font-semibold uppercase tracking-wider text-zinc-500 mt-9 mb-3">Audio, Editing &amp; Library</div>
+      <div class="text-xs font-semibold uppercase tracking-wider text-zinc-400 mt-9 mb-3">Audio, Editing &amp; Library</div>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
         <div class="card bg-zinc-900/60 border border-zinc-800/90 hover:border-zinc-700 transition">
           <div class="card-body p-5 gap-2.5">
             <div class="flex items-center justify-between">
               <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
               </span>
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Multi-Track</span>
             </div>
-            <h3 class="font-semibold text-zinc-100">Mixed Audio &amp; Opt-In Stems</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Saves a single mixed track by default for consistent playback, with opt-in separate Game, Voice, Music, and Mic stems, independent volumes, and <code class="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 text-xs">Ctrl+M</code> mic mute.</p>
+            <h3 class="font-semibold text-zinc-100">Mixed Audio, Stems &amp; Voice Trigger</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed">Saves a single mixed track by default, with opt-in Game, Voice, Music, and Mic stems, <code class="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 text-xs">Ctrl+M</code> mic mute, and local Voice Trigger clipping.</p>
           </div>
         </div>
 
-        <div class="card bg-zinc-900/60 border border-zinc-800/90 hover:border-zinc-700 transition">
+        <div class="card bg-zinc-900/80 border border-zinc-700/80 hover:border-zinc-600 transition">
           <div class="card-body p-5 gap-2.5">
             <div class="flex items-center justify-between">
               <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
@@ -339,15 +348,15 @@
               </span>
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Quality of Life</span>
             </div>
-            <h3 class="font-semibold text-zinc-100">Installer, Hotkeys &amp; Updates</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Shadcn installer (Standard, Portable &amp; Clean Install), layout-independent Win32 hotkeys (non-US, Numpad, media keys, Esc unbind), Discord RPC, and 1-click updates.</p>
+            <h3 class="font-semibold text-zinc-100">Installer, Hotkeys &amp; Languages</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed">Native Windows installer (Standard, Portable &amp; Clean Install), layout-independent hotkeys, Discord RPC, 1-click updates, and English, Deutsch, and Greek UI.</p>
           </div>
         </div>
       </div>
     </section>
 
     <!-- Memory Footprint -->
-    <section id="memory" class="py-12 reveal">
+    <section id="memory" class="py-12">
       <div class="mb-6 reveal">
         <h2 class="text-2xl sm:text-3xl font-bold tracking-tight">Memory Footprint</h2>
         <p class="mt-1.5 text-sm sm:text-base text-zinc-400 max-w-2xl">Rewind's split daemon stays at 77.5 MB working set during 1080p60 HEVC desktop replay, and drops UI memory to 0 MB when closed.</p>
@@ -355,6 +364,11 @@
 
       <div class="card bg-zinc-900/60 border border-zinc-800/90">
         <div class="card-body p-5 sm:p-6 gap-4">
+          <div class="hidden sm:grid sm:grid-cols-[230px_1fr_135px] items-center gap-4 text-[11px] text-zinc-400">
+            <span></span>
+            <span class="flex justify-between"><span>0 MB</span><span>500 MB</span><span>1,000+ MB</span></span>
+            <span></span>
+          </div>
           <div class="ram-row grid grid-cols-1 sm:grid-cols-[230px_1fr_135px] items-center gap-2 sm:gap-4 text-sm">
             <div>
               <div class="flex items-center gap-2 font-semibold text-zinc-100">
@@ -435,7 +449,7 @@
             <div class="sm:text-right text-zinc-400 tabular-nums">400 – 1,000+ MB</div>
           </div>
 
-          <div class="pt-3 border-t border-zinc-800/80 text-xs text-zinc-500">
+          <div class="pt-3 border-t border-zinc-800/80 text-xs text-zinc-400">
             Rewind measured on AMD Ryzen 5 5600X / Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30s ring buffer full (77.5 MB working set, 83.2 MB private; UI = 0 MB when closed). Competitor figures are user-reported ranges.
           </div>
         </div>
@@ -443,7 +457,7 @@
     </section>
 
     <!-- Comparison Table -->
-    <section id="compare" class="py-12 reveal">
+    <section id="compare" class="py-12">
       <div class="mb-6 reveal">
         <h2 class="text-2xl sm:text-3xl font-bold tracking-tight">How Rewind stacks up</h2>
         <p class="mt-1.5 text-sm sm:text-base text-zinc-400 max-w-2xl">ShadowPlay's simplicity, Medal's clip library, and OBS's openness — without the bloat.</p>
@@ -453,7 +467,7 @@
         <table class="table text-sm">
           <thead>
             <tr class="border-b border-zinc-800 bg-zinc-900/90 text-zinc-300">
-              <th class="font-medium">Feature</th>
+              <th class="font-medium sticky left-0 z-10 bg-zinc-950/95">Feature</th>
               <th class="font-semibold">
                 <span class="inline-flex items-center gap-2 text-zinc-100">
                   <img src="./icon.png" alt="Rewind" class="w-4 h-4 rounded" />
@@ -490,7 +504,7 @@
             <tr class="hover:bg-zinc-800/25 border-zinc-800/80">
               <td class="font-medium text-zinc-200">Zero-Copy GPU Capture Pipeline</td>
               <td class="text-emerald-400 font-medium">D3D11 → NVENC/AMF/QSV</td>
-              <td class="text-zinc-400">Yes</td>
+              <td class="text-emerald-400 font-medium">Yes</td>
               <td class="text-emerald-400 font-medium">Yes</td>
               <td class="text-emerald-400 font-medium">Yes</td>
             </tr>
@@ -535,15 +549,15 @@
     </section>
 
     <!-- Notices -->
-    <section class="py-6 pb-14 reveal">
+    <section class="py-6 pb-14">
       <div class="grid gap-3">
-        <div role="alert" class="alert bg-zinc-900/60 border border-zinc-800/90 text-zinc-400 text-sm">
+        <div class="alert bg-zinc-900/60 border border-zinc-800/90 text-zinc-400 text-sm">
           <span><strong class="text-zinc-100">SmartScreen Note:</strong> Release binaries are not yet code-signed, so Windows SmartScreen may show an unknown-publisher prompt on first run. Starring the repository on GitHub helps qualify Rewind for free OSS code signing via SignPath.</span>
         </div>
-        <div role="alert" class="alert bg-zinc-900/60 border border-zinc-800/90 text-zinc-400 text-sm">
+        <div class="alert bg-zinc-900/60 border border-zinc-800/90 text-zinc-400 text-sm">
           <span><strong class="text-zinc-100">Disclaimer:</strong> Rewind only captures the desktop display using standard Windows APIs and never reads game memory, injects DLLs, or hooks DirectX. However, third-party kernel anti-cheats operate at their own discretion — use at your own risk; Rewind and its contributors are not responsible for any game or account bans.</span>
         </div>
-        <div role="alert" class="alert bg-zinc-900/60 border border-zinc-800/90 text-zinc-400 text-sm">
+        <div class="alert bg-zinc-900/60 border border-zinc-800/90 text-zinc-400 text-sm">
           <span><strong class="text-zinc-100">AI Assistance:</strong> AI coding tools were used during development. All AI-assisted code and changes are reviewed and verified by a human (<a href="https://github.com/BioBuch" target="_blank" rel="noopener" class="link text-zinc-200">BioBuch</a>) before being added.</span>
         </div>
       </div>
@@ -551,7 +565,7 @@
   </main>
 
   <footer class="border-t border-zinc-800/80 py-8">
-    <div class="max-w-6xl mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between gap-4 text-xs text-zinc-500">
+    <div class="max-w-6xl mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between gap-4 text-xs text-zinc-400">
       <span>Rewind — GPL-3.0 Open Source</span>
       <div class="flex items-center gap-5">
         <a href="https://github.com/BioBuch/Rewind" target="_blank" rel="noopener" class="hover:text-zinc-200 transition">GitHub</a>
@@ -593,18 +607,45 @@
       revealTargets.forEach((el) => el.classList.add("is-visible"));
     }
 
-    document.querySelectorAll('[role="tab"]').forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll('[role="tab"]').forEach((b) => {
-          b.classList.remove("tab-active", "text-zinc-100", "bg-zinc-950");
-          b.classList.add("text-zinc-400");
-        });
-        btn.classList.add("tab-active", "text-zinc-100", "bg-zinc-950");
-        btn.classList.remove("text-zinc-400");
-        const img = document.getElementById("shot-img");
-        const cap = document.getElementById("shot-cap");
-        if (img && btn.dataset.shot) img.src = btn.dataset.shot;
-        if (cap && btn.dataset.cap) cap.textContent = btn.dataset.cap;
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+    function activateTab(btn) {
+      tabs.forEach((b) => {
+        b.classList.remove("tab-active", "text-zinc-100", "bg-zinc-950");
+        b.classList.add("text-zinc-400");
+        b.setAttribute("aria-selected", "false");
+        b.setAttribute("tabindex", "-1");
+      });
+      btn.classList.add("tab-active", "text-zinc-100", "bg-zinc-950");
+      btn.classList.remove("text-zinc-400");
+      btn.setAttribute("aria-selected", "true");
+      btn.setAttribute("tabindex", "0");
+      const img = document.getElementById("shot-img");
+      const cap = document.getElementById("shot-cap");
+      if (img && btn.dataset.shot) {
+        if (img.getAttribute("src") !== btn.dataset.shot) {
+          img.style.opacity = "0.5";
+          img.onload = () => { img.style.opacity = "1"; };
+          img.onerror = () => { img.style.opacity = "1"; };
+          img.src = btn.dataset.shot;
+          if (img.complete) img.style.opacity = "1";
+        }
+        if (btn.dataset.cap) img.alt = btn.dataset.cap;
+      }
+      if (cap && btn.dataset.cap) cap.textContent = btn.dataset.cap;
+    }
+    tabs.forEach((btn, idx) => {
+      btn.addEventListener("click", () => activateTab(btn));
+      btn.addEventListener("keydown", (e) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          tabs[nextIdx].focus();
+          activateTab(tabs[nextIdx]);
+        }
       });
     });
 
@@ -618,11 +659,12 @@
         const btn = document.getElementById("dl-btn");
         if (btn && asset && asset.browser_download_url) {
           btn.href = asset.browser_download_url;
-          btn.textContent = `Download ${rel.tag_name} (Rewind-Setup-x64.exe)`;
+          btn.textContent = `Download for Windows 11 (${rel.tag_name})`;
         }
-        const notes = document.getElementById("release-note-link");
-        if (notes && rel.html_url) {
-          notes.innerHTML = `<a href="${rel.html_url}" target="_blank" rel="noopener" class="hover:text-zinc-200 transition">${rel.tag_name} Release Notes →</a>`;
+        const notesAnchor = document.getElementById("release-note-anchor");
+        if (notesAnchor && rel.html_url && /^https:\/\/github\.com\//.test(rel.html_url)) {
+          notesAnchor.href = rel.html_url;
+          notesAnchor.textContent = `${rel.tag_name} Release Notes →`;
         }
       })
       .catch(() => {});

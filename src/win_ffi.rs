@@ -603,33 +603,96 @@ pub fn acquire_ui_single_instance_or_focus() -> Option<isize> {
     }
 }
 
-const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_REG_VAL: &str = "RewindCaptureDaemon";
+const LEGACY_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const LEGACY_RUN_REG_VAL: &str = "RewindCaptureDaemon";
+pub const STARTUP_TASK_NAME: &str = "RewindCaptureDaemon";
 
-pub fn is_start_with_windows_enabled() -> bool {
+pub fn system_exe(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+pub fn harden_dll_search_order() {
+    unsafe {
+        let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
+}
+
+fn run_hidden(program: &str, args: &[&str]) -> bool {
     use std::os::windows::process::CommandExt;
-    Command::new("reg")
-        .args(["query", RUN_REG_KEY, "/v", RUN_REG_VAL])
+    Command::new(system_exe(program))
+        .args(args)
         .creation_flags(0x0800_0000)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
-pub fn set_start_with_windows(enabled: bool, daemon_exe: &Path) {
-    use std::os::windows::process::CommandExt;
-    if enabled {
-        let cmd_val = format!("\"{}\"", daemon_exe.to_string_lossy());
-        let _ = Command::new("reg")
-            .args(["add", RUN_REG_KEY, "/v", RUN_REG_VAL, "/t", "REG_SZ", "/d", &cmd_val, "/f"])
-            .creation_flags(0x0800_0000)
-            .output();
-    } else {
-        let _ = Command::new("reg")
-            .args(["delete", RUN_REG_KEY, "/v", RUN_REG_VAL, "/f"])
-            .creation_flags(0x0800_0000)
-            .output();
+fn delete_legacy_run_value() {
+    let _ = run_hidden(
+        "reg.exe",
+        &["delete", LEGACY_RUN_REG_KEY, "/v", LEGACY_RUN_REG_VAL, "/f"],
+    );
+}
+
+pub fn is_start_with_windows_enabled() -> bool {
+    run_hidden("schtasks.exe", &["query", "/tn", STARTUP_TASK_NAME])
+        || run_hidden(
+            "reg.exe",
+            &["query", LEGACY_RUN_REG_KEY, "/v", LEGACY_RUN_REG_VAL],
+        )
+}
+
+pub fn set_start_with_windows(enabled: bool, daemon_exe: &Path) -> Result<(), String> {
+    if !enabled {
+        let _ = run_hidden(
+            "schtasks.exe",
+            &["delete", "/tn", STARTUP_TASK_NAME, "/f"],
+        );
+        delete_legacy_run_value();
+        return Ok(());
     }
+    let task_cmd = format!("\"{}\"", daemon_exe.to_string_lossy());
+    let created = run_hidden(
+        "schtasks.exe",
+        &[
+            "/create",
+            "/tn",
+            STARTUP_TASK_NAME,
+            "/tr",
+            &task_cmd,
+            "/sc",
+            "onlogon",
+            "/rl",
+            "highest",
+            "/f",
+        ],
+    );
+    if created {
+        delete_legacy_run_value();
+        return Ok(());
+    }
+    if run_hidden(
+        "reg.exe",
+        &[
+            "add",
+            LEGACY_RUN_REG_KEY,
+            "/v",
+            LEGACY_RUN_REG_VAL,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &task_cmd,
+            "/f",
+        ],
+    ) {
+        return Ok(());
+    }
+    Err("Failed to register startup task or Run entry".to_owned())
 }
 
 pub fn copy_file_to_clipboard(file_path: &str) -> bool {
@@ -1150,7 +1213,13 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
             .unwrap_or_else(|_| path.to_path_buf())
     };
     let raw = abs.to_string_lossy();
-    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let unc_fixed;
+    let clean = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        unc_fixed = format!(r"\\{rest}");
+        unc_fixed.as_str()
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw)
+    };
     let wide: Vec<u16> = std::ffi::OsStr::new(clean)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -1170,5 +1239,5 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     if rc == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists() {
         return Ok(());
     }
-    std::fs::remove_file(path).map_err(|e| format!("recycle bin failed (rc={rc}): {e}"))
+    Err(format!("Failed to move {} to Recycle Bin (rc={rc})", path.display()))
 }

@@ -17,7 +17,7 @@
 
 Rewind captures your gameplay in the background using a rolling RAM buffer — and lets you toggle manual game or screen recording anytime — saving crisp, synchronized MP4/MKV clips without cloud accounts, telemetry, or heavy overlays.
 
-**Requirements:** Windows 11 (x64); a GPU with NVIDIA NVENC, AMD AMF, or Intel QuickSync for hardware encoding; ~78 MB daemon working set at 1080p60 HEVC desktop capture (scales with active game motion and buffer length up to 48 MB–4 GB); no admin rights and no kernel driver install.
+**Requirements:** Windows 11 (x64); a GPU with NVIDIA NVENC, AMD AMF, or Intel QuickSync for hardware encoding; ~78 MB daemon working set at 1080p60 HEVC desktop capture (scales with active game motion and buffer length up to 48 MB–4 GB); no kernel driver install; daemon requests UAC elevation so global hotkeys work over elevated games.
 
 **What it is not:** No overlay injection, no game-memory reading, no cloud accounts, no telemetry, no bundled `ffmpeg.exe`; release binaries are currently unsigned.
 
@@ -72,6 +72,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 - **GPU CAS Sharpening** — Optional Contrast-Adaptive Sharpening (`Off` by default; `Light` / `Medium` options), applied on the GPU only when downscaling (`1:1` skipped).
 - **Toggle Manual Game & Screen Recording** — Start/stop continuous recording anytime from the top bar (`Rec`), global hotkey (`F10`), or tray menu with rising/falling start/stop audio chimes. Packets spool directly to disk so long recordings keep RAM usage flat.
 - **Post-Clip Reaction Buffer** — Add `+5s`, `+10s`, or `+15s` after pressing your save hotkey so you never cut off your friends' reactions.
+- **Voice Clip Trigger** — Optional offline keyword spotter (`"Rewind, clip that"`) to save instant replays hands-free.
 - **Hook-Free Game Detection** — Detects active games via foreground window titles and classes (`SetWinEventHook`) only. Never opens game process handles, reads memory, or injects overlay DLLs. Supports custom/ignored game lists and manual `Desktop` capture.
 
 ### Audio, Editing & Sharing
@@ -81,8 +82,8 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.
-- **SQLite Clip Library & Auto-Cleanup** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and automatic cleanup of oldest non-favorite clips at your storage limit.
-- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Toggle Instant Replay**, international layouts, Numpad, media keys), switch UI language (**English**, **Deutsch**, **Greek**), show the running game's cover plus a Rewind badge on Discord Rich Presence (needs a free SteamGridDB API key in **Settings → Personalization**), and update in one click from GitHub Releases.
+- **SQLite Clip Library & Bulk Actions** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, multi-select bulk actions (export to folder, favorite, delete), an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and automatic cleanup of oldest non-favorite clips at your storage limit.
+- **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Add Bookmark**, **Toggle Instant Replay**, international layouts, Numpad, media keys), switch UI language (**English**, **Deutsch**, **Greek**), show the running game's cover plus a Rewind badge on Discord Rich Presence (needs a free SteamGridDB API key in **Settings → Personalization**), and update in one click from GitHub Releases.
 
 ## How Rewind Compares
 

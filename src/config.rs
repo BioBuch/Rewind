@@ -468,6 +468,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub auto_switch_to_game: bool,
     #[serde(default)]
+    pub stretch_clips_16_9: bool,
+    #[serde(default)]
     pub profile_name: String,
     #[serde(default)]
     pub profile_avatar_path: String,
@@ -576,6 +578,7 @@ impl Default for AppConfig {
             suppress_recording_close_prompt: false,
             capture_sharpen: SharpenLevel::Off,
             auto_switch_to_game: false,
+            stretch_clips_16_9: false,
             profile_name: String::new(),
             profile_avatar_path: String::new(),
             custom_game_covers: std::collections::BTreeMap::new(),

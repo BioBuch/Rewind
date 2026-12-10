@@ -3850,6 +3850,54 @@ fn render_settings(
 
                         settings_divider(ui);
 
+                        settings_row(
+                            ui,
+                            UiIcon::Monitor,
+                            accent.color(),
+                            "Clip Aspect Ratio",
+                            "Keep clips in their native aspect ratio or stretch them to 16:9 in the player",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for (is_stretch, label) in [(false, "Keep Original"), (true, "Stretch 16:9")] {
+                                        let active = state.snapshot.config.stretch_clips_16_9 == is_stretch;
+                                        let bg = if active {
+                                            accent.soft_bg()
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                        };
+                                        let stroke_col = if active {
+                                            accent.color()
+                                        } else {
+                                            border_col()
+                                        };
+                                        let txt_col = if active {
+                                            accent.color()
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        let resp = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(label)
+                                                    .size(12.0)
+                                                    .color(txt_col),
+                                            )
+                                            .fill(bg)
+                                            .stroke(Stroke::new(1.0_f32, stroke_col))
+                                            .rounding(Rounding::same(6.0))
+                                            .min_size(Vec2::new(88.0, 26.0)),
+                                        );
+                                        if resp.clicked() && !active {
+                                            state.snapshot.config.stretch_clips_16_9 = is_stretch;
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                });
+                            },
+                        );
+
+                        settings_divider(ui);
+
                         let voice_status = if !state.snapshot.config.voice_clip_enabled {
                             "Off · 0% overhead".to_owned()
                         } else {
@@ -6341,20 +6389,32 @@ fn snap_rect_to_pixels(rect: Rect, ppp: f32) -> Rect {
     )
 }
 
-fn preview_fit_and_filter(avail: Rect, tw: usize, th: usize, ppp: f32) -> (Rect, bool) {
+fn preview_fit_and_filter(
+    avail: Rect,
+    tw: usize,
+    th: usize,
+    ppp: f32,
+    stretch_16_9: bool,
+) -> (Rect, bool) {
     if tw == 0 || th == 0 {
         return (snap_rect_to_pixels(avail, ppp), false);
     }
     let tw_f = tw as f32;
     let th_f = th as f32;
+    let native_ar = tw_f / th_f;
+    let vid_ar = if stretch_16_9 {
+        16.0 / 9.0
+    } else {
+        native_ar
+    };
     let rw = (avail.width() * ppp) / tw_f;
     let rh = (avail.height() * ppp) / th_f;
     let ratio = rw.min(rh);
-    let want_nearest = (ratio - 1.0).abs() <= 0.02;
+    let want_nearest = (!stretch_16_9 || (native_ar - 16.0 / 9.0).abs() < 0.01)
+        && (ratio - 1.0).abs() <= 0.02;
     let draw_sz = if want_nearest {
         Vec2::new(tw_f / ppp, th_f / ppp)
     } else {
-        let vid_ar = tw_f / th_f;
         let box_ar = avail.width() / avail.height().max(1.0);
         if box_ar > vid_ar {
             Vec2::new(avail.height() * vid_ar, avail.height())
@@ -6439,8 +6499,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             }
         }
         if !modal_blocked && ctx.input(|i| i.key_pressed(Key::Delete)) && !state.modal_fullscreen {
-            state.close_clip_modal();
-            state.dispatch_ipc(IpcRequest::DeleteClip { id: clip.id }, now_secs);
+            delete_clip_from_modal(ctx, state, clip.id, next_clip_id, prev_clip_id, now_secs);
             return;
         }
         let mut space_toggled = false;
@@ -6743,6 +6802,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 } else {
                     16.0 / 9.0
                 };
+                let stretch_16_9 = state.snapshot.config.stretch_clips_16_9;
                 let scr_ar = screen.width().max(1.0) / screen.height().max(1.0);
                 let vid_sz = if vid_ar > scr_ar {
                     Vec2::new(screen.width(), screen.width() / vid_ar)
@@ -6751,7 +6811,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 };
                 let (video_rect, want_nearest) = if let Some(ptex) = &state.player_texture {
                     let [tw, th] = ptex.size();
-                    preview_fit_and_filter(screen, tw, th, ppp)
+                    preview_fit_and_filter(screen, tw, th, ppp, stretch_16_9)
                 } else {
                     (snap_rect_to_pixels(Rect::from_center_size(screen.center(), vid_sz), ppp), false)
                 };
@@ -6843,7 +6903,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
 
     let now_unix = rewind::win_ffi::unix_now_secs();
     let mut should_close = false;
-    let mut force_close = false;
+    let mut deleted_in_modal = false;
 
     egui::Area::new(Id::new("clip_modal_overlay"))
         .order(Order::Foreground)
@@ -7147,8 +7207,13 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 .or(modal_thumb.as_ref())
                                 .map(|t| t.size());
                             if let Some(sz) = tex_sz_opt {
-                                let (fit_rect, want_nearest) =
-                                    preview_fit_and_filter(video_rect, sz[0], sz[1], ppp);
+                                let (fit_rect, want_nearest) = preview_fit_and_filter(
+                                    video_rect,
+                                    sz[0],
+                                    sz[1],
+                                    ppp,
+                                    state.snapshot.config.stretch_clips_16_9,
+                                );
                                 if let Some(ptex) = &mut state.player_texture {
                                     if want_nearest != state.player_texture_nearest {
                                         state.player_texture_nearest = want_nearest;
@@ -7360,7 +7425,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                                         state.trim_start_secs = t_snap
                                                             .min((state.trim_end_secs - 0.2).max(0.0));
                                                         if state.player_pos_secs < state.trim_start_secs {
-                                                            state.player_pos_secs = state.trim_start_secs;
                                                             if let Some(dec) = &state.decoder {
                                                                 dec.seek(state.trim_start_secs);
                                                             }
@@ -7392,7 +7456,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                                         state.trim_end_secs = t_snap
                                                             .max((state.trim_start_secs + 0.2).min(dur));
                                                         if state.player_pos_secs > state.trim_end_secs {
-                                                            state.player_pos_secs = state.trim_end_secs;
                                                             if let Some(dec) = &state.decoder {
                                                                 dec.seek(state.trim_end_secs);
                                                             }
@@ -8394,11 +8457,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                         Color32::TRANSPARENT,
                                         del_col,
                                     ) {
-                                        force_close = true;
-                                        state.dispatch_ipc(
-                                            IpcRequest::DeleteClip { id: clip.id },
-                                            now_secs,
-                                        );
+                                        deleted_in_modal = true;
                                     }
                                 });
                             });
@@ -8426,8 +8485,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             }
         });
 
-    if force_close {
-        state.close_clip_modal();
+    if deleted_in_modal {
+        delete_clip_from_modal(ctx, state, clip.id, next_clip_id, prev_clip_id, now_secs);
         return;
     }
     if should_close {
@@ -9061,6 +9120,27 @@ fn modal_action_pill_sized(
             resp.on_hover_text(tip);
         }
         false
+    }
+}
+
+fn delete_clip_from_modal(
+    ctx: &egui::Context,
+    state: &mut RewindUiState,
+    clip_id: i64,
+    next_clip_id: Option<i64>,
+    prev_clip_id: Option<i64>,
+    now_secs: f64,
+) {
+    state.dispatch_ipc(IpcRequest::DeleteClip { id: clip_id }, now_secs);
+    let target_id = next_clip_id.or(prev_clip_id);
+    if let Some(target) = target_id
+        .and_then(|tid| state.snapshot.clips.iter().find(|c| c.id == tid).cloned())
+    {
+        let keep_fs = state.modal_fullscreen;
+        state.open_clip_modal_with_ctx(ctx, &target, now_secs);
+        state.modal_fullscreen = keep_fs;
+    } else {
+        state.close_clip_modal();
     }
 }
 

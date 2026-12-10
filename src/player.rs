@@ -934,24 +934,6 @@ impl Drop for HwVideoReader {
     }
 }
 
-fn commit_u8_pages(buf: &mut [u8]) {
-    if buf.is_empty() {
-        return;
-    }
-    let ptr = buf.as_mut_ptr();
-    let len = buf.len();
-    let mut i = 0_usize;
-    while i < len {
-        unsafe {
-            std::ptr::write_volatile(ptr.add(i), 0);
-        }
-        i += 4096;
-    }
-    unsafe {
-        std::ptr::write_volatile(ptr.add(len - 1), 0);
-    }
-}
-
 pub(crate) fn decode_single_audio_stream(
     path: &Path,
     stream_idx: u32,

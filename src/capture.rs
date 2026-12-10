@@ -61,7 +61,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFSTARTUP_NOSOCKET, MF_EVENT_FLAG_NO_WAIT, MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES,
     MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     MFNominalRange_0_255, MFNominalRange_16_235, MFVideoPrimaries_BT709,
     MFVideoTransferMatrix_BT709,
@@ -471,7 +472,7 @@ impl WgcCapture {
         }
         let _ = frame.Close();
         if let Some(cs) = new_sz {
-            if cs != self.pool_size && cs.Width > 0 && cs.Height > 0 {
+            if cs != self.pool_size && cs.Width >= 320 && cs.Height >= 240 {
                 let _ = self.frame_pool.Recreate(
                     &self.winrt_device,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -544,6 +545,8 @@ pub struct GpuCapturePipeline {
     nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     last_nv12_tex: Option<(usize, ID3D11Texture2D)>,
     has_valid_nv12: bool,
+    has_real_frame: bool,
+    wgc_empty_ticks: u32,
     last_bgra_tex: Option<ID3D11Texture2D>,
     dup_next_attempt_100ns: i64,
     dup_fail_ticks: u32,
@@ -710,7 +713,12 @@ impl GpuCapturePipeline {
                 None
             };
             let (in_w, in_h) = if let Some(w) = &wgc {
-                (w.pool_size.Width as u32, w.pool_size.Height as u32)
+                let (pw, ph) = (w.pool_size.Width as u32, w.pool_size.Height as u32);
+                if pw >= 320 && ph >= 240 {
+                    (pw, ph)
+                } else {
+                    fallback_dims
+                }
             } else if let Some(dup) = &duplication {
                 let desc = dup.GetDesc();
                 let w = desc.ModeDesc.Width;
@@ -927,6 +935,8 @@ impl GpuCapturePipeline {
                 nv12_pool,
                 last_nv12_tex: None,
                 has_valid_nv12: false,
+                has_real_frame: false,
+                wgc_empty_ticks: 0,
                 last_bgra_tex: None,
                 dup_next_attempt_100ns: 0,
                 dup_fail_ticks: 0,
@@ -1067,7 +1077,10 @@ impl GpuCapturePipeline {
                     let (copied, dims) = w.capture_latest(|src| {
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         src.GetDesc(&mut desc);
-                        if desc.Width > 0 && desc.Height > 0 && (desc.Width != self.in_width || desc.Height != self.in_height) {
+                        if desc.Width < 320 || desc.Height < 240 {
+                            return false;
+                        }
+                        if desc.Width != self.in_width || desc.Height != self.in_height {
                             self.rebuild_video_processor_for_input(desc.Width, desc.Height);
                             if self.reinit_pending {
                                 return false;
@@ -1092,6 +1105,22 @@ impl GpuCapturePipeline {
                     observed_dims = dims;
                 }
                 self.wgc = wgc;
+                if got_new_frame {
+                    self.has_real_frame = true;
+                    self.wgc_empty_ticks = 0;
+                } else {
+                    self.wgc_empty_ticks = self.wgc_empty_ticks.saturating_add(1);
+                    if !self.has_real_frame && self.wgc_empty_ticks >= self.fps.max(30) {
+                        crate::log::warn(
+                            "capture",
+                            "WGC produced no frames after 1s; falling back to DXGI desktop duplication",
+                        );
+                        self.wgc = None;
+                        self.wgc_empty_ticks = 0;
+                        self.dup_fail_ticks = 0;
+                        self.dup_next_attempt_100ns = 0;
+                    }
+                }
                 if let Some(h) = self.target_hwnd {
                     if !crate::game_detector::is_window_alive(h) {
                         self.reinit_pending = true;
@@ -1113,7 +1142,7 @@ impl GpuCapturePipeline {
                     }
                 }
 
-                let wait_ms = if !self.has_valid_nv12 && self.last_bgra_tex.is_none() {
+                let wait_ms = if !self.has_real_frame {
                     25
                 } else {
                     0
@@ -1175,11 +1204,14 @@ impl GpuCapturePipeline {
             }
 
             if let Some((nw, nh)) = observed_dims {
-                if nw > 0 && nh > 0 && (nw != self.in_width || nh != self.in_height) {
+                if nw >= 320 && nh >= 240 && (nw != self.in_width || nh != self.in_height) {
                     self.rebuild_video_processor_for_input(nw, nh);
                 }
             }
 
+            if got_new_frame {
+                self.has_real_frame = true;
+            }
             if self.reinit_pending {
                 if let Some((slot, _)) = direct_nv12.take() {
                     self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
@@ -1201,7 +1233,9 @@ impl GpuCapturePipeline {
                         if let Some(src) = self.last_bgra_tex.clone() {
                             if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(&src, slot) {
                                 self.last_nv12_tex = Some((slot, nv_tex.clone()));
-                                self.has_valid_nv12 = true;
+                                if self.has_real_frame {
+                                    self.has_valid_nv12 = true;
+                                }
                                 Some((nv_tex, Some(slot)))
                             } else {
                                 self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
@@ -2009,6 +2043,7 @@ unsafe fn create_hardware_encoder_mft(
         VideoCodec::Av1 => 0_u32,
     };
     let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+    let _ = out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
     let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
     let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
     let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
@@ -2045,6 +2080,7 @@ unsafe fn create_hardware_encoder_mft(
             in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h)).ok()?;
             in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).ok()?;
             in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2).ok()?;
+            let _ = in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
             if stamped {
                 let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
                 let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);

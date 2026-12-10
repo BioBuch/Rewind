@@ -1169,6 +1169,10 @@ fn build_video_stsd(
     entry[74..76].copy_from_slice(&24_u16.to_be_bytes());
     entry[76..78].copy_from_slice(&(-1_i16).to_be_bytes());
     entry.extend_from_slice(&cfg_box);
+    let mut pasp = Vec::with_capacity(8);
+    pasp.extend_from_slice(&1_u32.to_be_bytes());
+    pasp.extend_from_slice(&1_u32.to_be_bytes());
+    entry.extend_from_slice(&box_bytes(*b"pasp", &pasp));
 
     let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
     stsd.extend_from_slice(&box_bytes(sample_tag, &entry));
@@ -1278,6 +1282,36 @@ fn build_aac_stsd(asc: &[u8]) -> Vec<u8> {
     let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
     stsd.extend_from_slice(&box_bytes(*b"mp4a", &entry));
     box_bytes(*b"stsd", &stsd)
+}
+
+fn ensure_video_stsd_pasp(stsd_box: &[u8]) -> Vec<u8> {
+    if stsd_box.len() < 102 || &stsd_box[4..8] != b"stsd" || be_u32(stsd_box, 12) != 1 {
+        return stsd_box.to_vec();
+    }
+    let entry_size = be_u32(stsd_box, 16) as usize;
+    if entry_size < 86 || 16 + entry_size > stsd_box.len() {
+        return stsd_box.to_vec();
+    }
+    let children = &stsd_box[102..16 + entry_size];
+    for (tag, _) in iter_boxes(children) {
+        if &tag == b"pasp" {
+            return stsd_box.to_vec();
+        }
+    }
+    let mut pasp = Vec::with_capacity(8);
+    pasp.extend_from_slice(&1_u32.to_be_bytes());
+    pasp.extend_from_slice(&1_u32.to_be_bytes());
+    let pasp_box = box_bytes(*b"pasp", &pasp);
+
+    let mut out = Vec::with_capacity(stsd_box.len() + pasp_box.len());
+    out.extend_from_slice(&stsd_box[..16 + entry_size]);
+    out.extend_from_slice(&pasp_box);
+    out.extend_from_slice(&stsd_box[16 + entry_size..]);
+    let new_stsd_size = (be_u32(&out, 0) + pasp_box.len() as u32).to_be_bytes();
+    let new_entry_size = (entry_size as u32 + pasp_box.len() as u32).to_be_bytes();
+    out[0..4].copy_from_slice(&new_stsd_size);
+    out[16..20].copy_from_slice(&new_entry_size);
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2390,6 +2424,7 @@ pub fn edit_mp4_lossless(
         let tr = &tracks[t_idx];
         let dur_ms = ((ticks_out * movie_timescale as u64) / tr.timescale as u64).max(1) as u32;
         if tr.is_video {
+            let stsd_with_pasp = ensure_video_stsd_pasp(&tr.stsd_box);
             moov_body.extend_from_slice(&build_video_trak(
                 next_tid,
                 dur_ms,
@@ -2397,7 +2432,7 @@ pub fn edit_mp4_lossless(
                 ticks_out as u32,
                 out_w,
                 out_h,
-                &tr.stsd_box,
+                &stsd_with_pasp,
                 &samples_out,
             ));
             next_tid += 1;
@@ -2463,4 +2498,25 @@ pub fn edit_mp4_lossless(
     }
     tmp_guard.0 = None;
     probe_mp4_metadata(dst_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_video_stsd_pasp_injects_only_when_missing() {
+        let with_pasp = build_video_stsd(VideoCodec::Av1, 1920, 1080, &[], &[], &[]);
+        assert_eq!(ensure_video_stsd_pasp(&with_pasp), with_pasp);
+
+        // Build an stsd without the trailing 16-byte pasp box.
+        let mut without_pasp = with_pasp[..with_pasp.len() - 16].to_vec();
+        let stsd_sz = (be_u32(&without_pasp, 0) - 16).to_be_bytes();
+        let entry_sz = (be_u32(&without_pasp, 16) - 16).to_be_bytes();
+        without_pasp[0..4].copy_from_slice(&stsd_sz);
+        without_pasp[16..20].copy_from_slice(&entry_sz);
+
+        let fixed = ensure_video_stsd_pasp(&without_pasp);
+        assert_eq!(fixed, with_pasp);
+    }
 }

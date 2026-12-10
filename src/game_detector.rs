@@ -154,17 +154,6 @@ pub fn capture_mode_token(hwnd: Option<isize>) -> i32 {
     if !is_window_alive(h) {
         return 0;
     }
-    unsafe {
-        let w = HWND(h as *mut _);
-        if !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(w).as_bool()
-            || windows::Win32::UI::WindowsAndMessaging::IsIconic(w).as_bool()
-        {
-            return 1;
-        }
-        if is_window_fullscreen(w) {
-            return 1;
-        }
-    }
     2
 }
 

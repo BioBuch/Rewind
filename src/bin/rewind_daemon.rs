@@ -1966,9 +1966,10 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             cached_hwnd,
             rewind::game_detector::capture_mode_token(cached_hwnd),
         );
-        let format_changed = active_video_cfg
-            .as_ref()
-            .is_some_and(|prev| (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.fps.as_u32(), cfg.codec));
+        let format_changed = active_video_cfg.as_ref().is_some_and(|prev| {
+            (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.fps.as_u32(), cfg.codec)
+                || prev.10 != cached_hwnd
+        });
         let vid_retry_due = last_video_retry.elapsed() >= Duration::from_secs(2);
         if (pipeline.is_none() && vid_retry_due) || active_video_cfg != Some(vid_cfg) {
             drop(pipeline.take());

@@ -55,7 +55,7 @@ use rewind::game_detector::{
     detect_foreground_game, install_foreground_hook, is_window_alive, take_foreground_changed,
 };
 use rewind::ipc::{
-    run_pipe_server, send_request, DaemonEvent, DaemonSnapshot, IpcRequest, IpcResponse, PIPE_NAME,
+    run_pipe_server, DaemonEvent, DaemonSnapshot, IpcRequest, IpcResponse, PIPE_NAME,
 };
 use rewind::library::{
     import_external_clips, scan_external_clip_sources, total_disk_usage_bytes, ClipLibrary,
@@ -144,7 +144,7 @@ fn apply_encode_budget(
     if let Ok(mut sink) = g.packet_sink.lock() {
         sink.keep_replay = new_cfg.replay_on;
         sink.ring_buffer.set_budget(
-            new_cfg.clip_length.seconds(),
+            new_cfg.total_replay_window_secs(),
             new_cfg.ring_buffer_budget_bytes(),
         );
         if stream_changed {
@@ -314,9 +314,19 @@ impl DaemonCore {
         };
         let _ = library.sync_folder(Path::new(&config.clips_folder));
         let _ = library.purge_expired_deletes(unix_now_secs(), 0);
+        if let Ok(entries) = std::fs::read_dir(Path::new(&config.clips_folder)) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with(".recording_") && name.ends_with(".spool") {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
 
         let ring_cap_bytes = config.ring_buffer_budget_bytes();
-        let ring_buffer = CompressedRingBuffer::new(config.clip_length.seconds(), ring_cap_bytes);
+        let ring_buffer = CompressedRingBuffer::new(config.total_replay_window_secs(), ring_cap_bytes);
         let audio_outputs = enumerate_output_devices();
         let audio_inputs = enumerate_input_devices();
         let active_audio_apps = enumerate_active_audio_apps();
@@ -558,9 +568,20 @@ fn trigger_save_clip(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
         return Ok(format!("Saving clip in {post_secs}s..."));
     }
 
-    let res = save_clip_immediate(core, true);
-    drop(save_guard);
-    res
+    if let Ok(mut g) = core.lock() {
+        g.clip_flash_counter += 1;
+    }
+    play_clip_chime();
+    let core_bg = core.clone();
+    thread::spawn(move || {
+        let _guard = save_guard;
+        if let Err(err) = save_clip_immediate(&core_bg, false) {
+            if let Ok(mut g) = core_bg.lock() {
+                g.push_event(format!("Save failed: {err}"));
+            }
+        }
+    });
+    Ok("Saving clip...".to_owned())
 }
 
 fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Result<String, String> {
@@ -590,11 +611,12 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
         )
     };
 
+    let window_secs = cfg.total_replay_window_secs();
     let mut packets = packet_sink
         .lock()
         .map_err(|_| "Packet sink lock poisoned".to_owned())?
         .ring_buffer
-        .snapshot_from_nearest_idr(cfg.clip_length.seconds());
+        .snapshot_from_nearest_idr(window_secs);
 
     if play_feedback {
         play_clip_chime();
@@ -610,7 +632,7 @@ fn save_clip_immediate(core: &Arc<Mutex<DaemonCore>>, play_feedback: bool) -> Re
             if let Ok(sink) = packet_sink.lock() {
                 packets = sink
                     .ring_buffer
-                    .snapshot_from_nearest_idr(cfg.clip_length.seconds());
+                    .snapshot_from_nearest_idr(window_secs);
                 if packets
                     .iter()
                     .any(|p| p.track == PacketTrack::Video && p.is_idr_keyframe)
@@ -948,13 +970,11 @@ fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
     }
 
     let target = if let Some(game) = &g.active_game {
-        game.clone()
+        (game.clone(), false)
     } else if let Some(src) = &g.manual_source {
-        src.clone()
+        (src.clone(), false)
     } else {
-        g.manual_source = Some("Desktop".to_owned());
-        g.recording_forced_desktop = true;
-        "Desktop".to_owned()
+        ("Desktop".to_owned(), true)
     };
 
     let clips_dir = PathBuf::from(&g.config.clips_folder);
@@ -972,6 +992,11 @@ fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
     let spool_path = clips_dir
         .join(format!(".recording_{}_{seq}.spool", unix_now_secs()));
     let spooler = RecordingSpooler::start(spool_path)?;
+    if target.1 {
+        g.manual_source = Some("Desktop".to_owned());
+        g.recording_forced_desktop = true;
+    }
+    let target = target.0;
     if let Ok(mut sink) = g.packet_sink.lock() {
         sink.recording_spooler = Some(spooler);
         sink.recording_active.store(true, Ordering::Relaxed);
@@ -1112,6 +1137,9 @@ fn handle_ipc_request(
                 g.manual_source = None;
             }
             let folder_changed = g.config.clips_folder != new_cfg.clips_folder;
+            let quota_changed = folder_changed
+                || g.config.max_storage_gb != new_cfg.max_storage_gb
+                || g.config.auto_delete_oldest != new_cfg.auto_delete_oldest;
             let video_stream_changed = g.config.resolution != new_cfg.resolution
                 || g.config.fps != new_cfg.fps
                 || g.config.codec != new_cfg.codec;
@@ -1123,7 +1151,7 @@ fn handle_ipc_request(
             if let Ok(mut sink) = g.packet_sink.lock() {
                 sink.keep_replay = new_cfg.replay_on;
                 sink.ring_buffer
-                    .set_budget(new_cfg.clip_length.seconds(), new_cfg.ring_buffer_budget_bytes());
+                    .set_budget(new_cfg.total_replay_window_secs(), new_cfg.ring_buffer_budget_bytes());
                 if video_stream_changed {
                     sink.ring_buffer.clear();
                 }
@@ -1135,24 +1163,18 @@ fn handle_ipc_request(
                 || g.config.voice_clip_phrase != new_cfg.voice_clip_phrase
                 || g.config.mic_device != new_cfg.mic_device
                 || g.config.language != new_cfg.language;
-            g.config = new_cfg;
-            let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
-            if prev_start_win != new_start_win {
-                if let Ok(exe) = std::env::current_exe() {
-                    if let Err(e) = set_start_with_windows(new_start_win, &exe) {
-                        g.push_event(e);
-                    }
-                }
-            }
+            g.config = new_cfg.clone();
             if folder_changed {
                 if let Err(e) = g.library.sync_folder(Path::new(&g.config.clips_folder)) {
                     g.push_event(e);
                 }
             }
-            let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
-            let clips_root = PathBuf::from(&g.config.clips_folder);
-            let auto_del = g.config.auto_delete_oldest;
-            let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del, None);
+            if quota_changed {
+                let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
+                let clips_root = PathBuf::from(&g.config.clips_folder);
+                let auto_del = g.config.auto_delete_oldest;
+                let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del, None);
+            }
             g.clips_dirty = true;
 
             if new_accent != prev_accent {
@@ -1182,6 +1204,16 @@ fn handle_ipc_request(
                 }
             }
             drop(g);
+            let _ = new_cfg.save_to_dir(&AppConfig::app_data_dir());
+            if prev_start_win != new_start_win {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Err(e) = set_start_with_windows(new_start_win, &exe) {
+                        if let Ok(mut g) = core.lock() {
+                            g.push_event(e);
+                        }
+                    }
+                }
+            }
             if voice_changed {
                 sync_voice_trigger(core);
             }
@@ -1686,8 +1718,12 @@ fn run_audio_capture_loop(
     };
 
     let mut audio_mgr = AudioCaptureManager::new();
-    let mut last_cfg_refresh = Instant::now() - Duration::from_secs(1);
-    let mut last_idle_app_scan = Instant::now() - Duration::from_secs(5);
+    let mut last_cfg_refresh = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut last_idle_app_scan = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
     let mut cached_should_capture = false;
     let mut cached_cfg: Option<AppConfig> = None;
 
@@ -1826,10 +1862,16 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         Option<isize>,
         i32,
     )> = None;
-    let mut last_video_retry = Instant::now() - Duration::from_secs(35);
-    let mut last_reinit_at = Instant::now() - Duration::from_secs(5);
+    let mut last_video_retry = Instant::now()
+        .checked_sub(Duration::from_secs(35))
+        .unwrap_or_else(Instant::now);
+    let mut last_reinit_at = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
 
-    let mut last_cfg_refresh = Instant::now() - Duration::from_secs(1);
+    let mut last_cfg_refresh = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
     let mut cached_should_capture = false;
     let mut cached_recording_active = false;
     let mut cached_cfg: Option<AppConfig> = None;
@@ -1927,7 +1969,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         let format_changed = active_video_cfg
             .as_ref()
             .is_some_and(|prev| (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.fps.as_u32(), cfg.codec));
-        let vid_retry_due = last_video_retry.elapsed() >= Duration::from_secs(30);
+        let vid_retry_due = last_video_retry.elapsed() >= Duration::from_secs(2);
         if (pipeline.is_none() && vid_retry_due) || active_video_cfg != Some(vid_cfg) {
             drop(pipeline.take());
             if let Ok(mut sink) = packet_sink.lock() {
@@ -1935,7 +1977,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                     sink.ring_buffer.clear();
                 }
                 sink.ring_buffer
-                    .set_budget(cfg.clip_length.seconds(), cfg.ring_buffer_budget_bytes());
+                    .set_budget(cfg.total_replay_window_secs(), cfg.ring_buffer_budget_bytes());
                 sink.ring_buffer.preallocate();
                 sink.sync_stats();
             }
@@ -2114,7 +2156,7 @@ fn dispatch_hotkey_action(id: i32) {
     let epoch = HOTKEY_EPOCH.get_or_init(Instant::now);
     let now_ms = epoch.elapsed().as_millis() as u64 + 1;
     let prev_ms = LAST_HOTKEY_MS[slot_idx].load(Ordering::Acquire);
-    if now_ms.saturating_sub(prev_ms) < 250 {
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 250 {
         return;
     }
     if LAST_HOTKEY_MS[slot_idx]
@@ -2261,6 +2303,27 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
             let was_down = ks.down[vk as usize];
             ks.down[vk as usize] = true;
             if !was_down {
+                let mut async_mods = 0_u32;
+                unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                    if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+                        async_mods |= MOD_SHIFT.0;
+                    }
+                    if (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                        async_mods |= MOD_CONTROL.0;
+                    }
+                    if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+                        async_mods |= MOD_ALT.0;
+                    }
+                    if ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16
+                        | GetAsyncKeyState(VK_RWIN.0 as i32) as u16)
+                        & 0x8000)
+                        != 0
+                    {
+                        async_mods |= MOD_WIN.0;
+                    }
+                }
+                ks.mods &= async_mods;
                 if let Some(bindings) = RAW_HOTKEY_BINDINGS.get() {
                     if let Ok(list) = bindings.lock() {
                         for &(id, req_mods, req_vk) in list.iter() {
@@ -2799,7 +2862,6 @@ fn main() {
     }
 
     stop.store(true, Ordering::Release);
-    let _ = send_request(&IpcRequest::GetSnapshot);
     let _ = cap_thread.join();
     let _ = fg_thread.join();
     if let Ok(mut g) = core.lock() {

@@ -1076,6 +1076,10 @@ fn run_sapi_worker(
         }
 
         let _ = phrase;
+        if sapi_event.is_invalid() {
+            set_status(&status, "Speech event handle unavailable");
+            return;
+        }
         set_status(&status, "Listening for \"Rewind, clip that\" / \"Rewind, clip it\"");
         let mut gate = VoiceTriggerGate::new_for_lang(language);
         let handles = [HANDLE(stop_event_raw as *mut _), sapi_event];

@@ -1004,11 +1004,7 @@ pub(crate) fn decode_single_audio_stream_window(
         };
         let est_bytes = ((span_hint * 48_000.0 * 4.0) as usize).clamp(48_000 * 4, max_pcm_bytes);
         let mut out = Vec::new();
-        if out.try_reserve_exact(est_bytes).is_ok() {
-            out.resize(est_bytes, 0);
-            commit_u8_pages(&mut out);
-            out.clear();
-        }
+        let _ = out.try_reserve_exact(est_bytes);
 
     loop {
             if cancel.load(Ordering::Acquire) {
@@ -1226,13 +1222,15 @@ fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<
         let start_skip = if has_master && audio_indices.len() >= 2 { 1 } else { 0 };
         let stem_count = audio_indices.len().saturating_sub(start_skip);
         let multi = stem_count > 1;
-        let mut out = Vec::new();
-        for (ord, aud_idx) in audio_indices.into_iter().skip(start_skip).enumerate() {
-            if cancel.load(Ordering::Acquire) {
-                break;
-            }
-            if let Some(track_pcm) = decode_single_audio_stream(path, aud_idx, dur_hint, cancel) {
-                let probed_name = mp4_names.get(ord + start_skip).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let track_specs: Vec<(usize, u32, String)> = audio_indices
+            .into_iter()
+            .skip(start_skip)
+            .enumerate()
+            .map(|(ord, aud_idx)| {
+                let probed_name = mp4_names
+                    .get(ord + start_skip)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
                 let label = if let Some(name) = probed_name {
                     if name.eq_ignore_ascii_case("Rewind Audio") {
                         if !multi {
@@ -1256,17 +1254,57 @@ fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<
                 } else {
                     format!("Audio {}", ord + 1)
                 };
-                let peaks = compute_waveform_peaks(&track_pcm, 128);
-                out.push(PreloadedAudioTrack {
-                    info: AudioTrackInfo {
-                        track_idx: ord,
-                        label,
-                        peaks,
-                    },
-                    pcm: track_pcm,
-                });
+                (ord, aud_idx, label)
+            })
+            .collect();
+
+        let mut decoded: Vec<Option<PreloadedAudioTrack>> =
+            (0..track_specs.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(track_specs.len());
+            for &(ord, aud_idx, ref label) in &track_specs {
+                let lbl = label.clone();
+                handles.push(scope.spawn(move || {
+                    if cancel.load(Ordering::Acquire) {
+                        return (ord, None);
+                    }
+                    let t_com = windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_MULTITHREADED,
+                    )
+                    .is_ok();
+                    let t_mf = MFStartup(MF_VERSION, 0).is_ok();
+                    let res = decode_single_audio_stream(path, aud_idx, dur_hint, cancel).map(
+                        |track_pcm| {
+                            let peaks = compute_waveform_peaks(&track_pcm, 128);
+                            PreloadedAudioTrack {
+                                info: AudioTrackInfo {
+                                    track_idx: ord,
+                                    label: lbl,
+                                    peaks,
+                                },
+                                pcm: track_pcm,
+                            }
+                        },
+                    );
+                    if t_mf {
+                        let _ = MFShutdown();
+                    }
+                    if t_com {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                    (ord, res)
+                }));
             }
-        }
+            for h in handles {
+                if let Ok((ord, Some(track))) = h.join() {
+                    if let Some(slot) = decoded.get_mut(ord) {
+                        *slot = Some(track);
+                    }
+                }
+            }
+        });
+        let out: Vec<PreloadedAudioTrack> = decoded.into_iter().flatten().collect();
         let _ = MFShutdown();
         if com_ok {
             windows::Win32::System::Com::CoUninitialize();
@@ -2468,7 +2506,11 @@ fn nv12_to_full_color_image(
     pool: &FrameBufferPool,
 ) -> ColorImage {
     let stride_u = (stride as usize).max(src_w as usize).max(1);
-    let plane_h = ((raw.len() * 2) / (3 * stride_u)).max(coded_h as usize).max(src_h as usize);
+    let plane_h = if coded_h > src_h {
+        coded_h as usize
+    } else {
+        ((raw.len() * 2) / (3 * stride_u)).max(src_h as usize)
+    };
     let uv_base = stride_u * plane_h;
     let wu = src_w as usize;
     let hu = src_h as usize;

@@ -60,7 +60,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 | Recording 1080p60 | not measured on this machine | not measured | dropped frames/min not measured here |
 | UI open (library idle) / closed | 134.0 MB / 195.1 MB -> 0 MB | 1.40% of 1 core | `ui_playback.csv` (active playback not measured) |
 
-- **Ring buffer budget (`clip_mb × 1.15 + audio + 16 MB`, clamped `48 MB–4 GB`) at default 1080p60 HEVC CQP 19:** `15 s` = `142 MB`, `30 s` = `270 MB`, `1 min` = `525 MB`, `2 min` = `1037 MB`, `5 min` = `2567 MB`.
+- **Ring buffer budget (`clip_mb × 3.00` CQP / `1.15` CBR + audio + 16 MB, clamped `48 MB–4 GB`) at default 1080p60 HEVC CQP 19.**
 - **Encoder probe (`AMD Radeon RX 580X`):** `282.0 MP/s` (`HEVC` + `H.264` hardware supported, `AV1` unsupported; supports 1080p120; 4K120 not verified on this machine).
 - **Release binaries:** `rewind.exe` `8.1 MB` (`8,469,504` B), `rewind-daemon.exe` `5.2 MB` (`5,489,152` B).
 
@@ -73,7 +73,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 - **Toggle Manual Game & Screen Recording** — Start/stop continuous recording anytime from the top bar (`Rec`), global hotkey (`F10`), or tray menu with rising/falling start/stop audio chimes. Packets spool directly to disk so long recordings keep RAM usage flat.
 - **Post-Clip Reaction Buffer** — Add `+5s`, `+10s`, or `+15s` after pressing your save hotkey so you never cut off your friends' reactions.
 - **Voice Clip Trigger** — Optional offline keyword spotter (`"Rewind, clip that"`) to save instant replays hands-free.
-- **Hook-Free Game Detection** — Detects active games via foreground window titles and classes (`SetWinEventHook`) only. Never opens game process handles, reads memory, or injects overlay DLLs. Supports custom/ignored game lists and manual `Desktop` capture.
+- **Hook-Free Game Detection** — Detects active games via foreground window titles, classes, and process names (`SetWinEventHook`) only. Never opens game process handles, reads memory, or injects overlay DLLs. Includes a **Running apps** dropdown picker (with UWP support) for Recognized/Ignored lists and manual `Desktop` capture.
 
 ### Audio, Editing & Sharing
 - **Mixed Audio + Opt-In Multi-Track Stems** — Captures WASAPI system loopback and microphone into a single mixed track (`Rewind Mix`) by default for consistent playback across Discord and players, with opt-in separate stems in **Settings → Audio**, independent volume sliders, and global mic-mute hotkey (`Ctrl+M`).
@@ -82,7 +82,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 
 ### Library, Design & Zero Bloat
 - **Split Tray Daemon + Ephemeral UI** — Pure Rust + `egui` with no Electron, Chromium, Overwolf, or bundled `ffmpeg.exe`. Closing the window exits the UI completely (`0 MB` UI RAM) while the tray daemon stays active.
-- **SQLite Clip Library & Bulk Actions** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, multi-select bulk actions (export to folder, favorite, delete), an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and automatic cleanup of oldest non-favorite clips at your storage limit.
+- **SQLite Clip Library & Bulk Actions** — Auto-generated thumbnails, per-game folders, search, sorting, favorites, collections, multi-select bulk actions (export to folder, favorite, delete), an 8-second **Undo Delete** (sends purged clips to the Windows Recycle Bin), and **Unlimited** storage by default (with optional `50–500 GB` auto-cleanup cap).
 - **Custom Looks, Game Covers, Hotkeys & Discord RPC** — Set a custom wallpaper with blur/brightness and auto-extracted accent colors, upload custom `Your Games` covers or pull official SteamGridDB game covers + icons, bind layout-independent Win32 hotkeys (including **Add Bookmark**, **Toggle Instant Replay**, international layouts, Numpad, media keys), switch UI language (**English**, **Deutsch**, **Greek**), show the running game's cover plus a Rewind badge on Discord Rich Presence (needs a free SteamGridDB API key in **Settings → Personalization**), and update in one click from GitHub Releases.
 
 ## How Rewind Compares

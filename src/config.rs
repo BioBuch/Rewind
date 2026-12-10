@@ -554,7 +554,7 @@ impl Default for AppConfig {
             hotkey_toggle_recording: default_hotkey_toggle_recording(),
             hotkey_toggle_replay: default_hotkey_toggle_replay(),
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
-            max_storage_gb: 100,
+            max_storage_gb: 0,
             auto_delete_oldest: false,
             accent_color: AccentColor::Blue,
             replay_on: true,
@@ -637,7 +637,7 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if cfg.clips_folder.trim().is_empty() {
         cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
     }
-    if cfg.max_storage_gb < 10 {
+    if cfg.max_storage_gb != 0 && cfg.max_storage_gb < 10 {
         cfg.max_storage_gb = 10;
     }
     cfg.clip_post_buffer_secs = match cfg.clip_post_buffer_secs {
@@ -721,15 +721,17 @@ impl AppConfig {
 
         let json_path = dir.join("config.json");
         let mut json_err: Option<String> = None;
-        match fs::read_to_string(&json_path) {
-            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
-                Ok(cfg) => return normalize_loaded_config(cfg),
-                Err(e) => json_err = Some(e.to_string()),
-            },
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                json_err = Some(e.to_string());
+        if toml_err.is_none() {
+            match fs::read_to_string(&json_path) {
+                Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                    Ok(cfg) => return normalize_loaded_config(cfg),
+                    Err(e) => json_err = Some(e.to_string()),
+                },
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    json_err = Some(e.to_string());
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
 
         let unix = std::time::SystemTime::now()
@@ -804,12 +806,21 @@ impl AppConfig {
             }
             RateControl::Cbr => self.bitrate_mbps as f32,
         };
-        ((effective_mbps * self.clip_length.seconds() as f32) / 8.0).round() as u32
+        let total_secs = self.total_replay_window_secs() as f32;
+        ((effective_mbps * total_secs) / 8.0).round() as u32
+    }
+
+    pub fn total_replay_window_secs(&self) -> u32 {
+        let post = match self.clip_post_buffer_secs {
+            5 | 10 | 15 => self.clip_post_buffer_secs,
+            _ => 0,
+        };
+        self.clip_length.seconds().saturating_add(post)
     }
 
     pub fn ring_buffer_budget_bytes(&self) -> usize {
         let clip_mb = self.estimated_clip_mb() as u64;
-        let audio_mb = (self.clip_length.seconds() as u64 * 384) / 1024;
+        let audio_mb = (self.total_replay_window_secs() as u64 * 384) / 1024;
         let headroom_pct = match self.rate_control {
             RateControl::Cqp => 300,
             RateControl::Cbr => 125,

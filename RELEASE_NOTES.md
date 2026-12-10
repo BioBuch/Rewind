@@ -1,22 +1,19 @@
-# Rewind v1.4.5
+# Rewind v1.5.0
 
 ## What's New
 
 ### Highlights
-- **Global Mic Status Pill & Audio Chimes**: Added a clickable `Mic On` / `Mic Muted` pill in the top bar with rising/falling audio chimes (`440 Hz <-> 659.25 Hz`), silent config updates (no `"Settings applied"` toast), and `250 ms` UI polling so global mic hotkey toggles reflect right away.
-- **Clip Cards & Matching Player Design**: Polished clip cards with soft drop shadows, thumbnail bottom vignettes, hairline borders, and cleaner default titles, and updated the clip player modal (`10px` rounding, `card_bg`, game icon + relative-time header pill, matching video frame) to match the clip cards.
-- **Full Replay Length in Fast-Motion CQP Games**: Raised CQP ring buffer byte headroom (`115% -> 300%`) so high-bitrate games like Rocket League keep the full configured replay duration instead of evicting down to 10–20 seconds.
-- **Bloxstrap & Fishstrap Detection Fix**: Excluded `bloxstrap` and `fishstrap` launcher/splash windows from game detection so Rewind locks onto `RobloxPlayerBeta.exe` instead of reverting to Desktop.
+- **1:1 Color Accuracy Across All GPUs**: Fixed D3D11 VideoProcessor `Nominal_Range` bitfield (`0–255` vs `16–235`), matched MFT input/output range on fallback, and enabled BT.709 color tags for AMD AMF alongside NVIDIA NVENC and Intel QuickSync — zero performance overhead.
+- **4-Step Beginner Onboarding & Quick Tour**: Rebuilt first-run setup with GPU/Mic status, 4 capture presets (`Lite`, `Balanced`, `High`, `Max`), Hotkey presets (`Rewind`, `ShadowPlay`, `Medal`), Personalization, external clip import, and `Start Quick Tour`.
+- **Running Apps Picker in Game Detection**: Added a `Running apps` dropdown (with window title, `.exe`, UWP child PID resolution, and `Active` / `In Recognized` / `In Ignored` status) to both Recognized and Ignored lists, plus `.exe` process-name matching.
+- **Unlimited Storage by Default**: Set **Maximum Storage Limit** default to **Unlimited** (`∞` at the right end of the slider) and smoothly faded out the sidebar storage ring when Unlimited is active.
 
-### Capture, Media & Playback Fixes
-- **Capture & Audio**: Fixed NV12 slot double-allocation race on capture resize, mirrored silent mono mic channels, added retry for empty voice/music audio streams, and fixed `save_clip_immediate` fallback target and dimensions.
-- **Remux, Transcode & Player**: Fixed in-place MP4 trim sharing violations on Windows, routed `9:16` trims away from lossless remux, synced segment/audio offsets on multi-cut MP4 edits, decoded only the `[start, end]` audio window for Discord `< 20 MB` exports, aborted stale seeks during scrubbing, fixed `SyncMfReader` RGB32 byte-stride handling, and fixed COM `CoUninitialize` cleanup.
-- **Voice Trigger**: Kept microphone retry active on startup failure, fixed SAPI `WAIT_FAILED` spin, freed `ev.lParam` for all SAPI events, and supported cancelling `tar.bz2` downloads on stop.
-- **UI & Translations**: Fixed `PickFolder` blocking the UI thread (`3s -> 120s` async), blocked top-bar raw clicks and `Escape`/`F`/`Delete`/`Space` behind modal confirmation overlays, cached failed avatar decodes, added `WidgetInfo` accessibility labels, and completed German (`de`) and Greek (`el`) translations for onboarding, tour, close notice, and mic pill.
-
-### Security & System Hardening
-- **IPC & Installer**: Restricted named-pipe client checks to canonical install-directory executables, cancelled pending `OVERLAPPED` I/O before stack cleanup on pipe stop/timeout, resolved system tools (`curl.exe`, `tar.exe`, `reg.exe`, `schtasks.exe`, `taskkill.exe`, `powershell.exe`) via `System32`, replaced `cmd.exe /C` uninstaller string interpolation with PowerShell `-LiteralPath`, added `HKCU\...\Run` startup fallback, and removed permanent `remove_file` fallback from Recycle Bin deletion.
-- **Updater & Icons**: Rejected `@` userinfo and invalid ports in GitHub release URLs, enforced `--proto =https --proto-redir =https`, prioritized exact installer checksum matches, and allowed `discord.com` / `cdn.discordapp.com` icon fetches.
+### Smoothness, Capture & Playback Fixes
+- **First-Press `F8` Hotkey & Stuck Modifiers**: Fixed `dispatch_hotkey_action` dropping the very first hotkey press and reconciled `RawKeyState` modifiers against `GetAsyncKeyState` so UAC / `Win+L` never leaves hotkeys stuck.
+- **Full `2:05` / `2:15` Post-Buffer Clips**: Sized ring-buffer window using `clip_length + clip_post_buffer_secs` so `+5s`/`+10s`/`+15s` reactions are never truncated.
+- **Recording & A/V Sync**: Cleaned up orphaned `.recording_*.spool` files on daemon startup, fixed A/V desync on frame-0 drops and `>2s` frame gaps, and fixed `mix_pcm_layers` volume attenuation when extra stems are quiet.
+- **UI & Clip Editor**: Offloaded immediate saves, folder moves, and wallpaper/avatar decode+blur off lock/UI paths; added `settings_row` dynamic width + `32px` icon/text leveling; allowed selecting any resolution/FPS with automatic budget adjustment; fixed Quick Trim playhead snap, split muted segment unmuting, `Reset` clearing track volumes/solo, and `Escape` / context-menu handling.
+- **Hardening & Stability**: Fixed manual-reset `OVERLAPPED` pipe events, fresh-boot `Instant` subtraction underflows, WASAPI COM `Drop` order + `NaN` resampler guard, `game_icons` `@` host validation, NV12 padded-plane UV offset, and `on_exit` pending config flush.
 
 ## Installation & Verification
 - Download and run **`Rewind-Setup-x64.exe`** below to install or update (or `Rewind-Setup-x64.exe --silent` for unattended install).

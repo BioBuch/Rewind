@@ -47,7 +47,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVEncVideoEncodeQP,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
@@ -342,11 +342,11 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
 }
 
 const WGC_FRAME_POOL_SIZE: i32 = 2;
-const NV12_VRAM_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
+const NV12_VRAM_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
 
 fn nv12_pool_size_for(w: u32, h: u32) -> usize {
     let bytes_per_surface = ((w.max(1) as u64) * (h.max(1) as u64) * 3) / 2;
-    ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(4, 8)
+    ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(6, 10)
 }
 
 struct WgcCapture {
@@ -952,27 +952,26 @@ impl GpuCapturePipeline {
             return None;
         }
         let mask_all = (1_u32 << self.nv12_pool.len().min(31)) - 1;
-        for _ in 0..8 {
+        for _ in 0..2 {
             let cur = self.free_slots.load(Ordering::Acquire) & mask_all;
-            if cur != 0 {
-                let preferred = if let Some(av) = avoid_slot {
-                    let alt = cur & !(1_u32 << av);
-                    if alt != 0 { alt } else { cur }
-                } else {
-                    cur
-                };
-                let slot = preferred.trailing_zeros() as usize;
-                let bit = 1_u32 << slot;
-                if self
-                    .free_slots
-                    .compare_exchange_weak(cur, cur & !bit, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return Some(slot);
-                }
-                continue;
+            if cur == 0 {
+                break;
             }
-            std::thread::yield_now();
+            let preferred = if let Some(av) = avoid_slot {
+                let alt = cur & !(1_u32 << av);
+                if alt != 0 { alt } else { cur }
+            } else {
+                cur
+            };
+            let slot = preferred.trailing_zeros() as usize;
+            let bit = 1_u32 << slot;
+            if self
+                .free_slots
+                .compare_exchange_weak(cur, cur & !bit, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(slot);
+            }
         }
         None
     }
@@ -1419,15 +1418,12 @@ fn run_encode_worker(
     stop: Arc<AtomicBool>,
     initial_qpc: i64,
     pool_len: usize,
-    gop_frames: u32,
+    _gop_frames: u32,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 
-        let codec_api = send_mft.mft.cast::<ICodecAPI>().ok();
-        let mut submitted_frames = 0_u64;
-        let gop_interval = (gop_frames as u64).max(1);
         let wait_timer = HighResTimer::new();
         let mut need_input_count = 0_usize;
         let mut have_output_count = 0_usize;
@@ -1516,9 +1512,9 @@ fn run_encode_worker(
                     poll_async_events(&send_mft.ev_gen, &mut need_input_count, &mut have_output_count);
                 }
                 if need_input_count == 0 {
-                    let wait_budget = job.nominal_dur.clamp(60_000, 150_000);
+                    let wait_budget = job.nominal_dur.clamp(50_000, 120_000);
                     let deadline = qpc_now_100ns() + wait_budget;
-                    let mut wait_us = 250_u64;
+                    let mut wait_us = 125_u64;
                     while qpc_now_100ns() < deadline && !stop.load(Ordering::Acquire) {
                         if have_output_count > 0 {
                             drain_and_release(
@@ -1545,7 +1541,7 @@ fn run_encode_worker(
                         } else {
                             thread::sleep(std::time::Duration::from_micros(wait_us));
                         }
-                        wait_us = (wait_us * 2).min(2_000);
+                        wait_us = (wait_us * 2).min(1_000);
                     }
                 }
             }
@@ -1562,19 +1558,10 @@ fn run_encode_worker(
                         let _ = sample.AddBuffer(&buf);
                         let _ = sample.SetSampleTime(job.cfr_rel_pts);
                         let _ = sample.SetSampleDuration(job.nominal_dur);
-                        if submitted_frames > 0 && submitted_frames % gop_interval == 0 {
-                            if let Some(api) = &codec_api {
-                                let _ = api.SetValue(
-                                    &CODECAPI_AVEncVideoForceKeyFrame,
-                                    &VARIANT::from(1_u32),
-                                );
-                            }
-                        }
                         if send_mft.mft.ProcessInput(0, &sample, 0).is_ok() {
                             submitted = true;
-                            submitted_frames += 1;
                             if !started {
-                                start_qpc = job.abs_pts;
+                                start_qpc = job.abs_pts.saturating_sub(job.cfr_rel_pts);
                                 started = true;
                             }
                             if send_mft.is_async {
@@ -1773,12 +1760,13 @@ unsafe fn create_nv12_video_processor(
     vctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
 
     let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-        _bitfield: 1 | (1 << 2),
+        _bitfield: 1 | (1 << 2) | (2 << 4),
     };
     vctx.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
 
+    let out_nominal = if full_range { 2_u32 } else { 1_u32 };
     let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-        _bitfield: 1 | (1 << 2) | ((u32::from(full_range)) << 4),
+        _bitfield: 1 | (1 << 2) | (out_nominal << 4),
     };
     vctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
     vctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
@@ -1912,6 +1900,9 @@ unsafe fn create_hardware_encoder_mft(
     .ok()?;
 
     if count == 0 || activates.is_null() {
+        if !activates.is_null() {
+            CoTaskMemFree(Some(activates.cast()));
+        }
         return None;
     }
 
@@ -2018,11 +2009,9 @@ unsafe fn create_hardware_encoder_mft(
         VideoCodec::Av1 => 0_u32,
     };
     let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
-    if vendor != GpuVendor::Amd {
-        let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-        let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-        let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-    }
+    let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+    let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+    let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
     let mut full_range = encoder_reports_full_range(&mft);
     let primary_range = if full_range {
         MFNominalRange_0_255.0 as u32
@@ -2041,6 +2030,11 @@ unsafe fn create_hardware_encoder_mft(
         }
     }
 
+    let resolved_range = if full_range {
+        MFNominalRange_0_255.0 as u32
+    } else {
+        MFNominalRange_16_235.0 as u32
+    };
     let mut use_nv12 = true;
     let mut set_in_ok = false;
     for candidate in [MFVideoFormat_NV12, MFVideoFormat_ARGB32] {
@@ -2055,7 +2049,7 @@ unsafe fn create_hardware_encoder_mft(
                 let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
                 let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
                 let _ = in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-                let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, primary_range);
+                let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, resolved_range);
             }
             if mft.SetInputType(0, &in_mt, 0).is_ok() {
                 use_nv12 = candidate == MFVideoFormat_NV12;

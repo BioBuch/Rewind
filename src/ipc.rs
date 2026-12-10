@@ -425,7 +425,7 @@ where
     F: Fn(IpcRequest) -> IpcResponse + Send + Sync,
 {
     let wide = to_wide_null(pipe_name);
-    let ev = unsafe { CreateEventW(None, true, false, None).ok() };
+    let ev = unsafe { CreateEventW(None, false, false, None).ok() };
     let Some(mut pipe_sec) = PipeSecurity::current_user_and_system() else {
         return;
     };
@@ -544,8 +544,10 @@ where
                 });
             } else {
                 unsafe {
+                    let _ = DisconnectNamedPipe(handle);
                     let _ = CloseHandle(handle);
                 }
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
     });
@@ -564,7 +566,7 @@ struct PipeLineReader {
 
 impl PipeLineReader {
     fn new(handle: HANDLE) -> Self {
-        let ev = unsafe { CreateEventW(None, true, false, None).ok() };
+        let ev = unsafe { CreateEventW(None, false, false, None).ok() };
         Self {
             handle,
             ev,
@@ -647,7 +649,7 @@ impl Drop for PipeLineReader {
 }
 
 fn write_pipe_all(handle: HANDLE, mut data: &[u8]) -> bool {
-    let ev = unsafe { CreateEventW(None, true, false, None).ok() };
+    let ev = unsafe { CreateEventW(None, false, false, None).ok() };
     let mut ok_all = true;
     while !data.is_empty() {
         let mut written = 0_u32;

@@ -100,6 +100,8 @@ pub enum ActivePopup {
     SettingsMicDevice,
     SettingsVoiceApp,
     SettingsMusicApp,
+    SettingsCustomGameApp,
+    SettingsIgnoredGameApp,
     SettingsLanguage,
 }
 
@@ -279,6 +281,7 @@ pub struct RewindUiState {
     pub rebind_target: RebindTarget,
     pub custom_game_input: String,
     pub ignored_game_input: String,
+    pub running_window_apps: Vec<rewind::game_detector::RunningWindowApp>,
 
     pub thumb_cache: HashMap<String, Option<TextureHandle>>,
     thumb_lru: std::collections::VecDeque<String>,
@@ -340,14 +343,20 @@ pub struct RewindUiState {
     pub trim_replace_confirm: Option<i64>,
 
     pub bg_cache_key: Option<(String, u32)>,
+    pub bg_inflight_key: Option<(String, u32)>,
     pub bg_texture: Option<TextureHandle>,
     pub bg_ambient_tint: Option<Color32>,
+    bg_rx: Receiver<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>,
+    bg_tx: Sender<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>,
     pub theme_reveal: Option<ThemeReveal>,
     pub app_icon_color: Option<Color32>,
     pub app_icon_win_color: Option<Color32>,
     pub app_icon_texture: Option<TextureHandle>,
     pub profile_avatar_path: Option<String>,
+    pub profile_avatar_inflight: Option<String>,
     pub profile_avatar_texture: Option<TextureHandle>,
+    avatar_rx: Receiver<(String, Option<ColorImage>)>,
+    avatar_tx: Sender<(String, Option<ColorImage>)>,
     pub game_icon_cache: HashMap<String, Option<TextureHandle>>,
     game_icon_inflight: HashSet<String>,
     game_icon_rx: Receiver<(String, Option<PathBuf>)>,
@@ -376,6 +385,7 @@ pub struct RewindUiState {
     pub discord_encode_cancel: Option<Arc<AtomicBool>>,
     discord_encode_rx: Option<Receiver<Result<(PathBuf, u64), String>>>,
     pub onboarding_step: usize,
+    pub force_onboarding_preview: bool,
     pub tour_step: Option<usize>,
     pub settings_category: SettingsCategory,
     pub settings_search: String,
@@ -422,6 +432,8 @@ impl RewindUiState {
         let (game_icon_tx, game_icon_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
         let (game_cover_tx, game_cover_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
         let (thumb_tx, thumb_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
+        let (bg_tx, bg_rx) = mpsc::channel::<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>();
+        let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
         let snapshot_inflight = Arc::new(AtomicBool::new(false));
         let ipc_mutations_inflight = Arc::new(AtomicU32::new(0));
@@ -500,6 +512,7 @@ impl RewindUiState {
             rebind_target: RebindTarget::None,
             custom_game_input: String::new(),
             ignored_game_input: String::new(),
+            running_window_apps: Vec::new(),
 
             thumb_cache: HashMap::new(),
             thumb_lru: std::collections::VecDeque::with_capacity(256),
@@ -561,14 +574,20 @@ impl RewindUiState {
             modal_blur_requested_at: None,
 
             bg_cache_key: None,
+            bg_inflight_key: None,
             bg_texture: None,
             bg_ambient_tint: None,
+            bg_rx,
+            bg_tx,
             theme_reveal: None,
             app_icon_color: None,
             app_icon_win_color: None,
             app_icon_texture: None,
             profile_avatar_path: None,
+            profile_avatar_inflight: None,
             profile_avatar_texture: None,
+            avatar_rx,
+            avatar_tx,
             game_icon_cache: HashMap::new(),
             game_icon_inflight: HashSet::new(),
             game_icon_rx,
@@ -597,6 +616,7 @@ impl RewindUiState {
             discord_encode_cancel: None,
             discord_encode_rx: None,
             onboarding_step: 0,
+            force_onboarding_preview: false,
             tour_step: None,
             settings_category: SettingsCategory::Capture,
             settings_search: String::new(),
@@ -733,66 +753,6 @@ impl RewindUiState {
         self.bulk_delete_confirm = false;
     }
 
-    pub fn send_sync(&mut self, req: IpcRequest, now_secs: f64) -> Option<IpcResponse> {
-        if matches!(req, IpcRequest::UpdateConfig(_)) {
-            self.pending_config_update = None;
-        } else if matches!(req, IpcRequest::PickFolder | IpcRequest::SetReplay(_)) {
-            if let Some(pending) = self.pending_config_update.take() {
-                let _ = send_request(&IpcRequest::UpdateConfig(pending));
-            }
-        }
-        let is_save_clip = matches!(req, IpcRequest::SaveClipNow);
-        match send_request(&req) {
-            Ok(mut resp) => {
-                self.daemon_connected = true;
-                let was_restarting = resp.restarting;
-                let old_pid = resp
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.daemon_pid)
-                    .unwrap_or(self.snapshot.daemon_pid);
-                if let Some(snap) = resp.snapshot {
-                    self.apply_snapshot(snap, now_secs);
-                }
-                if was_restarting {
-                    self.restarting_from_pid = Some(old_pid);
-                    self.daemon_restart_started_at = now_secs;
-                    self.snapshot.replay_on = false;
-                    self.snapshot.capture_active = false;
-                    self.snapshot.active_game = None;
-                    self.snapshot.manual_source = None;
-                    self.last_poll_secs = now_secs - 1.0;
-                }
-                if is_save_clip {
-                    self.clip_flash_start = Some(now_secs);
-                }
-                if let Some(msg) = resp.message.take() {
-                    self.status_banner = Some((msg, now_secs));
-                }
-                let out = IpcResponse {
-                    ok: resp.ok,
-                    message: None,
-                    picked_folder: resp.picked_folder.take(),
-                    snapshot: None,
-                    restarting: was_restarting,
-                    external_sources: resp.external_sources.take(),
-                };
-                return Some(out);
-            }
-            Err(err) => {
-                self.daemon_connected = false;
-                if self.restarting_from_pid.is_some() {
-                    if let IpcRequest::UpdateConfig(cfg) = req {
-                        self.pending_config_update = Some(cfg);
-                    }
-                } else {
-                    self.status_banner = Some((err, now_secs));
-                }
-            }
-        }
-        None
-    }
-
     pub fn trigger_update_check(&mut self, manual: bool) {
         self.manual_update_check = manual;
         self.update_status = UpdateStatus::Checking;
@@ -895,7 +855,7 @@ impl RewindUiState {
                                 self.restarting_from_pid = None;
                                 self.apply_snapshot(snap, now_secs);
                                 if let Some(pending) = self.pending_config_update.take() {
-                                    self.send_sync(IpcRequest::UpdateConfig(pending), now_secs);
+                                    self.dispatch_ipc(IpcRequest::UpdateConfig(pending), now_secs);
                                 } else {
                                     self.status_banner =
                                         Some(("Daemon is back online".to_owned(), now_secs));
@@ -947,7 +907,7 @@ impl RewindUiState {
             && self.pending_config_update.is_some() {
                 if (now_secs - self.pending_config_at) >= 0.35 {
                     if let Some(pending) = self.pending_config_update.take() {
-                        self.send_sync(IpcRequest::UpdateConfig(pending), now_secs);
+                        self.dispatch_ipc(IpcRequest::UpdateConfig(pending), now_secs);
                     }
                 } else {
                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
@@ -1409,103 +1369,150 @@ impl RewindUiState {
     }
 
     pub fn ensure_background_loaded(&mut self, ctx: &egui::Context) -> Option<[u8; 3]> {
+        let mut out_rgb: Option<[u8; 3]> = None;
+        while let Ok((key, res)) = self.bg_rx.try_recv() {
+            if self.bg_inflight_key.as_ref() == Some(&key) {
+                self.bg_inflight_key = None;
+            }
+            let cur_key = (
+                self.snapshot.config.background_image_path.clone(),
+                self.snapshot.config.background_blur.min(40),
+            );
+            if key == cur_key {
+                self.bg_cache_key = Some(key);
+                if let Some((color_img, accent_rgb, ambient)) = res {
+                    self.bg_texture = Some(ctx.load_texture(
+                        "custom_user_bg",
+                        color_img,
+                        TextureOptions::LINEAR,
+                    ));
+                    self.bg_ambient_tint = Some(ambient);
+                    out_rgb = Some(accent_rgb);
+                } else {
+                    self.bg_texture = None;
+                    self.bg_ambient_tint = None;
+                }
+            }
+        }
         let path = self.snapshot.config.background_image_path.clone();
         let blur = self.snapshot.config.background_blur.min(40);
         if path.is_empty() {
             self.bg_cache_key = None;
+            self.bg_inflight_key = None;
             self.bg_texture = None;
             self.bg_ambient_tint = None;
-            return None;
+            return out_rgb;
         }
-        if self.bg_cache_key.as_ref() == Some(&(path.clone(), blur)) {
-            return None;
+        let wanted = (path.clone(), blur);
+        if self.bg_cache_key.as_ref() == Some(&wanted)
+            || self.bg_inflight_key.as_ref() == Some(&wanted)
+        {
+            return out_rgb;
         }
         if !Path::new(&path).exists() {
             self.bg_cache_key = None;
+            self.bg_inflight_key = None;
             self.bg_texture = None;
             self.bg_ambient_tint = None;
-            return None;
+            return out_rgb;
         }
-
-        let Some(dyn_img) = image::ImageReader::open(Path::new(&path))
-            .ok()
-            .and_then(|r| r.with_guessed_format().ok())
-            .and_then(|r| r.decode().ok())
-        else {
-            self.bg_cache_key = Some((path, blur));
-            self.bg_texture = None;
-            self.bg_ambient_tint = None;
-            return None;
-        };
-        let sample_rgba = dyn_img.resize_exact(256, 144, FilterType::Triangle).to_rgba8();
-        let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&sample_rgba);
-
-        let display_rgba = if blur == 0 {
-            if dyn_img.width() > 1600 || dyn_img.height() > 900 {
-                dyn_img.resize(1600, 900, FilterType::Triangle).to_rgba8()
-            } else {
-                dyn_img.to_rgba8()
-            }
-        } else {
-            let (mw, mh) = if blur <= 10 { (640, 360) } else { (420, 236) };
-            let scaled = dyn_img.resize(mw, mh, FilterType::Triangle).to_rgba8();
-            image::imageops::blur(&scaled, (blur as f32) * 0.45)
-        };
-
-        let size = [display_rgba.width() as usize, display_rgba.height() as usize];
-        let color_img = ColorImage::from_rgba_unmultiplied(size, display_rgba.as_raw());
-        let tex = ctx.load_texture("custom_user_bg", color_img, TextureOptions::LINEAR);
-        self.bg_cache_key = Some((path, blur));
-        self.bg_texture = Some(tex);
-        self.bg_ambient_tint = Some(ambient);
-        Some(accent_rgb)
+        self.bg_inflight_key = Some(wanted.clone());
+        let tx = self.bg_tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let decoded = image::ImageReader::open(Path::new(&wanted.0))
+                .ok()
+                .and_then(|r| r.with_guessed_format().ok())
+                .and_then(|r| r.decode().ok())
+                .map(|dyn_img| {
+                    let sample_rgba = dyn_img
+                        .resize_exact(256, 144, FilterType::Triangle)
+                        .to_rgba8();
+                    let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&sample_rgba);
+                    let display_rgba = if wanted.1 == 0 {
+                        if dyn_img.width() > 1600 || dyn_img.height() > 900 {
+                            dyn_img.resize(1600, 900, FilterType::Triangle).to_rgba8()
+                        } else {
+                            dyn_img.to_rgba8()
+                        }
+                    } else {
+                        let (mw, mh) = if wanted.1 <= 10 { (640, 360) } else { (420, 236) };
+                        let scaled = dyn_img.resize(mw, mh, FilterType::Triangle).to_rgba8();
+                        image::imageops::blur(&scaled, (wanted.1 as f32) * 0.45)
+                    };
+                    let size = [display_rgba.width() as usize, display_rgba.height() as usize];
+                    let color_img = ColorImage::from_rgba_unmultiplied(size, display_rgba.as_raw());
+                    (color_img, accent_rgb, ambient)
+                });
+            let _ = tx.send((wanted, decoded));
+            ctx_bg.request_repaint();
+        });
+        out_rgb
     }
 
     pub fn ensure_profile_avatar_loaded(&mut self, ctx: &egui::Context) {
+        while let Ok((key, img)) = self.avatar_rx.try_recv() {
+            if self.profile_avatar_inflight.as_deref() == Some(key.as_str()) {
+                self.profile_avatar_inflight = None;
+            }
+            if self.snapshot.config.profile_avatar_path.trim() == key {
+                self.profile_avatar_path = Some(key);
+                self.profile_avatar_texture = img.map(|ci| {
+                    ctx.load_texture("user_profile_avatar", ci, TextureOptions::LINEAR)
+                });
+            }
+        }
         let path = self.snapshot.config.profile_avatar_path.trim().to_owned();
         if path.is_empty() {
             self.profile_avatar_path = None;
+            self.profile_avatar_inflight = None;
             self.profile_avatar_texture = None;
             return;
         }
-        if self.profile_avatar_path.as_deref() == Some(path.as_str()) {
+        if self.profile_avatar_path.as_deref() == Some(path.as_str())
+            || self.profile_avatar_inflight.as_deref() == Some(path.as_str())
+        {
             return;
         }
         if !Path::new(&path).exists() {
             self.profile_avatar_path = None;
+            self.profile_avatar_inflight = None;
             self.profile_avatar_texture = None;
             return;
         }
-        let Some(dyn_img) = image::ImageReader::open(Path::new(&path))
-            .ok()
-            .and_then(|r| r.with_guessed_format().ok())
-            .and_then(|r| r.decode().ok())
-        else {
-            self.profile_avatar_path = Some(path);
-            self.profile_avatar_texture = None;
-            return;
-        };
-        let (w, h) = (dyn_img.width(), dyn_img.height());
-        let side = w.min(h).max(1);
-        let cropped = dyn_img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-        let mut rgba = cropped.resize_exact(128, 128, FilterType::Lanczos3).to_rgba8();
-        let center = 63.5_f32;
-        let radius = 63.0_f32;
-        for (y, row) in rgba.rows_mut().enumerate() {
-            for (x, px) in row.enumerate() {
-                let dx = x as f32 - center;
-                let dy = y as f32 - center;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > radius {
-                    let aa = (1.0 - (dist - radius)).clamp(0.0, 1.0);
-                    px[3] = ((px[3] as f32) * aa) as u8;
-                }
-            }
-        }
-        let color_img = ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
-        self.profile_avatar_texture =
-            Some(ctx.load_texture("user_profile_avatar", color_img, TextureOptions::LINEAR));
-        self.profile_avatar_path = Some(path);
+        self.profile_avatar_inflight = Some(path.clone());
+        let tx = self.avatar_tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let decoded = image::ImageReader::open(Path::new(&path))
+                .ok()
+                .and_then(|r| r.with_guessed_format().ok())
+                .and_then(|r| r.decode().ok())
+                .map(|dyn_img| {
+                    let (w, h) = (dyn_img.width(), dyn_img.height());
+                    let side = w.min(h).max(1);
+                    let cropped = dyn_img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+                    let mut rgba = cropped
+                        .resize_exact(128, 128, FilterType::Lanczos3)
+                        .to_rgba8();
+                    let center = 63.5_f32;
+                    let radius = 63.0_f32;
+                    for (y, row) in rgba.rows_mut().enumerate() {
+                        for (x, px) in row.enumerate() {
+                            let dx = x as f32 - center;
+                            let dy = y as f32 - center;
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            if dist > radius {
+                                let aa = (1.0 - (dist - radius)).clamp(0.0, 1.0);
+                                px[3] = ((px[3] as f32) * aa) as u8;
+                            }
+                        }
+                    }
+                    ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw())
+                });
+            let _ = tx.send((path, decoded));
+            ctx_bg.request_repaint();
+        });
     }
 
     pub fn ensure_app_icon_synced(&mut self, ctx: &egui::Context, accent: Color32) {

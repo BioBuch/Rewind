@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -14,8 +14,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW, IsWindow,
-    EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
 };
 
 static FOREGROUND_CHANGED: AtomicBool = AtomicBool::new(true);
@@ -89,6 +91,31 @@ pub fn detect_foreground_game(
         let title = read_window_title(hwnd);
         let class_name = read_window_class(hwnd);
         let is_fullscreen = is_window_fullscreen(hwnd);
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let fg_exe = resolve_pid_exe_name(pid);
+        if let Some(exe) = &fg_exe {
+            if ignored_games
+                .iter()
+                .any(|e| entry_matches_window(e, exe, exe))
+            {
+                return None;
+            }
+            if let Some(entry) = custom_games
+                .iter()
+                .find(|e| entry_matches_window(e, exe, exe))
+            {
+                return Some(DetectedGame {
+                    hwnd: hwnd.0 as isize,
+                    exe_name: exe.clone(),
+                    display_name: if title.trim().is_empty() {
+                        clean_display_name(entry)
+                    } else {
+                        clean_display_name(exe)
+                    },
+                });
+            }
+        }
         if let Some(dg) = classify_game_window(
             hwnd.0 as isize,
             &class_name,
@@ -464,6 +491,176 @@ pub fn resolve_pid_exe_name(pid: u32) -> Option<String> {
             Some(base.to_owned())
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningWindowApp {
+    pub exe_name: String,
+    pub window_title: String,
+    pub is_fullscreen: bool,
+}
+
+pub fn enumerate_running_window_apps() -> Vec<RunningWindowApp> {
+    const DWMWA_CLOAKED: u32 = 14;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: HWND,
+            dwattribute: u32,
+            pvattribute: *mut std::ffi::c_void,
+            cbattribute: u32,
+        ) -> i32;
+    }
+
+    struct ChildLookup {
+        parent_pid: u32,
+        child_exe: Option<String>,
+    }
+
+    unsafe extern "system" fn find_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let lookup = &mut *(lparam.0 as *mut ChildLookup);
+        let mut child_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut child_pid));
+        if child_pid != 0 && child_pid != lookup.parent_pid {
+            if let Some(exe) = resolve_pid_exe_name(child_pid) {
+                if !exe.eq_ignore_ascii_case("applicationframehost.exe") {
+                    lookup.child_exe = Some(exe);
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) <= 0 {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+
+        let class_name = read_window_class(hwnd);
+        if matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "TaskManagerWindow"
+        ) {
+            return BOOL(1);
+        }
+
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let Some(mut exe) = resolve_pid_exe_name(pid) else {
+            return BOOL(1);
+        };
+        if exe.eq_ignore_ascii_case("applicationframehost.exe") {
+            let mut lookup = ChildLookup {
+                parent_pid: pid,
+                child_exe: None,
+            };
+            let _ = EnumChildWindows(
+                hwnd,
+                Some(find_uwp_child_proc),
+                LPARAM((&mut lookup as *mut ChildLookup) as isize),
+            );
+            let Some(child_exe) = lookup.child_exe else {
+                return BOOL(1);
+            };
+            exe = child_exe;
+        }
+
+        let lower = exe.to_ascii_lowercase();
+        let ignored = matches!(
+            lower.as_str(),
+            "rewind.exe"
+                | "rewind-daemon.exe"
+                | "applicationframehost.exe"
+                | "textinputhost.exe"
+                | "shellexperiencehost.exe"
+                | "startmenuexperiencehost.exe"
+                | "searchhost.exe"
+                | "lockapp.exe"
+                | "systemsettings.exe"
+                | "nvidia overlay.exe"
+                | "gamebar.exe"
+                | "gamebarftserver.exe"
+                | "steamwebhelper.exe"
+                | "widgets.exe"
+                | "phoneexperiencehost.exe"
+                | "crossdeviceresume.exe"
+                | "securityhealthsystray.exe"
+                | "taskmgr.exe"
+        );
+        if ignored {
+            return BOOL(1);
+        }
+
+        let title = read_window_title(hwnd);
+        let title_clean = if title.trim().is_empty() {
+            exe.clone()
+        } else {
+            title.trim().to_owned()
+        };
+        let is_fs = is_window_fullscreen(hwnd);
+
+        let list = &mut *(lparam.0 as *mut Vec<RunningWindowApp>);
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|item| item.exe_name.eq_ignore_ascii_case(&exe))
+        {
+            if (is_fs && !existing.is_fullscreen)
+                || title_clean.len() > existing.window_title.len()
+            {
+                existing.window_title = title_clean;
+                existing.is_fullscreen |= is_fs;
+            }
+        } else {
+            list.push(RunningWindowApp {
+                exe_name: exe,
+                window_title: title_clean,
+                is_fullscreen: is_fs,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut apps: Vec<RunningWindowApp> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut apps as *mut Vec<RunningWindowApp>) as isize),
+        );
+    }
+    apps.sort_by(|a, b| {
+        b.is_fullscreen
+            .cmp(&a.is_fullscreen)
+            .then_with(|| {
+                a.window_title
+                    .to_ascii_lowercase()
+                    .cmp(&b.window_title.to_ascii_lowercase())
+            })
+    });
+    apps
 }
 
 pub fn build_process_tree_roots(pids: &[u32]) -> Vec<(u32, String, u32)> {

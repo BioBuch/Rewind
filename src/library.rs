@@ -1040,7 +1040,7 @@ pub fn inspect_clip_folder(app_name: &str, folder: &Path) -> Option<ExternalClip
 
 fn read_shadowplay_folder() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("reg")
+    let out = std::process::Command::new(crate::win_ffi::system_exe("reg.exe"))
         .args([
             "query",
             r"HKCU\Software\NVIDIA Corporation\Global\ShadowPlay\NVSPCAPS",

@@ -798,8 +798,8 @@ fn transcode_pass(
             );
             let (mut src_vis_w, mut src_vis_h) =
                 read_display_dims(&cur_vid_mt).unwrap_or((src_coded_w, src_coded_h));
-            src_vis_w = src_vis_w.min(src_coded_w).max(2);
-            src_vis_h = src_vis_h.min(src_coded_h).max(2);
+            src_vis_w = (src_vis_w.min(src_coded_w) & !1).max(2);
+            src_vis_h = (src_vis_h.min(src_coded_h) & !1).max(2);
             let mut src_stride = (cur_vid_mt
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .unwrap_or(src_coded_w) as i32)
@@ -1028,8 +1028,8 @@ fn transcode_pass(
                         src_coded_w = cw.max(2);
                         src_coded_h = ch.max(2);
                         let (vw, vh) = read_display_dims(&mt).unwrap_or((src_coded_w, src_coded_h));
-                        src_vis_w = vw.min(src_coded_w).max(2);
-                        src_vis_h = vh.min(src_coded_h).max(2);
+                        src_vis_w = (vw.min(src_coded_w) & !1).max(2);
+                        src_vis_h = (vh.min(src_coded_h) & !1).max(2);
                         src_stride = (mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(src_coded_w) as i32)
                             .unsigned_abs()
                             .max(src_coded_w);
@@ -1239,8 +1239,8 @@ fn scale_nv12_frame(
 ) {
     let stride = src_stride.max(src_w).max(1);
     let buf_h = ((src.len() * 2) / (3 * stride)) & !1;
-    let plane_h = if src_coded_h > 0 && stride * src_coded_h * 3 / 2 <= src.len() {
-        src_coded_h.max(src_h)
+    let plane_h = if src_coded_h > src_h && stride * src_coded_h * 3 / 2 <= src.len() {
+        src_coded_h
     } else {
         buf_h.max(src_coded_h).max(src_h)
     };

@@ -424,7 +424,7 @@ impl eframe::App for InstallerApp {
         }
 
         if let SetupPhase::Done { done_at } = self.phase {
-            if now - done_at >= 2.1 {
+            if now - done_at >= 12.0 {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -836,13 +836,19 @@ impl eframe::App for InstallerApp {
                                 );
                             }
                             SetupPhase::Done { .. } => {
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
                                 ui.label(
                                     egui::RichText::new("Installed. Opening Rewind...")
                                         .size(13.0)
                                         .color(EMERALD),
                                 );
-                                ui.add_space(16.0);
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("If Windows asks for permission (UAC), click Yes so your clip hotkey works inside games.")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(14.0);
                                 if shadcn_button(ui, "Done", BtnStyle::Primary, &theme, 1.0, Vec2::new(160.0, 38.0)) {
                                     ctx.send_viewport_cmd(ViewportCommand::Close);
                                 }
@@ -1246,10 +1252,18 @@ fn run_uninstall() {
     graceful_stop_rewind();
     force_stop_rewind_fallback();
     remove_shortcuts_and_registry();
-    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+    let target_dir = detect_existing_install()
+        .map(|(d, _)| PathBuf::from(d))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .filter(|d| d.join("rewind.exe").exists())
+        });
+    if let Some(dir) = target_dir {
         let escaped_dir = dir.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "$d='{escaped_dir}';Start-Sleep -Seconds 2;foreach($f in @('rewind.exe','rewind-daemon.exe','rewind.ico','portable.flag','Rewind-Uninstall.exe')){{Remove-Item -LiteralPath (Join-Path $d $f) -Force -ErrorAction SilentlyContinue}};Remove-Item -LiteralPath (Join-Path $d 'data') -Recurse -Force -ErrorAction SilentlyContinue"
+            "$d='{escaped_dir}';Start-Sleep -Seconds 2;foreach($f in @('rewind.exe','rewind-daemon.exe','rewind.ico','portable.flag','Rewind-Uninstall.exe')){{Remove-Item -LiteralPath (Join-Path $d $f) -Force -ErrorAction SilentlyContinue}};Remove-Item -LiteralPath (Join-Path $d 'data') -Recurse -Force -ErrorAction SilentlyContinue;if((Test-Path -LiteralPath $d) -and ((Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)){{Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue}}"
         );
         let _ = Command::new(rewind::win_ffi::system_exe("WindowsPowerShell\\v1.0\\powershell.exe"))
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])

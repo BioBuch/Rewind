@@ -99,10 +99,11 @@ fn is_trusted_steamgriddb_url(url: &str) -> bool {
         return false;
     }
     let rest = &trimmed["https://".len()..];
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority
         .split(':')
         .next()
         .unwrap_or("")

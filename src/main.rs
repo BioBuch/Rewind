@@ -19,8 +19,18 @@ impl RewindApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         apply_dark_fluent_visuals(&cc.egui_ctx);
+        let mut state = RewindUiState::connect_and_init();
+        for arg in std::env::args().skip(1) {
+            if arg == "--onboarding" {
+                state.force_onboarding_preview = true;
+                state.onboarding_step = 0;
+            } else if let Some(v) = arg.strip_prefix("--onboarding=") {
+                state.force_onboarding_preview = true;
+                state.onboarding_step = v.parse::<usize>().unwrap_or(0).min(3);
+            }
+        }
         Self {
-            state: RewindUiState::connect_and_init(),
+            state,
             corners_applied: false,
             last_inner_rect: None,
             last_client_size: None,
@@ -55,7 +65,13 @@ impl eframe::App for RewindApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let dir = rewind::config::AppConfig::app_data_dir();
-        let mut cfg = rewind::config::AppConfig::load_from_dir(&dir);
+        let mut cfg = if let Some(pending) = self.state.pending_config_update.take() {
+            pending
+        } else if self.state.snapshot_loaded {
+            self.state.snapshot.config.clone()
+        } else {
+            rewind::config::AppConfig::load_from_dir(&dir)
+        };
         if !self.state.viewport_fullscreen_applied {
             if let Some((w, h)) = rewind::win_ffi::own_client_size().or(self.last_client_size) {
                 cfg.window_width = Some(w.clamp(960, 3840));

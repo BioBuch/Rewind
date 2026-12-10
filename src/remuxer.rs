@@ -176,7 +176,7 @@ pub fn mux_packets_to_mp4(
         let ticks = target_ticks
             .saturating_sub(prev_vid_ticks)
             .max(1)
-            .min(video_timescale as u64 * 2) as u32;
+            .min(u32::MAX as u64) as u32;
         prev_vid_ticks += ticks as u64;
 
         let mut mp4_sample = Vec::with_capacity(vp.data.len() + 16);
@@ -431,22 +431,31 @@ fn mix_pcm_layers(layers: &[&[u8]]) -> Vec<u8> {
     if max_len == 0 {
         return Vec::new();
     }
-    let active_layers = layers.iter().filter(|l| l.len() >= 4).count().max(1);
-    let scale = if active_layers > 1 {
-        1.0_f32 / (active_layers as f32).sqrt()
-    } else {
-        1.0_f32
-    };
     let mut accum = vec![0_i32; max_len / 2];
+    let mut max_abs = 0_i32;
     for layer in layers {
         let usable = layer.len().min(max_len) & !1;
         for (idx, ch) in layer[..usable].as_chunks::<2>().0.iter().enumerate() {
-            accum[idx] += i16::from_le_bytes([ch[0], ch[1]]) as i32;
+            let v = accum[idx] + i16::from_le_bytes([ch[0], ch[1]]) as i32;
+            accum[idx] = v;
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
         }
     }
+    let scale = if max_abs > i16::MAX as i32 {
+        i16::MAX as f32 / max_abs as f32
+    } else {
+        1.0_f32
+    };
     let mut out = vec![0_u8; max_len];
     for (idx, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let scaled = (accum[idx] as f32 * scale).round() as i32;
+        let scaled = if scale < 1.0 {
+            (accum[idx] as f32 * scale).round() as i32
+        } else {
+            accum[idx]
+        };
         let s = scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         let b = s.to_le_bytes();
         dst[0] = b[0];
@@ -2207,7 +2216,7 @@ pub fn edit_mp4_lossless(
     let mut audio_ordinal = 0_usize;
     for (t_idx, tr) in tracks.iter().enumerate() {
         if !tr.is_video {
-            if has_master_and_stems && audio_ordinal == 0 && burned_master.is_some() {
+            if has_master_and_stems && audio_ordinal == 0 && needs_mix_burn_in {
                 audio_ordinal += 1;
                 continue;
             }

@@ -479,8 +479,8 @@ struct StreamResampler {
 }
 
 pub struct WasapiTrackStream {
-    audio_client: IAudioClient,
-    capture_client: IAudioCaptureClient,
+    audio_client: std::mem::ManuallyDrop<IAudioClient>,
+    capture_client: std::mem::ManuallyDrop<IAudioCaptureClient>,
     track: PacketTrack,
     fmt: CaptureFormat,
     last_packet_qpc: i64,
@@ -610,8 +610,8 @@ impl WasapiTrackStream {
                 "process_loopback active pid={target_pid} include={include_tree} track={track:?}"
             ));
             Some(Self {
-                audio_client: client,
-                capture_client,
+                audio_client: std::mem::ManuallyDrop::new(client),
+                capture_client: std::mem::ManuallyDrop::new(capture_client),
                 track,
                 fmt: CaptureFormat {
                     channels: 2,
@@ -669,8 +669,8 @@ impl WasapiTrackStream {
                         if let Ok(capture_client) = client.GetService::<IAudioCaptureClient>() {
                             if client.Start().is_ok() {
                                 return Some(Self {
-                                    audio_client: client,
-                                    capture_client,
+                                    audio_client: std::mem::ManuallyDrop::new(client),
+                                    capture_client: std::mem::ManuallyDrop::new(capture_client),
                                     track: PacketTrack::GameAudio,
                                     fmt: cap_fmt,
                                     last_packet_qpc: 0,
@@ -706,8 +706,8 @@ impl WasapiTrackStream {
         client.Start().ok()?;
 
         Some(Self {
-            audio_client: client,
-            capture_client,
+            audio_client: std::mem::ManuallyDrop::new(client),
+            capture_client: std::mem::ManuallyDrop::new(capture_client),
             track: PacketTrack::GameAudio,
             fmt: CaptureFormat::pcm_48k(2),
             last_packet_qpc: 0,
@@ -832,8 +832,8 @@ impl WasapiTrackStream {
             client.Start().ok()?;
 
             Some(Self {
-                audio_client: client,
-                capture_client,
+                audio_client: std::mem::ManuallyDrop::new(client),
+                capture_client: std::mem::ManuallyDrop::new(capture_client),
                 track: PacketTrack::MicAudio,
                 fmt: CaptureFormat::pcm_48k(chosen_ch),
                 last_packet_qpc: 0,
@@ -1129,7 +1129,8 @@ impl WasapiTrackStream {
 
 fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
     if is_float && bits == 32 && bytes.len() >= 4 {
-        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).clamp(-1.0, 1.0)
+        let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
     } else if !is_float && bits == 16 && bytes.len() >= 2 {
         (i16::from_le_bytes([bytes[0], bytes[1]]) as f32) / 32768.0
     } else if !is_float && bits == 24 && bytes.len() >= 3 {
@@ -1268,6 +1269,8 @@ impl Drop for WasapiTrackStream {
             if let Some(ev) = self.event_handle.take() {
                 let _ = CloseHandle(ev);
             }
+            std::mem::ManuallyDrop::drop(&mut self.capture_client);
+            std::mem::ManuallyDrop::drop(&mut self.audio_client);
             if self.com_initialized {
                 CoUninitialize();
             }

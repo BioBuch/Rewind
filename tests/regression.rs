@@ -182,6 +182,8 @@ fn config_normalize_and_corrupt_toml_backup() {
     };
     let norm_empty = normalize_loaded_config(empty_phrase);
     assert!(!norm_empty.voice_clip_phrase.is_empty());
+    assert_eq!(AppConfig::default().max_storage_gb, 0);
+    assert_eq!(norm_empty.max_storage_gb, 0);
 
     let dir = make_temp_dir("corrupt_cfg");
     fs::write(dir.join("config.toml"), "not = [valid toml").expect("write corrupt toml");

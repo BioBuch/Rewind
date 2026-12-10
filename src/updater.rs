@@ -48,8 +48,9 @@ pub struct ReleaseInfo {
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let has_prerelease = trimmed.contains('-');
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let has_prerelease = without_build.contains('-');
+    let core = without_build.split('-').next().unwrap_or(without_build);
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let second = parts.next();
@@ -499,6 +500,7 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
         .map_err(|e| format!("Failed to download installer: {e}"))?;
 
     if !status.success() {
+        let _ = std::fs::remove_file(&dst);
         return Err("Installer download failed".to_owned());
     }
 

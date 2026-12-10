@@ -118,7 +118,9 @@ impl DiscordRpcClient {
             self.disconnect();
             return;
         }
-        let _ = read_frame(f);
+        if read_frame(f).is_none() {
+            self.disconnect();
+        }
     }
 }
 

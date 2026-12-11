@@ -404,6 +404,29 @@ fn tr_ui(s: &str) -> &str {
     rewind::i18n::tr_dyn(ui_lang(), s)
 }
 
+/// Non-blocking warning shown when a Discord export is longer than the old
+/// 60-second threshold. The export still runs; this just tells the user what
+/// resolution/fps to expect.
+fn discord_long_clip_warning(clip: &ClipRecord, duration_secs: f32) -> Option<String> {
+    if duration_secs <= 60.5 {
+        return None;
+    }
+    let plan = rewind::transcoder::preview_discord_export(
+        clip.width,
+        clip.height,
+        clip.fps,
+        duration_secs,
+        true,
+    );
+    Some(format!(
+        "{} {}p{} — {}",
+        tr_ui("Longer clips export at reduced quality:"),
+        plan.height,
+        plan.fps,
+        tr_ui("the encoder automatically fits the clip under 20 MB."),
+    ))
+}
+
 fn reveal_clip_with_toast(state: &mut RewindUiState, file_path: &str, _now_secs: f64) {
     let path = file_path.to_owned();
     let tx = state.reveal_tx.clone();
@@ -8315,8 +8338,6 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 let disc_lbl = if enc_busy { "Encoding..." } else { "Discord 20MB" };
                                 let disc_fg = if enc_busy {
                                     contrasting_fg(ac)
-                                } else if over_60s {
-                                    TEXT_DIM
                                 } else {
                                     TEXT_PRIMARY
                                 };
@@ -8328,10 +8349,13 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 let disc_stroke = Color32::TRANSPARENT;
                                 let disc_icon = if enc_busy {
                                     contrasting_fg(ac)
-                                } else if over_60s {
-                                    TEXT_DIM
                                 } else {
                                     ac
+                                };
+                                let disc_tip = if over_60s {
+                                    discord_long_clip_warning(&clip, sel_dur)
+                                } else {
+                                    None
                                 };
                                 if modal_action_pill_ex(
                                     ui,
@@ -8341,12 +8365,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     disc_fill,
                                     disc_stroke,
                                     disc_icon,
-                                    !enc_busy && !over_60s,
-                                    if over_60s {
-                                        Some("Only clips up to 60s can be encoded for Discord (<20 MB) because quality would be bad. Trim to 60s or less first.")
-                                    } else {
-                                        None
-                                    },
+                                    !enc_busy,
+                                    disc_tip.as_deref(),
                                 ) {
                                     let trim = if state.trim_start_secs > 0.05
                                         || (dur - state.trim_end_secs) > 0.05
@@ -8975,7 +8995,7 @@ fn modal_action_pill_ex(
     stroke: Color32,
     icon_col: Color32,
     enabled: bool,
-    disabled_tooltip: Option<&str>,
+    tooltip: Option<&str>,
 ) -> bool {
     modal_action_pill_sized(
         ui,
@@ -8986,7 +9006,7 @@ fn modal_action_pill_ex(
         stroke,
         icon_col,
         enabled,
-        disabled_tooltip,
+        tooltip,
         None,
     )
 }
@@ -9001,11 +9021,11 @@ fn modal_action_pill_sized(
     stroke: Color32,
     icon_col: Color32,
     enabled: bool,
-    disabled_tooltip: Option<&str>,
+    tooltip: Option<&str>,
     fixed_w: Option<f32>,
 ) -> bool {
     let label = tr_ui(label);
-    let disabled_tooltip = disabled_tooltip.map(tr_ui);
+    let tooltip = tooltip.map(tr_ui);
     let w = fixed_w.unwrap_or_else(|| (label.chars().count() as f32 * 6.8 + 42.0).max(86.0));
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), sense);
@@ -9113,12 +9133,14 @@ fn modal_action_pill_sized(
     } else {
         draw_pill(ui.painter(), draw_fill, stroke, fg, icon_col);
     }
+    let resp = if let Some(tip) = tooltip {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    };
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
     } else {
-        if let Some(tip) = disabled_tooltip {
-            resp.on_hover_text(tip);
-        }
         false
     }
 }
@@ -10784,18 +10806,14 @@ fn render_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState, now_
                         state.clip_context_menu = None;
                     }
 
-                    let over_60s = clip.duration_secs > 60.5;
+                    let disc_tip = discord_long_clip_warning(&clip, clip.duration_secs);
                     if context_menu_item_ex(
                         ui,
                         UiIcon::Codec,
                         "Discord (<20 MB)",
-                        if over_60s { TEXT_DIM } else { TEXT_PRIMARY },
-                        !over_60s,
-                        if over_60s {
-                            Some("Only clips up to 60s can be encoded for Discord (<20 MB) because longer clips would have bad quality. Open the clip and trim to 60s or less.")
-                        } else {
-                            None
-                        },
+                        TEXT_PRIMARY,
+                        true,
+                        disc_tip.as_deref(),
                     ) {
                         state.start_discord_encode(&clip, None, now_secs);
                         state.clip_context_menu = None;
@@ -10849,7 +10867,7 @@ fn context_menu_item_ex(
     label: &str,
     color: Color32,
     enabled: bool,
-    disabled_tooltip: Option<&str>,
+    tooltip: Option<&str>,
 ) -> bool {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), sense);
@@ -10869,12 +10887,14 @@ fn context_menu_item_ex(
         FontId::proportional(13.0),
         color,
     );
+    let resp = if let Some(tip) = tooltip {
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    };
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
     } else {
-        if let Some(tip) = disabled_tooltip {
-            resp.on_hover_text(tip);
-        }
         false
     }
 }
@@ -11792,7 +11812,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
             2 => (
                 first_clip_rect,
                 "Clip Editor & Discord (<20 MB)",
-                "Click any clip to trim frame-by-frame or export to Discord (<20 MB) for clips up to 60 seconds.",
+                "Click any clip to trim frame-by-frame or export to Discord (<20 MB); longer clips export at reduced quality.",
             ),
             _ => (
                 Rect::from_min_max(

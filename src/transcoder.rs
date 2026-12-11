@@ -93,9 +93,9 @@ fn compute_encode_plan(
     let video_bps = total_bps.saturating_sub(audio_bps).clamp(100_000, 12_000_000);
     let prefer_hevc = video_bps < DISCORD_HEVC_MAX_VIDEO_BPS;
 
-    let (max_h, max_fps) = if video_bps >= 2_800_000 {
+    let (max_h, max_fps) = if (prefer_hevc && video_bps >= 2_100_000) || video_bps >= 2_800_000 {
         (1080_u32, 60_u32)
-    } else if video_bps >= 1_400_000 {
+    } else if (prefer_hevc && video_bps >= 900_000) || video_bps >= 1_400_000 {
         (720_u32, 60_u32)
     } else if video_bps >= 420_000 {
         (720_u32, 30_u32)
@@ -702,10 +702,10 @@ fn run_with_fallbacks(
     cancel: &AtomicBool,
     stem_gains: Option<&[(usize, f32)]>,
 ) -> Result<(), String> {
-    let attempts: [(bool, bool); 2] = if plan.prefer_hevc {
-        [(true, true), (false, false)]
+    let attempts: &[(bool, bool)] = if plan.prefer_hevc {
+        &[(true, true), (false, true), (false, false)]
     } else {
-        [(false, true), (false, false)]
+        &[(false, true), (false, false)]
     };
     let mut last_err = String::from("Transcode failed");
     for &(use_hevc, use_hw) in attempts.iter() {
@@ -1539,20 +1539,25 @@ mod tests {
     }
 
     #[test]
-    fn preview_60s_export_prefers_hevc_at_720p60() {
+    fn preview_60s_export_prefers_hevc_at_1080p60() {
         let plan = preview_discord_export(1920, 1080, 60, 60.0, true);
-        assert!(plan.prefer_hevc, "60s clips should now prefer HEVC");
-        assert_eq!(plan.height, 720);
+        assert!(plan.prefer_hevc, "60s clips should prefer HEVC");
+        assert_eq!(plan.height, 1080);
         assert_eq!(plan.fps, 60);
         assert!(plan.video_bps < DISCORD_HEVC_MAX_VIDEO_BPS);
     }
 
     #[test]
     fn preview_longer_export_drops_resolution_instead_of_being_blocked() {
-        let plan = preview_discord_export(1920, 1080, 60, 120.0, true);
-        assert_eq!(plan.height, 720);
-        assert_eq!(plan.fps, 30);
-        assert!(plan.video_bps > 100_000);
+        let plan_2m = preview_discord_export(1920, 1080, 60, 120.0, true);
+        assert_eq!(plan_2m.height, 720);
+        assert_eq!(plan_2m.fps, 60);
+        assert!(plan_2m.video_bps >= 900_000);
+
+        let plan_4m = preview_discord_export(1920, 1080, 60, 240.0, true);
+        assert_eq!(plan_4m.height, 720);
+        assert_eq!(plan_4m.fps, 30);
+        assert!(plan_4m.video_bps > 100_000);
     }
 
     #[test]

@@ -35,6 +35,10 @@ use crate::win_ffi::to_wide_null;
 pub const DISCORD_LIMIT_BYTES: u64 = 20_000_000;
 const DISCORD_TARGET_BYTES: u64 = 19_650_000;
 
+/// Below this video bitrate HEVC/AV1 saves enough space to be worth the
+/// encoding cost (and the H.264 fallback when no hardware encoder supports it).
+const DISCORD_HEVC_MAX_VIDEO_BPS: u32 = 4_000_000;
+
 const MF_MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
 const MF_MEDIATYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
 
@@ -87,7 +91,7 @@ fn compute_encode_plan(
     let audio_bps = audio_bytes_per_sec * 8;
     let total_bps = ((target_bytes as f64 * 8.0) / dur) as u32;
     let video_bps = total_bps.saturating_sub(audio_bps).clamp(100_000, 12_000_000);
-    let prefer_hevc = video_bps < 2_200_000;
+    let prefer_hevc = video_bps < DISCORD_HEVC_MAX_VIDEO_BPS;
 
     let (max_h, max_fps) = if video_bps >= 2_800_000 {
         (1080_u32, 60_u32)
@@ -118,6 +122,43 @@ fn compute_encode_plan(
         video_bps,
         audio_bytes_per_sec,
         prefer_hevc,
+    }
+}
+
+/// Predicted Discord export settings without touching the clip file.
+///
+/// Mirrors the first pass of [`compute_encode_plan`] so the UI can warn about
+/// reduced resolution/fps before starting an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscordExportPreview {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub video_bps: u32,
+    pub prefer_hevc: bool,
+}
+
+pub fn preview_discord_export(
+    src_w: u32,
+    src_h: u32,
+    src_fps: u32,
+    duration_secs: f32,
+    has_audio: bool,
+) -> DiscordExportPreview {
+    let plan = compute_encode_plan(
+        src_w,
+        src_h,
+        src_fps,
+        duration_secs,
+        has_audio,
+        DISCORD_TARGET_BYTES,
+    );
+    DiscordExportPreview {
+        width: plan.out_w,
+        height: plan.out_h,
+        fps: plan.target_fps,
+        video_bps: plan.video_bps,
+        prefer_hevc: plan.prefer_hevc,
     }
 }
 
@@ -1495,6 +1536,23 @@ mod tests {
         let mb = (bytes as f64) / 1_000_000.0;
         println!("DISCORD_EXPORT_RESULT bytes={bytes} banner=\"Discord clip ready ({mb:.2} MB) — press Ctrl+V in Discord\"");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preview_60s_export_prefers_hevc_at_720p60() {
+        let plan = preview_discord_export(1920, 1080, 60, 60.0, true);
+        assert!(plan.prefer_hevc, "60s clips should now prefer HEVC");
+        assert_eq!(plan.height, 720);
+        assert_eq!(plan.fps, 60);
+        assert!(plan.video_bps < DISCORD_HEVC_MAX_VIDEO_BPS);
+    }
+
+    #[test]
+    fn preview_longer_export_drops_resolution_instead_of_being_blocked() {
+        let plan = preview_discord_export(1920, 1080, 60, 120.0, true);
+        assert_eq!(plan.height, 720);
+        assert_eq!(plan.fps, 30);
+        assert!(plan.video_bps > 100_000);
     }
 
     #[test]

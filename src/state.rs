@@ -1062,7 +1062,25 @@ impl RewindUiState {
         self.discord_encode_progress = Some(prog);
         self.discord_encode_cancel = Some(cancel);
         self.discord_encode_rx = Some(rx);
-        self.status_banner = Some(("Encoding for Discord (<20 MB)...".to_owned(), now_secs));
+        let seg_dur = trim_range
+            .map(|(start, end)| (end - start).max(0.0))
+            .unwrap_or(clip.duration_secs);
+        let banner = if seg_dur > 60.5 {
+            let plan = rewind::transcoder::preview_discord_export(
+                clip.width,
+                clip.height,
+                clip.fps,
+                seg_dur,
+                true,
+            );
+            format!(
+                "Encoding for Discord (<20 MB) at {}p{} — longer clip, quality reduced",
+                plan.height, plan.fps
+            )
+        } else {
+            "Encoding for Discord (<20 MB)...".to_owned()
+        };
+        self.status_banner = Some((banner, now_secs));
         thread::spawn(move || {
             let res = rewind::transcoder::encode_for_discord_with_mix(
                 &src_path,

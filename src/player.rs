@@ -1329,6 +1329,8 @@ impl SyncMfReader {
                 let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
 
                 let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs).ok()?;
+                let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+                let _ = reader.SetStreamSelection(stream_idx, true);
                 let nv12_mt = MFCreateMediaType().ok()?;
                 nv12_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO).ok()?;
                 nv12_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).ok()?;
@@ -1369,6 +1371,8 @@ impl SyncMfReader {
 
                 let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
                     .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
+                let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+                let _ = reader.SetStreamSelection(stream_idx, true);
                 let rgb_mt = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
                 rgb_mt
                     .SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO)
@@ -1549,6 +1553,147 @@ impl Drop for SyncMfReader {
                 windows::Win32::System::Com::CoUninitialize();
             }
         }
+    }
+}
+
+const BG_VIDEO_UPLOAD_MS: u128 = 84;
+
+fn bg_video_blur_frame(w: u32, h: u32, rgba: Vec<u8>, blur_px: u32) -> (u32, u32, Vec<u8>) {
+    if blur_px == 0 || w < 2 || h < 2 {
+        return (w, h, rgba);
+    }
+    match image::RgbaImage::from_raw(w, h, rgba) {
+        Some(buf) => {
+            let out = image::imageops::blur(&buf, (blur_px as f32) * 0.45);
+            let (bw, bh) = out.dimensions();
+            (bw, bh, out.into_raw())
+        }
+        None => (w, h, Vec::new()),
+    }
+}
+
+pub struct BgVideoDecoder {
+    slot: Arc<Mutex<Option<(u64, u32, u32, Vec<u8>)>>>,
+    pause: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl BgVideoDecoder {
+    pub fn open(path: &Path, max_w: u32, blur_px: u32) -> Result<Self, String> {
+        if !path.exists() {
+            return Err("Video file does not exist".to_owned());
+        }
+        let path_owned = path.to_path_buf();
+        let slot = Arc::new(Mutex::new(None));
+        let pause = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let slot_w = slot.clone();
+        let pause_w = pause.clone();
+        let cancel_w = cancel.clone();
+        let alive_w = alive.clone();
+        let worker = thread::spawn(move || {
+            let Ok(mut reader) = SyncMfReader::open(&path_owned) else {
+                alive_w.store(false, Ordering::Release);
+                return;
+            };
+            let mut seq = 0_u64;
+            let mut fails = 0_u32;
+            let mut loops = 0_u32;
+            let mut base_pts: Option<f32> = None;
+            let mut base_wall = std::time::Instant::now();
+            let mut last_upload = std::time::Instant::now();
+            loop {
+                if cancel_w.load(Ordering::Acquire) {
+                    break;
+                }
+                if pause_w.load(Ordering::Acquire) {
+                    base_pts = None;
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                let busy = slot_w.lock().map(|g| g.is_some()).unwrap_or(true);
+                if busy {
+                    thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+                match reader.read_video_frame_rgba(max_w) {
+                    Ok(Some((w, h, rgba, pts))) => {
+                        fails = 0;
+                        loops = 0;
+                        if base_pts.is_none() {
+                            base_pts = Some(pts);
+                            base_wall = std::time::Instant::now();
+                        }
+                        let target = base_wall
+                            + std::time::Duration::from_secs_f32(
+                                (pts - base_pts.unwrap_or(pts)).max(0.0),
+                            );
+                        let now = std::time::Instant::now();
+                        if target > now {
+                            thread::sleep(target - now);
+                        }
+                        if last_upload.elapsed().as_millis() >= BG_VIDEO_UPLOAD_MS {
+                            let (w2, h2, rgba2) = bg_video_blur_frame(w, h, rgba, blur_px);
+                            seq = seq.wrapping_add(1);
+                            if let Ok(mut g) = slot_w.lock() {
+                                *g = Some((seq, w2, h2, rgba2));
+                            }
+                            last_upload = std::time::Instant::now();
+                        }
+                    }
+                    Ok(None) => {
+                        loops = loops.saturating_add(1);
+                        if loops > 6 {
+                            break;
+                        }
+                        reader.seek(0.0);
+                        base_pts = None;
+                        if loops > 2 {
+                            thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                    }
+                    Err(()) => {
+                        fails = fails.saturating_add(1);
+                        if fails > 4 {
+                            break;
+                        }
+                        reader.seek(0.0);
+                        base_pts = None;
+                        thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+            }
+            alive_w.store(false, Ordering::Release);
+        });
+        Ok(Self {
+            slot,
+            pause,
+            cancel,
+            alive,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn take_frame(&self) -> Option<(u64, u32, u32, Vec<u8>)> {
+        self.slot.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.pause.store(paused, Ordering::Release);
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for BgVideoDecoder {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.worker.take();
     }
 }
 
@@ -2567,10 +2712,13 @@ fn nv12_to_display_rgba(
     };
     let max_uv_need = ch.saturating_sub(1) * stride_u + cw.saturating_mul(2);
 
-    let step = ((src_w as usize) / (max_w as usize).max(1)).max(1);
+    let step = (src_w as usize).div_ceil((max_w as usize).max(1)).max(1);
     let dst_w = ((src_w as usize) / step).max(1);
     let dst_h = ((src_h as usize) / step).max(1);
-    let mut rgba = vec![255_u8; dst_w * dst_h * 4];
+    let mut rgba = vec![0_u8; dst_w * dst_h * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
     let len = nv12.len();
 
     for y in 0..dst_h {
@@ -2605,11 +2753,14 @@ fn bgra_to_display_rgba(
     max_w: u32,
 ) -> (u32, u32, Vec<u8>) {
     let stride = src_byte_stride.max((src_w as usize) * 4);
-    let step = ((src_w as usize) / (max_w as usize).max(1)).max(1);
+    let step = (src_w as usize).div_ceil((max_w as usize).max(1)).max(1);
     if step > 1 && (src_w as usize) >= step && (src_h as usize) >= step {
         let dst_w = (src_w as usize) / step;
         let dst_h = (src_h as usize) / step;
-        let mut rgba = vec![255_u8; dst_w * dst_h * 4];
+        let mut rgba = vec![0_u8; dst_w * dst_h * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         for y in 0..dst_h {
             let src_row = &bgra[(y * step * stride)..(y * step * stride + (src_w as usize) * 4)];
             let dst_row = &mut rgba[(y * dst_w * 4)..((y + 1) * dst_w * 4)];

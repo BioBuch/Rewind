@@ -487,6 +487,15 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         state.viewport_fullscreen_applied = false;
     }
 
+    let bg_pause = !ctx.input(|i| i.focused)
+        || ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+        || state.selected_clip_id.is_some()
+        || state.modal_editor_open
+        || state.show_import_modal
+        || state.rename_modal_clip.is_some()
+        || state.force_onboarding_preview;
+    state.set_bg_video_paused(bg_pause);
+
     if let Some(new_rgb) = state.ensure_background_loaded(ctx) {
         if state.snapshot.config.auto_adjust_palette
             && state.snapshot.config.custom_accent_rgb != Some(new_rgb)
@@ -5248,7 +5257,7 @@ fn render_settings(
                     settings_card(ui, |ui| {
                         let bg_path = state.snapshot.config.background_image_path.clone();
                         let bg_sub = if bg_path.is_empty() {
-                            "Optional custom PNG/JPG backdrop behind Fluent UI".to_owned()
+                            "Optional PNG/JPG/GIF or looping MP4/MOV behind Fluent UI".to_owned()
                         } else {
                             truncate_text(&bg_path, 52)
                         };
@@ -5256,7 +5265,7 @@ fn render_settings(
                             ui,
                             UiIcon::Monitor,
                             accent.color(),
-                            "Background Picture",
+                            "Background Image / Video",
                             &bg_sub,
                             |ui| {
                                 ui.horizontal(|ui| {
@@ -5289,12 +5298,12 @@ fn render_settings(
                                         }
                                     }
                                     let (b_rect, b_resp) =
-                                        ui.allocate_exact_size(Vec2::new(112.0, 28.0), Sense::click());
+                                        ui.allocate_exact_size(Vec2::new(124.0, 28.0), Sense::click());
                                     paint_swept_pill_box(ui.painter(), b_rect, 6.0, b_resp.hovered(), false);
                                     ui.painter().text(
                                         b_rect.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        tr_ui("Choose Image..."),
+                                        tr_ui("Choose File..."),
                                         FontId::proportional(12.0),
                                         TEXT_PRIMARY,
                                     );
@@ -5327,7 +5336,7 @@ fn render_settings(
                             UiIcon::Bitrate,
                             TEXT_MUTED,
                             "Background Blur",
-                            "Soften custom background image behind cards and navigation",
+                            "Soften custom background image or video behind cards and navigation",
                             |ui| {
                                 let blur_col = sweep_color(ui.cursor().right_top(), accent.color());
                                 ui.label(
@@ -8399,7 +8408,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     } else {
                                         None
                                     };
-                                    let can_save = save_vis > 0.5 && !is_mkv;
+                                    let can_save = save_vis > 0.5;
                                     let mut clicked_copy = false;
                                     let mut clicked_overwrite = false;
                                     ui.scope(|ui| {
@@ -8435,7 +8444,12 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             pill_w,
                                         );
                                     });
-                                    if clicked_copy {
+                                    if (clicked_copy || clicked_overwrite) && is_mkv {
+                                        state.status_banner = Some((
+                                            "MKV clips cannot be trimmed yet. Use an MP4 clip.".to_owned(),
+                                            now_secs,
+                                        ));
+                                    } else if clicked_copy {
                                         let cid = clip.id;
                                         let s = state.trim_start_secs;
                                         let e = state.trim_end_secs;

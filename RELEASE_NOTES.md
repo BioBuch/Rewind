@@ -1,12 +1,14 @@
-# Rewind v1.5.2
+# Rewind v1.5.3
 
-Thanks to [@redivonaut](https://github.com/redivonaut) for reporting #4 and contributing PR #5.
+## What's New
+- **Video backgrounds**: pick an MP4, MOV, MKV or WebM file as your background (Settings → Personalization). It loops silently, plays at real speed, and pauses while the window is unfocused, minimized, or a clip or dialog is open.
+- **Background Blur works on video**, and Auto-Adjust Palette picks its accent color from the video's first frame.
+- **Low memory use**: the video is decoded at reduced size (up to 960 px wide), with one frame in flight and one reused texture. A background video that stops working is retried at most every 5 seconds, and the last frame stays on screen meanwhile.
 
-## What's Changed
-- **Discord export for clips over 60s**: Removed the hard `60.5s` cutoff in the clip modal and context menu. Longer clips stay exportable and show the predicted output resolution and framerate in the tooltip and status banner before encoding, while post-encode size checks still enforce the `20 MB` cap.
-- **Better quality & framerate retention**: Raised the HEVC preference threshold from `2.2 Mbps` to `4 Mbps` (`DISCORD_HEVC_MAX_VIDEO_BPS`) and tuned the HEVC resolution/framerate tiers (`1080p60` down to `2.1 Mbps`, `720p60` down to `900 kbps`), so 60s clips encode at `1080p60` and clips up to ~`2m 40s` stay `720p60`.
-- **Hardware H.264 fallback**: Added hardware H.264 fallback if hardware HEVC fails before falling back to software encoding.
-- **Updated translations & tour**: Updated the onboarding tooltip and German/Greek strings to match the new behavior.
+## Fixes
+- **Recovering damaged recordings**: if a recording is cut off (crash, power loss, full disk), Rewind now keeps every complete packet before the cut and saves that part as a clip. Before, it failed with "Recording failed".
+- **MKV trims**: clicking Save Trim or Save & Replace on an MKV clip now shows "MKV clips cannot be trimmed yet. Use an MP4 clip." instead of doing nothing.
+- **Preview edges**: pixels that can't be decoded now show black instead of white.
 
 ## Installation & Verification
 - Download and run **`Rewind-Setup-x64.exe`** below to install or update (or `Rewind-Setup-x64.exe --silent` for unattended install).

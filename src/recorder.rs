@@ -178,12 +178,17 @@ pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
             Err(e) => return Err(format!("read spool header failed: {e}")),
         }
         pos += 30;
+        let mut unknown_track = false;
         let track = match hdr[0] {
             0 => PacketTrack::Video,
             1 => PacketTrack::GameAudio,
+            2 => PacketTrack::MicAudio,
             3 => PacketTrack::VoiceAudio,
             4 => PacketTrack::MusicAudio,
-            _ => PacketTrack::MicAudio,
+            _ => {
+                unknown_track = true;
+                PacketTrack::MicAudio
+            }
         };
         let pts_100ns = i64::from_le_bytes([
             hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8],
@@ -198,15 +203,37 @@ pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
         let len_u64 = u32::from_le_bytes([hdr[26], hdr[27], hdr[28], hdr[29]]) as u64;
         let len = usize::try_from(len_u64)
             .map_err(|_| format!("invalid spool packet length {len_u64} at offset {pos}"))?;
-        if len > MAX_SPOOL_PACKET_BYTES || pos.saturating_add(len_u64) > file_len {
-            return Err(format!(
-                "corrupt spool packet length {len_u64} at offset {pos} (file size {file_len})"
-            ));
+        if len > MAX_SPOOL_PACKET_BYTES {
+            crate::log::warn(
+                "recorder",
+                &format!(
+                    "spool packet length {len_u64} at offset {pos} is invalid; keeping {} packet(s)",
+                    out.len()
+                ),
+            );
+            break;
+        }
+        if pos.saturating_add(len_u64) > file_len {
+            crate::log::warn(
+                "recorder",
+                &format!(
+                    "spool tail is truncated at offset {pos}; keeping {} packet(s)",
+                    out.len()
+                ),
+            );
+            break;
         }
         let mut data = vec![0_u8; len];
         r.read_exact(&mut data)
             .map_err(|e| format!("read spool payload failed: {e}"))?;
         pos += len_u64;
+        if unknown_track {
+            crate::log::warn(
+                "recorder",
+                &format!("spool packet at offset {pos} has an unknown track byte; skipped"),
+            );
+            continue;
+        }
         out.push(EncodedPacket {
             track,
             pts_100ns,

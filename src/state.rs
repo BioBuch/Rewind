@@ -191,6 +191,22 @@ pub enum UpdateStatus {
 
 type ThumbDecodeJob = (String, mpsc::Sender<(String, Option<ColorImage>)>);
 
+fn bg_video_path_from(cfg_path: &str) -> Option<String> {
+    let p = cfg_path.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let ext = Path::new(p).extension()?.to_str()?.to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "wmv"
+    ) {
+        Some(p.to_owned())
+    } else {
+        None
+    }
+}
+
 fn enqueue_thumb_decode(path: String, tx: mpsc::Sender<(String, Option<ColorImage>)>) {
     static WORKER_TX: std::sync::OnceLock<mpsc::Sender<ThumbDecodeJob>> =
         std::sync::OnceLock::new();
@@ -346,6 +362,14 @@ pub struct RewindUiState {
     pub bg_inflight_key: Option<(String, u32)>,
     pub bg_texture: Option<TextureHandle>,
     pub bg_ambient_tint: Option<Color32>,
+    pub bg_video: Option<rewind::player::BgVideoDecoder>,
+    pub bg_video_path: Option<String>,
+    pub bg_video_seq: u64,
+    pub bg_video_paused: bool,
+    pub bg_video_accent_done: bool,
+    pub bg_video_w: u32,
+    pub bg_video_blur: u32,
+    pub bg_video_retry_at: Option<std::time::Instant>,
     bg_rx: Receiver<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>,
     bg_tx: Sender<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>,
     pub theme_reveal: Option<ThemeReveal>,
@@ -577,6 +601,14 @@ impl RewindUiState {
             bg_inflight_key: None,
             bg_texture: None,
             bg_ambient_tint: None,
+            bg_video: None,
+            bg_video_path: None,
+            bg_video_seq: 0,
+            bg_video_paused: false,
+            bg_video_accent_done: false,
+            bg_video_w: 0,
+            bg_video_blur: 0,
+            bg_video_retry_at: None,
             bg_rx,
             bg_tx,
             theme_reveal: None,
@@ -1386,7 +1418,165 @@ impl RewindUiState {
         ))
     }
 
+    pub fn set_bg_video_paused(&mut self, paused: bool) {
+        self.bg_video_paused = paused;
+        if let Some(d) = &self.bg_video {
+            d.set_paused(paused);
+        }
+    }
+
     pub fn ensure_background_loaded(&mut self, ctx: &egui::Context) -> Option<[u8; 3]> {
+        if let Some(vp) = bg_video_path_from(&self.snapshot.config.background_image_path) {
+            self.bg_cache_key = None;
+            self.bg_inflight_key = None;
+            const BG_SHARP_MIN_W: u32 = 512;
+            const BG_SHARP_MAX_W: u32 = 960;
+            const BG_BLUR_W: u32 = 640;
+            const BG_BLUR_STRONG_W: u32 = 420;
+            let blur_px = self.snapshot.config.background_blur.min(40);
+            let win_w = ctx.screen_rect().width() * ctx.pixels_per_point();
+            let max_w = if blur_px == 0 {
+                (((win_w * 0.75) as u32).max(BG_SHARP_MIN_W) / 64 * 64)
+                    .clamp(BG_SHARP_MIN_W, BG_SHARP_MAX_W)
+            } else if blur_px <= 10 {
+                BG_BLUR_W
+            } else {
+                BG_BLUR_STRONG_W
+            };
+            let path_changed = self.bg_video_path.as_deref() != Some(vp.as_str());
+            let look_changed =
+                path_changed || self.bg_video_w != max_w || self.bg_video_blur != blur_px;
+            if look_changed {
+                self.bg_video = None;
+                self.bg_video_path = Some(vp.clone());
+                self.bg_video_w = max_w;
+                self.bg_video_blur = blur_px;
+                self.bg_video_seq = 0;
+                if path_changed {
+                    self.bg_video_accent_done = false;
+                    self.bg_ambient_tint = None;
+                    self.bg_texture = None;
+                }
+                match rewind::player::BgVideoDecoder::open(Path::new(&vp), max_w, blur_px) {
+                    Ok(d) => {
+                        d.set_paused(self.bg_video_paused);
+                        self.bg_video = Some(d);
+                    }
+                    Err(_) => {
+                        rewind::log::warn(
+                            "state",
+                            &format!("background video open failed: {vp}"),
+                        );
+                        self.status_banner = Some((
+                            "Could not open this background video. Pick another file.".to_owned(),
+                            ctx.input(|i| i.time),
+                        ));
+                    }
+                }
+            }
+            let mut out_rgb: Option<[u8; 3]> = None;
+            let frame = self.bg_video.as_ref().and_then(|d| d.take_frame());
+            if let Some((seq, w, h, rgba)) = frame {
+                let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                if seq != self.bg_video_seq && w > 1 && h > 1 && rgba.len() >= need {
+                    self.bg_video_seq = seq;
+                    let want_sample = !self.bg_video_accent_done
+                        || (self.snapshot.config.auto_adjust_palette
+                            && self.snapshot.config.custom_accent_rgb.is_none());
+                    if want_sample {
+                        self.bg_video_accent_done = true;
+                        let sw = 96_u32;
+                        let sh = 54_u32;
+                        let mut small = image::RgbaImage::new(sw, sh);
+                        for sy in 0..sh {
+                            let py = (sy * h / sh) as usize;
+                            for sx in 0..sw {
+                                let px = ((py * w as usize) + (sx * w / sw) as usize) * 4;
+                                if px + 3 < rgba.len() {
+                                    small.put_pixel(
+                                        sx,
+                                        sy,
+                                        image::Rgba([rgba[px], rgba[px + 1], rgba[px + 2], rgba[px + 3]]),
+                                    );
+                                }
+                            }
+                        }
+                        let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&small);
+                        self.bg_ambient_tint = Some(ambient);
+                        out_rgb = Some(accent_rgb);
+                    }
+                    let size = [w as usize, h as usize];
+                    let img = ColorImage::from_rgba_unmultiplied(size, &rgba);
+                    match self.bg_texture.as_mut() {
+                        Some(t) if t.size() == size => t.set(img, TextureOptions::LINEAR),
+                        _ => {
+                            self.bg_texture = Some(ctx.load_texture(
+                                "custom_user_bg",
+                                img,
+                                TextureOptions::LINEAR,
+                            ))
+                        }
+                    }
+                }
+            }
+            let live = self
+                .bg_video
+                .as_ref()
+                .map(|d| d.is_alive())
+                .unwrap_or(false);
+            let need_retry = (self.bg_video.is_some() && !live)
+                || (self.bg_video.is_none() && self.bg_video_path.is_some());
+            if need_retry {
+                let now = std::time::Instant::now();
+                match self.bg_video_retry_at {
+                    Some(at) if now >= at => {
+                        self.bg_video_retry_at = None;
+                        self.bg_video = None;
+                        self.bg_video_seq = 0;
+                        match rewind::player::BgVideoDecoder::open(Path::new(&vp), max_w, blur_px) {
+                            Ok(d) => {
+                                d.set_paused(self.bg_video_paused);
+                                self.bg_video = Some(d);
+                                ctx.request_repaint();
+                            }
+                            Err(_) => {
+                                rewind::log::warn(
+                                    "state",
+                                    &format!("background video reopen failed: {vp}"),
+                                );
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                    None => {
+                        self.bg_video_retry_at =
+                            Some(now + std::time::Duration::from_secs(5));
+                    }
+                }
+            } else {
+                self.bg_video_retry_at = None;
+            }
+            if live && !self.bg_video_paused {
+                ctx.request_repaint_after(std::time::Duration::from_millis(84));
+            }
+            return out_rgb;
+        }
+        if self.bg_video_path.is_some() {
+            self.bg_video = None;
+            self.bg_video_path = None;
+            self.bg_video_seq = 0;
+            self.bg_video_accent_done = false;
+            self.bg_video_w = 0;
+            self.bg_video_blur = 0;
+            self.bg_video_retry_at = None;
+            self.bg_video_paused = false;
+            self.bg_texture = None;
+            self.bg_ambient_tint = None;
+            self.bg_cache_key = None;
+            self.bg_inflight_key = None;
+        }
         let mut out_rgb: Option<[u8; 3]> = None;
         while let Ok((key, res)) = self.bg_rx.try_recv() {
             if self.bg_inflight_key.as_ref() == Some(&key) {

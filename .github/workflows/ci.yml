@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint & test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets (warnings denied)
+        run: cargo check --workspace --all-targets --locked
+        env:
+          RUSTFLAGS: -Dwarnings
+
+      # A few existing lints are grandfathered; everything else denies warnings.
+      #   too_many_arguments   - worker signatures in capture.rs / player.rs
+      #   type_complexity      - channel types in state.rs
+      #   manual_range_patterns - match arm style in ui.rs
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity -A clippy::manual_range_patterns
+
+      # Formatting is not enforced yet: the current tree is not rustfmt-clean.
+      - name: Run tests
+        run: cargo test --workspace --locked

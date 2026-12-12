@@ -2716,7 +2716,7 @@ fn nv12_to_display_rgba(
     let dst_w = ((src_w as usize) / step).max(1);
     let dst_h = ((src_h as usize) / step).max(1);
     let mut rgba = vec![0_u8; dst_w * dst_h * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let len = nv12.len();
@@ -2758,7 +2758,7 @@ fn bgra_to_display_rgba(
         let dst_w = (src_w as usize) / step;
         let dst_h = (src_h as usize) / step;
         let mut rgba = vec![0_u8; dst_w * dst_h * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         for y in 0..dst_h {

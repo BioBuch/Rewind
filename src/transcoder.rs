@@ -28,16 +28,169 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ContainerFormat, VideoCodec};
 use crate::library::sanitize_filename;
 use crate::win_ffi::to_wide_null;
 
 pub const DISCORD_LIMIT_BYTES: u64 = 20_000_000;
-const DISCORD_TARGET_BYTES: u64 = 19_650_000;
 
 /// Below this video bitrate HEVC/AV1 saves enough space to be worth the
 /// encoding cost (and the H.264 fallback when no hardware encoder supports it).
 const DISCORD_HEVC_MAX_VIDEO_BPS: u32 = 4_000_000;
+
+/// Video bitrate used by presets without a size cap (compatibility exports).
+const UNCAPPED_VIDEO_BPS: u32 = 8_000_000;
+
+/// One export target: a size cap, a codec preference, and the container/audio
+/// settings needed to turn a clip into a shareable file.
+///
+/// Built-ins are a static table ([`ExportPresetKind::ALL`]); user choices (last
+/// used preset, custom cap) live in `config.toml`. Platform limits drift, so the
+/// table is versioned with the app and never fetched at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportPreset {
+    pub kind: ExportPresetKind,
+    /// Hard size cap in bytes. `None` means the export is not size-limited.
+    pub target_bytes: Option<u64>,
+    /// Width ceiling. `0` = no width cap.
+    pub max_width: u32,
+    /// Height ceiling. `0` = no height cap.
+    pub max_height: u32,
+    /// Frame-rate ceiling. `0` = no fps cap.
+    pub max_fps: u32,
+    /// Codec preference, most preferred first.
+    pub codec_preference: [VideoCodec; 2],
+    /// AAC bitrate. `0` = adapt to the clip length.
+    pub audio_bps: u32,
+    pub container: ContainerFormat,
+    pub vertical_9_16: bool,
+}
+
+impl ExportPreset {
+    /// The size the planner aims for (98.25% of the hard cap, matching the
+    /// long-standing 19.65 MB Discord target).
+    pub fn planning_target_bytes(self) -> Option<u64> {
+        self.target_bytes.map(|b| b.saturating_mul(9825) / 10_000)
+    }
+
+    fn prefer_hevc(self, video_bps: u32) -> bool {
+        self.codec_preference[0] == VideoCodec::Hevc && video_bps < DISCORD_HEVC_MAX_VIDEO_BPS
+    }
+
+    /// Original-quality exports are remuxed, never re-encoded.
+    pub fn requires_encode(self) -> bool {
+        self.kind != ExportPresetKind::OriginalQuality
+    }
+
+    /// Short label for the split pill.
+    pub fn short_label(self, custom_cap_mb: u32) -> String {
+        match self.kind {
+            ExportPresetKind::Discord => "Discord 20MB".to_owned(),
+            ExportPresetKind::CustomSizeCap => format!("{custom_cap_mb}MB cap"),
+            ExportPresetKind::H264Compatibility => "H.264".to_owned(),
+            ExportPresetKind::OriginalQuality => "Original".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPresetKind {
+    Discord,
+    CustomSizeCap,
+    H264Compatibility,
+    OriginalQuality,
+}
+
+impl ExportPresetKind {
+    pub const ALL: [Self; 4] = [
+        Self::Discord,
+        Self::CustomSizeCap,
+        Self::H264Compatibility,
+        Self::OriginalQuality,
+    ];
+
+    /// Stable key persisted in `config.toml`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::CustomSizeCap => "custom",
+            Self::H264Compatibility => "h264",
+            Self::OriginalQuality => "original",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "discord" => Some(Self::Discord),
+            "custom" => Some(Self::CustomSizeCap),
+            "h264" => Some(Self::H264Compatibility),
+            "original" => Some(Self::OriginalQuality),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Discord => "Discord <20 MB",
+            Self::CustomSizeCap => "Custom size cap",
+            Self::H264Compatibility => "H.264 compatibility",
+            Self::OriginalQuality => "Original quality",
+        }
+    }
+}
+
+pub fn preset_for_kind(kind: ExportPresetKind, custom_cap_mb: u32) -> ExportPreset {
+    match kind {
+        ExportPresetKind::Discord => ExportPreset {
+            kind,
+            target_bytes: Some(DISCORD_LIMIT_BYTES),
+            max_width: 0,
+            max_height: 1080,
+            max_fps: 60,
+            codec_preference: [VideoCodec::Hevc, VideoCodec::H264],
+            audio_bps: 0,
+            container: ContainerFormat::Mp4,
+            vertical_9_16: false,
+        },
+        ExportPresetKind::CustomSizeCap => ExportPreset {
+            kind,
+            target_bytes: Some(custom_cap_mb.clamp(5, 500) as u64 * 1_000_000),
+            max_width: 0,
+            max_height: 1080,
+            max_fps: 60,
+            codec_preference: [VideoCodec::Hevc, VideoCodec::H264],
+            audio_bps: 0,
+            container: ContainerFormat::Mp4,
+            vertical_9_16: false,
+        },
+        ExportPresetKind::H264Compatibility => ExportPreset {
+            kind,
+            target_bytes: None,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            codec_preference: [VideoCodec::H264, VideoCodec::H264],
+            audio_bps: 128_000,
+            container: ContainerFormat::Mp4,
+            vertical_9_16: false,
+        },
+        ExportPresetKind::OriginalQuality => ExportPreset {
+            kind,
+            target_bytes: None,
+            max_width: 0,
+            max_height: 0,
+            max_fps: 0,
+            codec_preference: [VideoCodec::H264, VideoCodec::H264],
+            audio_bps: 0,
+            container: ContainerFormat::Mp4,
+            vertical_9_16: false,
+        },
+    }
+}
+
+pub fn discord_preset() -> ExportPreset {
+    preset_for_kind(ExportPresetKind::Discord, 0)
+}
 
 const MF_MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
 const MF_MEDIATYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
@@ -76,11 +229,13 @@ fn compute_encode_plan(
     src_fps: u32,
     dur_secs: f32,
     has_audio: bool,
-    target_bytes: u64,
+    preset: ExportPreset,
 ) -> EncodePlan {
     let dur = dur_secs.max(0.5) as f64;
     let audio_bytes_per_sec = if !has_audio {
         0
+    } else if preset.audio_bps > 0 {
+        preset.audio_bps / 8
     } else if dur <= 35.0 {
         16_000
     } else if dur <= 75.0 {
@@ -89,23 +244,39 @@ fn compute_encode_plan(
         8_000
     };
     let audio_bps = audio_bytes_per_sec * 8;
-    let total_bps = ((target_bytes as f64 * 8.0) / dur) as u32;
-    let video_bps = total_bps.saturating_sub(audio_bps).clamp(100_000, 12_000_000);
-    let prefer_hevc = video_bps < DISCORD_HEVC_MAX_VIDEO_BPS;
+    let video_bps = match preset.planning_target_bytes() {
+        Some(target) => {
+            let total_bps = ((target as f64 * 8.0) / dur) as u32;
+            total_bps.saturating_sub(audio_bps).clamp(100_000, 12_000_000)
+        }
+        None => UNCAPPED_VIDEO_BPS,
+    };
+    let prefer_hevc = preset.prefer_hevc(video_bps);
 
-    let (max_h, max_fps) = if (prefer_hevc && video_bps >= 2_100_000) || video_bps >= 2_800_000 {
-        (1080_u32, 60_u32)
-    } else if (prefer_hevc && video_bps >= 900_000) || video_bps >= 1_400_000 {
-        (720_u32, 60_u32)
-    } else if video_bps >= 420_000 {
-        (720_u32, 30_u32)
-    } else if video_bps >= 260_000 {
-        (540_u32, 30_u32)
+    let (ladder_h, ladder_fps) =
+        if (prefer_hevc && video_bps >= 2_100_000) || video_bps >= 2_800_000 {
+            (1080_u32, 60_u32)
+        } else if (prefer_hevc && video_bps >= 900_000) || video_bps >= 1_400_000 {
+            (720_u32, 60_u32)
+        } else if video_bps >= 420_000 {
+            (720_u32, 30_u32)
+        } else if video_bps >= 260_000 {
+            (540_u32, 30_u32)
+        } else {
+            (480_u32, 24_u32)
+        };
+    let max_h = if preset.max_height > 0 {
+        ladder_h.min(preset.max_height)
     } else {
-        (480_u32, 24_u32)
+        ladder_h
+    };
+    let max_fps = if preset.max_fps > 0 {
+        ladder_fps.min(preset.max_fps)
+    } else {
+        ladder_fps
     };
 
-    let (out_w, out_h) = if src_h > max_h && src_h > 0 {
+    let (mut out_w, mut out_h) = if src_h > max_h && src_h > 0 {
         let scale = max_h as f64 / src_h as f64;
         let w = (((src_w as f64 * scale).round() as u32) & !1).clamp(16, 16384);
         let h = (max_h & !1).clamp(16, 16384);
@@ -113,6 +284,11 @@ fn compute_encode_plan(
     } else {
         ((src_w & !1).clamp(16, 16384), (src_h & !1).clamp(16, 16384))
     };
+    if preset.max_width > 0 && out_w > preset.max_width {
+        let scale = preset.max_width as f64 / out_w as f64;
+        out_w = (preset.max_width & !1).clamp(16, 16384);
+        out_h = (((out_h as f64 * scale).round() as u32) & !1).clamp(16, 16384);
+    }
 
     let target_fps = src_fps.clamp(15, 240).min(max_fps).max(15);
     EncodePlan {
@@ -125,17 +301,54 @@ fn compute_encode_plan(
     }
 }
 
-/// Predicted Discord export settings without touching the clip file.
+/// Predicted export settings without touching the clip file.
 ///
 /// Mirrors the first pass of [`compute_encode_plan`] so the UI can warn about
 /// reduced resolution/fps before starting an export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiscordExportPreview {
+pub struct ExportPreview {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub video_bps: u32,
+    pub audio_bytes_per_sec: u32,
     pub prefer_hevc: bool,
+}
+
+pub fn preview_export_plan(
+    preset: ExportPreset,
+    src_w: u32,
+    src_h: u32,
+    src_fps: u32,
+    duration_secs: f32,
+    has_audio: bool,
+) -> ExportPreview {
+    if !preset.requires_encode() {
+        return ExportPreview {
+            width: (src_w & !1).clamp(16, 16384),
+            height: (src_h & !1).clamp(16, 16384),
+            fps: src_fps.clamp(15, 240),
+            video_bps: 0,
+            audio_bytes_per_sec: 0,
+            prefer_hevc: false,
+        };
+    }
+    let plan = compute_encode_plan(
+        src_w,
+        src_h,
+        src_fps,
+        duration_secs,
+        has_audio,
+        preset,
+    );
+    ExportPreview {
+        width: plan.out_w,
+        height: plan.out_h,
+        fps: plan.target_fps,
+        video_bps: plan.video_bps,
+        audio_bytes_per_sec: plan.audio_bytes_per_sec,
+        prefer_hevc: plan.prefer_hevc,
+    }
 }
 
 pub fn preview_discord_export(
@@ -144,38 +357,52 @@ pub fn preview_discord_export(
     src_fps: u32,
     duration_secs: f32,
     has_audio: bool,
-) -> DiscordExportPreview {
-    let plan = compute_encode_plan(
+) -> ExportPreview {
+    preview_export_plan(
+        discord_preset(),
         src_w,
         src_h,
         src_fps,
         duration_secs,
         has_audio,
-        DISCORD_TARGET_BYTES,
-    );
-    DiscordExportPreview {
-        width: plan.out_w,
-        height: plan.out_h,
-        fps: plan.target_fps,
-        video_bps: plan.video_bps,
-        prefer_hevc: plan.prefer_hevc,
-    }
+    )
 }
 
-pub fn discord_export_path(title: &str, clip_id: i64) -> PathBuf {
-    let dir = AppConfig::app_data_dir().join("discord_exports");
+/// Exports live outside the clips folder so `enforce_quota` never purges them.
+/// Keep this path out of the clips tree: if `clips_folder` were an ancestor,
+/// the quota scan would count files it can never delete.
+pub fn exports_dir() -> PathBuf {
+    AppConfig::app_data_dir().join("exports")
+}
+
+pub fn export_path(title: &str, clip_id: i64, preset: ExportPreset) -> PathBuf {
+    let dir = exports_dir();
     let _ = fs::create_dir_all(&dir);
-    prune_old_discord_exports(&dir, 8);
+    prune_old_exports(&dir, 8);
     let safe = sanitize_filename(title);
     let stem = if safe.is_empty() {
         format!("clip_{clip_id}")
     } else {
         safe
     };
-    dir.join(format!("{stem}_discord.mp4"))
+    let suffix = match preset.kind {
+        ExportPresetKind::Discord => "discord".to_owned(),
+        // Include the cap so 10 MB and 50 MB exports of one clip don't clobber
+        // each other.
+        ExportPresetKind::CustomSizeCap => {
+            format!("custom_{}mb", preset.target_bytes.unwrap_or(0) / 1_000_000)
+        }
+        ExportPresetKind::H264Compatibility => "h264".to_owned(),
+        ExportPresetKind::OriginalQuality => "original".to_owned(),
+    };
+    dir.join(format!("{stem}_{suffix}.mp4"))
 }
 
-fn prune_old_discord_exports(dir: &Path, keep: usize) {
+pub fn discord_export_path(title: &str, clip_id: i64) -> PathBuf {
+    export_path(title, clip_id, discord_preset())
+}
+
+fn prune_old_exports(dir: &Path, keep: usize) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -199,6 +426,29 @@ fn prune_old_discord_exports(dir: &Path, keep: usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn encode_for_preset_with_mix(
+    src_path: &Path,
+    out_path: &Path,
+    preset: ExportPreset,
+    trim_range: Option<(f32, f32)>,
+    duration_hint_secs: f32,
+    progress_pct: &Arc<AtomicU32>,
+    cancel: &AtomicBool,
+    stem_gains: Option<&[(usize, f32)]>,
+) -> Result<(PathBuf, u64), String> {
+    encode_for_preset_inner(
+        src_path,
+        out_path,
+        preset,
+        trim_range,
+        duration_hint_secs,
+        progress_pct,
+        cancel,
+        stem_gains,
+    )
+}
+
 pub fn encode_for_discord_with_mix(
     src_path: &Path,
     out_path: &Path,
@@ -208,9 +458,10 @@ pub fn encode_for_discord_with_mix(
     cancel: &AtomicBool,
     stem_gains: Option<&[(usize, f32)]>,
 ) -> Result<(PathBuf, u64), String> {
-    encode_for_discord_inner(
+    encode_for_preset_with_mix(
         src_path,
         out_path,
+        discord_preset(),
         trim_range,
         duration_hint_secs,
         progress_pct,
@@ -227,9 +478,10 @@ pub fn encode_for_discord_cancellable(
     progress_pct: &Arc<AtomicU32>,
     cancel: &AtomicBool,
 ) -> Result<(PathBuf, u64), String> {
-    encode_for_discord_inner(
+    encode_for_preset_with_mix(
         src_path,
         out_path,
+        discord_preset(),
         trim_range,
         duration_hint_secs,
         progress_pct,
@@ -238,9 +490,11 @@ pub fn encode_for_discord_cancellable(
     )
 }
 
-fn encode_for_discord_inner(
+#[allow(clippy::too_many_arguments)]
+fn encode_for_preset_inner(
     src_path: &Path,
     out_path: &Path,
+    preset: ExportPreset,
     trim_range: Option<(f32, f32)>,
     duration_hint_secs: f32,
     progress_pct: &Arc<AtomicU32>,
@@ -271,18 +525,14 @@ fn encode_for_discord_inner(
     };
     let seg_dur = (end_s - start_s).max(0.5);
 
-    let mut plan = compute_encode_plan(
-        src_w,
-        src_h,
-        src_fps,
-        seg_dur,
-        has_audio,
-        DISCORD_TARGET_BYTES,
-    );
+    let mut plan = compute_encode_plan(src_w, src_h, src_fps, seg_dur, has_audio, preset);
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let tmp_seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = out_path.with_extension(format!("discord.{tmp_seq}.tmp.mp4"));
+    let tmp_path = out_path.with_extension(format!(
+        "{}.{tmp_seq}.tmp.mp4",
+        preset.kind.key()
+    ));
     struct TempFileGuard(Option<PathBuf>);
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
@@ -315,50 +565,56 @@ fn encode_for_discord_inner(
         .map_err(|e| format!("read output size: {e}"))?
         .len();
 
-    for attempt in 0..3 {
-        if actual_size <= DISCORD_LIMIT_BYTES {
-            break;
+    if let (Some(limit), Some(planning_target)) =
+        (preset.target_bytes, preset.planning_target_bytes())
+    {
+        for attempt in 0..3 {
+            if actual_size <= limit {
+                break;
+            }
+            let scaled_bps = ((plan.video_bps as u128 * (planning_target as u128 * 94 / 100))
+                / (actual_size as u128))
+                .clamp(80_000, plan.video_bps.saturating_sub(10_000).max(80_000) as u128)
+                as u32;
+            plan.video_bps = scaled_bps;
+            plan.prefer_hevc = preset.prefer_hevc(plan.video_bps);
+            if (plan.video_bps < 400_000 || attempt >= 1) && plan.out_h > 480 {
+                let scale = 480.0 / (plan.out_h as f64);
+                plan.out_w = (((plan.out_w as f64 * scale).round() as u32) & !1).max(16);
+                plan.out_h = 480;
+                plan.target_fps = plan.target_fps.min(24);
+            } else if attempt >= 2 && plan.out_h > 360 {
+                let scale = 360.0 / (plan.out_h as f64);
+                plan.out_w = (((plan.out_w as f64 * scale).round() as u32) & !1).max(16);
+                plan.out_h = 360;
+                plan.target_fps = plan.target_fps.min(20);
+            }
+            run_with_fallbacks(
+                src_path,
+                &tmp_path,
+                start_s,
+                end_s,
+                plan,
+                has_audio,
+                progress_pct,
+                50,
+                99,
+                cancel,
+                stem_gains,
+            )?;
+            actual_size = fs::metadata(&tmp_path)
+                .map_err(|e| format!("read retry output size: {e}"))?
+                .len();
         }
-        let scaled_bps = ((plan.video_bps as u128 * (DISCORD_TARGET_BYTES as u128 * 94 / 100))
-            / (actual_size as u128))
-            .clamp(80_000, plan.video_bps.saturating_sub(10_000).max(80_000) as u128)
-            as u32;
-        plan.video_bps = scaled_bps;
-        if (plan.video_bps < 400_000 || attempt >= 1) && plan.out_h > 480 {
-            let scale = 480.0 / (plan.out_h as f64);
-            plan.out_w = (((plan.out_w as f64 * scale).round() as u32) & !1).max(16);
-            plan.out_h = 480;
-            plan.target_fps = plan.target_fps.min(24);
-        } else if attempt >= 2 && plan.out_h > 360 {
-            let scale = 360.0 / (plan.out_h as f64);
-            plan.out_w = (((plan.out_w as f64 * scale).round() as u32) & !1).max(16);
-            plan.out_h = 360;
-            plan.target_fps = plan.target_fps.min(20);
-        }
-        run_with_fallbacks(
-            src_path,
-            &tmp_path,
-            start_s,
-            end_s,
-            plan,
-            has_audio,
-            progress_pct,
-            50,
-            99,
-            cancel,
-            stem_gains,
-        )?;
-        actual_size = fs::metadata(&tmp_path)
-            .map_err(|e| format!("read retry output size: {e}"))?
-            .len();
-    }
 
-    if actual_size > DISCORD_LIMIT_BYTES {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Exported clip ({:.1} MB) still exceeds the 20 MB Discord limit",
-            actual_size as f64 / 1_000_000.0
-        ));
+        if actual_size > limit {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Exported clip ({:.1} MB) still exceeds the {} MB size cap",
+                actual_size as f64 / 1_000_000.0,
+                limit / 1_000_000
+            ));
+        }
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -1558,6 +1814,116 @@ mod tests {
         assert_eq!(plan_4m.height, 720);
         assert_eq!(plan_4m.fps, 30);
         assert!(plan_4m.video_bps > 100_000);
+    }
+
+    #[test]
+    fn custom_cap_trades_bitrate_for_size() {
+        let p10 = preview_export_plan(
+            preset_for_kind(ExportPresetKind::CustomSizeCap, 10),
+            1920,
+            1080,
+            60,
+            60.0,
+            true,
+        );
+        let p20 = preview_discord_export(1920, 1080, 60, 60.0, true);
+        let p50 = preview_export_plan(
+            preset_for_kind(ExportPresetKind::CustomSizeCap, 50),
+            1920,
+            1080,
+            60,
+            60.0,
+            true,
+        );
+        assert!(p10.video_bps < p20.video_bps, "10 MB must plan below 20 MB");
+        assert!(p20.video_bps < p50.video_bps, "50 MB must plan above 20 MB");
+        assert_eq!(p20.height, 1080);
+        assert_eq!(p50.height, 1080);
+        assert_eq!(p10.fps, 60);
+    }
+
+    #[test]
+    fn custom_cap_is_clamped_to_the_supported_range() {
+        let tiny = preset_for_kind(ExportPresetKind::CustomSizeCap, 1);
+        let huge = preset_for_kind(ExportPresetKind::CustomSizeCap, 9_999);
+        assert_eq!(tiny.target_bytes, Some(5_000_000));
+        assert_eq!(huge.target_bytes, Some(500_000_000));
+    }
+
+    #[test]
+    fn h264_compatibility_never_prefers_hevc() {
+        let preset = preset_for_kind(ExportPresetKind::H264Compatibility, 0);
+        let plan = preview_export_plan(preset, 3840, 2160, 120, 300.0, true);
+        assert!(!plan.prefer_hevc);
+        assert!(plan.width <= 1920);
+        assert!(plan.height <= 1080);
+        assert!(plan.fps <= 60);
+    }
+
+    #[test]
+    fn original_quality_is_remux_only() {
+        let preset = preset_for_kind(ExportPresetKind::OriginalQuality, 0);
+        assert!(!preset.requires_encode());
+        let preview = preview_export_plan(preset, 2560, 1440, 120, 30.0, true);
+        assert_eq!(
+            (preview.width, preview.height, preview.fps),
+            (2560, 1440, 120)
+        );
+    }
+
+    #[test]
+    fn preview_matches_encode_plan_for_every_encoding_preset() {
+        for kind in ExportPresetKind::ALL {
+            let preset = preset_for_kind(kind, 25);
+            if !preset.requires_encode() {
+                continue;
+            }
+            let plan = compute_encode_plan(1920, 1080, 60, 45.0, true, preset);
+            let preview = preview_export_plan(preset, 1920, 1080, 60, 45.0, true);
+            assert_eq!(preview.width, plan.out_w, "{kind:?}");
+            assert_eq!(preview.height, plan.out_h, "{kind:?}");
+            assert_eq!(preview.fps, plan.target_fps, "{kind:?}");
+            assert_eq!(preview.video_bps, plan.video_bps, "{kind:?}");
+            assert_eq!(
+                preview.audio_bytes_per_sec, plan.audio_bytes_per_sec,
+                "{kind:?}"
+            );
+            assert_eq!(preview.prefer_hevc, plan.prefer_hevc, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn discord_planning_target_is_unchanged() {
+        assert_eq!(discord_preset().planning_target_bytes(), Some(19_650_000));
+    }
+
+    #[test]
+    fn custom_cap_20_matches_discord_plan() {
+        let custom = preset_for_kind(ExportPresetKind::CustomSizeCap, 20);
+        for (w, h, fps, dur) in [(1920, 1080, 60, 30.0), (3840, 2160, 120, 180.0)] {
+            assert_eq!(
+                preview_export_plan(custom, w, h, fps, dur, true),
+                preview_discord_export(w, h, fps, dur, true)
+            );
+        }
+    }
+
+    #[test]
+    fn h264_preset_caps_ultrawide_by_width() {
+        let preset = preset_for_kind(ExportPresetKind::H264Compatibility, 0);
+        let plan = preview_export_plan(preset, 5120, 1440, 60, 30.0, true);
+        assert!(plan.width <= 1920, "width={}", plan.width);
+        assert!(plan.height <= 1080, "height={}", plan.height);
+        assert_eq!(plan.width % 2, 0);
+        assert_eq!(plan.height % 2, 0);
+    }
+
+    #[test]
+    fn preset_keys_roundtrip() {
+        for kind in ExportPresetKind::ALL {
+            assert_eq!(ExportPresetKind::from_key(kind.key()), Some(kind));
+        }
+        assert_eq!(ExportPresetKind::from_key("nope"), None);
     }
 
     #[test]

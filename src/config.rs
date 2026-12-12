@@ -493,6 +493,12 @@ pub struct AppConfig {
     pub window_y: Option<i32>,
     #[serde(default)]
     pub last_tab: Option<String>,
+    /// Last export preset used (`discord`, `custom`, `h264`, `original`).
+    #[serde(default = "default_last_export_preset")]
+    pub last_export_preset: String,
+    /// Size cap for the custom export preset, clamped to 5–500 MB.
+    #[serde(default = "default_custom_export_cap_mb")]
+    pub custom_export_cap_mb: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -591,8 +597,20 @@ impl Default for AppConfig {
             window_x: None,
             window_y: None,
             last_tab: None,
+            last_export_preset: default_last_export_preset(),
+            custom_export_cap_mb: default_custom_export_cap_mb(),
         }
     }
+}
+
+pub const DEFAULT_CUSTOM_EXPORT_CAP_MB: u32 = 25;
+
+fn default_custom_export_cap_mb() -> u32 {
+    DEFAULT_CUSTOM_EXPORT_CAP_MB
+}
+
+fn default_last_export_preset() -> String {
+    "discord".to_owned()
 }
 
 pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
@@ -681,6 +699,16 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if cfg.codec == VideoCodec::H264 && cfg.fps == FrameRate::Fps120 {
         cfg.fps = FrameRate::Fps60;
     }
+    cfg.custom_export_cap_mb = cfg.custom_export_cap_mb.clamp(5, 500);
+    let preset_key = cfg.last_export_preset.trim().to_ascii_lowercase();
+    cfg.last_export_preset = if matches!(
+        preset_key.as_str(),
+        "discord" | "custom" | "h264" | "original"
+    ) {
+        preset_key
+    } else {
+        "discord".to_owned()
+    };
     cfg
 }
 
@@ -977,5 +1005,31 @@ mod tests {
             ..AppConfig::default()
         });
         assert_eq!(loaded.fps, FrameRate::Fps60);
+    }
+
+    #[test]
+    fn export_preset_config_is_clamped_and_validated() {
+        let low = normalize_loaded_config(AppConfig {
+            last_export_preset: "  CUSTOM ".to_owned(),
+            custom_export_cap_mb: 2,
+            ..AppConfig::default()
+        });
+        assert_eq!(low.last_export_preset, "custom");
+        assert_eq!(low.custom_export_cap_mb, 5);
+
+        let high = normalize_loaded_config(AppConfig {
+            last_export_preset: "bogus".to_owned(),
+            custom_export_cap_mb: 900,
+            ..AppConfig::default()
+        });
+        assert_eq!(high.last_export_preset, "discord");
+        assert_eq!(high.custom_export_cap_mb, 500);
+    }
+
+    #[test]
+    fn missing_export_fields_fall_back_to_serde_defaults() {
+        let cfg: AppConfig = toml::from_str("").expect("empty toml is a valid config");
+        assert_eq!(cfg.last_export_preset, "discord");
+        assert_eq!(cfg.custom_export_cap_mb, DEFAULT_CUSTOM_EXPORT_CAP_MB);
     }
 }

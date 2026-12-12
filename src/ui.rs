@@ -404,27 +404,73 @@ fn tr_ui(s: &str) -> &str {
     rewind::i18n::tr_dyn(ui_lang(), s)
 }
 
-/// Non-blocking warning shown when a Discord export is longer than the old
-/// 60-second threshold. The export still runs; this just tells the user what
-/// resolution/fps to expect.
-fn discord_long_clip_warning(clip: &ClipRecord, duration_secs: f32) -> Option<String> {
+/// Non-blocking warning shown when a size-capped export is long enough to
+/// lose resolution/fps. The export still runs; this just tells the user what
+/// to expect.
+fn export_long_clip_warning(
+    clip: &ClipRecord,
+    duration_secs: f32,
+    preset: rewind::transcoder::ExportPreset,
+) -> Option<String> {
+    let limit = preset.target_bytes?;
     if duration_secs <= 60.5 {
         return None;
     }
-    let plan = rewind::transcoder::preview_discord_export(
+    let plan = rewind::transcoder::preview_export_plan(
+        preset,
         clip.width,
         clip.height,
         clip.fps,
         duration_secs,
         true,
     );
+    let reduced = (clip.height > 0 && plan.height < clip.height)
+        || (clip.fps > 0 && plan.fps < clip.fps);
+    if !reduced {
+        return None;
+    }
     Some(format!(
-        "{} {}p{} — {}",
+        "{} {}p{} — {} ({} MB).",
         tr_ui("Longer clips export at reduced quality:"),
         plan.height,
         plan.fps,
-        tr_ui("the encoder automatically fits the clip under 20 MB."),
+        tr_ui("the encoder automatically fits the clip under the size cap"),
+        limit / 1_000_000,
     ))
+}
+
+/// One-line predicted output for a preset, used in the export popover.
+fn export_preview_text(
+    preset: rewind::transcoder::ExportPreset,
+    clip: &ClipRecord,
+    duration_secs: f32,
+) -> String {
+    if !preset.requires_encode() {
+        return format!(
+            "{}×{} · {} fps · {}",
+            clip.width,
+            clip.height,
+            clip.fps,
+            tr_ui("Lossless remux, no re-encode")
+        );
+    }
+    let plan = rewind::transcoder::preview_export_plan(
+        preset,
+        clip.width,
+        clip.height,
+        clip.fps,
+        duration_secs.max(0.5),
+        true,
+    );
+    let codec = if plan.prefer_hevc { "HEVC" } else { "H.264" };
+    let mbps = plan.video_bps as f64 / 1_000_000.0;
+    let est_mb = ((plan.video_bps as f64 / 8.0 + plan.audio_bytes_per_sec as f64)
+        * duration_secs.max(0.5) as f64)
+        / 1_000_000.0;
+    format!(
+        "{}×{} · {} fps · {codec} · {mbps:.1} Mbps · ≈{est_mb:.1} MB",
+        plan.width, plan.height, plan.fps
+    )
 }
 
 fn reveal_clip_with_toast(state: &mut RewindUiState, file_path: &str, _now_secs: f64) {
@@ -8335,57 +8381,22 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     }
                                 }
 
-                                let enc_busy = state.discord_encode_progress.is_some();
-                                let sel_dur = if state.trim_start_secs > 0.05
+                                let enc_busy = state.export_progress.is_some();
+                                let trim = if state.trim_start_secs > 0.05
                                     || (dur - state.trim_end_secs) > 0.05
                                 {
-                                    (state.trim_end_secs - state.trim_start_secs).max(0.0)
-                                } else {
-                                    dur
-                                };
-                                let over_60s = sel_dur > 60.5;
-                                let disc_lbl = if enc_busy { "Encoding..." } else { "Discord 20MB" };
-                                let disc_fg = if enc_busy {
-                                    contrasting_fg(ac)
-                                } else {
-                                    TEXT_PRIMARY
-                                };
-                                let disc_fill = if enc_busy {
-                                    ac
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let disc_stroke = Color32::TRANSPARENT;
-                                let disc_icon = if enc_busy {
-                                    contrasting_fg(ac)
-                                } else {
-                                    ac
-                                };
-                                let disc_tip = if over_60s {
-                                    discord_long_clip_warning(&clip, sel_dur)
+                                    Some((state.trim_start_secs, state.trim_end_secs))
                                 } else {
                                     None
                                 };
-                                if modal_action_pill_ex(
+                                export_split_pill(
                                     ui,
-                                    UiIcon::Codec,
-                                    disc_lbl,
-                                    disc_fg,
-                                    disc_fill,
-                                    disc_stroke,
-                                    disc_icon,
+                                    state,
+                                    &clip,
+                                    trim,
                                     !enc_busy,
-                                    disc_tip.as_deref(),
-                                ) {
-                                    let trim = if state.trim_start_secs > 0.05
-                                        || (dur - state.trim_end_secs) > 0.05
-                                    {
-                                        Some((state.trim_start_secs, state.trim_end_secs))
-                                    } else {
-                                        None
-                                    };
-                                    state.start_discord_encode(&clip, trim, now_secs);
-                                }
+                                    now_secs,
+                                );
 
                                 let is_trimmed = state.trim_start_secs > 0.05
                                     || (dur - state.trim_end_secs) > 0.05;
@@ -8987,6 +8998,247 @@ fn render_mandatory_update_modal(ctx: &egui::Context, state: &mut RewindUiState)
         });
 }
 
+fn export_cap_chip(ui: &mut Ui, label: &str, selected: bool, accent: ThemeAccent) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(52.0, 22.0), Sense::click());
+    let bg = if selected {
+        accent.color()
+    } else if resp.hovered() {
+        card_hover()
+    } else {
+        pill_bg()
+    };
+    let fg = if selected {
+        contrasting_fg(accent.color())
+    } else {
+        TEXT_MUTED
+    };
+    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        fg,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Split pill: the label runs the last-used preset, the chevron opens an
+/// upward popover with every built-in preset and a live output preview.
+fn export_split_pill(
+    ui: &mut Ui,
+    state: &mut RewindUiState,
+    clip: &ClipRecord,
+    trim_range: Option<(f32, f32)>,
+    enabled: bool,
+    now_secs: f64,
+) {
+    let accent = ThemeAccent::from_config(&state.snapshot.config);
+    let ac = accent.color();
+    let custom_cap_mb = state.snapshot.config.custom_export_cap_mb;
+    let last_preset = state.last_export_preset();
+    let label = if enabled {
+        tr_ui(&last_preset.short_label(custom_cap_mb)).to_owned()
+    } else {
+        tr_ui("Encoding...").to_owned()
+    };
+    let fg = if enabled { TEXT_PRIMARY } else { contrasting_fg(ac) };
+    let fill = if enabled { Color32::TRANSPARENT } else { ac };
+    let icon_col = if enabled { ac } else { contrasting_fg(ac) };
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.clone(), FontId::proportional(12.0), fg)
+        .size()
+        .x;
+    let main_w = (13.0 + 7.0 + text_w + 22.0).max(96.0);
+    let arrow_w = 24.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(main_w + arrow_w, 34.0), Sense::hover());
+    let arrow_rect = Rect::from_min_max(
+        Pos2::new(rect.right() - arrow_w, rect.top()),
+        rect.max,
+    );
+    let main_rect = Rect::from_min_max(rect.min, Pos2::new(arrow_rect.left(), rect.bottom()));
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let main_resp = ui.interact(main_rect, Id::new(("export_pill_main", clip.id)), sense);
+    let arrow_resp = ui.interact(arrow_rect, Id::new(("export_pill_arrow", clip.id)), sense);
+
+    let main_fill = if enabled && main_resp.hovered() {
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 18)
+    } else {
+        fill
+    };
+    let arrow_fill = if enabled && arrow_resp.hovered() {
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 18)
+    } else {
+        fill
+    };
+    ui.painter().rect_filled(
+        main_rect,
+        Rounding {
+            nw: 8.0,
+            sw: 8.0,
+            ne: 0.0,
+            se: 0.0,
+        },
+        main_fill,
+    );
+    ui.painter().rect_filled(
+        arrow_rect,
+        Rounding {
+            nw: 0.0,
+            sw: 0.0,
+            ne: 8.0,
+            se: 8.0,
+        },
+        arrow_fill,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(arrow_rect.left(), arrow_rect.top() + 7.0),
+            Pos2::new(arrow_rect.left(), arrow_rect.bottom() - 7.0),
+        ],
+        Stroke::new(1.0_f32, border_col()),
+    );
+    let ic_rect = Rect::from_center_size(
+        Pos2::new(main_rect.left() + 16.5, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    paint_icon(ui.painter(), ic_rect, UiIcon::Codec, icon_col);
+    ui.painter().text(
+        Pos2::new(ic_rect.right() + 7.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &label,
+        FontId::proportional(12.0),
+        fg,
+    );
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(arrow_rect.center(), Vec2::splat(12.0)),
+        UiIcon::ChevronDown,
+        if enabled { TEXT_MUTED } else { contrasting_fg(ac) },
+    );
+
+    let seg_dur = trim_range
+        .map(|(s, e)| (e - s).max(0.0))
+        .unwrap_or(clip.duration_secs);
+    if let Some(tip) = export_long_clip_warning(clip, seg_dur, last_preset) {
+        main_resp.clone().on_hover_text(tip);
+    } else {
+        main_resp.clone().on_hover_text(tr_ui("Runs the last used export preset"));
+    }
+
+    if main_resp.clicked() {
+        state.start_last_export(clip, trim_range, now_secs);
+        return;
+    }
+    if arrow_resp.clicked() {
+        state.export_preset_menu_clip = if state.export_preset_menu_clip == Some(clip.id) {
+            None
+        } else {
+            Some(clip.id)
+        };
+    }
+    if state.export_preset_menu_clip != Some(clip.id) {
+        return;
+    }
+
+    let mut chosen: Option<rewind::transcoder::ExportPreset> = None;
+    let mut new_cap: Option<u32> = None;
+    let is_mp4 = clip.file_path.to_ascii_lowercase().ends_with(".mp4");
+    let area = egui::Area::new(Id::new(("export_preset_menu", clip.id)))
+        .order(Order::Tooltip)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(rect.left_top() - Vec2::new(0.0, 6.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::none()
+                .fill(popover_bg())
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                ))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::same(10.0))
+                .shadow(Shadow {
+                    offset: Vec2::new(0.0, 12.0),
+                    blur: 30.0,
+                    spread: 2.0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(312.0);
+                    popover_section_title(ui, "Export preset");
+                    for kind in rewind::transcoder::ExportPresetKind::ALL {
+                        let preset =
+                            rewind::transcoder::preset_for_kind(kind, custom_cap_mb);
+                        let mut preview = export_preview_text(preset, clip, seg_dur);
+                        let row_enabled = kind
+                            != rewind::transcoder::ExportPresetKind::OriginalQuality
+                            || is_mp4;
+                        if kind == rewind::transcoder::ExportPresetKind::OriginalQuality
+                            && !is_mp4
+                        {
+                            preview = tr_ui("MP4 clips only").to_owned();
+                        }
+                        if popover_check_item_enabled(
+                            ui,
+                            kind.label(),
+                            Some(&preview),
+                            last_preset.kind == kind,
+                            accent,
+                            row_enabled,
+                        ) {
+                            chosen = Some(preset);
+                        }
+                        if kind == rewind::transcoder::ExportPresetKind::CustomSizeCap {
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for mb in [10_u32, 25, 50, 100] {
+                                    if export_cap_chip(
+                                        ui,
+                                        &format!("{mb} MB"),
+                                        mb == custom_cap_mb,
+                                        accent,
+                                    ) {
+                                        new_cap = Some(mb);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(tr_ui("Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard."))
+                            .size(10.0)
+                            .color(TEXT_DIM),
+                    );
+                });
+        });
+    let pop_rect = area.response.rect;
+    if ui.ctx().input(|i| i.pointer.any_click()) {
+        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+            if !pop_rect.contains(pos) && !rect.contains(pos) {
+                state.export_preset_menu_clip = None;
+            }
+        }
+    }
+    if let Some(cap) = new_cap {
+        // Chips only change the cap; the Custom row starts the export.
+        state.snapshot.config.custom_export_cap_mb = cap;
+        state.push_config_update(now_secs);
+    }
+    if let Some(preset) = chosen {
+        state.export_preset_menu_clip = None;
+        if preset.kind == rewind::transcoder::ExportPresetKind::Discord {
+            state.start_discord_encode(clip, trim_range, now_secs);
+        } else {
+            state.start_export(clip, preset, trim_range, now_secs);
+        }
+    }
+}
+
 fn modal_action_pill(
     ui: &mut Ui,
     icon: UiIcon,
@@ -9309,13 +9561,17 @@ fn render_undo_or_status_toast(
     let bulk_bar_active = state.should_show_bulk_action_bar(modal_blocking);
     let active_y_target = if bulk_bar_active { -74.0_f32 } else { -22.0_f32 };
     let enc_pct = state
-        .discord_encode_progress
+        .export_progress
         .as_ref()
         .map(|p| p.load(std::sync::atomic::Ordering::Acquire).min(100));
 
     let (msg_opt, banner_age) = if let Some(pct) = enc_pct {
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
-        (Some(format!("Encoding for Discord (<20 MB)... {pct}%")), None)
+        let label = state
+            .export_active_kind
+            .map(|k| tr_ui(k.label()))
+            .unwrap_or("clip");
+        (Some(format!("Exporting {label}... {pct}%")), None)
     } else if let Some((msg, t)) = &state.status_banner {
         let age = (now_secs - *t).max(0.0) as f32;
         (Some(msg.clone()), Some(age))
@@ -9408,7 +9664,7 @@ fn render_undo_or_status_toast(
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    state.cancel_discord_encode(now_secs);
+                                    state.cancel_export(now_secs);
                                 }
                             } else if let Some(id) = undo_id {
                                 ui.add_space(10.0);
@@ -10820,16 +11076,25 @@ fn render_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState, now_
                         state.clip_context_menu = None;
                     }
 
-                    let disc_tip = discord_long_clip_warning(&clip, clip.duration_secs);
+                    let last_preset = state.last_export_preset();
+                    let disc_tip =
+                        export_long_clip_warning(&clip, clip.duration_secs, last_preset);
+                    let menu_label = format!(
+                        "{}: {}",
+                        tr_ui("Export"),
+                        tr_ui(&last_preset.short_label(
+                            state.snapshot.config.custom_export_cap_mb
+                        ))
+                    );
                     if context_menu_item_ex(
                         ui,
                         UiIcon::Codec,
-                        "Discord (<20 MB)",
+                        &menu_label,
                         TEXT_PRIMARY,
                         true,
                         disc_tip.as_deref(),
                     ) {
-                        state.start_discord_encode(&clip, None, now_secs);
+                        state.start_last_export(&clip, None, now_secs);
                         state.clip_context_menu = None;
                     }
 
@@ -11825,8 +12090,8 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
             ),
             2 => (
                 first_clip_rect,
-                "Clip Editor & Discord (<20 MB)",
-                "Click any clip to trim frame-by-frame or export to Discord (<20 MB); longer clips export at reduced quality.",
+                "Clip Editor & Exports",
+                "Click any clip to trim frame-by-frame or choose an export preset; longer clips export at reduced quality.",
             ),
             _ => (
                 Rect::from_min_max(

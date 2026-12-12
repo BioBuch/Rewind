@@ -200,6 +200,22 @@ fn config_normalize_and_corrupt_toml_backup() {
 }
 
 #[test]
+fn export_preset_config_roundtrips_through_toml() {
+    let dir = make_temp_dir("export_cfg");
+    let cfg = AppConfig {
+        last_export_preset: "custom".to_owned(),
+        custom_export_cap_mb: 50,
+        clips_folder: dir.join("clips").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    cfg.save_to_dir(&dir).expect("save config");
+    let loaded = AppConfig::load_from_dir(&dir);
+    assert_eq!(loaded.last_export_preset, "custom");
+    assert_eq!(loaded.custom_export_cap_mb, 50);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn library_unmounted_drive_breaker_negative_dims_and_quota_exclusion() {
     let dir = make_temp_dir("lib_safety");
     let clips_root = dir.join("clips");

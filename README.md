@@ -77,7 +77,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads) / `AMD Radeon RX 580X` (8135 MB VRA
 
 ### Audio, Editing & Sharing
 - **Mixed Audio + Opt-In Multi-Track Stems** — Captures WASAPI system loopback and microphone into a single mixed track (`Rewind Mix`) by default for consistent playback across Discord and players, with opt-in separate stems in **Settings → Audio**, independent volume sliders, and global mic-mute hotkey (`Ctrl+M`).
-- **1-Click Discord `< 20 MB` Export** — Fits any clip or trimmed range under Discord's `20 MB` limit by scaling bitrate, resolution, and framerate automatically, preferring HEVC below `4 Mbps` and warning beforehand on clips over `60s`.
+- **1-Click Export Presets (Discord `< 20 MB`, Custom Cap, H.264 & Lossless)** — Split export pill in the clip player runs your last-used preset in one click: **Discord `< 20 MB`**, **Custom Size Cap (`5–500 MB`)**, **H.264 Compatible**, or **Original Quality** (lossless remux), with live resolution/FPS previews and automatic clipboard copy.
 - **Lossless Quick Trim, Clip Editor & `9:16` Vertical** — Hardware-decoded clip player with **Keep Original / Stretch 16:9** aspect ratio toggle, next-clip advance on delete, playhead-snapping trim handles, live preview scrubbing while dragging handles, instant lossless IDR-keyframe MP4 trimming (non-blocking so live replay keeps recording), an opt-in **Clip Editor** (**Settings → Clipping**) to split/cut segments and mute separate `Game Audio` / `Mic` tracks, and a `9:16` vertical export option.
 
 ### Library, Design & Zero Bloat

@@ -21,6 +21,7 @@ use rewind::ipc::{
 };
 use rewind::library::{ClipRecord, ExternalClipSource};
 use rewind::player::VideoDecoder;
+use rewind::transcoder::{ExportPreset, ExportPresetKind};
 use rewind::updater::{check_latest_release, download_and_launch_installer, ReleaseInfo};
 use rewind::win_ffi::{
     set_active_window_borderless_fullscreen, set_active_window_icons_rgba, unix_now_secs,
@@ -405,9 +406,12 @@ pub struct RewindUiState {
     pub manual_update_check: bool,
     update_rx: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
     install_rx: Option<Receiver<Result<(), String>>>,
-    pub discord_encode_progress: Option<Arc<AtomicU32>>,
-    pub discord_encode_cancel: Option<Arc<AtomicBool>>,
-    discord_encode_rx: Option<Receiver<Result<(PathBuf, u64), String>>>,
+    pub export_progress: Option<Arc<AtomicU32>>,
+    pub export_cancel: Option<Arc<AtomicBool>>,
+    export_rx: Option<Receiver<Result<(PathBuf, u64), String>>>,
+    pub export_active_kind: Option<ExportPresetKind>,
+    /// Clip id whose export-preset popover is open, if any.
+    pub export_preset_menu_clip: Option<i64>,
     pub onboarding_step: usize,
     pub force_onboarding_preview: bool,
     pub tour_step: Option<usize>,
@@ -644,9 +648,11 @@ impl RewindUiState {
             manual_update_check: false,
             update_rx: None,
             install_rx: None,
-            discord_encode_progress: None,
-            discord_encode_cancel: None,
-            discord_encode_rx: None,
+            export_progress: None,
+            export_cancel: None,
+            export_rx: None,
+            export_active_kind: None,
+            export_preset_menu_clip: None,
             onboarding_step: 0,
             force_onboarding_preview: false,
             tour_step: None,
@@ -984,30 +990,38 @@ impl RewindUiState {
                 }
             }
         }
-        if let Some(rx) = &self.discord_encode_rx {
+        if let Some(rx) = &self.export_rx {
             if let Ok(res) = rx.try_recv() {
-                self.discord_encode_rx = None;
-                self.discord_encode_progress = None;
-                self.discord_encode_cancel = None;
+                let kind = self
+                    .export_active_kind
+                    .take()
+                    .unwrap_or(ExportPresetKind::Discord);
+                self.export_rx = None;
+                self.export_progress = None;
+                self.export_cancel = None;
                 match res {
                     Ok((path, bytes)) => {
                         let copied =
                             rewind::win_ffi::copy_file_to_clipboard(&path.to_string_lossy());
                         let mb = (bytes as f64) / 1_000_000.0;
                         let msg = if copied {
-                            format!(
-                                "Discord clip ready ({mb:.2} MB) — press Ctrl+V in Discord"
-                            )
+                            if kind == ExportPresetKind::Discord {
+                                format!(
+                                    "Discord clip ready ({mb:.2} MB) — press Ctrl+V in Discord"
+                                )
+                            } else {
+                                format!("Export ready ({mb:.2} MB) — press Ctrl+V")
+                            }
                         } else {
-                            format!("Discord clip saved ({mb:.2} MB): {}", path.display())
+                            format!("Export saved ({mb:.2} MB): {}", path.display())
                         };
                         self.status_banner = Some((msg, now_secs + 2.5));
                     }
                     Err(e) => {
                         let msg = if e == "Cancelled" {
-                            "Discord encode cancelled".to_owned()
+                            "Export cancelled".to_owned()
                         } else {
-                            format!("Discord encode failed: {e}")
+                            format!("Export failed: {e}")
                         };
                         self.status_banner = Some((msg, now_secs + 2.0));
                     }
@@ -1059,21 +1073,69 @@ impl RewindUiState {
         out
     }
 
+    /// Preset selected by `last_export_preset` in `config.toml`.
+    pub fn last_export_preset(&self) -> ExportPreset {
+        let cfg = &self.snapshot.config;
+        let kind = ExportPresetKind::from_key(&cfg.last_export_preset)
+            .unwrap_or(ExportPresetKind::Discord);
+        rewind::transcoder::preset_for_kind(kind, cfg.custom_export_cap_mb)
+    }
+
+    fn remember_export_preset(&mut self, preset: ExportPreset, now_secs: f64) {
+        if self.snapshot.config.last_export_preset != preset.kind.key() {
+            self.snapshot.config.last_export_preset = preset.kind.key().to_owned();
+            self.push_config_update(now_secs);
+        }
+    }
+
+    /// Runs the Discord preset (kept for existing call sites).
     pub fn start_discord_encode(
         &mut self,
         clip: &ClipRecord,
         trim_range: Option<(f32, f32)>,
         now_secs: f64,
     ) {
-        if self.discord_encode_progress.is_some() {
+        self.start_export(clip, rewind::transcoder::discord_preset(), trim_range, now_secs);
+    }
+
+    /// Runs the preset last used by the user (split-pill primary action).
+    pub fn start_last_export(
+        &mut self,
+        clip: &ClipRecord,
+        trim_range: Option<(f32, f32)>,
+        now_secs: f64,
+    ) {
+        let preset = self.last_export_preset();
+        self.start_export(clip, preset, trim_range, now_secs);
+    }
+
+    /// Single export entry point: size-capped re-encode, compatibility
+    /// re-encode, or lossless remux, depending on the preset.
+    pub fn start_export(
+        &mut self,
+        clip: &ClipRecord,
+        preset: ExportPreset,
+        trim_range: Option<(f32, f32)>,
+        now_secs: f64,
+    ) {
+        if self.export_progress.is_some() {
+            self.status_banner = Some(("Already exporting a clip...".to_owned(), now_secs));
+            return;
+        }
+        self.remember_export_preset(preset, now_secs);
+        let is_mp4 = clip
+            .file_path
+            .to_ascii_lowercase()
+            .ends_with(".mp4");
+        if !preset.requires_encode() && !is_mp4 {
             self.status_banner = Some((
-                "Already encoding a clip for Discord...".to_owned(),
+                "Original quality export requires an MP4 clip".to_owned(),
                 now_secs,
             ));
             return;
         }
         let src_path = PathBuf::from(&clip.file_path);
-        let out_path = rewind::transcoder::discord_export_path(&clip.title, clip.id);
+        let out_path = rewind::transcoder::export_path(&clip.title, clip.id, preset);
         let dur_hint = clip.duration_secs;
         let track_cnt = self
             .decoder
@@ -1091,49 +1153,118 @@ impl RewindUiState {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_w = cancel.clone();
         let (tx, rx) = mpsc::channel();
-        self.discord_encode_progress = Some(prog);
-        self.discord_encode_cancel = Some(cancel);
-        self.discord_encode_rx = Some(rx);
+        self.export_progress = Some(prog);
+        self.export_cancel = Some(cancel);
+        self.export_rx = Some(rx);
+        self.export_active_kind = Some(preset.kind);
+        self.export_preset_menu_clip = None;
         let seg_dur = trim_range
             .map(|(start, end)| (end - start).max(0.0))
             .unwrap_or(clip.duration_secs);
-        let banner = if seg_dur > 60.5 {
-            let plan = rewind::transcoder::preview_discord_export(
+        let banner = if !preset.requires_encode() {
+            "Saving original quality export...".to_owned()
+        } else if let Some(limit) = preset.target_bytes {
+            let plan = rewind::transcoder::preview_export_plan(
+                preset,
                 clip.width,
                 clip.height,
                 clip.fps,
-                seg_dur,
+                seg_dur.max(0.5),
                 true,
             );
-            format!(
-                "Encoding for Discord (<20 MB) at {}p{} — longer clip, quality reduced",
-                plan.height, plan.fps
-            )
+            let reduced = (clip.height > 0 && plan.height < clip.height)
+                || (clip.fps > 0 && plan.fps < clip.fps);
+            if seg_dur > 60.5 && reduced {
+                format!(
+                    "Exporting under {} MB at {}p{} — longer clip, quality reduced",
+                    limit / 1_000_000,
+                    plan.height,
+                    plan.fps
+                )
+            } else {
+                format!("Encoding for {}...", preset.kind.label())
+            }
         } else {
-            "Encoding for Discord (<20 MB)...".to_owned()
+            format!("Encoding for {}...", preset.kind.label())
         };
         self.status_banner = Some((banner, now_secs));
+
+        if preset.requires_encode() {
+            thread::spawn(move || {
+                let res = rewind::transcoder::encode_for_preset_with_mix(
+                    &src_path,
+                    &out_path,
+                    preset,
+                    trim_range,
+                    dur_hint,
+                    &prog_w,
+                    &cancel_w,
+                    stem_gains.as_deref(),
+                );
+                let _ = tx.send(res);
+            });
+            return;
+        }
+
+        // Original quality: lossless remux with the editor's cuts/mutes, but
+        // only when the editor is actually showing this clip - otherwise a
+        // previous clip's edits would leak into the export.
+        let editor_edits = self.selected_clip_id == Some(clip.id);
+        let cut_ranges = if editor_edits {
+            self.edit_cut_ranges.clone()
+        } else {
+            Vec::new()
+        };
+        let audio_mute_ranges = if editor_edits {
+            self.edit_audio_mute_ranges.clone()
+        } else {
+            Vec::new()
+        };
+        let muted_tracks = if editor_edits {
+            self.effective_muted_tracks(track_cnt)
+        } else {
+            Vec::new()
+        };
+        let track_volumes = if editor_edits {
+            self.active_stem_gains_vec(track_cnt)
+        } else {
+            Vec::new()
+        };
+        let (start_secs, end_secs) = match trim_range {
+            Some((s, e)) if e > s => (s, e),
+            _ => (0.0, clip.duration_secs.max(0.1)),
+        };
         thread::spawn(move || {
-            let res = rewind::transcoder::encode_for_discord_with_mix(
-                &src_path,
-                &out_path,
-                trim_range,
-                dur_hint,
-                &prog_w,
-                &cancel_w,
-                stem_gains.as_deref(),
-            );
+            prog_w.store(5, Ordering::Release);
+            let spec = rewind::remuxer::ClipEditSpec {
+                start_secs,
+                end_secs,
+                vertical_9_16: preset.vertical_9_16,
+                cut_ranges: &cut_ranges,
+                muted_audio_tracks: &muted_tracks,
+                audio_mute_ranges: &audio_mute_ranges,
+                track_volumes: &track_volumes,
+                cancel: Some(&cancel_w),
+            };
+            let res = rewind::remuxer::edit_mp4_lossless(&src_path, &out_path, &spec).map(|_| {
+                let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                (out_path.clone(), size)
+            });
+            if res.is_ok() {
+                prog_w.store(100, Ordering::Release);
+            }
             let _ = tx.send(res);
         });
     }
 
-    pub fn cancel_discord_encode(&mut self, now_secs: f64) {
-        if let Some(cancel) = self.discord_encode_cancel.take() {
+    pub fn cancel_export(&mut self, now_secs: f64) {
+        if let Some(cancel) = self.export_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
-        self.discord_encode_progress = None;
-        self.discord_encode_rx = None;
-        self.status_banner = Some(("Discord encode cancelled".to_owned(), now_secs));
+        self.export_progress = None;
+        self.export_rx = None;
+        self.export_active_kind = None;
+        self.status_banner = Some(("Export cancelled".to_owned(), now_secs));
     }
 
     pub fn push_config_update(&mut self, now_secs: f64) {
@@ -1357,6 +1488,7 @@ impl RewindUiState {
 
     pub fn close_clip_modal(&mut self) {
         self.selected_clip_id = None;
+        self.export_preset_menu_clip = None;
         self.last_player_frame = None;
         if let Some(old) = self.decoder.take() {
             std::thread::spawn(move || drop(old));

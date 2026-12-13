@@ -1595,6 +1595,9 @@ impl RewindUiState {
                         self.bg_video = Some(d);
                     }
                     Err(_) => {
+                        self.bg_video_path = None;
+                        self.bg_video_w = 0;
+                        self.bg_video_blur = 0;
                         rewind::log::warn(
                             "state",
                             &format!("background video open failed: {vp}"),
@@ -1672,6 +1675,9 @@ impl RewindUiState {
                                 ctx.request_repaint();
                             }
                             Err(_) => {
+                                self.bg_video_path = None;
+                                self.bg_video_w = 0;
+                                self.bg_video_blur = 0;
                                 rewind::log::warn(
                                     "state",
                                     &format!("background video reopen failed: {vp}"),
@@ -1881,9 +1887,8 @@ impl RewindUiState {
         } else if self.app_icon_win_color != Some(accent) {
             let rgba_256 = render_icon_rgba(accent, 256);
             let rgba_64 = render_icon_rgba(accent, 64);
-            if set_active_window_icons_rgba(&rgba_64, 64, &rgba_256, 256) {
-                self.app_icon_win_color = Some(accent);
-            }
+            let _ = set_active_window_icons_rgba(&rgba_64, 64, &rgba_256, 256);
+            self.app_icon_win_color = Some(accent);
         }
     }
 

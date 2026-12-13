@@ -784,10 +784,13 @@ impl WasapiTrackStream {
                         .and_then(|id| enumerator.GetDevice(PCWSTR(id.as_ptr())).ok())
                 })?;
 
-            let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok().or_else(|| {
+            let mut active_dev = dev.clone();
+            let mut client: IAudioClient = active_dev.Activate(CLSCTX_ALL, None).ok().or_else(|| {
                 let fallback = resolve_wavein_endpoint_id("Microphone")
                     .and_then(|id| enumerator.GetDevice(PCWSTR(id.as_ptr())).ok())?;
-                fallback.Activate(CLSCTX_ALL, None).ok()
+                let c = fallback.Activate(CLSCTX_ALL, None).ok()?;
+                active_dev = fallback;
+                Some(c)
             })?;
 
             let mut native_ch = 2_u16;
@@ -814,7 +817,7 @@ impl WasapiTrackStream {
                 )
                 .is_err()
             {
-                client = dev.Activate(CLSCTX_ALL, None).ok()?;
+                client = active_dev.Activate(CLSCTX_ALL, None).ok()?;
                 client
                     .Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
@@ -1740,11 +1743,10 @@ impl AudioCaptureManager {
             let frames = pcm.len() / 4;
             let dur_100ns = (((frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
             let ideal_start = (now_qpc - dur_100ns).max(0);
-            if *qpc_cursor == 0
-                || ideal_start > *qpc_cursor + 2_500_000
-                || *qpc_cursor > now_qpc + 500_000
-            {
+            if *qpc_cursor == 0 || ideal_start > *qpc_cursor + 2_500_000 {
                 *qpc_cursor = ideal_start;
+            } else if *qpc_cursor > now_qpc + 500_000 {
+                return;
             }
             let pts = *qpc_cursor;
             packets.push(EncodedPacket {

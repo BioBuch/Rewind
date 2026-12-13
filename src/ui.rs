@@ -486,8 +486,9 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     set_ui_lang(state.snapshot.config.language);
     let now_secs = ctx.input(|i| i.time);
     state.poll_background_ipc(ctx, now_secs);
+    let was_rebinding = state.rebind_target != RebindTarget::None;
     handle_ui_key_rebind(ctx, state, now_secs);
-    if !ctx.wants_keyboard_input() {
+    if !ctx.wants_keyboard_input() && !was_rebinding {
         if ctx.input(|i| i.key_pressed(Key::F11)) {
             state.app_fullscreen = !state.app_fullscreen;
             set_active_window_borderless_fullscreen(state.app_fullscreen);
@@ -11162,7 +11163,7 @@ fn context_menu_item_ex(
     ui.painter().text(
         Pos2::new(rect.left() + 32.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        label,
+        tr_ui(label),
         FontId::proportional(13.0),
         color,
     );

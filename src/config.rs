@@ -881,21 +881,42 @@ impl AppConfig {
             changed = true;
         }
         if budget_pixels_per_sec > 0 && !self.fits_encode_budget(budget_pixels_per_sec) {
-            let candidates = [
-                (Resolution::P1440, FrameRate::Fps60),
-                (Resolution::P1080, FrameRate::Fps120),
-                (Resolution::P1080, FrameRate::Fps60),
-            ];
+            let max_px = if self.resolution.is_native() {
+                u64::MAX
+            } else {
+                self.resolution.pixel_count()
+            };
+            let candidates: &[(Resolution, FrameRate)] = if self.fps == FrameRate::Fps120 {
+                &[
+                    (Resolution::P1080, FrameRate::Fps120),
+                    (Resolution::P720, FrameRate::Fps120),
+                    (Resolution::P1440, FrameRate::Fps60),
+                    (Resolution::P1080, FrameRate::Fps60),
+                    (Resolution::P720, FrameRate::Fps60),
+                    (Resolution::P1080, FrameRate::Fps30),
+                    (Resolution::P720, FrameRate::Fps30),
+                ]
+            } else {
+                &[
+                    (Resolution::P1440, FrameRate::Fps60),
+                    (Resolution::P1080, FrameRate::Fps60),
+                    (Resolution::P720, FrameRate::Fps60),
+                    (Resolution::P1080, FrameRate::Fps30),
+                    (Resolution::P720, FrameRate::Fps30),
+                ]
+            };
             let picked = candidates
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|&(res, fps)| {
-                    !(self.codec == VideoCodec::H264 && fps == FrameRate::Fps120)
+                    res.pixel_count() <= max_px
+                        && !(self.codec == VideoCodec::H264 && fps == FrameRate::Fps120)
                         && crate::config::fits_encode_budget(
                             fps.pixel_rate(res),
                             budget_pixels_per_sec,
                         )
                 })
-                .unwrap_or((Resolution::P1080, FrameRate::Fps60));
+                .unwrap_or((Resolution::P720, FrameRate::Fps30));
             if picked != (self.resolution, self.fps) {
                 self.resolution = picked.0;
                 self.fps = picked.1;

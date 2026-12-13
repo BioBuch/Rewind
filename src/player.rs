@@ -2327,6 +2327,28 @@ fn run_player_worker(
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+            } else if audio_pending {
+                match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(c) => handle_cmd(
+                        c,
+                        &mut playing,
+                        &mut audio_gain,
+                        &mut seek_req,
+                        &mut stop,
+                        &mut mute_flushed,
+                        &mut edit_dirty,
+                        &mut muted_tracks,
+                        &mut track_volumes,
+                        &mut audio_mute_ranges,
+                        &mut cut_ranges,
+                        &mut wave_out,
+                        &mut play_anchor,
+                        &shared,
+                        total_dur,
+                    ),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             } else {
                 match cmd_rx.recv() {
                     Ok(c) => handle_cmd(

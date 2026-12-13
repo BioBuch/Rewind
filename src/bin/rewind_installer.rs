@@ -169,12 +169,13 @@ fn graceful_stop_rewind() {
     let shutdown_res = rewind::ipc::send_request(&rewind::ipc::IpcRequest::ShutdownDaemon);
     if matches!(&shutdown_res, Ok(r) if !r.ok) {
         std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    for _ in 0..120 {
-        if rewind::ipc::send_request(&rewind::ipc::IpcRequest::GetSnapshot).is_err() {
-            break;
+    } else {
+        for _ in 0..120 {
+            if rewind::ipc::send_request(&rewind::ipc::IpcRequest::GetSnapshot).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     unsafe {
         use windows::core::PCWSTR;
@@ -1251,7 +1252,6 @@ fn remove_clips_recursive(dir: &Path) {
 fn run_uninstall() {
     graceful_stop_rewind();
     force_stop_rewind_fallback();
-    remove_shortcuts_and_registry();
     let target_dir = detect_existing_install()
         .map(|(d, _)| PathBuf::from(d))
         .or_else(|| {
@@ -1260,6 +1260,7 @@ fn run_uninstall() {
                 .and_then(|p| p.parent().map(Path::to_path_buf))
                 .filter(|d| d.join("rewind.exe").exists())
         });
+    remove_shortcuts_and_registry();
     if let Some(dir) = target_dir {
         let escaped_dir = dir.to_string_lossy().replace('\'', "''");
         let ps = format!(

@@ -742,6 +742,42 @@ pub fn copy_file_to_clipboard(file_path: &str) -> bool {
     }
 }
 
+pub struct TimerPeriodGuard;
+
+impl TimerPeriodGuard {
+    pub fn acquire_1ms() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+pub fn boost_current_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 pub struct HighResTimer {
     handle: HANDLE,
 }

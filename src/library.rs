@@ -195,13 +195,19 @@ impl ClipLibrary {
         existing: Vec<ClipRecord>,
         prev_missing: Option<&mut std::collections::HashSet<i64>>,
     ) -> Result<(usize, Vec<ClipRecord>), String> {
-        let root_norm = clips_root
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
+        let strip_verbatim = |s: &str| -> String {
+            let norm = s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            if let Some(rest) = norm.strip_prefix(r"\\?\unc\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = norm.strip_prefix(r"\\?\") {
+                rest.to_owned()
+            } else {
+                norm
+            }
+        };
+        let root_norm = strip_verbatim(&clips_root.to_string_lossy());
         let is_under_root = |p: &str| -> bool {
-            let norm = p.replace('/', "\\").to_ascii_lowercase();
+            let norm = strip_verbatim(p);
             norm == root_norm || norm.starts_with(&format!("{root_norm}\\"))
         };
         let soft_deleted_ids: std::collections::HashSet<i64> = self
@@ -648,22 +654,37 @@ impl ClipLibrary {
             .map_err(|e| e.to_string())?
             .filter_map(|r| r.ok())
             .collect();
+        let strip_verbatim = |s: &str| -> String {
+            let norm = s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            if let Some(rest) = norm.strip_prefix(r"\\?\unc\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = norm.strip_prefix(r"\\?\") {
+                rest.to_owned()
+            } else {
+                norm
+            }
+        };
+        let root_norm = strip_verbatim(&clips_root.to_string_lossy());
         let mut removed = 0;
-        for (id, fp, tp, db_size) in candidates {
+        for (id, fp, tp, _db_size) in candidates {
             if used <= max_storage_bytes {
                 break;
             }
             if Some(id) == exclude_id {
                 continue;
             }
-            let file_bytes = fs::metadata(&fp)
-                .map(|m| m.len())
-                .unwrap_or_else(|_| u64::try_from(db_size).unwrap_or(0));
+            let fp_norm = strip_verbatim(&fp);
+            if fp_norm != root_norm && !fp_norm.starts_with(&format!("{root_norm}\\")) {
+                continue;
+            }
+            let disk_bytes = fs::metadata(&fp).map(|m| m.len()).ok();
             if !remove_clip_and_thumb(&fp, &tp) {
                 continue;
             }
             let _ = self.conn.execute("DELETE FROM clips WHERE id = ?1", params![id]);
-            used = used.saturating_sub(file_bytes);
+            if let Some(b) = disk_bytes {
+                used = used.saturating_sub(b);
+            }
             removed += 1;
         }
         if removed > 0 {

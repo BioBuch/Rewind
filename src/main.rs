@@ -73,7 +73,10 @@ impl eframe::App for RewindApp {
             rewind::config::AppConfig::load_from_dir(&dir)
         };
         if !self.state.viewport_fullscreen_applied {
-            if let Some((w, h)) = rewind::win_ffi::own_client_size().or(self.last_client_size) {
+            if let Some((w, h)) = rewind::win_ffi::own_client_size()
+                .filter(|&(w, h)| w >= 900 && h >= 560)
+                .or(self.last_client_size)
+            {
                 cfg.window_width = Some(w.clamp(960, 3840));
                 cfg.window_height = Some(h.clamp(600, 2160));
                 if let Some((x, y)) = rewind::win_ffi::own_window_rect()

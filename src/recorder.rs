@@ -123,7 +123,10 @@ impl RecordingSpooler {
                 let _ = fs::remove_file(&self.spool_path);
                 Err(writer_err.unwrap_or_else(|| "No video packets captured during recording".to_owned()))
             }
-            Err(e) => Err(writer_err.unwrap_or(e)),
+            Err(e) => {
+                let _ = fs::remove_file(&self.spool_path);
+                Err(writer_err.unwrap_or(e))
+            }
         }
     }
 }

@@ -50,7 +50,9 @@ fn save_png_atomic(img: &image::DynamicImage, cache_path: &Path) -> Option<PathB
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = cache_path.with_extension(format!("png.tmp.{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = cache_path.with_extension(format!("png.tmp.{}.{seq}", std::process::id()));
     if img.save_with_format(&tmp, image::ImageFormat::Png).is_err() {
         let _ = fs::remove_file(&tmp);
         return None;

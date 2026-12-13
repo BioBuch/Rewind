@@ -992,16 +992,20 @@ fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
     let spool_path = clips_dir
         .join(format!(".recording_{}_{seq}.spool", unix_now_secs()));
     let spooler = RecordingSpooler::start(spool_path)?;
-    if target.1 {
-        g.manual_source = Some("Desktop".to_owned());
-        g.recording_forced_desktop = true;
-    }
+    let forced_desktop = target.1;
     let target = target.0;
-    if let Ok(mut sink) = g.packet_sink.lock() {
+    {
+        let Ok(mut sink) = g.packet_sink.lock() else {
+            return Err("Packet sink lock failed".to_owned());
+        };
         sink.recording_spooler = Some(spooler);
         sink.recording_active.store(true, Ordering::Relaxed);
         sink.recording_started_at_secs
             .store(unix_now_secs().max(0) as u64, Ordering::Relaxed);
+    }
+    if forced_desktop {
+        g.manual_source = Some("Desktop".to_owned());
+        g.recording_forced_desktop = true;
     }
     g.recording_target_name = Some(target.clone());
     g.push_event(format!("Recording started: {target}"));
@@ -1424,7 +1428,7 @@ fn handle_ipc_request(
                         return IpcResponse::err("Daemon lock failed");
                     };
                     if overwrite {
-                        let _ = g.library.update_clip_after_edit(
+                        if let Err(e) = g.library.update_clip_after_edit(
                             id,
                             meta.duration_secs,
                             meta.width,
@@ -1432,7 +1436,9 @@ fn handle_ipc_request(
                             meta.fps,
                             &meta.codec,
                             size_bytes,
-                        );
+                        ) {
+                            return IpcResponse::err(format!("Update clip metadata: {e}"));
+                        }
                         g.clips_dirty = true;
                         g.push_event(format!("Saved edits to {}", src_rec.title));
                         IpcResponse::ok_snapshot(
@@ -1877,6 +1883,8 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut cached_cfg: Option<AppConfig> = None;
     let mut cached_hw: Option<HardwareInfo> = None;
     let mut cached_hwnd: Option<isize> = None;
+    let _timer_guard = rewind::win_ffi::TimerPeriodGuard::acquire_1ms();
+    rewind::win_ffi::boost_current_thread_priority();
     let pace_timer = HighResTimer::new();
     let mut pace_origin_qpc: i64 = 0;
     let mut pace_frame_count: u64 = 0;
@@ -2064,12 +2072,16 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             target_qpc = now_qpc;
         }
         let rem_100ns = target_qpc - qpc_now_100ns();
-        if rem_100ns > 1_000 {
+        if rem_100ns > 10_000 {
+            let sleep_100ns = rem_100ns - 5_000;
             if let Some(t) = &pace_timer {
-                t.wait_100ns(rem_100ns);
+                t.wait_100ns(sleep_100ns);
             } else {
-                thread::sleep(Duration::from_micros((rem_100ns / 10) as u64));
+                thread::sleep(Duration::from_micros((sleep_100ns / 10) as u64));
             }
+        }
+        while qpc_now_100ns() < target_qpc {
+            std::hint::spin_loop();
         }
     }
 
@@ -2817,6 +2829,9 @@ fn main() {
         )
         .unwrap_or_default();
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
+        if stop.load(Ordering::Acquire) {
+            PostQuitMessage(0);
+        }
 
         let init_cfg = core.lock().ok().map(|g| g.config.clone());
         if let Some(cfg) = &init_cfg {

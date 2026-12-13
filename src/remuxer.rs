@@ -177,7 +177,6 @@ pub fn mux_packets_to_mp4(
             .saturating_sub(prev_vid_ticks)
             .max(1)
             .min(u32::MAX as u64) as u32;
-        prev_vid_ticks += ticks as u64;
 
         let mut mp4_sample = Vec::with_capacity(vp.data.len() + 16);
         let mut is_sync = vp.is_idr_keyframe;
@@ -232,6 +231,7 @@ pub fn mux_packets_to_mp4(
         }
 
         if !mp4_sample.is_empty() {
+            prev_vid_ticks += ticks as u64;
             converted_video.push((mp4_sample, ticks, is_sync));
         }
     }
@@ -2297,6 +2297,7 @@ pub fn edit_mp4_lossless(
                     }
                 }
                 let to_i = to_i.max(from_i);
+                let is_aac = tr.stsd_box.windows(4).any(|w| w == b"mp4a");
                 let mut cur_t = from_ticks;
                 for s in &tr.samples[from_i..to_i] {
                     let sample_sec = cur_t as f32 / tr.timescale.max(1) as f32;
@@ -2305,12 +2306,27 @@ pub fn edit_mp4_lossless(
                         .iter()
                         .any(|&(ms, me)| sample_sec >= ms && sample_sec < me);
                     if muted_here {
-                        if let Some(ref sil) = silent_aac {
+                        if is_aac {
+                            if let Some(ref sil) = silent_aac {
+                                let new_off = f.stream_position().map_err(|e| e.to_string())?;
+                                f.write_all(sil).map_err(|e| e.to_string())?;
+                                copied.push(MuxedSample {
+                                    offset: new_off,
+                                    size: sil.len() as u32,
+                                    duration_ticks: s.duration_ticks,
+                                    cts_offset: s.cts_offset,
+                                    is_sync: s.is_sync,
+                                });
+                                total_ticks += s.duration_ticks as u64;
+                                continue;
+                            }
+                        } else if s.size > 0 {
                             let new_off = f.stream_position().map_err(|e| e.to_string())?;
-                            f.write_all(sil).map_err(|e| e.to_string())?;
+                            let sil_pcm = vec![0_u8; s.size as usize];
+                            f.write_all(&sil_pcm).map_err(|e| e.to_string())?;
                             copied.push(MuxedSample {
                                 offset: new_off,
-                                size: sil.len() as u32,
+                                size: s.size,
                                 duration_ticks: s.duration_ticks,
                                 cts_offset: s.cts_offset,
                                 is_sync: s.is_sync,

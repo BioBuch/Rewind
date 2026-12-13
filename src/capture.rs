@@ -389,6 +389,7 @@ impl WgcCapture {
             let session = frame_pool.CreateCaptureSession(&item).ok()?;
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(true);
+            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 });
             session.StartCapture().ok()?;
 
             Some(Self {
@@ -430,6 +431,7 @@ impl WgcCapture {
             let session = frame_pool.CreateCaptureSession(&item).ok()?;
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(true);
+            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 });
             session.StartCapture().ok()?;
             Some(Self {
                 _item: item,
@@ -579,6 +581,8 @@ fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (
 pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
     const PROBE_SECS: f32 = 1.5;
     const PROBE_PIXELS: u64 = 3840 * 2160;
+    let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
+    let timer = crate::win_ffi::HighResTimer::new();
     let mut best = 0_u64;
     for _ in 0..2 {
         let cfg = AppConfig {
@@ -591,7 +595,7 @@ pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
             rate_control: RateControl::Cqp,
             cqp_qp: 22,
             resolution: Resolution::K4,
-            fps: FrameRate::Fps60,
+            fps: FrameRate::Fps120,
             capture_sharpen: crate::config::SharpenLevel::Off,
             ..AppConfig::default()
         };
@@ -603,7 +607,7 @@ pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
         let start = std::time::Instant::now();
         let mut frames = 0_u64;
         let mut next = start;
-        let interval = std::time::Duration::from_nanos(1_000_000_000 / 60);
+        let interval = std::time::Duration::from_nanos(1_000_000_000 / 120);
         while start.elapsed().as_secs_f32() < PROBE_SECS {
             for p in pipe.capture_and_encode_frame() {
                 if p.track == PacketTrack::Video {
@@ -613,7 +617,17 @@ pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
             next += interval;
             let now = std::time::Instant::now();
             if next > now {
-                std::thread::sleep(next - now);
+                let rem = (next - now).as_nanos() as i64 / 100;
+                if rem > 10_000 {
+                    if let Some(t) = &timer {
+                        t.wait_100ns(rem - 5_000);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_nanos(((rem - 5_000) * 100) as u64));
+                    }
+                }
+                while std::time::Instant::now() < next {
+                    std::hint::spin_loop();
+                }
             } else {
                 next = now;
             }
@@ -625,7 +639,7 @@ pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
         let achieved = frames as f64 / secs as f64;
         let rate = (achieved * PROBE_PIXELS as f64).round() as u64;
         best = best.max(rate);
-        if achieved >= 57.0 {
+        if achieved >= 114.0 {
             break;
         }
     }
@@ -1269,8 +1283,15 @@ impl GpuCapturePipeline {
                 } else {
                     self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
                 }
-            } else if let Some((_, tex)) = &self.last_nv12_tex {
-                Some((tex.clone(), None))
+            } else if let Some((last_slot, tex)) = &self.last_nv12_tex {
+                let tex = tex.clone();
+                let avoid = Some(*last_slot);
+                if let Some(slot) = self.acquire_free_nv12_slot(avoid) {
+                    self.context.CopyResource(&self.nv12_pool[slot].0, &tex);
+                    Some((self.nv12_pool[slot].0.clone(), Some(slot)))
+                } else {
+                    None
+                }
             } else {
                 self.last_bgra_tex.clone().map(|t| (t, None))
             };
@@ -2147,7 +2168,7 @@ fn tuning_for(vendor: GpuVendor, cfg: &AppConfig, full_range_output: bool) -> En
         0
     };
     EncoderTuning {
-        low_latency: quality_mode,
+        low_latency: true,
         b_frames,
         spatial_aq: quality_mode && vendor != GpuVendor::Amd && vendor != GpuVendor::Unknown,
         full_range_output,
@@ -2217,12 +2238,7 @@ unsafe fn apply_codec_api_settings(
             &CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE,
             u32::from(tuning.full_range_output),
         );
-        let qvs = if cfg.rate_control == RateControl::Cqp {
-            50_u32
-        } else {
-            33_u32
-        };
-        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
+        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(50_u32));
     }
 }
 

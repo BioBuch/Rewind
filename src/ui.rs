@@ -540,7 +540,8 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         || state.modal_editor_open
         || state.show_import_modal
         || state.rename_modal_clip.is_some()
-        || state.force_onboarding_preview;
+        || state.force_onboarding_preview
+        || (state.is_eco_active() && state.snapshot.recording_active);
     state.set_bg_video_paused(bg_pause);
 
     if let Some(new_rgb) = state.ensure_background_loaded(ctx) {
@@ -590,16 +591,22 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     });
     state.ensure_app_icon_synced(ctx, accent.color());
     state.ensure_profile_avatar_loaded(ctx);
-    paint_fluent_background_reveal(
-        ctx,
-        accent.color(),
-        state.bg_texture.as_ref(),
-        state.bg_ambient_tint,
-        state.snapshot.config.background_brightness,
-        active_reveal
-            .as_ref()
-            .map(|(o, r, oa, ot, ob)| (*o, *r, *oa, ot.as_ref(), *ob)),
-    );
+    let modal_opaque = state.selected_clip_id.is_some()
+        && (state.modal_fullscreen
+            || (state.modal_blur_tex.is_some()
+                && (now_secs - state.modal_opened_at) >= 0.22));
+    if !modal_opaque {
+        paint_fluent_background_reveal(
+            ctx,
+            accent.color(),
+            state.bg_texture.as_ref(),
+            state.bg_ambient_tint,
+            state.snapshot.config.background_brightness,
+            active_reveal
+                .as_ref()
+                .map(|(o, r, oa, ot, ob)| (*o, *r, *oa, ot.as_ref(), *ob)),
+        );
+    }
 
     let mut pop = PopoverLayout {
         anchor: None,
@@ -614,54 +621,72 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         || state.force_onboarding_preview
         || state.tour_step.is_some();
 
-    render_top_bar(ctx, state, &mut pop, now_secs, flash_alpha, modal_blocking);
-    render_sidebar(ctx, state);
+    let popover_rect = if !modal_opaque {
+        render_top_bar(ctx, state, &mut pop, now_secs, flash_alpha, modal_blocking);
+        render_sidebar(ctx, state);
 
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::none()
-                .fill(Color32::TRANSPARENT)
-                .inner_margin(Margin::symmetric(24.0, 18.0)),
-        )
-        .show(ctx, |ui| {
-            if modal_blocking {
-                ui.disable();
-            }
-            let prev_tab_id = Id::new("main_tab_prev");
-            let prev_tab = ctx.data(|d| d.get_temp::<NavTab>(prev_tab_id));
-            if prev_tab != Some(state.active_tab) {
-                ctx.data_mut(|d| {
-                    d.insert_temp(prev_tab_id, state.active_tab);
-                    for src in ["home_scroll", "library_scroll", "folders_scroll", "settings_scroll"] {
-                        let sid = Id::new(("smooth_bounce_scroll", src));
-                        d.remove::<BounceScrollState>(sid);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::symmetric(24.0, 18.0)),
+            )
+            .show(ctx, |ui| {
+                if modal_blocking {
+                    ui.disable();
+                }
+                let prev_tab_id = Id::new("main_tab_prev");
+                let prev_tab = ctx.data(|d| d.get_temp::<NavTab>(prev_tab_id));
+                if prev_tab != Some(state.active_tab) {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(prev_tab_id, state.active_tab);
+                        for src in ["home_scroll", "library_scroll", "folders_scroll", "settings_scroll"] {
+                            let sid = Id::new(("smooth_bounce_scroll", src));
+                            d.remove::<BounceScrollState>(sid);
+                        }
+                    });
+                }
+                let tab_t = anim_open_progress(
+                    ctx,
+                    Id::new("main_tab_anim"),
+                    state.active_tab as u64,
+                    now_secs,
+                    0.16,
+                );
+                let avail_r = ui.available_rect_before_wrap();
+                let anim_r = avail_r.translate(Vec2::new(0.0, (1.0 - tab_t) * 8.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(anim_r), |ui| {
+                    ui.set_opacity(tab_t);
+                    match state.active_tab {
+                        NavTab::Home => render_home(ui, state, &mut pop, now_secs),
+                        NavTab::AllClips | NavTab::Favorites => render_library(ui, state, &mut pop, now_secs),
+                        NavTab::Folders => render_folders(ui, state),
+                        NavTab::Settings => render_settings(ui, state, &mut pop, now_secs),
                     }
                 });
-            }
-            let tab_t = anim_open_progress(
-                ctx,
-                Id::new("main_tab_anim"),
-                state.active_tab as u64,
-                now_secs,
-                0.16,
-            );
-            let avail_r = ui.available_rect_before_wrap();
-            let anim_r = avail_r.translate(Vec2::new(0.0, (1.0 - tab_t) * 8.0));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(anim_r), |ui| {
-                ui.set_opacity(tab_t);
-                match state.active_tab {
-                    NavTab::Home => render_home(ui, state, &mut pop, now_secs),
-                    NavTab::AllClips | NavTab::Favorites => render_library(ui, state, &mut pop, now_secs),
-                    NavTab::Folders => render_folders(ui, state),
-                    NavTab::Settings => render_settings(ui, state, &mut pop, now_secs),
-                }
             });
-        });
 
-    let popover_rect = render_active_popover(ctx, state, pop.anchor, now_secs);
+        render_active_popover(ctx, state, pop.anchor, now_secs)
+    } else {
+        None
+    };
 
     if state.selected_clip_id.is_some() {
         render_clip_modal(ctx, state, now_secs);
+    } else if crate::gl_interop::has_active_ring() {
+        let r = Rect::from_min_size(ctx.screen_rect().left_top(), Vec2::splat(2.0));
+        ctx.layer_painter(egui::LayerId::new(
+            Order::Background,
+            Id::new("gl_ring_release"),
+        ))
+        .add(egui::PaintCallback {
+            rect: r,
+            callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |_info, painter| {
+                    crate::gl_interop::release_ring_keep_device(painter.gl());
+                },
+            )),
+        });
     }
 
     render_clip_context_menu(ctx, state, now_secs);
@@ -767,9 +792,15 @@ fn smooth_bounce_scroll(ui: &mut Ui, id_source: &str, add_contents: impl FnOnce(
     s.last_time = now;
 
     let not_dragging_widget = ui.ctx().dragged_id().is_none();
+    let on_scrollbar = ui.input(|i| {
+        i.pointer
+            .hover_pos()
+            .or_else(|| i.pointer.interact_pos())
+            .is_some_and(|p| p.x >= avail.right() - 22.0)
+    });
     let (wheel_y, drag_y, pointer_down) = if hovered {
         ui.input(|i| {
-            let down = i.pointer.primary_down() && not_dragging_widget;
+            let down = i.pointer.primary_down() && not_dragging_widget && !on_scrollbar;
             let dy = if down { i.pointer.delta().y } else { 0.0 };
             let wy = if i.raw_scroll_delta.y.abs() > 0.01 {
                 i.raw_scroll_delta.y
@@ -811,6 +842,10 @@ fn smooth_bounce_scroll(ui: &mut Ui, id_source: &str, add_contents: impl FnOnce(
     }
 
     let scroll_offset = s.current_y.clamp(0.0, s.last_max_y) + (-s.overscroll).max(0.0);
+    let prev_scroll_style = ui.style().spacing.scroll;
+    ui.style_mut().spacing.scroll.floating_width = 5.0;
+    ui.style_mut().spacing.scroll.bar_width = 10.0;
+    ui.style_mut().spacing.scroll.handle_min_length = 32.0;
     let out = egui::ScrollArea::vertical()
         .id_salt(id_source)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -827,8 +862,16 @@ fn smooth_bounce_scroll(ui: &mut Ui, id_source: &str, add_contents: impl FnOnce(
                 }
             });
         });
+    ui.style_mut().spacing.scroll = prev_scroll_style;
 
     let max_y = (out.content_size.y - s.overscroll.abs() - out.inner_rect.height()).max(0.0);
+    let egui_y = out.state.offset.y;
+    if (egui_y - scroll_offset).abs() > 0.5 && wheel_y.abs() <= 0.01 {
+        let synced = egui_y.clamp(0.0, max_y);
+        s.target_y = synced;
+        s.current_y = synced;
+        s.overscroll = 0.0;
+    }
     s.last_max_y = max_y;
     s.target_y = s.target_y.clamp(0.0, max_y);
     s.current_y = s.current_y.clamp(0.0, max_y);
@@ -2871,12 +2914,16 @@ fn render_clips_collection(
                     se: 0.0,
                 };
                 if let Some(tex) = state.get_or_load_thumbnail(ui.ctx(), &clip.thumb_path) {
+                    let uv_pad = hover_t * 0.012;
                     paint_rounded_image(
                         ui.painter(),
                         tex.id(),
                         thumb_rect,
                         top_round,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Rect::from_min_max(
+                            Pos2::new(uv_pad, uv_pad),
+                            Pos2::new(1.0 - uv_pad, 1.0 - uv_pad),
+                        ),
                         Color32::WHITE,
                     );
                 } else {
@@ -4311,6 +4358,54 @@ fn render_settings(
                                         );
                                         if resp.clicked() && !active {
                                             state.snapshot.config.capture_sharpen = lvl;
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                });
+                            },
+                        );
+
+                        settings_divider(ui);
+
+                        settings_row(
+                            ui,
+                            UiIcon::Codec,
+                            accent.color(),
+                            "Low-End / Eco Mode",
+                            "Auto-scales playback & pauses heavy UI effects on weak GPUs or battery",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for mode in rewind::config::EcoMode::ALL {
+                                        let active = state.snapshot.config.eco_mode == mode;
+                                        let bg = if active {
+                                            accent.soft_bg()
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                        };
+                                        let stroke_col = if active {
+                                            accent.color()
+                                        } else {
+                                            border_col()
+                                        };
+                                        let txt_col = if active {
+                                            accent.color()
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        let resp = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(mode.label())
+                                                    .size(12.0)
+                                                    .color(txt_col),
+                                            )
+                                            .fill(bg)
+                                            .stroke(Stroke::new(1.0_f32, stroke_col))
+                                            .rounding(Rounding::same(6.0))
+                                            .min_size(Vec2::new(56.0, 26.0)),
+                                        );
+                                        if resp.clicked() && !active {
+                                            state.snapshot.config.eco_mode = mode;
                                             cfg_changed = true;
                                         }
                                     }
@@ -5758,7 +5853,7 @@ fn render_active_popover(
     let (width, right_align) = match state.active_popup {
         ActivePopup::CaptureSource => (256.0, false),
         ActivePopup::ClipLength => (216.0, false),
-        ActivePopup::VideoQuality => (280.0, false),
+        ActivePopup::VideoQuality => (356.0, false),
         ActivePopup::Notifications => (296.0, true),
         ActivePopup::Profile => (236.0, true),
         ActivePopup::SortMenu => (132.0, true),
@@ -5946,7 +6041,27 @@ fn render_active_popover(
                                     }
                                 }
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
+                            let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
+                            let h264_warn = state.snapshot.config.codec == VideoCodec::H264
+                                && state.snapshot.config.fps == FrameRate::Fps120
+                                && budget > 0
+                                && !state.snapshot.config.h264_120fps_ok;
+                            let over_budget = budget > 0
+                                && !state.snapshot.config.fits_encode_budget(budget);
+                            if h264_warn || over_budget {
+                                let warn_txt = if h264_warn {
+                                    "H.264 120fps may drop frames on this GPU — HEVC/AV1 recommended"
+                                } else {
+                                    "Selected preset exceeds measured GPU budget — may drop frames"
+                                };
+                                ui.label(
+                                    RichText::new(warn_txt)
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(245, 190, 90)),
+                                );
+                                ui.add_space(4.0);
+                            }
                             if popover_settings_link_btn(ui, "More Capture Settings", accent) {
                                 state.settings_category = SettingsCategory::Capture;
                                 state.settings_search.clear();
@@ -6623,13 +6738,78 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             dec.seek(state.player_pos_secs.clamp(0.0, dur));
         }
     }
+    if let Some(hp) = &state.hover_preview {
+        if let Some((bucket, img)) = hp.take_ready() {
+            let tex = ctx.load_texture(
+                format!("hover_prev_{clip_id}_{bucket}"),
+                img,
+                TextureOptions::LINEAR,
+            );
+            state.hover_preview_cache.retain(|(b, _)| *b != bucket);
+            if state.hover_preview_cache.len() >= 64 {
+                state.hover_preview_cache.pop_front();
+            }
+            state.hover_preview_cache.push_back((bucket, tex));
+        }
+    }
     if let Some(dec) = &state.decoder {
+        let last_scrub_id = Id::new(("player_last_scrub_sent", clip_id));
+        let prev_scrub = ctx.data(|d| d.get_temp::<bool>(last_scrub_id).unwrap_or(false));
+        if prev_scrub != scrubbing {
+            ctx.data_mut(|d| d.insert_temp(last_scrub_id, scrubbing));
+            dec.set_scrubbing(scrubbing);
+        }
         dec.set_audio_gain(gain);
+        dec.set_unfocused(!ctx.input(|i| i.focused));
         dec.set_playing(state.player_playing && !scrubbing);
         if scrubbing {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        let zc_ok = state
+            .player_zc_supported
+            .load(std::sync::atomic::Ordering::Acquire);
+        if zc_ok {
+            if !preload_ready {
+                if let Some(wzc) = dec.take_warmup_zero_copy() {
+                    state.player_warmup_zc = Some(wzc);
+                }
+            }
+            if let Some(zc) = dec.take_latest_zero_copy(&mut state.player_frame_seq) {
+                state.player_zero_copy = Some(zc);
+                state.player_texture = None;
+                state.last_player_frame = None;
+            }
+        } else if state.player_zero_copy.is_some() || state.player_warmup_zc.is_some() {
+            state.player_zero_copy = None;
+            state.player_warmup_zc = None;
+            dec.set_zero_copy(false);
+            dec.seek(state.player_pos_secs);
+            ctx.request_repaint();
+        }
+        if let Some(wzc) = state.player_warmup_zc.take() {
+            let zc_flag = state.player_zc_supported.clone();
+            let warmed_flag = dec.gl_warmed_flag();
+            let ctx_cb = ctx.clone();
+            let r = Rect::from_min_size(ctx.screen_rect().left_top(), Vec2::splat(2.0));
+            ctx.layer_painter(egui::LayerId::new(
+                Order::Background,
+                Id::new("gl_ring_prewarm"),
+            ))
+            .add(egui::PaintCallback {
+                rect: r,
+                callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
+                    move |_info, painter| {
+                        if !crate::gl_interop::prewarm_ring(painter.gl(), &wzc) {
+                            zc_flag.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                        warmed_flag.store(true, std::sync::atomic::Ordering::Release);
+                        ctx_cb.request_repaint();
+                    },
+                )),
+            });
+        }
         if let Some(img) = dec.take_latest_frame(&mut state.player_frame_seq) {
+            state.player_zero_copy = None;
             if let Some(prev_arc) = state.last_player_frame.take() {
                 if let Ok(prev_img) = std::sync::Arc::try_unwrap(prev_arc) {
                     dec.recycle_frame_pixels(prev_img.pixels);
@@ -6679,11 +6859,12 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             } else {
                 state.player_pos_secs = cur;
             }
-            let frame_dt = 1.0 / (clip.fps.max(1) as f32);
-            ctx.request_repaint_after(std::time::Duration::from_secs_f32(
-                frame_dt.clamp(0.001, 0.1),
-            ));
-        } else if state.player_texture.is_none() {
+            if state.player_texture.is_none() && state.player_zero_copy.is_none() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        } else if state.player_texture.is_none() && state.player_zero_copy.is_none() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
@@ -6691,7 +6872,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
     let screen = ctx.screen_rect();
     let modal_thumb = state.get_or_load_thumbnail(ctx, &clip.thumb_path);
 
-    if !state.modal_fullscreen && state.modal_blur_tex.is_none() {
+    if !state.modal_fullscreen && state.modal_blur_tex.is_none() && !state.is_eco_active() {
         let mut captured: Option<std::sync::Arc<egui::ColorImage>> = None;
         ctx.input(|i| {
             for ev in &i.raw.events {
@@ -6703,13 +6884,13 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         });
         if let Some(shot) = captured {
             let [sw, sh] = shot.size;
-            let dw = (sw / 2).max(1);
-            let dh = (sh / 2).max(1);
+            let dw = (sw / 4).max(1);
+            let dh = (sh / 4).max(1);
             let mut small = vec![0_u8; dw * dh * 4];
             for y in 0..dh {
-                let sy = (y * 2).min(sh.saturating_sub(1));
+                let sy = (y * 4).min(sh.saturating_sub(1));
                 for x in 0..dw {
-                    let sx = (x * 2).min(sw.saturating_sub(1));
+                    let sx = (x * 4).min(sw.saturating_sub(1));
                     let c = shot.pixels[sy * sw + sx];
                     let off = (y * dw + x) * 4;
                     small[off] = c.r();
@@ -6719,7 +6900,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 }
             }
             if let Some(buf) = image::RgbaImage::from_raw(dw as u32, dh as u32, small) {
-                let blurred = image::imageops::fast_blur(&buf, 2.0);
+                let blurred = image::imageops::fast_blur(&buf, 1.5);
                 let ci = egui::ColorImage::from_rgba_unmultiplied([dw, dh], blurred.as_raw());
                 state.modal_blur_tex = Some(ctx.load_texture(
                     "modal_blur_bg",
@@ -6729,7 +6910,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 state.modal_opened_at = now_secs;
             }
         } else if let Some(req_t) = state.modal_blur_requested_at {
-            if now_secs - req_t < 0.12 {
+            if now_secs - req_t < 0.035 {
                 ctx.request_repaint();
                 return;
             }
@@ -6865,6 +7046,14 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
     }
 
     if state.modal_fullscreen {
+        let (pl, pt, pr, pb) = rewind::win_ffi::fullscreen_pad_px();
+        let fs_screen = Rect::from_min_max(
+            Pos2::new(screen.left() + (pl as f32) / ppp, screen.top() + (pt as f32) / ppp),
+            Pos2::new(
+                (screen.right() - (pr as f32) / ppp).max(screen.left() + 1.0),
+                (screen.bottom() - (pb as f32) / ppp).max(screen.top() + 1.0),
+            ),
+        );
         egui::Area::new(Id::new("clip_modal_overlay"))
             .order(Order::Foreground)
             .fixed_pos(screen.left_top())
@@ -6882,18 +7071,35 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                     16.0 / 9.0
                 };
                 let stretch_16_9 = state.snapshot.config.stretch_clips_16_9;
-                let scr_ar = screen.width().max(1.0) / screen.height().max(1.0);
+                let scr_ar = fs_screen.width().max(1.0) / fs_screen.height().max(1.0);
                 let vid_sz = if vid_ar > scr_ar {
-                    Vec2::new(screen.width(), screen.width() / vid_ar)
+                    Vec2::new(fs_screen.width(), fs_screen.width() / vid_ar)
                 } else {
-                    Vec2::new(screen.height() * vid_ar, screen.height())
+                    Vec2::new(fs_screen.height() * vid_ar, fs_screen.height())
                 };
-                let (video_rect, want_nearest) = if let Some(ptex) = &state.player_texture {
+                let (video_rect, want_nearest) = if let Some(zc) = &state.player_zero_copy {
+                    preview_fit_and_filter(fs_screen, zc.width as usize, zc.height as usize, ppp, stretch_16_9)
+                } else if let Some(ptex) = &state.player_texture {
                     let [tw, th] = ptex.size();
-                    preview_fit_and_filter(screen, tw, th, ppp, stretch_16_9)
+                    preview_fit_and_filter(fs_screen, tw, th, ppp, stretch_16_9)
                 } else {
-                    (snap_rect_to_pixels(Rect::from_center_size(screen.center(), vid_sz), ppp), false)
+                    (snap_rect_to_pixels(Rect::from_center_size(fs_screen.center(), vid_sz), ppp), false)
                 };
+                if !state.player_zc_supported.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Some(dec) = &state.decoder {
+                        let eco_cap = if state.is_eco_active() { 1920 } else { 3840 };
+                        let tw = (((video_rect.width() * ppp).ceil() as u32).div_ceil(64) * 64)
+                            .clamp(256, eco_cap);
+                        let th = (((video_rect.height() * ppp).ceil() as u32).div_ceil(64) * 64)
+                            .clamp(144, eco_cap);
+                        if tw.abs_diff(state.player_last_target_dims.0) >= 64
+                            || th.abs_diff(state.player_last_target_dims.1) >= 64
+                        {
+                            state.player_last_target_dims = (tw, th);
+                            dec.set_target_dims(tw, th);
+                        }
+                    }
+                }
                 if let Some(ptex) = &mut state.player_texture {
                     if want_nearest != state.player_texture_nearest {
                         state.player_texture_nearest = want_nearest;
@@ -6909,7 +7115,23 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         }
                     }
                 }
-                if let Some(tex) = state.player_texture.as_ref().or(modal_thumb.as_ref()) {
+                if state.player_zc_supported.load(std::sync::atomic::Ordering::Acquire)
+                    && state.player_zero_copy.is_some()
+                {
+                    let zc = state.player_zero_copy.clone().unwrap();
+                    let zc_flag = state.player_zc_supported.clone();
+                    let cb = egui::PaintCallback {
+                        rect: video_rect,
+                        callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
+                            move |info, painter| {
+                                if !crate::gl_interop::paint_dx11_frame(painter.gl(), &info, &zc, want_nearest, 0.0) {
+                                    zc_flag.store(false, std::sync::atomic::Ordering::Release);
+                                }
+                            },
+                        )),
+                    };
+                    ui.painter().add(cb);
+                } else if let Some(tex) = state.player_texture.as_ref().or(modal_thumb.as_ref()) {
                     ui.painter().image(
                         tex.id(),
                         video_rect,
@@ -6924,16 +7146,16 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                     paint_preload_overlay(ui.painter(), video_rect, preload_pct, ac);
                 }
 
-                render_player_controls_overlay(ui, state, screen, video_rect, dur, ac, hud_alpha);
+                render_player_controls_overlay(ui, state, fs_screen, video_rect, dur, ac, hud_alpha);
                 if hud_alpha > 0.01 && !modal_blocked {
                     let btn = Vec2::new(36.0, 52.0);
-                    let cy = screen.center().y;
+                    let cy = fs_screen.center().y;
                     let left_rect =
-                        Rect::from_center_size(Pos2::new(screen.left() + 14.0, cy), btn)
-                            .intersect(screen);
+                        Rect::from_center_size(Pos2::new(fs_screen.left() + 14.0, cy), btn)
+                            .intersect(fs_screen);
                     let right_rect =
-                        Rect::from_center_size(Pos2::new(screen.right() - 14.0, cy), btn)
-                            .intersect(screen);
+                        Rect::from_center_size(Pos2::new(fs_screen.right() - 14.0, cy), btn)
+                            .intersect(fs_screen);
                     let prev_tip = tr_ui("Previous clip").to_owned();
                     let next_tip = tr_ui("Next clip").to_owned();
                     if nav_chevron_button_at(
@@ -6944,7 +7166,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         &prev_tip,
                         prev_clip_id.is_some(),
                         hud_alpha,
-                        screen,
+                        fs_screen,
                     ) {
                         if let Some(pid) = prev_clip_id {
                             let _ = try_nav_clip_id(ctx, state, pid, now_secs, has_unsaved_edits);
@@ -6958,7 +7180,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         &next_tip,
                         next_clip_id.is_some(),
                         hud_alpha,
-                        screen,
+                        fs_screen,
                     ) {
                         if let Some(nid) = next_clip_id {
                             let _ = try_nav_clip_id(ctx, state, nid, now_secs, has_unsaved_edits);
@@ -7281,10 +7503,16 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                             );
                             let mut controls_bounds = video_rect;
                             let tex_sz_opt = state
-                                .player_texture
+                                .player_zero_copy
                                 .as_ref()
-                                .or(modal_thumb.as_ref())
-                                .map(|t| t.size());
+                                .map(|z| [z.width as usize, z.height as usize])
+                                .or_else(|| {
+                                    state
+                                        .player_texture
+                                        .as_ref()
+                                        .or(modal_thumb.as_ref())
+                                        .map(|t| t.size())
+                                });
                             if let Some(sz) = tex_sz_opt {
                                 let (fit_rect, want_nearest) = preview_fit_and_filter(
                                     video_rect,
@@ -7293,6 +7521,24 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     ppp,
                                     state.snapshot.config.stretch_clips_16_9,
                                 );
+                                if !state
+                                    .player_zc_supported
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    if let Some(dec) = &state.decoder {
+                                        let eco_cap = if state.is_eco_active() { 1920 } else { 3840 };
+                                        let tw = (((fit_rect.width() * ppp).ceil() as u32).div_ceil(64) * 64)
+                                            .clamp(256, eco_cap);
+                                        let th = (((fit_rect.height() * ppp).ceil() as u32).div_ceil(64) * 64)
+                                            .clamp(144, eco_cap);
+                                        if tw.abs_diff(state.player_last_target_dims.0) >= 64
+                                            || th.abs_diff(state.player_last_target_dims.1) >= 64
+                                        {
+                                            state.player_last_target_dims = (tw, th);
+                                            dec.set_target_dims(tw, th);
+                                        }
+                                    }
+                                }
                                 if let Some(ptex) = &mut state.player_texture {
                                     if want_nearest != state.player_texture_nearest {
                                         state.player_texture_nearest = want_nearest;
@@ -7309,7 +7555,45 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     }
                                 }
                                 controls_bounds = fit_rect;
-                                if let Some(tex) =
+                                if state
+                                    .player_zc_supported
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    && state.player_zero_copy.is_some()
+                                {
+                                    let zc = state.player_zero_copy.clone().unwrap();
+                                    let zc_flag = state.player_zc_supported.clone();
+                                    let radius_px = 10.0_f32 * ppp;
+                                    let cb = egui::PaintCallback {
+                                        rect: fit_rect,
+                                        callback: std::sync::Arc::new(
+                                            eframe::egui_glow::CallbackFn::new(
+                                                move |info, painter| {
+                                                    if !crate::gl_interop::paint_dx11_frame(
+                                                        painter.gl(),
+                                                        &info,
+                                                        &zc,
+                                                        want_nearest,
+                                                        radius_px,
+                                                    ) {
+                                                        zc_flag.store(
+                                                            false,
+                                                            std::sync::atomic::Ordering::Release,
+                                                        );
+                                                    }
+                                                },
+                                            ),
+                                        ),
+                                    };
+                                    ui.painter().add(cb);
+                                    ui.painter().rect_stroke(
+                                        fit_rect,
+                                        Rounding::same(10.0),
+                                        Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                        ),
+                                    );
+                                } else if let Some(tex) =
                                     state.player_texture.as_ref().or(modal_thumb.as_ref())
                                 {
                                     paint_rounded_image(
@@ -8307,69 +8591,78 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                         && (!state.edit_muted_tracks.is_empty()
                                             || !state.edit_track_volumes.is_empty()
                                             || state.edit_solo_track.is_some());
-                                    let copy_path = if custom_mix {
-                                        let temp_dir = std::env::temp_dir();
-                                        let mut prior: Vec<(std::time::SystemTime, std::path::PathBuf)> =
-                                            std::fs::read_dir(&temp_dir)
-                                                .ok()
-                                                .into_iter()
-                                                .flatten()
-                                                .flatten()
-                                                .filter_map(|e| {
-                                                    let name = e.file_name();
-                                                    let ns = name.to_string_lossy();
-                                                    if ns.starts_with("rewind_copy_") && ns.ends_with(".mp4") {
-                                                        let m = e
-                                                            .metadata()
-                                                            .and_then(|md| md.modified())
-                                                            .unwrap_or(std::time::UNIX_EPOCH);
-                                                        Some((m, e.path()))
-                                                    } else {
-                                                        None
-                                                    }
-                                                })
-                                                .collect();
-                                        prior.sort_by_key(|(t, _)| *t);
-                                        if prior.len() > 1 {
-                                            for (_, old_p) in &prior[..prior.len() - 1] {
-                                                let _ = std::fs::remove_file(old_p);
-                                            }
-                                        }
-                                        let unix_secs = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_secs())
-                                            .unwrap_or(0);
-                                        let tmp = temp_dir.join(format!(
-                                            "rewind_copy_{}_{unix_secs}.mp4",
-                                            clip.id
-                                        ));
+                                    if custom_mix {
+                                        let clip_id = clip.id;
+                                        let clip_fp = clip.file_path.clone();
+                                        let t_start = state.trim_start_secs;
+                                        let t_end = state.trim_end_secs;
+                                        let cuts = state.edit_cut_ranges.clone();
+                                        let amutes = state.edit_audio_mute_ranges.clone();
                                         let mt = state.effective_muted_tracks(track_cnt);
                                         let tv = state.active_stem_gains_vec(track_cnt);
-                                        let spec = rewind::remuxer::ClipEditSpec {
-                                            start_secs: state.trim_start_secs,
-                                            end_secs: state.trim_end_secs,
-                                            vertical_9_16: false,
-                                            cut_ranges: &state.edit_cut_ranges,
-                                            muted_audio_tracks: &mt,
-                                            audio_mute_ranges: &state.edit_audio_mute_ranges,
-                                            track_volumes: &tv,
-                                            cancel: None,
-                                        };
-                                        if rewind::remuxer::edit_mp4_lossless(
-                                            std::path::Path::new(&clip.file_path),
-                                            &tmp,
-                                            &spec,
-                                        )
-                                        .is_ok()
-                                        {
-                                            tmp.to_string_lossy().into_owned()
-                                        } else {
-                                            clip.file_path.clone()
-                                        }
-                                    } else {
-                                        clip.file_path.clone()
-                                    };
-                                    if copy_file_to_clipboard(&copy_path) {
+                                        state.status_banner = Some((
+                                            "Preparing mixed video for clipboard...".to_owned(),
+                                            now_secs,
+                                        ));
+                                        std::thread::spawn(move || {
+                                            let temp_dir = std::env::temp_dir();
+                                            let mut prior: Vec<(std::time::SystemTime, std::path::PathBuf)> =
+                                                std::fs::read_dir(&temp_dir)
+                                                    .ok()
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .flatten()
+                                                    .filter_map(|e| {
+                                                        let name = e.file_name();
+                                                        let ns = name.to_string_lossy();
+                                                        if ns.starts_with("rewind_copy_") && ns.ends_with(".mp4") {
+                                                            let m = e
+                                                                .metadata()
+                                                                .and_then(|md| md.modified())
+                                                                .unwrap_or(std::time::UNIX_EPOCH);
+                                                            Some((m, e.path()))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .collect();
+                                            prior.sort_by_key(|(t, _)| *t);
+                                            if prior.len() > 1 {
+                                                for (_, old_p) in &prior[..prior.len() - 1] {
+                                                    let _ = std::fs::remove_file(old_p);
+                                                }
+                                            }
+                                            let unix_secs = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_secs())
+                                                .unwrap_or(0);
+                                            let tmp = temp_dir.join(format!(
+                                                "rewind_copy_{clip_id}_{unix_secs}.mp4"
+                                            ));
+                                            let spec = rewind::remuxer::ClipEditSpec {
+                                                start_secs: t_start,
+                                                end_secs: t_end,
+                                                vertical_9_16: false,
+                                                cut_ranges: &cuts,
+                                                muted_audio_tracks: &mt,
+                                                audio_mute_ranges: &amutes,
+                                                track_volumes: &tv,
+                                                cancel: None,
+                                            };
+                                            let target = if rewind::remuxer::edit_mp4_lossless(
+                                                std::path::Path::new(&clip_fp),
+                                                &tmp,
+                                                &spec,
+                                            )
+                                            .is_ok()
+                                            {
+                                                tmp.to_string_lossy().into_owned()
+                                            } else {
+                                                clip_fp
+                                            };
+                                            let _ = copy_file_to_clipboard(&target);
+                                        });
+                                    } else if copy_file_to_clipboard(&clip.file_path) {
                                         state.status_banner = Some((
                                             "Copied video file to clipboard".to_owned(),
                                             now_secs,
@@ -10878,6 +11171,100 @@ fn render_player_controls_overlay(
                     }
                 }
             }
+            let c_id = state.selected_clip_id.unwrap_or(0);
+            let is_dragging = ui.ctx().data(|d| {
+                d.get_temp::<bool>(Id::new(("player_scrub_drag", c_id)))
+                    .unwrap_or(false)
+            });
+            if !is_dragging {
+                if let Some(ptr) = ui.input(|i| i.pointer.hover_pos()) {
+                    if scrub_rect.expand2(Vec2::new(0.0, 6.0)).contains(ptr) && dur > 0.2 {
+                        if state.hover_preview.is_none() {
+                            if let Some(fp) = &state.hover_preview_path {
+                                state.hover_preview = rewind::player::HoverPreviewDecoder::open(
+                                    std::path::Path::new(fp),
+                                    Some(ui.ctx().clone()),
+                                );
+                            }
+                        }
+                        if let Some(hp) = &state.hover_preview {
+                            let frac = ((ptr.x - scrub_rect.left()) / scrub_rect.width().max(1.0)).clamp(0.0, 1.0);
+                            let hov_t = frac * dur;
+                            let bucket_step = if dur > 45.0 { 1.0_f32 } else { 0.5_f32 };
+                            let bucket = (hov_t / bucket_step).round() as u32;
+                            let bucket_t = (bucket as f32) * bucket_step;
+                            let now_t = ui.input(|i| i.time);
+                            let debounce = if state.is_eco_active() {
+                                0.16
+                            } else if state.player_playing {
+                                0.12
+                            } else {
+                                0.045
+                            };
+                            if !state.hover_preview_cache.iter().any(|(b, _)| *b == bucket)
+                                && state.hover_preview_bucket.map(|(b, _)| b) != Some(bucket)
+                                && (now_t - state.hover_preview_requested_at) >= debounce
+                            {
+                                state.hover_preview_bucket = Some((bucket, bucket_t));
+                                state.hover_preview_requested_at = now_t;
+                                hp.request(bucket, bucket_t);
+                            }
+                            let tex_opt = state
+                                .hover_preview_cache
+                                .iter()
+                                .min_by_key(|(b, _)| b.abs_diff(bucket))
+                                .map(|(_, t)| t);
+                            let card_w = 144.0_f32;
+                            let card_h = 81.0_f32;
+                            let cx = ptr.x.clamp(
+                                scrub_rect.left() + card_w * 0.5,
+                                scrub_rect.right() - card_w * 0.5,
+                            );
+                            let card_r = Rect::from_min_size(
+                                Pos2::new(cx - card_w * 0.5, scrub_rect.top() - card_h - 10.0),
+                                Vec2::new(card_w, card_h),
+                            );
+                            ui.painter().rect_filled(
+                                card_r.expand(2.0),
+                                Rounding::same(8.0),
+                                Color32::from_rgba_unmultiplied(12, 14, 18, 235),
+                            );
+                            if let Some(tex) = tex_opt {
+                                paint_rounded_image(
+                                    ui.painter(),
+                                    tex.id(),
+                                    card_r,
+                                    Rounding::same(6.0),
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                card_r,
+                                Rounding::same(6.0),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+                            );
+                            let ts_lbl = format_m_ss(hov_t);
+                            let pill_r = Rect::from_center_size(
+                                Pos2::new(card_r.center().x, card_r.bottom() - 10.0),
+                                Vec2::new(44.0, 15.0),
+                            );
+                            ui.painter().rect_filled(
+                                pill_r,
+                                Rounding::same(4.0),
+                                Color32::from_rgba_unmultiplied(8, 10, 14, 210),
+                            );
+                            ui.painter().text(
+                                pill_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                ts_lbl,
+                                FontId::monospace(10.0),
+                                TEXT_PRIMARY,
+                            );
+                        }
+                    }
+                }
+            }
         });
 
         let ctrl_rect = Rect::from_min_max(
@@ -11424,13 +11811,12 @@ fn paint_preload_overlay(painter: &egui::Painter, rect: Rect, _pct: f32, accent:
     let t = painter.ctx().input(|i| i.time);
     painter
         .ctx()
-        .request_repaint_after(std::time::Duration::from_millis(100));
+        .request_repaint_after(std::time::Duration::from_millis(16));
 
-    let sb = sidebar_bg();
     painter.rect_filled(
         rect,
-        Rounding::same(12.0),
-        Color32::from_rgba_unmultiplied(sb.r(), sb.g(), sb.b(), 234),
+        Rounding::same(10.0),
+        Color32::from_rgba_unmultiplied(8, 10, 14, 115),
     );
 
     let center = rect.center() - Vec2::new(0.0, 12.0);
@@ -12279,7 +12665,7 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
     let out_alpha = (1.0 - raw_step * 1.9).clamp(0.0, 1.0);
     let card_w = 488.0_f32.min(screen.width() - 48.0);
     let target_h = match step {
-        0 | 1 | 2 => 554.0_f32,
+        0..=2 => 554.0_f32,
         _ => 420.0_f32,
     };
     let card_h = ctx.animate_value_with_time(Id::new("onboarding_card_h"), target_h, 0.24);

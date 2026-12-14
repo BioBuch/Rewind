@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -242,14 +242,14 @@ type GameArtJob = (
     GameArtKind,
     String,
     String,
-    mpsc::Sender<(String, Option<PathBuf>)>,
+    mpsc::Sender<(String, Option<ColorImage>)>,
 );
 
 fn enqueue_game_art_fetch(
     kind: GameArtKind,
     game_name: String,
     api_key: String,
-    tx: mpsc::Sender<(String, Option<PathBuf>)>,
+    tx: mpsc::Sender<(String, Option<ColorImage>)>,
 ) {
     static WORKER_TX: std::sync::OnceLock<mpsc::Sender<GameArtJob>> =
         std::sync::OnceLock::new();
@@ -266,11 +266,12 @@ fn enqueue_game_art_fetch(
                 let Some((kind, name_owned, key, reply_tx)) = job else {
                     break;
                 };
-                let res = match kind {
+                let path_opt = match kind {
                     GameArtKind::Icon => fetch_and_cache_game_icon(&name_owned, &key),
                     GameArtKind::Cover => fetch_and_cache_game_cover(&name_owned, &key),
                 };
-                let _ = reply_tx.send((name_owned, res));
+                let img_opt = path_opt.and_then(|p| load_color_image_from_disk(&p));
+                let _ = reply_tx.send((name_owned, img_opt));
             });
         }
         q_tx
@@ -327,11 +328,20 @@ pub struct RewindUiState {
     pub should_auto_close_now: bool,
     pub decoder: Option<VideoDecoder>,
     pub player_texture: Option<TextureHandle>,
+    pub player_zero_copy: Option<rewind::player::ZeroCopyFrame>,
+    pub player_warmup_zc: Option<rewind::player::ZeroCopyFrame>,
+    pub player_zc_supported: Arc<AtomicBool>,
+    pub player_last_target_dims: (u32, u32),
     pub player_texture_nearest: bool,
     pub player_frame_seq: u64,
     pub player_ambient_tex: Option<TextureHandle>,
     pub player_ambient_seq: u64,
     pub last_player_frame: Option<Arc<ColorImage>>,
+    pub hover_preview: Option<rewind::player::HoverPreviewDecoder>,
+    pub hover_preview_path: Option<String>,
+    pub hover_preview_cache: VecDeque<(u32, TextureHandle)>,
+    pub hover_preview_bucket: Option<(u32, f32)>,
+    pub hover_preview_requested_at: f64,
     pub player_playing: bool,
     pub player_pos_secs: f32,
     pub player_speed: f32,
@@ -371,7 +381,9 @@ pub struct RewindUiState {
     pub bg_video_w: u32,
     pub bg_video_blur: u32,
     pub bg_video_retry_at: Option<std::time::Instant>,
+    #[allow(clippy::type_complexity)]
     bg_rx: Receiver<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>,
+    #[allow(clippy::type_complexity)]
     bg_tx: Sender<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>,
     pub theme_reveal: Option<ThemeReveal>,
     pub app_icon_color: Option<Color32>,
@@ -384,12 +396,12 @@ pub struct RewindUiState {
     avatar_tx: Sender<(String, Option<ColorImage>)>,
     pub game_icon_cache: HashMap<String, Option<TextureHandle>>,
     game_icon_inflight: HashSet<String>,
-    game_icon_rx: Receiver<(String, Option<PathBuf>)>,
-    game_icon_tx: Sender<(String, Option<PathBuf>)>,
+    game_icon_rx: Receiver<(String, Option<ColorImage>)>,
+    game_icon_tx: Sender<(String, Option<ColorImage>)>,
     pub game_cover_cache: HashMap<String, Option<TextureHandle>>,
     game_cover_inflight: HashSet<String>,
-    game_cover_rx: Receiver<(String, Option<PathBuf>)>,
-    game_cover_tx: Sender<(String, Option<PathBuf>)>,
+    game_cover_rx: Receiver<(String, Option<ColorImage>)>,
+    game_cover_tx: Sender<(String, Option<ColorImage>)>,
 
     pub restarting_from_pid: Option<u32>,
     pub daemon_restart_started_at: f64,
@@ -457,8 +469,8 @@ impl RewindUiState {
 
         let (req_tx, req_rx) = mpsc::channel::<IpcRequest>();
         let (res_tx, res_rx) = mpsc::channel::<Result<IpcResponse, String>>();
-        let (game_icon_tx, game_icon_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
-        let (game_cover_tx, game_cover_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
+        let (game_icon_tx, game_icon_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
+        let (game_cover_tx, game_cover_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         let (thumb_tx, thumb_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         let (bg_tx, bg_rx) = mpsc::channel::<((String, u32), Option<(ColorImage, [u8; 3], Color32)>)>();
         let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
@@ -567,11 +579,20 @@ impl RewindUiState {
             should_auto_close_now: false,
             decoder: None,
             player_texture: None,
+            player_zero_copy: None,
+            player_warmup_zc: None,
+            player_zc_supported: Arc::new(AtomicBool::new(true)),
+            player_last_target_dims: (0, 0),
             player_texture_nearest: false,
             player_frame_seq: 0,
             player_ambient_tex: None,
             player_ambient_seq: 0,
             last_player_frame: None,
+            hover_preview: None,
+            hover_preview_path: None,
+            hover_preview_cache: VecDeque::with_capacity(40),
+            hover_preview_bucket: None,
+            hover_preview_requested_at: 0.0,
             player_playing: false,
             player_pos_secs: 0.0,
             player_speed: 1.0,
@@ -835,7 +856,7 @@ impl RewindUiState {
             let tex = img_opt.map(|img| {
                 ctx.load_texture(thumb_path.as_str(), img, TextureOptions::LINEAR)
             });
-            if self.thumb_cache.len() >= 256 && !self.thumb_cache.contains_key(&thumb_path) {
+            if self.thumb_cache.len() >= 96 && !self.thumb_cache.contains_key(&thumb_path) {
                 while let Some(oldest) = self.thumb_lru.pop_front() {
                     if self.thumb_cache.remove(&oldest).is_some() {
                         break;
@@ -847,19 +868,35 @@ impl RewindUiState {
             self.thumb_cache.insert(thumb_path, tex);
             ctx.request_repaint();
         }
-        while let Ok((game_name, path_opt)) = self.game_icon_rx.try_recv() {
+        while let Ok((game_name, img_opt)) = self.game_icon_rx.try_recv() {
             self.game_icon_inflight.remove(&game_name);
-            let tex = path_opt.and_then(|p| {
-                load_image_texture(ctx, &p, &format!("game_icon_{game_name}"))
+            let tex = img_opt.map(|img| {
+                ctx.load_texture(format!("game_icon_{game_name}"), img, TextureOptions::LINEAR)
             });
+            if self.game_icon_cache.len() >= 64 && !self.game_icon_cache.contains_key(&game_name) {
+                if let Some(old_k) = self.game_icon_cache.keys().next().cloned() {
+                    self.game_icon_cache.remove(&old_k);
+                }
+            }
             self.game_icon_cache.insert(game_name, tex);
+            ctx.request_repaint();
         }
-        while let Ok((game_name, path_opt)) = self.game_cover_rx.try_recv() {
+        while let Ok((game_name, img_opt)) = self.game_cover_rx.try_recv() {
             self.game_cover_inflight.remove(&game_name);
-            let tex = path_opt.and_then(|p| {
-                load_image_texture(ctx, &p, &format!("game_cover_{game_name}"))
+            let tex = img_opt.map(|img| {
+                ctx.load_texture(
+                    format!("game_cover_{game_name}"),
+                    img,
+                    TextureOptions::LINEAR,
+                )
             });
+            if self.game_cover_cache.len() >= 64 && !self.game_cover_cache.contains_key(&game_name) {
+                if let Some(old_k) = self.game_cover_cache.keys().next().cloned() {
+                    self.game_cover_cache.remove(&old_k);
+                }
+            }
             self.game_cover_cache.insert(game_name, tex);
+            ctx.request_repaint();
         }
         let bulk_state = self.bulk_export_rx.as_ref().map(|rx| rx.try_recv());
         match bulk_state {
@@ -1028,7 +1065,17 @@ impl RewindUiState {
                 }
             }
         }
-        let poll_interval = 0.25;
+        let focused = ctx.input(|i| i.focused);
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let poll_interval = if !self.daemon_connected || self.restarting_from_pid.is_some() {
+            0.25
+        } else if minimized || !focused {
+            1.5
+        } else if self.snapshot.recording_active || self.export_rx.is_some() {
+            0.25
+        } else {
+            1.0
+        };
         if now_secs - self.last_poll_secs >= poll_interval
             && !self.snapshot_inflight.swap(true, Ordering::AcqRel)
         {
@@ -1036,11 +1083,13 @@ impl RewindUiState {
             self.send_async(IpcRequest::GetSnapshot);
         }
         let repaint_ms = if !self.daemon_connected || self.restarting_from_pid.is_some() {
-            80
+            120
+        } else if minimized || !focused {
+            1500
         } else if self.snapshot.recording_active {
             150
         } else {
-            200
+            1000
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
     }
@@ -1438,10 +1487,12 @@ impl RewindUiState {
         now_secs: f64,
         ctx_opt: Option<egui::Context>,
     ) {
-        self.modal_blur_tex = None;
-        self.modal_blur_requested_at = None;
-        if self.selected_clip_id.is_none() {
+        let first_open = self.selected_clip_id.is_none();
+        if first_open {
+            self.modal_blur_tex = None;
+            self.modal_blur_requested_at = None;
             self.modal_opened_at = now_secs;
+            self.send_async(IpcRequest::SetPlaybackPause(true));
         }
         self.selected_clip_id = Some(clip.id);
         self.player_pos_secs = 0.0;
@@ -1467,17 +1518,27 @@ impl RewindUiState {
         self.trim_replace_confirm = None;
         self.modal_fullscreen = false;
         self.player_texture = None;
+        self.player_zero_copy = None;
+        self.player_warmup_zc = None;
+        self.player_last_target_dims = (0, 0);
         self.player_texture_nearest = false;
         self.player_frame_seq = 0;
         self.player_ambient_tex = None;
         self.player_ambient_seq = 0;
         self.last_player_frame = None;
+        self.hover_preview_cache.clear();
+        self.hover_preview_bucket = None;
+        self.hover_preview_path = Some(clip.file_path.clone());
+        if let Some(old_hp) = self.hover_preview.take() {
+            std::thread::spawn(move || drop(old_hp));
+        }
         let dec =
             VideoDecoder::open_with_ctx(Path::new(&clip.file_path), clip.duration_secs, ctx_opt)
                 .ok();
         if let Some(d) = &dec {
             let gain = if self.player_muted { 0.0 } else { self.player_volume };
             d.set_audio_gain(gain);
+            d.set_zero_copy(self.player_zc_supported.load(Ordering::Acquire));
             d.set_playing(true);
         }
         if let Some(old) = self.decoder.take() {
@@ -1487,9 +1548,21 @@ impl RewindUiState {
     }
 
     pub fn close_clip_modal(&mut self) {
+        if self.selected_clip_id.is_some() {
+            self.send_async(IpcRequest::SetPlaybackPause(false));
+        }
         self.selected_clip_id = None;
         self.export_preset_menu_clip = None;
         self.last_player_frame = None;
+        self.player_zero_copy = None;
+        self.player_warmup_zc = None;
+        self.player_last_target_dims = (0, 0);
+        self.hover_preview_cache.clear();
+        self.hover_preview_bucket = None;
+        self.hover_preview_path = None;
+        if let Some(old_hp) = self.hover_preview.take() {
+            std::thread::spawn(move || drop(old_hp));
+        }
         if let Some(old) = self.decoder.take() {
             std::thread::spawn(move || drop(old));
         }
@@ -1504,6 +1577,11 @@ impl RewindUiState {
             set_active_window_borderless_fullscreen(false);
             self.viewport_fullscreen_applied = false;
         }
+        rewind::win_ffi::trim_working_set();
+    }
+
+    pub fn is_eco_active(&self) -> bool {
+        rewind::capture::is_eco_active(&self.snapshot.config, &self.snapshot.hardware)
     }
 
     pub fn start_theme_reveal(
@@ -1894,7 +1972,7 @@ impl RewindUiState {
 
     pub fn get_or_fetch_game_icon(
         &mut self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         game_name: &str,
     ) -> Option<TextureHandle> {
         if let Some(cached) = self.game_icon_cache.get(game_name) {
@@ -1904,15 +1982,22 @@ impl RewindUiState {
             self.game_icon_cache.insert(game_name.to_owned(), None);
             return None;
         }
+        if self.game_icon_inflight.contains(game_name) {
+            return None;
+        }
         let disk_path = cache_path_for_game(game_name);
         if disk_path.exists() {
-            let tex = load_image_texture(ctx, &disk_path, &format!("game_icon_{game_name}"));
-            self.game_icon_cache
-                .insert(game_name.to_owned(), tex.clone());
-            return tex;
+            self.game_icon_inflight.insert(game_name.to_owned());
+            let tx = self.game_icon_tx.clone();
+            let name = game_name.to_owned();
+            std::thread::spawn(move || {
+                let img = load_color_image_from_disk(&disk_path);
+                let _ = tx.send((name, img));
+            });
+            return None;
         }
         let api_key = self.snapshot.config.steamgriddb_api_key.trim().to_owned();
-        if api_key.is_empty() || self.game_icon_inflight.contains(game_name) {
+        if api_key.is_empty() {
             return None;
         }
         self.game_icon_inflight.insert(game_name.to_owned());
@@ -1927,7 +2012,7 @@ impl RewindUiState {
 
     pub fn get_or_fetch_game_cover(
         &mut self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         game_name: &str,
     ) -> Option<TextureHandle> {
         if let Some(cached) = self.game_cover_cache.get(game_name) {
@@ -1937,15 +2022,22 @@ impl RewindUiState {
             self.game_cover_cache.insert(game_name.to_owned(), None);
             return None;
         }
+        if self.game_cover_inflight.contains(game_name) {
+            return None;
+        }
         let disk_path = cover_cache_path_for_game(game_name);
         if disk_path.exists() {
-            let tex = load_image_texture(ctx, &disk_path, &format!("game_cover_{game_name}"));
-            self.game_cover_cache
-                .insert(game_name.to_owned(), tex.clone());
-            return tex;
+            self.game_cover_inflight.insert(game_name.to_owned());
+            let tx = self.game_cover_tx.clone();
+            let name = game_name.to_owned();
+            std::thread::spawn(move || {
+                let img = load_color_image_from_disk(&disk_path);
+                let _ = tx.send((name, img));
+            });
+            return None;
         }
         let api_key = self.snapshot.config.steamgriddb_api_key.trim().to_owned();
-        if api_key.is_empty() || self.game_cover_inflight.contains(game_name) {
+        if api_key.is_empty() {
             return None;
         }
         self.game_cover_inflight.insert(game_name.to_owned());
@@ -2020,11 +2112,6 @@ fn load_color_image_from_disk(path: &Path) -> Option<ColorImage> {
     let rgba = dyn_img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
-}
-
-fn load_image_texture(ctx: &egui::Context, path: &Path, name: &str) -> Option<TextureHandle> {
-    let color_img = load_color_image_from_disk(path)?;
-    Some(ctx.load_texture(name, color_img, TextureOptions::LINEAR))
 }
 
 fn extract_vibrant_accent_and_tint(img: &image::RgbaImage) -> ([u8; 3], Color32) {

@@ -603,6 +603,26 @@ pub fn acquire_ui_single_instance_or_focus() -> Option<isize> {
     }
 }
 
+pub fn is_ui_instance_alive() -> bool {
+    unsafe {
+        let name = to_wide_null("Local\\RewindUiSingleInstance");
+        match windows::Win32::System::Threading::OpenMutexW(
+            windows::Win32::System::Threading::SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(name.as_ptr()),
+        ) {
+            Ok(h) => {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                true
+            }
+            Err(_) => {
+                windows::Win32::Foundation::GetLastError()
+                    == windows::Win32::Foundation::ERROR_ACCESS_DENIED
+            }
+        }
+    }
+}
+
 const LEGACY_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const LEGACY_RUN_REG_VAL: &str = "RewindCaptureDaemon";
 pub const STARTUP_TASK_NAME: &str = "RewindCaptureDaemon";
@@ -619,6 +639,17 @@ pub fn harden_dll_search_order() {
         let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(
             windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
+    }
+}
+
+pub fn enable_per_monitor_dpi_awareness() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
+    }
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
 
@@ -850,12 +881,55 @@ pub fn own_client_size() -> Option<(i32, i32)> {
     }
 }
 
+pub fn display_refresh_hz() -> u32 {
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW,
+        };
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let mut got = false;
+        if let Some(hwnd) = find_own_main_hwnd() {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(mon, &mut mi.monitorInfo as *mut _).as_bool() {
+                got = EnumDisplaySettingsW(
+                    PCWSTR(mi.szDevice.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                )
+                .as_bool();
+            }
+        }
+        if !got {
+            got = EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
+        }
+        if got && dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 1000 {
+            dm.dmDisplayFrequency
+        } else {
+            60
+        }
+    }
+}
+
+static SAVED_FS_PAD: std::sync::Mutex<(i32, i32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
+
+pub fn fullscreen_pad_px() -> (i32, i32, i32, i32) {
+    SAVED_FS_PAD.lock().map(|g| *g).unwrap_or((0, 0, 0, 0))
+}
+
 pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
     let marker = crate::config::AppConfig::app_data_dir().join(".fullscreen_active");
     if fullscreen {
         let _ = std::fs::write(&marker, b"1");
     } else {
         let _ = std::fs::remove_file(&marker);
+        if let Ok(mut p) = SAVED_FS_PAD.lock() {
+            *p = (0, 0, 0, 0);
+        }
     }
     unsafe {
         let Some(hwnd) = find_own_main_hwnd() else {
@@ -882,13 +956,40 @@ pub fn set_active_window_borderless_fullscreen(fullscreen: bool) -> bool {
                 return false;
             }
             let rc = mi.rcMonitor;
+            let cx = rc.left + (rc.right - rc.left) / 2;
+            let cy = rc.top + (rc.bottom - rc.top) / 2;
+            let has_mon = |x: i32, y: i32| -> bool {
+                !windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                    windows::Win32::Foundation::POINT { x, y },
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL,
+                )
+                .0
+                .is_null()
+            };
+            // Extend 1px beyond an unshared monitor edge so OpenGL ICDs (AMD/NVIDIA)
+            // do not promote the borderless window into Direct Flip DWM-bypass,
+            // which drops WGC/DWM window captures (Discord stream) to 0 fps.
+            let (pl, pt, pr, pb) = if !has_mon(cx, rc.bottom + 1) {
+                (0, 0, 0, 1)
+            } else if !has_mon(cx, rc.top - 1) {
+                (0, 1, 0, 0)
+            } else if !has_mon(rc.right + 1, cy) {
+                (0, 0, 1, 0)
+            } else if !has_mon(rc.left - 1, cy) {
+                (1, 0, 0, 0)
+            } else {
+                (0, 0, 0, 1)
+            };
+            if let Ok(mut p) = SAVED_FS_PAD.lock() {
+                *p = (pl, pt, pr, pb);
+            }
             SetWindowPos(
                 hwnd,
                 HWND_TOP,
-                rc.left,
-                rc.top,
-                rc.right - rc.left,
-                rc.bottom - rc.top,
+                rc.left - pl,
+                rc.top - pt,
+                (rc.right - rc.left) + pl + pr,
+                (rc.bottom - rc.top) + pt + pb,
                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             )
             .is_ok()
@@ -1276,4 +1377,41 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("Failed to move {} to Recycle Bin (rc={rc})", path.display()))
+}
+
+#[repr(C)]
+struct SystemPowerStatusRaw {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatusRaw) -> i32;
+}
+
+pub fn is_on_battery_or_power_saver() -> bool {
+    let mut status = SystemPowerStatusRaw {
+        ac_line_status: 255,
+        battery_flag: 255,
+        battery_life_percent: 255,
+        system_status_flag: 0,
+        battery_life_time: u32::MAX,
+        battery_full_life_time: u32::MAX,
+    };
+    let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    if !ok {
+        return false;
+    }
+    status.ac_line_status == 0 || (status.system_status_flag & 1) != 0
+}
+
+pub fn logical_cpu_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
 }

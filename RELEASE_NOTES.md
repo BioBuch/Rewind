@@ -1,22 +1,21 @@
-# Rewind v1.5.5
+# Rewind v1.6.0
 
 ## What's Changed
 
-### 120 fps Capture & Pacing
-- **1 ms timer resolution & spin-wait pacing**: Added `timeBeginPeriod(1)` / `timeEndPeriod(1)`, raised the video capture thread priority (`THREAD_PRIORITY_ABOVE_NORMAL`), and added a sub-millisecond spin tail on `HighResTimer` to stop `15.6 ms` Windows tick overshoot.
-- **WGC & MFT 120 Hz throughput**: Enabled `SetMinUpdateInterval(0)` on WGC monitor/window capture sessions, enabled low-latency mode and `QualityVsSpeed = 50` in CBR mode, and updated `probe_encode_budget` to benchmark at `120 fps` with the high-resolution timer.
-- **Smarter budget fallback**: `downgrade_to_encode_budget` now prefers `1080p120` / `720p120` when targeting `120 fps`, never upgrades resolution above the current setting, and includes `1080p30` / `720p60` / `720p30`.
-- **Static-frame GPU surface safety**: Repeated idle frames now copy into a separate free NV12 pool slot instead of reusing an unlocked slot while the encoder reads it.
+### Zero-Copy Playback & Instant Clip Open
+- **DX11-to-OpenGL zero-copy player (`WGL_NV_DX_interop2`)**: Video frames decode on the GPU (`DXVA`) and render directly from a 10-slot D3D11 texture ring into OpenGL with rounded-corner SDF shading and zero CPU readback. The CPU staging fallback stays intact for unsupported drivers.
+- **Instant clip modal & synced 0:00 launch**: Persistent DX11 player device, batch OpenGL ring pre-warming during the thumbnail pulse, two-stage audio loading (fast first 10s plus a quiet low-priority remainder), and automatic Desktop replay pause while watching clips remove the 1-2s open stutter.
+- **High-refresh-rate & Discord stream fixes**: Removed `MF_LOW_LATENCY` decode bottlenecks, added monitor refresh-rate pacing with forward MP4 keyframe catch-up for clips above 120 fps, stopped hidden background UI from rendering behind an opaque clip modal so Discord screenshares stay smooth, and added a 1px off-screen pad in borderless fullscreen to prevent OpenGL Direct Flip DWM bypass (0 fps Discord stream).
 
-### Audio, Recorder, Muxer & Player
-- **Monotonic audio PTS**: Prevented `push_paced_pcm` from jumping backwards when the audio clock drifts ahead of QPC, and fixed `open_microphone` fallback retry using the wrong device handle.
-- **Spool & muxer reliability**: Removed leaked temp `.spool` files on `read_spool_packets` errors, moved `prev_vid_ticks` advancement after empty-NAL checks to avoid A/V drift, and guarded muted-range `silent_aac` writes so `sowt` PCM tracks receive zeroed PCM instead of AAC bytes.
-- **Player audio preload**: Allowed paused, buffer-full player workers to poll `audio_rx` every `50 ms` so waveforms and tracks finish loading.
+### Capture, HDR & Low-End / Eco Mode
+- **GPU HDR tone mapping & 120 fps capture**: Added an HLSL D3D11 pixel shader for `DuplicateOutput1` HDR-to-SDR tone mapping, adaptive `QualityVsSpeed`, scene-change IDR boosts, dynamic CQP nudging, cached H.264 120 fps probing, and adaptive sub-millisecond capture pacing.
+- **Low-End / Eco Mode**: New **Eco Mode** (`Off` / `Auto` / `On`) in **Settings -> Capture** scales down background UI blur, thumbnail/decode budgets, and capture overhead on battery or lower-spec PCs.
+- **Native resolution & budget handling**: Added `Native` resolution with source-aware RAM budgeting and non-blocking capacity alerts in the quality selector.
 
-### Library, Installer, Daemon & UI
-- **Library path & quota accuracy**: Normalized `\\?\` / `\\?\UNC\` prefixes in `is_under_root` and `enforce_quota`, and restricted quota eviction to the active `clips_root` using actual on-disk file sizes.
-- **Daemon & installer hardening**: Locked `packet_sink` before mutating recording state in `toggle_recording`, returned metadata errors on overwrite trims, fixed `TRAY_HWND` shutdown race, read install location before deleting uninstall registry keys, and stopped 12s uninstall hang when the daemon refuses shutdown.
-- **UI & background fixes**: Stopped `F11` hotkey rebinding from toggling fullscreen on the same frame, routed context-menu labels through `tr_ui`, stopped infinite 5s retry loops on unplayable background videos, cached failed window-icon updates, prevented `on_exit` from saving bogus minimized window sizes, and made `save_png_atomic` temp filenames thread-safe.
+### Transcoder, Voice Trigger & UI
+- **Black-bar export fix**: `scale_nv12_frame` now keeps the visible source size, so Discord and preset encodes no longer add stray black bars.
+- **More reliable "Rewind, clip that"**: 80 Hz high-pass filter, adaptive noise-floor VAD, speech AGC, accent-tolerant phoneme variants, wider keyword beam search, and trigger errors surfaced in logs and events.
+- **Library & UI polish**: Timeline hover frame previews, working side scrollbar in Clips, async off-thread game icon/cover decoding with LRU caps, working-set trim on modal close, and safe `rename_clip` rollback.
 
 ## Installation & Verification
 - Download and run **`Rewind-Setup-x64.exe`** below to install or update (or `Rewind-Setup-x64.exe --silent` for unattended install).

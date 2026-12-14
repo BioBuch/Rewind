@@ -89,6 +89,7 @@ pub enum IpcRequest {
     SetReplay(bool),
     SetMicEnabled(bool),
     SetCaptureSource(Option<String>),
+    SetPlaybackPause(bool),
     SaveClipNow,
     ToggleRecording,
     UpdateConfig(AppConfig),

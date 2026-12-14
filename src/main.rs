@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod art;
+mod gl_interop;
 mod state;
 mod ui;
 
@@ -63,7 +64,16 @@ impl eframe::App for RewindApp {
         ui::render_app(ctx, &mut self.state);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if self.state.selected_clip_id.is_some() {
+            let _ = rewind::ipc::send_request_with_timeout(
+                &rewind::ipc::IpcRequest::SetPlaybackPause(false),
+                500,
+            );
+        }
+        if let Some(gl_ctx) = gl {
+            gl_interop::cleanup(gl_ctx);
+        }
         let dir = rewind::config::AppConfig::app_data_dir();
         let mut cfg = if let Some(pending) = self.state.pending_config_update.take() {
             pending

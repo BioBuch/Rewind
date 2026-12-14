@@ -1,16 +1,18 @@
-use std::cell::RefCell;
 use std::mem::size_of;
 
-use windows::core::{Interface, PCSTR};
+use windows::core::PCSTR;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
+    D3D11_BUFFER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_IMMUTABLE,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 
 const CAS_HLSL: &str = r#"
 Texture2D<float4> SrcTex : register(t0);
@@ -76,12 +78,48 @@ struct CasParams {
     _pad: f32,
 }
 
+const HDR_TONEMAP_HLSL: &str = r#"
+cbuffer HdrParams : register(b0) {
+    uint2 imgSize;
+    float sdrWhiteScale;
+    float pad0;
+};
+Texture2D<float4> srcTex : register(t0);
+RWTexture2D<unorm float4> dstTex : register(u0);
+
+float3 aces_filmic(float3 x) {
+    float a = 2.51;
+    float b = 0.03;
+    float c = 2.43;
+    float d = 0.59;
+    float e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float linear_to_srgb_ch(float c) {
+    c = saturate(c);
+    return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= imgSize.x || tid.y >= imgSize.y) return;
+    float3 hdr = max(srcTex.Load(int3(tid.xy, 0)).rgb, 0.0);
+    float3 scaled = hdr * sdrWhiteScale;
+    float3 mapped = aces_filmic(scaled * 0.92);
+    float3 srgb = float3(
+        linear_to_srgb_ch(mapped.r),
+        linear_to_srgb_ch(mapped.g),
+        linear_to_srgb_ch(mapped.b)
+    );
+    dstTex[tid.xy] = float4(srgb, 1.0);
+}
+"#;
+
 pub struct GpuSharpener {
     width: u32,
     height: u32,
-    device: ID3D11Device,
     cs: ID3D11ComputeShader,
-    in_views: RefCell<Vec<(isize, ID3D11ShaderResourceView)>>,
     out_tex: ID3D11Texture2D,
     out_uav: ID3D11UnorderedAccessView,
     cb: ID3D11Buffer,
@@ -172,9 +210,7 @@ impl GpuSharpener {
             Some(Self {
                 width,
                 height,
-                device: device.clone(),
                 cs,
-                in_views: RefCell::new(Vec::with_capacity(8)),
                 out_tex,
                 out_uav,
                 cb,
@@ -188,35 +224,172 @@ impl GpuSharpener {
 
     pub fn apply<'a>(
         &'a self,
+        device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         src: &'a ID3D11Texture2D,
     ) -> &'a ID3D11Texture2D {
         unsafe {
-            let key = src.as_raw() as isize;
-            let srv = {
-                let mut cache = self.in_views.borrow_mut();
-                if let Some((_, v)) = cache.iter().find(|(k, _)| *k == key) {
-                    Some(v.clone())
-                } else {
-                    let mut view: Option<ID3D11ShaderResourceView> = None;
-                    if self
-                        .device
-                        .CreateShaderResourceView(src, None, Some(&mut view))
-                        .is_err()
-                    {
-                        return src;
-                    }
-                    let Some(v) = view else {
-                        return src;
-                    };
-                    if cache.len() >= 8 {
-                        cache.remove(0);
-                    }
-                    cache.push((key, v.clone()));
-                    Some(v)
-                }
+            let mut view: Option<ID3D11ShaderResourceView> = None;
+            if device
+                .CreateShaderResourceView(src, None, Some(&mut view))
+                .is_err()
+            {
+                return src;
+            }
+            let Some(srv) = view else {
+                return src;
             };
-            let Some(srv) = srv else {
+
+            context.CSSetShader(&self.cs, None);
+            let srvs = [Some(srv)];
+            let uavs = [Some(self.out_uav.clone())];
+            let cbs = [Some(self.cb.clone())];
+            context.CSSetShaderResources(0, Some(&srvs));
+            context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            context.CSSetConstantBuffers(0, Some(&cbs));
+            context.Dispatch(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+
+            let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            context.CSSetShaderResources(0, Some(&null_srv));
+            context.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            &self.out_tex
+        }
+    }
+}
+
+pub struct GpuHdrToneMapper {
+    width: u32,
+    height: u32,
+    cs: ID3D11ComputeShader,
+    out_tex: ID3D11Texture2D,
+    out_uav: ID3D11UnorderedAccessView,
+    cb: ID3D11Buffer,
+}
+
+impl GpuHdrToneMapper {
+    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Option<Self> {
+        if width < 2 || height < 2 {
+            return None;
+        }
+        unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            let entry = b"main\0";
+            let target = b"cs_5_0\0";
+            if D3DCompile(
+                HDR_TONEMAP_HLSL.as_ptr() as *const _,
+                HDR_TONEMAP_HLSL.len(),
+                None,
+                None,
+                None,
+                PCSTR(entry.as_ptr()),
+                PCSTR(target.as_ptr()),
+                1 << 11,
+                0,
+                &mut blob,
+                None,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let blob = blob?;
+            let bc = std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
+            let mut cs: Option<ID3D11ComputeShader> = None;
+            device.CreateComputeShader(bc, None, Some(&mut cs)).ok()?;
+            let cs = cs?;
+
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0
+                    | D3D11_BIND_SHADER_RESOURCE.0
+                    | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut out_tex: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&tex_desc, None, Some(&mut out_tex)).ok()?;
+            let out_tex = out_tex?;
+
+            let mut out_uav: Option<ID3D11UnorderedAccessView> = None;
+            device
+                .CreateUnorderedAccessView(&out_tex, None, Some(&mut out_uav))
+                .ok()?;
+            let out_uav = out_uav?;
+
+            #[repr(C)]
+            struct Params {
+                w: u32,
+                h: u32,
+                sdr_white_scale: f32,
+                pad: f32,
+            }
+            let params = Params {
+                w: width,
+                h: height,
+                sdr_white_scale: 1.0 / 2.5,
+                pad: 0.0,
+            };
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<Params>() as u32,
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let cb_data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: &params as *const _ as *const _,
+                SysMemPitch: 0,
+                SysMemSlicePitch: 0,
+            };
+            let mut cb: Option<ID3D11Buffer> = None;
+            device
+                .CreateBuffer(&cb_desc, Some(&cb_data), Some(&mut cb))
+                .ok()?;
+            let cb = cb?;
+
+            Some(Self {
+                width,
+                height,
+                cs,
+                out_tex,
+                out_uav,
+                cb,
+            })
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn apply<'a>(
+        &'a self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &'a ID3D11Texture2D,
+    ) -> &'a ID3D11Texture2D {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT {
+                return src;
+            }
+            let mut view: Option<ID3D11ShaderResourceView> = None;
+            if device
+                .CreateShaderResourceView(src, None, Some(&mut view))
+                .is_err()
+            {
+                return src;
+            }
+            let Some(srv) = view else {
                 return src;
             };
 

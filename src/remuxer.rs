@@ -1706,6 +1706,7 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
     let mut codec_label = String::new();
     let mut handler_name = String::new();
     let mut stts_entries: Vec<(u32, u32)> = Vec::new();
+    let mut ctts_entries: Vec<(u32, i32)> = Vec::new();
     let mut stsc_entries: Vec<(u32, u32, u32)> = Vec::new();
     let mut stsz_sizes: Vec<u32> = Vec::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
@@ -1760,6 +1761,26 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
                                             let p = 8 + i * 8;
                                             if p + 8 <= sb.len() {
                                                 stts_entries.push((be_u32(sb, p), be_u32(sb, p + 4)));
+                                            }
+                                        }
+                                    }
+                                    b"ctts" if sb.len() >= 8 => {
+                                        let ver = sb[0];
+                                        let cnt = (be_u32(sb, 4) as usize).min((sb.len() - 8) / 8);
+                                        for i in 0..cnt {
+                                            let p = 8 + i * 8;
+                                            if p + 8 <= sb.len() {
+                                                let off = if ver == 1 {
+                                                    i32::from_be_bytes([
+                                                        sb[p + 4],
+                                                        sb[p + 5],
+                                                        sb[p + 6],
+                                                        sb[p + 7],
+                                                    ])
+                                                } else {
+                                                    be_u32(sb, p + 4) as i32
+                                                };
+                                                ctts_entries.push((be_u32(sb, p), off));
                                             }
                                         }
                                     }
@@ -1843,6 +1864,19 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
         durs.push(1);
     }
 
+    let mut cts_offsets = Vec::with_capacity(stsz_sizes.len());
+    for (cnt, off) in ctts_entries {
+        for _ in 0..cnt {
+            if cts_offsets.len() >= stsz_sizes.len() {
+                break;
+            }
+            cts_offsets.push(off);
+        }
+    }
+    while cts_offsets.len() < stsz_sizes.len() {
+        cts_offsets.push(0);
+    }
+
     let mut samples = Vec::with_capacity(stsz_sizes.len());
     let mut sample_idx = 0_usize;
     let total_chunks = chunk_offsets.len();
@@ -1867,7 +1901,7 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
                 offset: off,
                 size: sz,
                 duration_ticks: dur,
-                cts_offset: 0,
+                cts_offset: cts_offsets[sample_idx],
                 is_sync,
             });
             off = off.checked_add(sz as u64)?;
@@ -1922,7 +1956,7 @@ pub fn probe_mp4_metadata(path: &Path) -> Result<Mp4Metadata, String> {
     let fps = if vid.mdhd_duration > 0 && !vid.samples.is_empty() && duration_secs > 0.05 {
         (vid.samples.len() as f32 / duration_secs)
             .round()
-            .clamp(1.0, 240.0) as u32
+            .clamp(1.0, 1000.0) as u32
     } else if vid.samples.len() >= 2 {
         let mut ticks: Vec<u32> = vid.samples[..vid.samples.len() - 1]
             .iter()
@@ -1932,11 +1966,11 @@ pub fn probe_mp4_metadata(path: &Path) -> Result<Mp4Metadata, String> {
         let median_ticks = ticks[ticks.len() / 2].max(1);
         (vid.timescale as f32 / median_ticks as f32)
             .round()
-            .clamp(1.0, 240.0) as u32
+            .clamp(1.0, 1000.0) as u32
     } else if duration_secs > 0.05 {
         (vid.samples.len() as f32 / duration_secs)
             .round()
-            .clamp(1.0, 240.0) as u32
+            .clamp(1.0, 1000.0) as u32
     } else {
         60
     };
@@ -1949,6 +1983,27 @@ pub fn probe_mp4_metadata(path: &Path) -> Result<Mp4Metadata, String> {
         codec: vid.codec_label.clone(),
         track_count: tracks.len(),
     })
+}
+
+pub fn probe_mp4_keyframe_times(path: &Path) -> Vec<f32> {
+    let Ok((_, _, tracks)) = read_and_parse_mp4_moov(path) else {
+        return Vec::new();
+    };
+    let Some(vid) = tracks.iter().find(|t| t.is_video && t.timescale > 0) else {
+        return Vec::new();
+    };
+    let ts = vid.timescale as f64;
+    let mut dts_ticks: i64 = 0;
+    let mut out = Vec::new();
+    for s in &vid.samples {
+        if s.is_sync {
+            let pts_ticks = dts_ticks.saturating_add(s.cts_offset as i64).max(0);
+            out.push((pts_ticks as f64 / ts) as f32);
+        }
+        dts_ticks = dts_ticks.saturating_add(s.duration_ticks as i64);
+    }
+    out.sort_by(|a, b| a.total_cmp(b));
+    out
 }
 
 #[derive(Debug, Clone, Default)]

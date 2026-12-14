@@ -112,7 +112,7 @@ fn apply_cached_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfi
 fn measure_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) -> bool {
     let prev_budget = hardware.encode_budget_pixels_per_sec;
     hardware.encode_budget_pixels_per_sec = 0;
-    let measured = rewind::capture::probe_encode_budget(hardware);
+    let (measured, h264_120_ok) = rewind::capture::probe_encode_budget_and_h264_120(hardware);
     if measured == 0 {
         hardware.encode_budget_pixels_per_sec = prev_budget;
         return false;
@@ -120,6 +120,7 @@ fn measure_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) ->
     hardware.encode_budget_pixels_per_sec = measured;
     config.encode_budget_pixels_per_sec = measured;
     config.encode_budget_gpu = hardware.gpu_name.clone();
+    config.h264_120fps_ok = h264_120_ok;
     true
 }
 
@@ -143,9 +144,14 @@ fn apply_encode_budget(
     };
     if let Ok(mut sink) = g.packet_sink.lock() {
         sink.keep_replay = new_cfg.replay_on;
+        let cap_src = if g.capture_dims.0 > 0 && g.capture_dims.1 > 0 {
+            g.capture_dims
+        } else {
+            (1920, 1080)
+        };
         sink.ring_buffer.set_budget(
             new_cfg.total_replay_window_secs(),
-            new_cfg.ring_buffer_budget_bytes(),
+            new_cfg.ring_buffer_budget_bytes_for(cap_src),
         );
         if stream_changed {
             sink.ring_buffer.clear();
@@ -239,6 +245,7 @@ struct DaemonCore {
     active_hwnd: Option<isize>,
     last_detected_game: Option<String>,
     manual_source: Option<String>,
+    playback_pause_desktop: Arc<AtomicBool>,
     capture_active: bool,
     capture_dims: (u32, u32),
     capture_codec: Option<VideoCodec>,
@@ -373,6 +380,7 @@ impl DaemonCore {
             active_hwnd: initial_game.as_ref().map(|g| g.hwnd),
             last_detected_game: initial_game.as_ref().map(|g| g.display_name.clone()),
             manual_source: initial_manual,
+            playback_pause_desktop: Arc::new(AtomicBool::new(false)),
             capture_active: false,
             capture_dims: (0, 0),
             capture_codec: None,
@@ -464,11 +472,15 @@ impl DaemonCore {
         } else {
             0
         };
+        let paused_desktop = self.playback_pause_desktop.load(Ordering::Acquire)
+            && !rec_active
+            && self.active_game.is_none()
+            && self.manual_source.as_deref() == Some("Desktop");
         DaemonSnapshot {
             config: self.config.clone(),
             hardware: self.hardware.clone(),
             replay_on: self.config.replay_on,
-            capture_active: self.capture_active,
+            capture_active: self.capture_active || (self.config.replay_on && paused_desktop),
             active_game: self.active_game.clone(),
             manual_source: self.manual_source.clone(),
             ring_buffer_bytes: self.ring_buffer_bytes.load(Ordering::Relaxed) as usize,
@@ -497,7 +509,12 @@ fn sync_voice_trigger(core: &Arc<Mutex<DaemonCore>>) {
     let on_trigger: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let c = core_bg.clone();
         thread::spawn(move || {
-            let _ = trigger_save_clip(&c);
+            if let Err(err) = trigger_save_clip(&c) {
+                rewind::log::warn("voice_trigger", &format!("trigger_save_clip failed: {err}"));
+                if let Ok(mut g) = c.lock() {
+                    g.push_event(format!("Voice clip skipped: {err}"));
+                }
+            }
         });
     });
     if let Ok(mut g) = core.lock() {
@@ -1082,6 +1099,19 @@ fn handle_ipc_request(
             };
             IpcResponse::ok_snapshot(g.snapshot(), Some("Capture source updated".to_owned()))
         }
+        IpcRequest::SetPlaybackPause(paused) => {
+            if let Ok(g) = core.lock() {
+                g.playback_pause_desktop.store(paused, Ordering::Release);
+            }
+            IpcResponse {
+                ok: true,
+                message: None,
+                picked_folder: None,
+                snapshot: None,
+                restarting: false,
+                external_sources: None,
+            }
+        }
         IpcRequest::SaveClipNow => match trigger_save_clip(core) {
             Ok(msg) => {
                 thread::sleep(Duration::from_millis(80));
@@ -1110,6 +1140,7 @@ fn handle_ipc_request(
             let prev_start_win = g.config.start_with_windows;
             new_cfg.encode_budget_pixels_per_sec = g.config.encode_budget_pixels_per_sec;
             new_cfg.encode_budget_gpu = g.config.encode_budget_gpu.clone();
+            new_cfg.h264_120fps_ok = g.config.h264_120fps_ok;
             let requested_res = new_cfg.resolution;
             let requested_fps = new_cfg.fps;
             sanitize_config_for_hardware(&mut new_cfg, &g.hardware);
@@ -1874,6 +1905,8 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut last_reinit_at = Instant::now()
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(Instant::now);
+    let mut pending_reinit_hint: Option<(u32, u32)> = None;
+    let mut attempted_reinit_dims: Option<(u32, u32)> = None;
 
     let mut last_cfg_refresh = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -1889,6 +1922,12 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut pace_origin_qpc: i64 = 0;
     let mut pace_frame_count: u64 = 0;
     let mut empty_video_ticks: u32 = 0;
+    let mut overshoot_ema_100ns: i64 = 2_000;
+    let playback_pause_desktop = core
+        .lock()
+        .map(|g| g.playback_pause_desktop.clone())
+        .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
+    let mut last_playback_pause = false;
     while !stop.load(Ordering::Acquire) {
         if PROBE_ACTIVE.load(Ordering::Acquire) {
             pipeline = None;
@@ -1897,7 +1936,9 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             continue;
         }
         PROBE_CAPTURE_IDLE.store(false, Ordering::Release);
-        let refresh_due = if cached_cfg.is_none() {
+        let cur_playback_pause = playback_pause_desktop.load(Ordering::Acquire);
+        let pause_changed = cur_playback_pause != last_playback_pause;
+        let refresh_due = if cached_cfg.is_none() || pause_changed {
             true
         } else if cached_should_capture {
             last_cfg_refresh.elapsed() >= Duration::from_millis(200)
@@ -1905,7 +1946,12 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             last_cfg_refresh.elapsed() >= Duration::from_millis(400)
         };
         if refresh_due {
-            let guard = if cached_cfg.is_some() && cached_should_capture {
+            let mut pb_paused = cur_playback_pause;
+            if pb_paused && !rewind::win_ffi::is_ui_instance_alive() {
+                playback_pause_desktop.store(false, Ordering::Release);
+                pb_paused = false;
+            }
+            let guard = if cached_cfg.is_some() && cached_should_capture && !pause_changed {
                 core.try_lock().ok()
             } else {
                 core.lock().ok()
@@ -1914,7 +1960,13 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 let has_capture_source =
                     g.active_game.is_some() || g.manual_source.as_deref() == Some("Desktop");
                 let rec_now = g.recording_active.load(Ordering::Relaxed);
-                let active = (g.config.replay_on || rec_now) && has_capture_source;
+                let paused_for_playback = pb_paused
+                    && !rec_now
+                    && g.active_game.is_none()
+                    && g.manual_source.as_deref() == Some("Desktop");
+                let active = (g.config.replay_on || rec_now)
+                    && has_capture_source
+                    && !paused_for_playback;
                 g.capture_active = active;
                 cached_should_capture = active;
                 cached_recording_active = rec_now;
@@ -1925,6 +1977,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 } else {
                     g.active_hwnd
                 };
+                last_playback_pause = pb_paused;
                 last_cfg_refresh = Instant::now();
             } else if cached_cfg.is_none() {
                 thread::sleep(Duration::from_millis(50));
@@ -1980,6 +2033,10 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         });
         let vid_retry_due = last_video_retry.elapsed() >= Duration::from_secs(2);
         if (pipeline.is_none() && vid_retry_due) || active_video_cfg != Some(vid_cfg) {
+            if active_video_cfg.is_some() && active_video_cfg != Some(vid_cfg) {
+                pending_reinit_hint = None;
+                attempted_reinit_dims = None;
+            }
             drop(pipeline.take());
             if let Ok(mut sink) = packet_sink.lock() {
                 if format_changed {
@@ -1990,7 +2047,12 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 sink.ring_buffer.preallocate();
                 sink.sync_stats();
             }
-            pipeline = GpuCapturePipeline::open_with_target(cfg, hw, cached_hwnd);
+            pipeline = GpuCapturePipeline::open_with_target_hint(
+                cfg,
+                hw,
+                cached_hwnd,
+                pending_reinit_hint.take(),
+            );
             if pipeline.is_none() {
                 last_video_retry = Instant::now();
             }
@@ -2008,7 +2070,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                     }
                     if p.hdr_active {
                         g.push_event(
-                            "HDR display detected — captured frames may appear tone-shifted in SDR."
+                            "HDR display detected — GPU HDR-to-SDR tone mapping active."
                                 .to_owned(),
                         );
                     }
@@ -2031,7 +2093,9 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             let vpkts = pipe.capture_and_encode_frame();
             if vpkts.iter().any(|p| p.track == PacketTrack::Video) {
                 empty_video_ticks = 0;
-                let _ = pkt_tx.try_send(vpkts);
+                if pkt_tx.try_send(vpkts).is_err() {
+                    pipe.request_force_idr();
+                }
             } else {
                 empty_video_ticks = empty_video_ticks.saturating_add(1);
             }
@@ -2039,12 +2103,21 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         if pipeline.as_ref().is_some_and(|p| p.reinit_pending)
             && last_reinit_at.elapsed() >= Duration::from_secs(2)
         {
-            last_reinit_at = Instant::now();
-            pipeline = None;
-            active_video_cfg = None;
-            last_video_retry = Instant::now()
-                .checked_sub(Duration::from_secs(5))
-                .unwrap_or_else(Instant::now);
+            let target_dims = pipeline.as_ref().and_then(|p| p.reinit_dims);
+            if target_dims.is_some() && target_dims == attempted_reinit_dims {
+                if let Some(p) = &mut pipeline {
+                    p.reinit_pending = false;
+                }
+            } else {
+                attempted_reinit_dims = target_dims;
+                pending_reinit_hint = target_dims;
+                last_reinit_at = Instant::now();
+                pipeline = None;
+                active_video_cfg = None;
+                last_video_retry = Instant::now()
+                    .checked_sub(Duration::from_secs(5))
+                    .unwrap_or_else(Instant::now);
+            }
         }
         let idle_teardown_ticks = cfg.fps.as_u32().max(1).saturating_mul(300).max(18_000);
         if !cached_recording_active && empty_video_ticks >= idle_teardown_ticks {
@@ -2071,17 +2144,28 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             pace_frame_count = 0;
             target_qpc = now_qpc;
         }
+        let spin_guard = if fps >= 55 {
+            overshoot_ema_100ns.clamp(800, 2_200)
+        } else {
+            0
+        };
         let rem_100ns = target_qpc - qpc_now_100ns();
-        if rem_100ns > 10_000 {
-            let sleep_100ns = rem_100ns - 5_000;
+        if rem_100ns > spin_guard + 500 {
+            let sleep_100ns = rem_100ns - spin_guard;
+            let before = qpc_now_100ns();
             if let Some(t) = &pace_timer {
                 t.wait_100ns(sleep_100ns);
             } else {
                 thread::sleep(Duration::from_micros((sleep_100ns / 10) as u64));
             }
+            let actual = qpc_now_100ns() - before;
+            let overshoot = (actual - sleep_100ns).clamp(0, 4_000);
+            overshoot_ema_100ns = (overshoot_ema_100ns * 7 + overshoot) / 8;
         }
-        while qpc_now_100ns() < target_qpc {
-            std::hint::spin_loop();
+        if fps >= 55 {
+            while qpc_now_100ns() < target_qpc {
+                std::hint::spin_loop();
+            }
         }
     }
 
@@ -2600,6 +2684,7 @@ fn relaunch_elevated() -> bool {
 
 fn main() {
     rewind::win_ffi::harden_dll_search_order();
+    rewind::win_ffi::enable_per_monitor_dpi_awareness();
     let is_restart = std::env::args().any(|a| a == "--restart");
 
     // Windows UIPI drops keyboard input for a medium-integrity process while an

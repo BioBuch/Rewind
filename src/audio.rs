@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, waveInGetDevCapsW,
     waveInGetNumDevs, waveOutClose, waveOutGetDevCapsW, waveOutGetNumDevs, waveOutOpen,
-    waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
+    waveOutGetPosition, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
     ActivateAudioInterfaceAsync, AudioSessionStateActive, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
@@ -21,6 +21,7 @@ use windows::Win32::Media::Audio::{
     VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, WAVEOUTCAPSW,
     WAVE_FORMAT_PCM, WHDR_DONE,
 };
+use windows::Win32::Media::{MMTIME, TIME_BYTES};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
     IAgileObject_Impl, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -1932,6 +1933,8 @@ pub struct PcmWaveOutPlayer {
     queue: VecDeque<QueuedWaveChunk>,
 }
 
+unsafe impl Send for PcmWaveOutPlayer {}
+
 impl PcmWaveOutPlayer {
     pub fn open() -> Option<Self> {
         let fmt = pcm_48k_format(2);
@@ -1985,6 +1988,20 @@ impl PcmWaveOutPlayer {
             while let Some(mut chunk) = self.queue.pop_front() {
                 let _ = waveOutUnprepareHeader(self.hwo, chunk.hdr.as_mut(), sz);
             }
+        }
+    }
+
+    pub fn played_bytes(&self) -> Option<u64> {
+        let mut mmt = MMTIME {
+            wType: TIME_BYTES,
+            ..Default::default()
+        };
+        let sz = std::mem::size_of::<MMTIME>() as u32;
+        let res = unsafe { waveOutGetPosition(self.hwo, &mut mmt, sz) };
+        if res == 0 && mmt.wType == TIME_BYTES {
+            Some(unsafe { mmt.u.cb } as u64)
+        } else {
+            None
         }
     }
 

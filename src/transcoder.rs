@@ -207,6 +207,8 @@ struct RawI64PropVariant {
 
 #[derive(Debug, Clone, Copy)]
 struct EncodePlan {
+    src_w: u32,
+    src_h: u32,
     out_w: u32,
     out_h: u32,
     target_fps: u32,
@@ -292,6 +294,8 @@ fn compute_encode_plan(
 
     let target_fps = src_fps.clamp(15, 240).min(max_fps).max(15);
     EncodePlan {
+        src_w: (src_w & !1).max(2),
+        src_h: (src_h & !1).max(2),
         out_w,
         out_h,
         target_fps,
@@ -1094,9 +1098,9 @@ fn transcode_pass(
                     .unwrap_or(pack_u32_pair(plan.out_w, plan.out_h)),
             );
             let (mut src_vis_w, mut src_vis_h) =
-                read_display_dims(&cur_vid_mt).unwrap_or((src_coded_w, src_coded_h));
-            src_vis_w = (src_vis_w.min(src_coded_w) & !1).max(2);
-            src_vis_h = (src_vis_h.min(src_coded_h) & !1).max(2);
+                read_display_dims(&cur_vid_mt).unwrap_or((plan.src_w, plan.src_h));
+            src_vis_w = (src_vis_w.min(plan.src_w).min(src_coded_w) & !1).max(2);
+            src_vis_h = (src_vis_h.min(plan.src_h).min(src_coded_h) & !1).max(2);
             let mut src_stride = (cur_vid_mt
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .unwrap_or(src_coded_w) as i32)
@@ -1285,6 +1289,12 @@ fn transcode_pass(
             let seg_span_100ns = (end_100ns - start_100ns).max(1_000_000);
             let frame_dur_100ns = (10_000_000_i64) / (plan.target_fps.max(1) as i64);
             let out_nv12_bytes = (plan.out_w as usize) * (plan.out_h as usize) * 3 / 2;
+            let out_buf_u32 = u32::try_from(out_nv12_bytes)
+                .map_err(|_| "output frame buffer size overflow".to_owned())?;
+            let reused_out_sample = MFCreateSample().map_err(|e| e.to_string())?;
+            let reused_out_buf =
+                MFCreateMemoryBuffer(out_buf_u32).map_err(|e| e.to_string())?;
+            let _ = reused_out_sample.AddBuffer(&reused_out_buf);
 
             let mut base_100ns: Option<i64> = None;
             let mut next_vid_pts: i64 = 0;
@@ -1324,9 +1334,9 @@ fn transcode_pass(
                         );
                         src_coded_w = cw.max(2);
                         src_coded_h = ch.max(2);
-                        let (vw, vh) = read_display_dims(&mt).unwrap_or((src_coded_w, src_coded_h));
-                        src_vis_w = (vw.min(src_coded_w) & !1).max(2);
-                        src_vis_h = (vh.min(src_coded_h) & !1).max(2);
+                        let (vw, vh) = read_display_dims(&mt).unwrap_or((plan.src_w, plan.src_h));
+                        src_vis_w = (vw.min(plan.src_w).min(src_coded_w) & !1).max(2);
+                        src_vis_h = (vh.min(plan.src_h).min(src_coded_h) & !1).max(2);
                         src_stride = (mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(src_coded_w) as i32)
                             .unsigned_abs()
                             .max(src_coded_w);
@@ -1397,14 +1407,9 @@ fn transcode_pass(
                             let _ = sample.SetSampleDuration(frame_dur_100ns);
                             writer.WriteSample(sink_vid_idx, &sample)
                         } else {
-                            let out_buf_u32 = u32::try_from(out_nv12_bytes)
-                                .map_err(|_| "output frame buffer size overflow".to_owned())?;
-                            let out_sample = MFCreateSample().map_err(|e| e.to_string())?;
-                            let out_buf = MFCreateMemoryBuffer(out_buf_u32)
-                                .map_err(|e| e.to_string())?;
-                            let max_len = out_buf.GetMaxLength().unwrap_or(0) as usize;
+                            let max_len = reused_out_buf.GetMaxLength().unwrap_or(0) as usize;
                             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-                            out_buf
+                            reused_out_buf
                                 .Lock(&mut dst_ptr, None, None)
                                 .map_err(|e| e.to_string())?;
                             if !dst_ptr.is_null() && max_len >= out_nv12_bytes {
@@ -1461,14 +1466,13 @@ fn transcode_pass(
                                     );
                                 }
                             }
-                            let _ = out_buf.Unlock();
-                            let _ = out_buf.SetCurrentLength(out_nv12_bytes as u32);
+                            let _ = reused_out_buf.Unlock();
+                            let _ = reused_out_buf.SetCurrentLength(out_nv12_bytes as u32);
                             unlock_guard.1 = false;
                             let _ = buf.Unlock();
-                            let _ = out_sample.AddBuffer(&out_buf);
-                            let _ = out_sample.SetSampleTime(out_ts);
-                            let _ = out_sample.SetSampleDuration(frame_dur_100ns);
-                            writer.WriteSample(sink_vid_idx, &out_sample)
+                            let _ = reused_out_sample.SetSampleTime(out_ts);
+                            let _ = reused_out_sample.SetSampleDuration(frame_dur_100ns);
+                            writer.WriteSample(sink_vid_idx, &reused_out_sample)
                         }
                     } else {
                         unlock_guard.1 = false;
@@ -1564,6 +1568,14 @@ fn scale_nv12_frame(
         return;
     }
 
+    let y_x_ranges: Vec<(usize, usize)> = (0..dst_w)
+        .map(|dx| {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            (sx0, sx1)
+        })
+        .collect();
+
     for dy in 0..dst_h {
         let sy0 = (dy * src_h) / dst_h;
         let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
@@ -1572,9 +1584,7 @@ fn scale_nv12_frame(
             dst[d_row..d_row + dst_w].fill(16);
             continue;
         }
-        for dx in 0..dst_w {
-            let sx0 = (dx * src_w) / dst_w;
-            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+        for (dx, &(sx0, sx1)) in y_x_ranges.iter().enumerate() {
             let mut sum = 0_u32;
             let mut cnt = 0_u32;
             for sy in sy0..sy1 {
@@ -1592,6 +1602,15 @@ fn scale_nv12_frame(
     let src_uv_h = (src_h / 2).max(1);
     let dst_uv_pairs = dst_w / 2;
     let src_uv_pairs = (src_w / 2).max(1);
+    let uv_x_ranges: Vec<(usize, usize)> = (0..dst_uv_pairs)
+        .map(|px| {
+            let sx0 = (px * src_uv_pairs) / dst_uv_pairs;
+            let sx1 = (((px + 1) * src_uv_pairs) / dst_uv_pairs)
+                .max(sx0 + 1)
+                .min(src_uv_pairs);
+            (sx0, sx1)
+        })
+        .collect();
     for dy in 0..dst_uv_h {
         let sy0 = (dy * src_uv_h) / dst_uv_h;
         let sy1 = (((dy + 1) * src_uv_h) / dst_uv_h)
@@ -1602,11 +1621,7 @@ fn scale_nv12_frame(
             dst[d_row..d_row + dst_w].fill(128);
             continue;
         }
-        for px in 0..dst_uv_pairs {
-            let sx0 = (px * src_uv_pairs) / dst_uv_pairs;
-            let sx1 = (((px + 1) * src_uv_pairs) / dst_uv_pairs)
-                .max(sx0 + 1)
-                .min(src_uv_pairs);
+        for (px, &(sx0, sx1)) in uv_x_ranges.iter().enumerate() {
             let mut sum_u = 0_u32;
             let mut sum_v = 0_u32;
             let mut cnt = 0_u32;

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
-use crate::enhance::GpuSharpener;
+use crate::enhance::{GpuHdrToneMapper, GpuSharpener};
 
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Graphics::Capture::{
@@ -34,10 +34,11 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6,
     IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO,
 };
@@ -47,7 +48,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoEncodeQP,
+    CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
@@ -68,7 +69,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoTransferMatrix_BT709,
     MFVideoTransFunc_709,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
 };
@@ -253,11 +256,34 @@ fn ensure_mf_started() -> bool {
     *MF_READY.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() })
 }
 
+pub fn is_eco_active(cfg: &AppConfig, hw: &HardwareInfo) -> bool {
+    match cfg.eco_mode {
+        crate::config::EcoMode::On => true,
+        crate::config::EcoMode::Off => false,
+        crate::config::EcoMode::Auto => {
+            crate::win_ffi::is_on_battery_or_power_saver()
+                || crate::win_ffi::logical_cpu_count() <= 4
+                || (hw.vram_mb > 0 && hw.vram_mb <= 2048)
+                || (hw.encode_budget_pixels_per_sec > 0
+                    && hw.encode_budget_pixels_per_sec < 140_000_000)
+        }
+    }
+}
+
+struct ComInitGuard(bool);
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn detect_hardware() -> HardwareInfo {
     let mut info = HardwareInfo::default();
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         ensure_mf_started();
 
         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
@@ -558,9 +584,12 @@ pub struct GpuCapturePipeline {
     dropped_frames: u64,
     native_mode: bool,
     pub reinit_pending: bool,
+    pub reinit_dims: Option<(u32, u32)>,
     pub hdr_active: bool,
     sharpen_strength: f32,
     sharpener: Option<GpuSharpener>,
+    hdr_tonemapper: Option<GpuHdrToneMapper>,
+    force_idr: Arc<AtomicBool>,
 }
 
 fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (u32, u32) {
@@ -579,29 +608,40 @@ fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (
 }
 
 pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
-    const PROBE_SECS: f32 = 1.5;
-    const PROBE_PIXELS: u64 = 3840 * 2160;
+    probe_encode_budget_and_h264_120(hw).0
+}
+
+pub fn probe_encode_budget_and_h264_120(hw: &HardwareInfo) -> (u64, bool) {
+    const PROBE_SECS: f32 = 1.2;
     let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
     let timer = crate::win_ffi::HighResTimer::new();
     let mut best = 0_u64;
-    for _ in 0..2 {
+    let primary_codec = if hw.supports_hevc {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    };
+    let cascade = [
+        Resolution::K4,
+        Resolution::P1440,
+        Resolution::P1080,
+        Resolution::P720,
+    ];
+    for res in cascade {
+        let (rw, rh) = res.dimensions().unwrap_or((1920, 1080));
+        let px = (rw as u64) * (rh as u64);
         let cfg = AppConfig {
-            codec: if hw.supports_hevc {
-                VideoCodec::Hevc
-            } else {
-                VideoCodec::H264
-            },
+            codec: primary_codec,
             encoder_preference: hw.native_encoder(),
             rate_control: RateControl::Cqp,
             cqp_qp: 22,
-            resolution: Resolution::K4,
+            resolution: res,
             fps: FrameRate::Fps120,
             capture_sharpen: crate::config::SharpenLevel::Off,
             ..AppConfig::default()
         };
-
-        let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true) else {
-            break;
+        let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true, None) else {
+            continue;
         };
         let _ = pipe.capture_and_encode_frame();
         let start = std::time::Instant::now();
@@ -618,11 +658,13 @@ pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
             let now = std::time::Instant::now();
             if next > now {
                 let rem = (next - now).as_nanos() as i64 / 100;
-                if rem > 10_000 {
+                if rem > 2_500 {
                     if let Some(t) = &timer {
-                        t.wait_100ns(rem - 5_000);
+                        t.wait_100ns(rem - 2_000);
                     } else {
-                        std::thread::sleep(std::time::Duration::from_nanos(((rem - 5_000) * 100) as u64));
+                        std::thread::sleep(std::time::Duration::from_nanos(
+                            ((rem - 2_000) * 100) as u64,
+                        ));
                     }
                 }
                 while std::time::Instant::now() < next {
@@ -637,18 +679,68 @@ pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
             continue;
         }
         let achieved = frames as f64 / secs as f64;
-        let rate = (achieved * PROBE_PIXELS as f64).round() as u64;
+        let rate = (achieved * px as f64).round() as u64;
         best = best.max(rate);
-        if achieved >= 114.0 {
+        if achieved >= 100.0 || res == Resolution::P720 {
             break;
         }
     }
-    best
+
+    let mut h264_120_ok = false;
+    if hw.supports_h264 && best >= 1080 * 720 * 110 {
+        let probe_res = if best >= 1920 * 1080 * 114 {
+            Resolution::P1080
+        } else {
+            Resolution::P720
+        };
+        let cfg = AppConfig {
+            codec: VideoCodec::H264,
+            encoder_preference: hw.native_encoder(),
+            rate_control: RateControl::Cqp,
+            cqp_qp: 22,
+            resolution: probe_res,
+            fps: FrameRate::Fps120,
+            capture_sharpen: crate::config::SharpenLevel::Off,
+            ..AppConfig::default()
+        };
+        if let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true, None) {
+            let _ = pipe.capture_and_encode_frame();
+            let start = std::time::Instant::now();
+            let mut frames = 0_u64;
+            let mut next = start;
+            let interval = std::time::Duration::from_nanos(1_000_000_000 / 120);
+            while start.elapsed().as_secs_f32() < 0.6 {
+                for p in pipe.capture_and_encode_frame() {
+                    if p.track == PacketTrack::Video {
+                        frames += 1;
+                    }
+                }
+                next += interval;
+                let now = std::time::Instant::now();
+                if next > now {
+                    let rem = (next - now).as_nanos() as i64 / 100;
+                    if rem > 2_500 {
+                        if let Some(t) = &timer {
+                            t.wait_100ns(rem - 2_000);
+                        }
+                    }
+                    while std::time::Instant::now() < next {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    next = now;
+                }
+            }
+            let achieved = frames as f64 / start.elapsed().as_secs_f32().max(0.001) as f64;
+            h264_120_ok = achieved >= 110.0;
+        }
+    }
+    (best, h264_120_ok)
 }
 
 impl GpuCapturePipeline {
     pub fn open(cfg: &AppConfig, hw: &HardwareInfo) -> Option<Self> {
-        Self::open_inner(cfg, hw, None, false)
+        Self::open_inner(cfg, hw, None, false, None)
     }
 
     pub fn open_with_target(
@@ -656,7 +748,16 @@ impl GpuCapturePipeline {
         hw: &HardwareInfo,
         target_hwnd: Option<isize>,
     ) -> Option<Self> {
-        Self::open_inner(cfg, hw, target_hwnd, false)
+        Self::open_inner(cfg, hw, target_hwnd, false, None)
+    }
+
+    pub fn open_with_target_hint(
+        cfg: &AppConfig,
+        hw: &HardwareInfo,
+        target_hwnd: Option<isize>,
+        hint_in_dims: Option<(u32, u32)>,
+    ) -> Option<Self> {
+        Self::open_inner(cfg, hw, target_hwnd, false, hint_in_dims)
     }
 
     fn open_inner(
@@ -664,6 +765,7 @@ impl GpuCapturePipeline {
         hw: &HardwareInfo,
         target_hwnd: Option<isize>,
         allow_upscale: bool,
+        hint_in_dims: Option<(u32, u32)>,
     ) -> Option<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -711,13 +813,14 @@ impl GpuCapturePipeline {
             } else {
                 preset_dims
             };
+            let hdr_active = detect_output_hdr(&device, target_hmon);
             let window_target =
                 target_hwnd.filter(|h| crate::game_detector::capture_mode_token(Some(*h)) == 2);
             let window_capture = window_target.and_then(|h| WgcCapture::open_for_window(&device, h));
             let duplication = if window_capture.is_some() {
                 None
             } else {
-                create_desktop_duplication_for_monitor(&device, target_hmon).ok()
+                create_desktop_duplication_for_monitor(&device, target_hmon, hdr_active).ok()
             };
             let wgc = if window_capture.is_some() {
                 window_capture
@@ -726,7 +829,11 @@ impl GpuCapturePipeline {
             } else {
                 None
             };
-            let (in_w, in_h) = if let Some(w) = &wgc {
+            let (in_w, in_h) = if let Some((hw_w, hw_h)) =
+                hint_in_dims.filter(|&(w, h)| native_mode && w >= 320 && h >= 240)
+            {
+                (hw_w, hw_h)
+            } else if let Some(w) = &wgc {
                 let (pw, ph) = (w.pool_size.Width as u32, w.pool_size.Height as u32);
                 if pw >= 320 && ph >= 240 {
                     (pw, ph)
@@ -781,6 +888,7 @@ impl GpuCapturePipeline {
                 }
             }
             let fps = cfg.fps.as_u32();
+            let eco_active = is_eco_active(cfg, hw);
             let primary_codec = choose_supported_codec(cfg.codec, hw);
             let (chosen_codec, encoder, encoder_uses_nv12, is_async_mft, ev_gen, full_range) =
                 match create_hardware_encoder_mft(
@@ -791,6 +899,7 @@ impl GpuCapturePipeline {
                     cfg,
                     &dxgi_manager,
                     dxgi_vendor_id,
+                    eco_active,
                 ) {
                     Some((mft, nv12, is_async, eg, _name, full_range)) => {
                         (primary_codec, Some(mft), nv12, is_async, eg, full_range)
@@ -804,6 +913,7 @@ impl GpuCapturePipeline {
                             cfg,
                             &dxgi_manager,
                             dxgi_vendor_id,
+                            eco_active,
                         ) {
                             Some((mft, nv12, is_async, eg, _name, full_range)) => {
                                 (VideoCodec::H264, Some(mft), nv12, is_async, eg, full_range)
@@ -876,6 +986,7 @@ impl GpuCapturePipeline {
             let free_slots = Arc::new(AtomicU32::new(pool_mask));
             let pool_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let encode_stop = Arc::new(AtomicBool::new(false));
+            let force_idr = Arc::new(AtomicBool::new(false));
             let has_encoder = encoder.is_some();
             let pool_len = nv12_pool.len().max(4);
             let (job_tx, pkt_rx, encode_worker) = if let Some(mft) = encoder {
@@ -891,7 +1002,11 @@ impl GpuCapturePipeline {
                 let slots_ref = free_slots.clone();
                 let epoch_ref = pool_epoch.clone();
                 let stop_ref = encode_stop.clone();
+                let idr_ref = force_idr.clone();
                 let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);
+                let base_qp = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
+                let is_cqp = cfg.rate_control == RateControl::Cqp;
+                let cap_bps = scaled_cqp_cap_bps(out_w, out_h, fps, cfg.bitrate_mbps);
                 let handle = thread::spawn(move || {
                     run_encode_worker(
                         send_mft,
@@ -900,9 +1015,14 @@ impl GpuCapturePipeline {
                         slots_ref,
                         epoch_ref,
                         stop_ref,
+                        idr_ref,
                         now_start,
                         pool_len,
                         gop_frames,
+                        is_cqp,
+                        base_qp,
+                        cap_bps,
+                        fps,
                     );
                 });
                 (Some(jtx), Some(prx), Some(handle))
@@ -910,11 +1030,10 @@ impl GpuCapturePipeline {
                 (None, None, None)
             };
 
-            let hdr_active = detect_output_hdr(&device, target_hmon);
             if hdr_active {
-                crate::log::warn(
+                crate::log::info(
                     "capture",
-                    "HDR display detected; capturing via SDR path (frames may appear tone-shifted)",
+                    "HDR display detected; GPU HDR-to-SDR tone mapping enabled when R16G16B16A16_FLOAT surface is active",
                 );
             }
 
@@ -960,15 +1079,26 @@ impl GpuCapturePipeline {
                 dropped_frames: 0,
                 native_mode,
                 reinit_pending: false,
+                reinit_dims: None,
                 hdr_active,
-                sharpen_strength: cfg.capture_sharpen.strength(),
+                sharpen_strength: if eco_active {
+                    0.0
+                } else {
+                    cfg.capture_sharpen.strength()
+                },
                 sharpener: None,
+                hdr_tonemapper: None,
+                force_idr,
             })
         }
     }
 
     pub fn has_hardware_encoder(&self) -> bool {
         self.has_encoder
+    }
+
+    pub fn request_force_idr(&self) {
+        self.force_idr.store(true, Ordering::Release);
     }
 
     fn acquire_free_nv12_slot(&self, avoid_slot: Option<usize>) -> Option<usize> {
@@ -1005,29 +1135,23 @@ impl GpuCapturePipeline {
         src: &ID3D11Texture2D,
         nv_slot: usize,
     ) -> Option<ID3D11Texture2D> {
-        let vp_src_holder: Option<ID3D11Texture2D>;
-        let vp_src: &ID3D11Texture2D =
-            if self.sharpen_strength > 0.0 && (self.in_width != self.width || self.in_height != self.height) {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            src.GetDesc(&mut desc);
-            let need_new = self
-                .sharpener
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        src.GetDesc(&mut src_desc);
+        let hdr_holder: Option<ID3D11Texture2D>;
+        let sdr_src: &ID3D11Texture2D = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            let need_tm = self
+                .hdr_tonemapper
                 .as_ref()
-                .map(|s| s.dimensions() != (desc.Width, desc.Height))
+                .map(|tm| tm.dimensions() != (src_desc.Width, src_desc.Height))
                 .unwrap_or(true);
-            if need_new {
-                self.sharpener = GpuSharpener::new(
-                    &self.device,
-                    desc.Width,
-                    desc.Height,
-                    self.sharpen_strength,
-                );
-                self.vp_in_views.clear();
+            if need_tm {
+                self.hdr_tonemapper =
+                    GpuHdrToneMapper::new(&self.device, src_desc.Width, src_desc.Height);
             }
-            if let Some(sh) = &self.sharpener {
-                let out_tex = sh.apply(&self.context, src);
-                vp_src_holder = Some(out_tex.clone());
-                vp_src_holder.as_ref().unwrap_or(src)
+            if let Some(tm) = &self.hdr_tonemapper {
+                let mapped = tm.apply(&self.device, &self.context, src);
+                hdr_holder = Some(mapped.clone());
+                hdr_holder.as_ref().unwrap_or(src)
             } else {
                 src
             }
@@ -1035,31 +1159,50 @@ impl GpuCapturePipeline {
             src
         };
 
-        let key = vp_src.as_raw() as isize;
-        let in_view = if let Some((_, v)) = self.vp_in_views.iter().find(|(k, _)| *k == key) {
-            v.clone()
-        } else {
-            let (vdev, venum) = (self.vp_device.as_ref()?, self.vp_enum.as_ref()?);
-            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
+        let vp_src_holder: Option<ID3D11Texture2D>;
+        let vp_src: &ID3D11Texture2D =
+            if self.sharpen_strength > 0.0 && (self.in_width != self.width || self.in_height != self.height) {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                sdr_src.GetDesc(&mut desc);
+                let need_new = self
+                    .sharpener
+                    .as_ref()
+                    .map(|s| s.dimensions() != (desc.Width, desc.Height))
+                    .unwrap_or(true);
+                if need_new {
+                    self.sharpener = GpuSharpener::new(
+                        &self.device,
+                        desc.Width,
+                        desc.Height,
+                        self.sharpen_strength,
+                    );
+                }
+                if let Some(sh) = &self.sharpener {
+                    let out_tex = sh.apply(&self.device, &self.context, sdr_src);
+                    vp_src_holder = Some(out_tex.clone());
+                    vp_src_holder.as_ref().unwrap_or(sdr_src)
+                } else {
+                    sdr_src
+                }
+            } else {
+                sdr_src
             };
-            let mut iv = None;
-            vdev.CreateVideoProcessorInputView(vp_src, venum, &in_desc, Some(&mut iv))
-                .ok()?;
-            let iv = iv?;
-            if self.vp_in_views.len() >= 8 {
-                self.vp_in_views.remove(0);
-            }
-            self.vp_in_views.push((key, iv.clone()));
-            iv
+
+        let (vdev, venum) = (self.vp_device.as_ref()?, self.vp_enum.as_ref()?);
+        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
         };
+        let mut iv = None;
+        vdev.CreateVideoProcessorInputView(vp_src, venum, &in_desc, Some(&mut iv))
+            .ok()?;
+        let in_view = iv?;
 
         let (vctx, vproc) = (self.vp_context.as_ref()?, self.vp.as_ref()?);
         let (ref dst_tex, ref out_v) = self.nv12_pool[nv_slot];
@@ -1096,9 +1239,6 @@ impl GpuCapturePipeline {
                         }
                         if desc.Width != self.in_width || desc.Height != self.in_height {
                             self.rebuild_video_processor_for_input(desc.Width, desc.Height);
-                            if self.reinit_pending {
-                                return false;
-                            }
                             acquired_slot = self.acquire_free_nv12_slot(None);
                         }
                         if let Some(slot) = acquired_slot {
@@ -1145,7 +1285,7 @@ impl GpuCapturePipeline {
                 }
             } else {
                 if self.duplication.is_none() && qpc_now_100ns() >= self.dup_next_attempt_100ns {
-                    match create_desktop_duplication_for_monitor(&self.device, self.target_hmon) {
+                    match create_desktop_duplication_for_monitor(&self.device, self.target_hmon, self.hdr_active) {
                         Ok(dup) => {
                             self.duplication = Some(dup);
                             self.dup_fail_ticks = 0;
@@ -1178,22 +1318,20 @@ impl GpuCapturePipeline {
                                         if desc.Width > 0 && desc.Height > 0 && (desc.Width != self.in_width || desc.Height != self.in_height) {
                                             self.rebuild_video_processor_for_input(desc.Width, desc.Height);
                                         }
-                                        if !self.reinit_pending {
-                                            let avoid = self.last_nv12_tex.as_ref().map(|(s, _)| *s);
-                                            if let Some(slot) = self.acquire_free_nv12_slot(avoid) {
-                                                if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(&tex, slot) {
-                                                    direct_nv12 = Some((slot, nv_tex));
-                                                    got_new_frame = true;
-                                                } else {
-                                                    self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
-                                                }
+                                        let avoid = self.last_nv12_tex.as_ref().map(|(s, _)| *s);
+                                        if let Some(slot) = self.acquire_free_nv12_slot(avoid) {
+                                            if let Some(nv_tex) = self.convert_bgra_to_nv12_slot(&tex, slot) {
+                                                direct_nv12 = Some((slot, nv_tex));
+                                                got_new_frame = true;
+                                            } else {
+                                                self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
                                             }
-                                            if !got_new_frame {
-                                                self.ensure_bgra_copy_texture(&tex);
-                                                if let Some(dst) = &self.last_bgra_tex {
-                                                    self.context.CopyResource(dst, &tex);
-                                                    got_new_frame = true;
-                                                }
+                                        }
+                                        if !got_new_frame {
+                                            self.ensure_bgra_copy_texture(&tex);
+                                            if let Some(dst) = &self.last_bgra_tex {
+                                                self.context.CopyResource(dst, &tex);
+                                                got_new_frame = true;
                                             }
                                         }
                                     }
@@ -1225,12 +1363,6 @@ impl GpuCapturePipeline {
 
             if got_new_frame {
                 self.has_real_frame = true;
-            }
-            if self.reinit_pending {
-                if let Some((slot, _)) = direct_nv12.take() {
-                    self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
-                }
-                return out_pkts;
             }
 
             let prepared_tex: Option<(ID3D11Texture2D, Option<usize>)> = if let Some((slot, tex)) = direct_nv12 {
@@ -1324,6 +1456,7 @@ impl GpuCapturePipeline {
                             self.free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
                         }
                         self.dropped_frames = self.dropped_frames.saturating_add(1);
+                        self.force_idr.store(true, Ordering::Release);
                     }
                 } else if let Some(s) = used_slot {
                     self.free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
@@ -1373,11 +1506,16 @@ impl GpuCapturePipeline {
         self.in_height = in_h;
         self.vp_in_views.clear();
         self.has_valid_nv12 = false;
-        if self.native_mode
-            && ((in_w & !1) != self.width.max(2) || (in_h & !1) != self.height.max(2))
-        {
-            self.reinit_pending = true;
-            return;
+        if self.native_mode {
+            let target_w = in_w.max(2) & !1;
+            let target_h = in_h.max(2) & !1;
+            if target_w != self.width.max(2) || target_h != self.height.max(2) {
+                self.reinit_pending = true;
+                self.reinit_dims = Some((target_w, target_h));
+            } else {
+                self.reinit_pending = false;
+                self.reinit_dims = None;
+            }
         }
         if !self.has_encoder {
             return;
@@ -1460,10 +1598,12 @@ impl Drop for GpuCapturePipeline {
         self.vp_context = None;
         self.vp_device = None;
         self.sharpener = None;
+        self.hdr_tonemapper = None;
         self._dxgi_manager = None;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_encode_worker(
     mut send_mft: SendMft,
     job_rx: mpsc::Receiver<EncodeJob>,
@@ -1471,21 +1611,35 @@ fn run_encode_worker(
     free_slots: Arc<AtomicU32>,
     pool_epoch: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
     initial_qpc: i64,
     pool_len: usize,
     _gop_frames: u32,
+    is_cqp: bool,
+    base_qp: u32,
+    cap_bps: u32,
+    fps: u32,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 
         let wait_timer = HighResTimer::new();
+        let codec_api = send_mft.mft.cast::<ICodecAPI>().ok();
         let mut need_input_count = 0_usize;
         let mut have_output_count = 0_usize;
         let mut in_flight_abs_pts: VecDeque<i64> = VecDeque::with_capacity(16);
         let mut in_flight_slots: VecDeque<(Option<usize>, u64)> = VecDeque::with_capacity(16);
         let mut start_qpc = initial_qpc;
         let mut started = false;
+        let mut ema_pkt_bytes: f64 = 0.0;
+        let mut last_idr_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(2))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut cur_qp = base_qp;
+        let mut last_qp_adjust = std::time::Instant::now();
+        let mut window_bytes: u64 = 0;
+        let mut window_frames: u32 = 0;
 
         let poll_async_events = |eg_opt: &Option<IMFMediaEventGenerator>,
                                  need_in: &mut usize,
@@ -1518,7 +1672,12 @@ fn run_encode_worker(
                                  in_flight_abs_pts: &mut VecDeque<i64>,
                                  in_flight_slots: &mut VecDeque<(Option<usize>, u64)>,
                                  have_out: Option<&mut usize>,
-                                 pkt_tx: &mpsc::Sender<EncodedPacket>| {
+                                 pkt_tx: &mpsc::Sender<EncodedPacket>,
+                                 ema_pkt_bytes: &mut f64,
+                                 last_idr_at: &mut std::time::Instant,
+                                 force_idr: &Arc<AtomicBool>,
+                                 window_bytes: &mut u64,
+                                 window_frames: &mut u32| {
             let pkts = drain_encoder_outputs(
                 &send_mft.mft,
                 send_mft.codec,
@@ -1532,6 +1691,25 @@ fn run_encode_worker(
             for pkt in pkts {
                 if let Some(s) = in_flight_slots.pop_front() {
                     release_slot(s);
+                }
+                let sz = pkt.data.len() as u64;
+                *window_bytes = window_bytes.saturating_add(sz);
+                *window_frames = window_frames.saturating_add(1);
+                if pkt.is_idr_keyframe {
+                    *last_idr_at = std::time::Instant::now();
+                } else {
+                    let sz_f = sz as f64;
+                    if *ema_pkt_bytes > 4096.0
+                        && sz_f > (*ema_pkt_bytes * 2.8)
+                        && last_idr_at.elapsed() >= std::time::Duration::from_secs(1)
+                    {
+                        force_idr.store(true, Ordering::Release);
+                    }
+                    *ema_pkt_bytes = if *ema_pkt_bytes <= 0.0 {
+                        sz_f
+                    } else {
+                        (*ema_pkt_bytes * 0.90) + (sz_f * 0.10)
+                    };
                 }
                 let _ = pkt_tx.send(pkt);
             }
@@ -1563,6 +1741,11 @@ fn run_encode_worker(
                         &mut in_flight_slots,
                         Some(&mut have_output_count),
                         &pkt_tx,
+                        &mut ema_pkt_bytes,
+                        &mut last_idr_at,
+                        &force_idr,
+                        &mut window_bytes,
+                        &mut window_frames,
                     );
                     poll_async_events(&send_mft.ev_gen, &mut need_input_count, &mut have_output_count);
                 }
@@ -1581,6 +1764,11 @@ fn run_encode_worker(
                                 &mut in_flight_slots,
                                 Some(&mut have_output_count),
                                 &pkt_tx,
+                                &mut ema_pkt_bytes,
+                                &mut last_idr_at,
+                                &force_idr,
+                                &mut window_bytes,
+                                &mut window_frames,
                             );
                         }
                         poll_async_events(
@@ -1603,6 +1791,47 @@ fn run_encode_worker(
 
             let mut submitted = false;
             if !send_mft.is_async || need_input_count > 0 {
+                if force_idr.swap(false, Ordering::AcqRel) {
+                    if let Some(api) = &codec_api {
+                        let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1_u32));
+                    }
+                    last_idr_at = std::time::Instant::now();
+                }
+                if is_cqp && last_qp_adjust.elapsed() >= std::time::Duration::from_millis(500) {
+                    let elapsed_s = last_qp_adjust.elapsed().as_secs_f64().max(0.1);
+                    let cur_bps = ((window_bytes as f64) * 8.0 / elapsed_s) as u64;
+                    let target_qp = if in_flight_slots.len() >= pool_len.saturating_sub(1)
+                        || cur_bps > (cap_bps as u64 * 90) / 100
+                    {
+                        (base_qp + 2).min(32)
+                    } else if window_frames >= (fps / 3).max(8)
+                        && cur_bps < (cap_bps as u64 * 45) / 100
+                        && in_flight_slots.len() <= 2
+                    {
+                        base_qp.saturating_sub(1).max(12)
+                    } else {
+                        base_qp
+                    };
+                    if target_qp != cur_qp {
+                        cur_qp = target_qp;
+                        if let Some(api) = &codec_api {
+                            let qp_i = cur_qp.saturating_sub(2).max(1) as u64;
+                            let qp_p = cur_qp as u64;
+                            let qp_b = (cur_qp + 1).min(51) as u64;
+                            let packed = qp_i | (qp_p << 16) | (qp_b << 32);
+                            if api
+                                .SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(packed))
+                                .is_err()
+                            {
+                                let _ = api
+                                    .SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(cur_qp));
+                            }
+                        }
+                    }
+                    window_bytes = 0;
+                    window_frames = 0;
+                    last_qp_adjust = std::time::Instant::now();
+                }
                 if let Ok(buf) =
                     MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &job.tex.0, 0, false)
                 {
@@ -1655,6 +1884,11 @@ fn run_encode_worker(
                         None
                     },
                     &pkt_tx,
+                    &mut ema_pkt_bytes,
+                    &mut last_idr_at,
+                    &force_idr,
+                    &mut window_bytes,
+                    &mut window_frames,
                 );
             }
         }
@@ -1710,9 +1944,22 @@ unsafe fn detect_output_hdr(device: &ID3D11Device, target_hmon: Option<HMONITOR>
 unsafe fn create_desktop_duplication_for_monitor(
     device: &ID3D11Device,
     target_hmon: Option<HMONITOR>,
+    hdr_active: bool,
 ) -> windows::core::Result<IDXGIOutputDuplication> {
     let dxgi_dev: IDXGIDevice = device.cast()?;
     let adapter = dxgi_dev.GetAdapter()?;
+    let try_dup = |output: &windows::Win32::Graphics::Dxgi::IDXGIOutput| -> windows::core::Result<IDXGIOutputDuplication> {
+        if hdr_active {
+            if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                let fmts = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+                if let Ok(dup) = output5.DuplicateOutput1(device, 0, &fmts) {
+                    return Ok(dup);
+                }
+            }
+        }
+        let output1: IDXGIOutput1 = output.cast()?;
+        output1.DuplicateOutput(device)
+    };
     if let Some(hmon) = target_hmon {
         for idx in 0..8_u32 {
             let Ok(output) = adapter.EnumOutputs(idx) else {
@@ -1720,18 +1967,16 @@ unsafe fn create_desktop_duplication_for_monitor(
             };
             if let Ok(desc) = output.GetDesc() {
                 if desc.Monitor == hmon {
-                    if let Ok(output1) = output.cast::<IDXGIOutput1>() {
-                        if let Ok(dup) = output1.DuplicateOutput(device) {
-                            crate::log::info(
-                                "capture",
-                                &format!(
-                                    "duplicating monitor idx={idx} rect={}x{}",
-                                    desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
-                                    desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top
-                                ),
-                            );
-                            return Ok(dup);
-                        }
+                    if let Ok(dup) = try_dup(&output) {
+                        crate::log::info(
+                            "capture",
+                            &format!(
+                                "duplicating monitor idx={idx} rect={}x{}",
+                                desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
+                                desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top
+                            ),
+                        );
+                        return Ok(dup);
                     }
                 }
             }
@@ -1753,8 +1998,7 @@ unsafe fn create_desktop_duplication_for_monitor(
             ),
         );
     }
-    let output1: IDXGIOutput1 = output.cast()?;
-    output1.DuplicateOutput(device)
+    try_dup(&output)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1914,6 +2158,7 @@ unsafe fn encoder_reports_full_range(mft: &IMFTransform) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_hardware_encoder_mft(
     codec: VideoCodec,
     w: u32,
@@ -1922,6 +2167,7 @@ unsafe fn create_hardware_encoder_mft(
     cfg: &AppConfig,
     dxgi_mgr: &IMFDXGIDeviceManager,
     dxgi_vendor_id: u32,
+    eco_active: bool,
 ) -> Option<(
     IMFTransform,
     bool,
@@ -2042,7 +2288,7 @@ unsafe fn create_hardware_encoder_mft(
     let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw);
 
     let pre_full_range = encoder_reports_full_range(&mft);
-    apply_codec_api_settings(&mft, fps, cfg, vendor, pre_full_range);
+    apply_codec_api_settings(&mft, w, h, fps, cfg, vendor, pre_full_range, eco_active);
 
     let out_mt = MFCreateMediaType().ok()?;
     out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO).ok()?;
@@ -2051,7 +2297,7 @@ unsafe fn create_hardware_encoder_mft(
     out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).ok()?;
     out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2).ok()?;
     let target_mbps = if cfg.rate_control == RateControl::Cqp {
-        cfg.bitrate_mbps.max(80)
+        scaled_cqp_cap_bps(w, h, fps, cfg.bitrate_mbps) / 1_000_000
     } else {
         cfg.bitrate_mbps.clamp(5, 150)
     };
@@ -2122,7 +2368,7 @@ unsafe fn create_hardware_encoder_mft(
         return None;
     }
 
-    apply_codec_api_settings(&mft, fps, cfg, vendor, full_range);
+    apply_codec_api_settings(&mft, w, h, fps, cfg, vendor, full_range, eco_active);
 
     let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -2179,12 +2425,23 @@ fn apply_optional_codec_value(api: &ICodecAPI, key: &GUID, value: u32) -> bool {
     unsafe { api.SetValue(key, &VARIANT::from(value)).is_ok() }
 }
 
+fn scaled_cqp_cap_bps(w: u32, h: u32, fps: u32, cfg_mbps: u32) -> u32 {
+    let base_px = (w.max(640) as f64 * h.max(360) as f64) / (1920.0 * 1080.0);
+    let fps_mul = (fps.max(30) as f64 / 60.0).clamp(0.55, 1.85);
+    let mbps = (60.0 * base_px.sqrt() * fps_mul).round().clamp(35.0, 220.0) as u32;
+    mbps.max(cfg_mbps.clamp(20, 180)).saturating_mul(1_000_000)
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn apply_codec_api_settings(
     mft: &IMFTransform,
+    w: u32,
+    h: u32,
     fps: u32,
     cfg: &AppConfig,
     vendor: GpuVendor,
     full_range_output: bool,
+    eco_active: bool,
 ) {
     if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
         let rc_mode = match cfg.rate_control {
@@ -2208,7 +2465,7 @@ unsafe fn apply_codec_api_settings(
             {
                 let _ = codec_api.SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(qp_p_u32));
             }
-            let cap_bps = cfg.bitrate_mbps.max(80).saturating_mul(1_000_000);
+            let cap_bps = scaled_cqp_cap_bps(w, h, fps, cfg.bitrate_mbps);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(cap_bps));
         } else {
             let bps = cfg.bitrate_mbps.clamp(5, 150).saturating_mul(1_000_000);
@@ -2238,7 +2495,12 @@ unsafe fn apply_codec_api_settings(
             &CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE,
             u32::from(tuning.full_range_output),
         );
-        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(50_u32));
+        let qvs: u32 = if fps >= 100 || eco_active {
+            40
+        } else {
+            75
+        };
+        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
     }
 }
 

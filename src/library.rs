@@ -528,24 +528,34 @@ impl ClipLibrary {
         }
 
         let mut new_thumb_str = rec.thumb_path.clone();
+        let mut renamed_thumb_from_to: Option<(PathBuf, PathBuf)> = None;
         if new_path != old_path && !rec.thumb_path.is_empty() {
             let old_thumb = Path::new(&rec.thumb_path);
             if let Some(root) = old_thumb.parent().and_then(|p| p.parent()) {
                 let candidate = thumb_path_for(root, &new_path);
-                if old_thumb.exists() && candidate != old_thumb {
-                    let _ = fs::rename(old_thumb, &candidate);
+                if old_thumb.exists()
+                    && candidate != old_thumb
+                    && fs::rename(old_thumb, &candidate).is_ok()
+                {
+                    renamed_thumb_from_to = Some((old_thumb.to_path_buf(), candidate.clone()));
                 }
                 new_thumb_str = candidate.to_string_lossy().into_owned();
             }
         }
 
         let new_fp_str = new_path.to_string_lossy().into_owned();
-        self.conn
-            .execute(
-                "UPDATE clips SET title = ?1, file_path = ?2, thumb_path = ?3 WHERE id = ?4",
-                params![clean_title, new_fp_str, new_thumb_str, id],
-            )
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = self.conn.execute(
+            "UPDATE clips SET title = ?1, file_path = ?2, thumb_path = ?3 WHERE id = ?4",
+            params![clean_title, new_fp_str, new_thumb_str, id],
+        ) {
+            if new_path != old_path {
+                let _ = fs::rename(&new_path, old_path);
+            }
+            if let Some((old_t, new_t)) = renamed_thumb_from_to {
+                let _ = fs::rename(new_t, old_t);
+            }
+            return Err(e.to_string());
+        }
         self.get_by_id(id)?.ok_or_else(|| "Clip missing after rename".to_owned())
     }
 

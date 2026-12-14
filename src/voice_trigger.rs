@@ -103,6 +103,32 @@ pub fn build_kws_keywords_buf_for_lang(_en_phone_txt: &str, lang: AppLanguage) -
         "R IY0 W AY1 N K L IH1 P IH1 T @rewind_clip_that",
         "R IY1 W AY1 N K L IH1 P IH1 T @rewind_clip_that",
         "R IH0 W AY1 N K L IH1 P IH1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IY1 P DH AE1 T @rewind_clip_that",
+        "R IY0 W AY1 N D K L IY1 P DH AE1 T @rewind_clip_that",
+        "R IY1 W AY1 N D K L IY1 P DH AE1 T @rewind_clip_that",
+        "R IY1 W AY0 N K L IY1 P DH AE1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IY1 P D AE1 T @rewind_clip_that",
+        "R IY1 W AY0 N K L IY1 P D AE1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH1 P DH AA1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH1 P D AA1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IY1 P DH AA1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IY1 P D AA1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH1 P Z AE1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH1 P TH AE1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH1 P DH EH1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH0 P DH AE1 T @rewind_clip_that",
+        "R IY0 W AY1 N D K L IH0 P DH AE1 T @rewind_clip_that",
+        "R IH0 W AY1 N D K L IH0 P DH AE1 T @rewind_clip_that",
+        "R IY1 W AY1 N T K L IH1 P DH AE1 T @rewind_clip_that",
+        "R IY1 V AY1 N D K L IH1 P DH AE1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IY1 P IH1 T @rewind_clip_that",
+        "R IY0 W AY1 N D K L IY1 P IH1 T @rewind_clip_that",
+        "R IY1 W AY0 N K L IY1 P IH1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH1 P IY1 T @rewind_clip_that",
+        "R IY1 W AY0 N D K L IH1 P DH AE1 @rewind_clip_that",
+        "R IY0 W AY1 N D K L IH1 P DH AE1 @rewind_clip_that",
+        "R IH0 W AY1 N D K L IH1 P DH AE1 @rewind_clip_that",
+        "R IY1 W AY0 N K L IH1 P DH AE1 @rewind_clip_that",
     ];
     match lang {
         AppLanguage::Deutsch => {
@@ -698,6 +724,73 @@ fn run_voice_worker(
     }
 }
 
+struct VoiceFrontEnd {
+    prev_x: f32,
+    prev_y: f32,
+    noise_floor: f32,
+    agc_env: f32,
+}
+
+impl VoiceFrontEnd {
+    fn new() -> Self {
+        Self {
+            prev_x: 0.0,
+            prev_y: 0.0,
+            noise_floor: 0.0005,
+            agc_env: 0.05,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev_x = 0.0;
+        self.prev_y = 0.0;
+        self.noise_floor = 0.0005;
+        self.agc_env = 0.05;
+    }
+
+    fn process_chunk(&mut self, samples: &mut [f32]) -> (bool, f32) {
+        if samples.is_empty() {
+            return (false, 1.0);
+        }
+        let mut sum_sq = 0.0_f32;
+        for x in samples.iter_mut() {
+            let y = 0.969 * (self.prev_y + *x - self.prev_x);
+            self.prev_x = *x;
+            self.prev_y = y;
+            *x = y;
+            sum_sq += y * y;
+        }
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        if rms < self.noise_floor * 2.5 {
+            self.noise_floor = (self.noise_floor * 0.985 + rms * 0.015).clamp(0.00015, 0.025);
+        }
+        let active = rms >= (self.noise_floor * 2.2).max(0.00035);
+        if active && rms > 0.0005 {
+            if rms > self.agc_env {
+                self.agc_env = self.agc_env * 0.65 + rms * 0.35;
+            } else {
+                self.agc_env = self.agc_env * 0.96 + rms * 0.04;
+            }
+        }
+        let gain = (0.14 / self.agc_env.max(0.004)).clamp(1.0, 14.0);
+        (active, gain)
+    }
+}
+
+fn listening_status_msg(language: AppLanguage) -> &'static str {
+    match language {
+        AppLanguage::Deutsch => {
+            "Bereit für \"Rewind, clip das\" / \"Rewind, clip that\" (Neural KWS)"
+        }
+        AppLanguage::Greek => {
+            "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)"
+        }
+        AppLanguage::English => {
+            "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_sherpa_kws_loop(
     dll_path: &Path,
@@ -710,6 +803,7 @@ fn run_sherpa_kws_loop(
     on_trigger: &Arc<dyn Fn() + Send + Sync>,
 ) -> bool {
     let Ok(en_phone_txt) = std::fs::read_to_string(model_dir.join("en.phone")) else {
+        crate::log::warn("voice_trigger", "en.phone missing in KWS model dir");
         return false;
     };
     let kw_buf_str = build_kws_keywords_buf_for_lang(&en_phone_txt, language);
@@ -718,6 +812,10 @@ fn run_sherpa_kws_loop(
     }
 
     let Some(api) = (unsafe { SherpaKwsApi::load(dll_path) }) else {
+        crate::log::warn(
+            "voice_trigger",
+            &format!("failed to load Sherpa KWS DLL: {}", dll_path.display()),
+        );
         return false;
     };
 
@@ -796,10 +894,10 @@ fn run_sherpa_kws_loop(
                 model: empty.as_ptr(),
             },
         },
-        max_active_paths: 4,
+        max_active_paths: 8,
         num_trailing_blanks: 1,
         keywords_score: 3.2,
-        keywords_threshold: 0.03,
+        keywords_threshold: 0.02,
         keywords_file: std::ptr::null(),
         keywords_buf: kw_c.as_ptr(),
         keywords_buf_size: kw_c.as_bytes().len() as i32,
@@ -807,29 +905,36 @@ fn run_sherpa_kws_loop(
 
     let kws = unsafe { (api.create_kws)(&cfg) };
     if kws.is_null() {
+        crate::log::warn("voice_trigger", "SherpaOnnxCreateKeywordSpotter returned null");
         return false;
     }
     let stream = unsafe { (api.create_stream)(kws) };
     if stream.is_null() {
+        crate::log::warn("voice_trigger", "SherpaOnnxCreateKeywordStream returned null");
         unsafe { (api.destroy_kws)(kws) };
         return false;
     }
 
     let mut mic_opt = WasapiTrackStream::open_microphone(mic_device);
     if mic_opt.is_none() {
+        crate::log::warn(
+            "voice_trigger",
+            &format!("microphone unavailable on start (hint={mic_device:?}); retrying"),
+        );
         set_status(status, "Microphone busy or unavailable — retrying");
     } else {
-        let status_msg = match language {
-            AppLanguage::Deutsch => "Bereit für \"Rewind, clip das\" / \"Rewind, clip that\" (Neural KWS)",
-            AppLanguage::Greek => "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)",
-            AppLanguage::English => "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)",
-        };
-        set_status(status, status_msg);
+        crate::log::info(
+            "voice_trigger",
+            &format!("Neural KWS active (mic={mic_device:?}, lang={language:?})"),
+        );
+        set_status(status, listening_status_msg(language));
     }
     let _ = phrase;
     let mut gate = VoiceTriggerGate::new_for_lang(language);
+    let mut frontend = VoiceFrontEnd::new();
     let mut mono_16k: Vec<f32> = Vec::with_capacity(2048);
-    let mut pre_roll: Vec<f32> = Vec::with_capacity(4096);
+    let mut gained_buf: Vec<f32> = Vec::with_capacity(4096);
+    let mut pre_roll: Vec<f32> = Vec::with_capacity(4800);
     let mut decim_acc = 0.0_f32;
     let mut decim_cnt = 0_usize;
     let mut hangover_chunks = 0_u32;
@@ -838,16 +943,32 @@ fn run_sherpa_kws_loop(
         let Some(mic) = mic_opt.as_mut() else {
             thread::sleep(Duration::from_millis(250));
             mic_opt = WasapiTrackStream::open_microphone(mic_device);
+            if mic_opt.is_some() {
+                frontend.reset();
+                pre_roll.clear();
+                decim_acc = 0.0;
+                decim_cnt = 0;
+                hangover_chunks = 0;
+                unsafe {
+                    (api.reset_stream)(kws, stream);
+                }
+                crate::log::info(
+                    "voice_trigger",
+                    &format!("microphone reconnected (mic={mic_device:?})"),
+                );
+                set_status(status, listening_status_msg(language));
+            }
             continue;
         };
         if mic.device_lost {
             mic_opt = None;
+            crate::log::warn("voice_trigger", "microphone device lost; retrying");
+            set_status(status, "Microphone busy or unavailable — retrying");
             continue;
         }
         let pcm = mic.drain_pcm_raw(100, false);
         if !pcm.is_empty() {
             mono_16k.clear();
-            let mut sum_sq = 0.0_f32;
             for frame in pcm.as_chunks::<4>().0 {
                 let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
                 let r = i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0;
@@ -858,7 +979,6 @@ fn run_sherpa_kws_loop(
                 } else {
                     0.5 * (l + r)
                 };
-                sum_sq += m * m;
                 decim_acc += m;
                 decim_cnt += 1;
                 if decim_cnt == 3 {
@@ -867,10 +987,9 @@ fn run_sherpa_kws_loop(
                     decim_cnt = 0;
                 }
             }
-            let frame_cnt = (pcm.len() / 4).max(1) as f32;
-            let rms = (sum_sq / frame_cnt).sqrt();
+            let (speech_active, agc_gain) = frontend.process_chunk(&mut mono_16k);
             let prev_hangover = hangover_chunks;
-            if rms >= 0.0005 {
+            if speech_active {
                 hangover_chunks = 85;
             } else {
                 hangover_chunks = hangover_chunks.saturating_sub(1);
@@ -884,19 +1003,26 @@ fn run_sherpa_kws_loop(
             if hangover_chunks > 0 && !mono_16k.is_empty() {
                 unsafe {
                     if prev_hangover == 0 && !pre_roll.is_empty() {
+                        gained_buf.clear();
+                        gained_buf.extend(
+                            pre_roll.iter().map(|&v| (v * agc_gain).clamp(-0.98, 0.98)),
+                        );
                         (api.accept_waveform)(
                             stream,
                             16_000,
-                            pre_roll.as_ptr(),
-                            pre_roll.len() as i32,
+                            gained_buf.as_ptr(),
+                            gained_buf.len() as i32,
                         );
                         pre_roll.clear();
                     }
+                    gained_buf.clear();
+                    gained_buf
+                        .extend(mono_16k.iter().map(|&v| (v * agc_gain).clamp(-0.98, 0.98)));
                     (api.accept_waveform)(
                         stream,
                         16_000,
-                        mono_16k.as_ptr(),
-                        mono_16k.len() as i32,
+                        gained_buf.as_ptr(),
+                        gained_buf.len() as i32,
                     );
                     while (api.is_ready)(kws, stream) != 0 {
                         (api.decode_stream)(kws, stream);
@@ -909,6 +1035,10 @@ fn run_sherpa_kws_loop(
                             if !kw_str.is_empty() {
                                 (api.reset_stream)(kws, stream);
                                 if gate.should_fire(&kw_str, 1, Instant::now()) {
+                                    crate::log::info(
+                                        "voice_trigger",
+                                        &format!("KWS detected {kw_str:?}; triggering clip save"),
+                                    );
                                     on_trigger();
                                 }
                             }
@@ -918,8 +1048,8 @@ fn run_sherpa_kws_loop(
                 }
             } else if !mono_16k.is_empty() {
                 pre_roll.extend_from_slice(&mono_16k);
-                if pre_roll.len() > 3200 {
-                    let drop_n = pre_roll.len() - 3200;
+                if pre_roll.len() > 4800 {
+                    let drop_n = pre_roll.len() - 4800;
                     pre_roll.drain(..drop_n);
                 }
             }
@@ -1155,5 +1285,42 @@ fn run_sapi_worker(
                 fetched = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_frontend_removes_dc_and_boosts_quiet_speech() {
+        let mut fe = VoiceFrontEnd::new();
+        let mut silence = vec![0.02_f32; 320];
+        for _ in 0..40 {
+            silence.fill(0.02);
+            let _ = fe.process_chunk(&mut silence);
+        }
+        silence.fill(0.02);
+        let (active_dc, _) = fe.process_chunk(&mut silence);
+        assert!(!active_dc, "pure DC offset must not trigger VAD");
+
+        let mut speech = Vec::with_capacity(320);
+        for i in 0..320 {
+            let s = (i as f32 * 0.25).sin() * 0.02 + 0.02;
+            speech.push(s);
+        }
+        let (active_sp, gain) = fe.process_chunk(&mut speech);
+        assert!(active_sp, "quiet 0.02 speech must trigger VAD");
+        assert!(gain > 2.0 && gain <= 14.0, "AGC should boost quiet speech, got {gain}");
+    }
+
+    #[test]
+    fn kws_keywords_include_accent_variants_and_gate_accepts() {
+        let buf = build_kws_keywords_buf_for_lang("", AppLanguage::English);
+        assert!(buf.contains("K L IY1 P DH AE1 T @rewind_clip_that"));
+        assert!(buf.contains("K L IH1 P DH AA1 T @rewind_clip_that"));
+        assert!(buf.contains("K L IH1 P DH AE1 @rewind_clip_that"));
+        let mut gate = VoiceTriggerGate::new_for_lang(AppLanguage::English);
+        assert!(gate.should_fire("rewind_clip_that", 1, Instant::now()));
     }
 }

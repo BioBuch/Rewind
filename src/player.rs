@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -86,6 +86,7 @@ unsafe impl Sync for SendDxDev {}
 
 struct SharedDxvaDevice {
     device_gen: u64,
+    adapter_vendor_id: u32,
     device: ID3D11Device,
     device_keep: Arc<SendDxDev>,
     context: ID3D11DeviceContext,
@@ -96,19 +97,36 @@ struct SharedDxvaDevice {
 unsafe impl Send for SharedDxvaDevice {}
 
 static SHARED_DXVA_DEV: OnceLock<Mutex<Option<SharedDxvaDevice>>> = OnceLock::new();
+static DX_INTEROP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn dx_interop_lock() -> std::sync::MutexGuard<'static, ()> {
+    DX_INTEROP_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Clone)]
 pub struct ZeroCopyFrame {
     pub device_gen: u64,
     pub ring_gen: u64,
+    pub adapter_vendor_id: u32,
     pub device_raw: usize,
     pub tex_raw: usize,
     pub ring_tex_raws: [usize; 10],
+    pub slot_idx: usize,
     pub width: u32,
     pub height: u32,
     pub is_bgra: bool,
+    displayed_slot: Arc<AtomicUsize>,
     _keep_dev: Arc<SendDxDev>,
     _keep_ring: Arc<[SendDxTex; 10]>,
+}
+
+impl ZeroCopyFrame {
+    pub fn mark_displayed(&self) {
+        self.displayed_slot.store(self.slot_idx, Ordering::Release);
+    }
 }
 
 enum BlitResult {
@@ -137,11 +155,13 @@ struct BlitPipeline {
     rt_idx: usize,
     stg_idx: usize,
     has_pending: bool,
+    displayed_slot: Arc<AtomicUsize>,
     in_views: Vec<((isize, u32), ID3D11VideoProcessorInputView)>,
 }
 
 struct DxvaVideoBlitter {
     device_gen: u64,
+    adapter_vendor_id: u32,
     device: ID3D11Device,
     device_keep: Arc<SendDxDev>,
     context: ID3D11DeviceContext,
@@ -155,7 +175,7 @@ impl DxvaVideoBlitter {
     fn new() -> Option<Self> {
         unsafe {
             let shared_mu = SHARED_DXVA_DEV.get_or_init(|| Mutex::new(None));
-            let (device_gen, device, device_keep, context, video_device, video_context) = {
+            let (device_gen, adapter_vendor_id, device, device_keep, context, video_device, video_context) = {
                 let mut guard = shared_mu.lock().ok()?;
                 let reuse = guard
                     .as_ref()
@@ -182,8 +202,14 @@ impl DxvaVideoBlitter {
                     if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                         let _ = mt.SetMultithreadProtected(true);
                     }
+                    let mut adapter_vendor_id = 0_u32;
                     if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
-                        let _ = dxgi_dev.SetGPUThreadPriority(-1);
+                        let _ = dxgi_dev.SetGPUThreadPriority(0);
+                        if let Ok(adapter) = dxgi_dev.GetAdapter() {
+                            if let Ok(desc) = adapter.GetDesc() {
+                                adapter_vendor_id = desc.VendorId;
+                            }
+                        }
                     }
                     let video_device: ID3D11VideoDevice = device.cast().ok()?;
                     let video_context: ID3D11VideoContext = context.cast().ok()?;
@@ -191,6 +217,7 @@ impl DxvaVideoBlitter {
                     let device_keep = Arc::new(SendDxDev(device.clone()));
                     *guard = Some(SharedDxvaDevice {
                         device_gen,
+                        adapter_vendor_id,
                         device,
                         device_keep,
                         context,
@@ -201,6 +228,7 @@ impl DxvaVideoBlitter {
                 let d = guard.as_ref()?;
                 (
                     d.device_gen,
+                    d.adapter_vendor_id,
                     d.device.clone(),
                     d.device_keep.clone(),
                     d.context.clone(),
@@ -217,6 +245,7 @@ impl DxvaVideoBlitter {
 
             Some(Self {
                 device_gen,
+                adapter_vendor_id,
                 device,
                 device_keep,
                 context,
@@ -450,6 +479,7 @@ impl DxvaVideoBlitter {
                 rt_idx: 0,
                 stg_idx: 0,
                 has_pending: false,
+                displayed_slot: Arc::new(AtomicUsize::new(usize::MAX)),
                 in_views: Vec::with_capacity(8),
             });
         }
@@ -505,6 +535,8 @@ impl DxvaVideoBlitter {
             ring_gen,
             ring_tex_raws,
             rt_ring_keep,
+            rcur,
+            displayed_slot,
             staging_cur,
             staging_prev,
             has_pending,
@@ -529,6 +561,9 @@ impl DxvaVideoBlitter {
                 .iter()
                 .find(|(k, _)| *k == tex_key)
                 .map(|(_, v)| v.clone());
+            if zero_copy && p.rt_idx == p.displayed_slot.load(Ordering::Acquire) {
+                p.rt_idx = (p.rt_idx + 1) % 10;
+            }
             let rcur = p.rt_idx;
             let scur = p.stg_idx;
             let sprev = 1 - scur;
@@ -540,6 +575,8 @@ impl DxvaVideoBlitter {
                 p.ring_gen,
                 p.ring_tex_raws,
                 p.rt_ring_keep.clone(),
+                rcur,
+                p.displayed_slot.clone(),
                 p.staging_ring[scur].clone(),
                 p.staging_ring[sprev].clone(),
                 p.has_pending,
@@ -588,6 +625,7 @@ impl DxvaVideoBlitter {
             pInputSurfaceRight: ManuallyDrop::new(None),
             ppFutureSurfacesRight: std::ptr::null_mut(),
         };
+        let _interop_guard = zero_copy.then(dx_interop_lock);
         let blt_res =
             self.video_context
                 .VideoProcessorBlt(&vp, &out_view, 0, std::slice::from_ref(&stream));
@@ -597,6 +635,7 @@ impl DxvaVideoBlitter {
 
         if zero_copy {
             self.context.Flush();
+            drop(_interop_guard);
             if let Some(p) = &mut self.pipeline {
                 p.rt_idx = (p.rt_idx + 1) % 10;
                 p.has_pending = false;
@@ -604,12 +643,15 @@ impl DxvaVideoBlitter {
             let zc = ZeroCopyFrame {
                 device_gen: self.device_gen,
                 ring_gen,
+                adapter_vendor_id: self.adapter_vendor_id,
                 device_raw: self.device.as_raw() as usize,
                 tex_raw: rt_tex.as_raw() as usize,
                 ring_tex_raws,
+                slot_idx: rcur,
                 width: out_w,
                 height: out_h,
                 is_bgra,
+                displayed_slot,
                 _keep_dev: self.device_keep.clone(),
                 _keep_ring: rt_ring_keep,
             };
@@ -716,7 +758,7 @@ unsafe fn read_native_dims(reader: &IMFSourceReader, stream_idx: u32) -> Option<
 }
 
 struct HwVideoReader {
-    reader: IMFSourceReader,
+    reader: ManuallyDrop<IMFSourceReader>,
     blitter: Option<DxvaVideoBlitter>,
     container_dims: Option<(u32, u32)>,
     width: u32,
@@ -735,7 +777,7 @@ struct HwVideoReader {
 }
 
 impl HwVideoReader {
-    fn open(path: &Path) -> Result<Self, String> {
+    fn open(path: &Path, initial_zero_copy: bool) -> Result<Self, String> {
         if !path.exists() {
             return Err("Video file does not exist".to_owned());
         }
@@ -772,7 +814,7 @@ impl HwVideoReader {
                 reader.SetCurrentMediaType(stream_idx, None, &nv12_mt).ok()?;
 
                 let mut me = Self {
-                    reader,
+                    reader: ManuallyDrop::new(reader),
                     blitter: Some(blitter),
                     container_dims,
                     width: 1280,
@@ -787,7 +829,7 @@ impl HwVideoReader {
                     is_nv12: true,
                     com_ok,
                     target_dims: None,
-                    zero_copy: true,
+                    zero_copy: initial_zero_copy,
                 };
                 me.refresh_media_type();
                 Some(me)
@@ -844,7 +886,7 @@ impl HwVideoReader {
                         .SetCurrentMediaType(stream_idx, None, &rgb_mt)
                         .map_err(|e| format!("SetCurrentMediaType RGB32: {e}"))?;
                     let mut me = Self {
-                        reader: reader2,
+                        reader: ManuallyDrop::new(reader2),
                         blitter: None,
                         container_dims,
                         width: 1280,
@@ -865,7 +907,7 @@ impl HwVideoReader {
                     return Ok(me);
                 }
                 let mut me = Self {
-                    reader,
+                    reader: ManuallyDrop::new(reader),
                     blitter: None,
                     container_dims,
                     width: 1280,
@@ -1208,10 +1250,10 @@ impl HwVideoReader {
         let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let threshold = (target_secs - 0.025).max(0.0);
         let mut last_sample: Option<(f32, IMFSample)> = None;
-        let deadline = Instant::now() + Duration::from_millis(110);
+        let deadline = Instant::now() + Duration::from_millis(450);
 
         unsafe {
-            for step in 0..360 {
+            for step in 0..600 {
                 if cancel.load(Ordering::Acquire)
                     || seek_seq.is_some_and(|(seq, expected)| seq.load(Ordering::Acquire) != expected)
                 {
@@ -1264,6 +1306,8 @@ impl HwVideoReader {
 impl Drop for HwVideoReader {
     fn drop(&mut self) {
         unsafe {
+            ManuallyDrop::drop(&mut self.reader);
+            self.blitter = None;
             let _ = MFShutdown();
             if self.com_ok {
                 windows::Win32::System::Com::CoUninitialize();
@@ -1717,7 +1761,7 @@ fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<
 }
 
 struct SyncMfReader {
-    reader: IMFSourceReader,
+    reader: ManuallyDrop<IMFSourceReader>,
     width: u32,
     height: u32,
     stride: u32,
@@ -1773,7 +1817,7 @@ impl SyncMfReader {
 
             if let Some((reader, width, height, stride, nominal_range)) = nv12_attempt {
                 return Ok(Self {
-                    reader,
+                    reader: ManuallyDrop::new(reader),
                     width,
                     height,
                     stride,
@@ -1819,7 +1863,7 @@ impl SyncMfReader {
                     .unwrap_or(w.saturating_mul(4)) as i32;
                 let stride = raw_stride.unsigned_abs().max(w.saturating_mul(4)).max(4);
                 Ok(Self {
-                    reader,
+                    reader: ManuallyDrop::new(reader),
                     width: w,
                     height: h,
                     stride,
@@ -1969,6 +2013,7 @@ impl SyncMfReader {
 impl Drop for SyncMfReader {
     fn drop(&mut self) {
         unsafe {
+            ManuallyDrop::drop(&mut self.reader);
             let _ = MFShutdown();
             if self.com_ok {
                 windows::Win32::System::Com::CoUninitialize();
@@ -2263,13 +2308,14 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn open(path: &Path, duration_hint_secs: f32) -> Result<Self, String> {
-        Self::open_with_ctx(path, duration_hint_secs, None)
+        Self::open_with_ctx(path, duration_hint_secs, None, false)
     }
 
     pub fn open_with_ctx(
         path: &Path,
         duration_hint_secs: f32,
         ctx: Option<egui::Context>,
+        initial_zero_copy: bool,
     ) -> Result<Self, String> {
         if !path.exists() {
             return Err("Video file does not exist".to_owned());
@@ -2318,6 +2364,7 @@ impl VideoDecoder {
                 seek_seq_w,
                 pool_w,
                 ctx,
+                initial_zero_copy,
             )
         });
         Ok(Self {
@@ -2502,6 +2549,16 @@ fn drain_queue_to_pool(queue: &mut VecDeque<DecodedFrame>, pool: &FrameBufferPoo
     }
 }
 
+const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
+
+fn catchup_seek_target_secs(kf: f32) -> f32 {
+    (kf + 0.005).max(0.0)
+}
+
+fn should_mark_eof_on_decode_error(consecutive_errors: u32) -> bool {
+    consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_player_worker(
     path: std::path::PathBuf,
@@ -2515,6 +2572,7 @@ fn run_player_worker(
     seek_seq: Arc<AtomicU64>,
     pool: FrameBufferPool,
     ctx: Option<egui::Context>,
+    initial_zero_copy: bool,
 ) {
     const AUDIO_STAGE1_SECS: f32 = 10.0;
     let audio_path = path.clone();
@@ -2579,7 +2637,7 @@ fn run_player_worker(
         }
     });
 
-    let Ok(mut video) = HwVideoReader::open(&path) else {
+    let Ok(mut video) = HwVideoReader::open(&path, initial_zero_copy) else {
         let _ = audio_thread.join();
         if let Ok(mut g) = shared.lock() {
             g.preload_ready = true;
@@ -2695,17 +2753,6 @@ fn run_player_worker(
         ) {
             Ok(Some((pts, frame))) => {
                 max_seen_pts = max_seen_pts.max(pts);
-                if !warmup_published {
-                    if let BlitResult::ZeroCopy(ref zc) = frame {
-                        if let Ok(mut g) = shared.lock() {
-                            g.warmup_zc = Some(zc.clone());
-                        }
-                        warmup_published = true;
-                        if let Some(c) = &ctx {
-                            c.request_repaint();
-                        }
-                    }
-                }
                 queue.push_back(DecodedFrame { pts, frame });
                 let prog = (((i + 1) as f32 / initial_preload.max(1) as f32) * 0.75).clamp(0.0, 0.75);
                 if let Ok(mut g) = shared.lock() {
@@ -2724,6 +2771,22 @@ fn run_player_worker(
         drop(video);
         let _ = audio_thread.join();
         return;
+    }
+
+    if video.zero_copy {
+        if let Some(DecodedFrame {
+            frame: BlitResult::ZeroCopy(ref zc),
+            ..
+        }) = queue.front()
+        {
+            if let Ok(mut g) = shared.lock() {
+                g.warmup_zc = Some(zc.clone());
+            }
+            warmup_published = true;
+            if let Some(c) = &ctx {
+                c.request_repaint();
+            }
+        }
     }
 
     let mut track_pcms: Vec<PreloadedAudioTrack> = Vec::new();
@@ -2869,6 +2932,7 @@ fn run_player_worker(
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     let mut last_catchup_kf: Option<f32> = None;
+    let mut decode_errors = 0_u32;
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -3090,11 +3154,23 @@ fn run_player_worker(
                         &cancel,
                     ) {
                         Ok(Some((pts, frame))) => {
+                            decode_errors = 0;
                             total_dur = total_dur.max(pts);
                             last_video_pts = pts;
                             queue.push_back(DecodedFrame { pts, frame });
                         }
-                        Ok(None) | Err(()) => eof = true,
+                        Ok(None) => eof = true,
+                        Err(()) => {
+                            decode_errors = decode_errors.saturating_add(1);
+                            if decode_errors == 1 {
+                                crate::log::warn("player", "transient video frame decode error; retrying");
+                            }
+                            if should_mark_eof_on_decode_error(decode_errors) {
+                                eof = true;
+                            } else {
+                                thread::sleep(Duration::from_millis(8));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -3224,6 +3300,7 @@ fn run_player_worker(
             }
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
+            decode_errors = 0;
             let my_seq = seek_seq.load(Ordering::Acquire);
             last_seek_at = Some(Instant::now());
             let landed = if scrubbing {
@@ -3231,24 +3308,28 @@ fn run_player_worker(
             } else {
                 video.seek_and_land(t, &pool, &cancel, Some((seek_seq.as_ref(), my_seq)))
             };
-            let synced_t = if let Some((pts, frame)) = landed {
-                let effective = if (t - pts).abs() > 0.08 {
-                    pts.clamp(0.0, total_dur)
+            let (synced_t, vid_pts) = if let Some((pts, frame)) = landed {
+                let effective = if scrubbing {
+                    if (t - pts).abs() > 0.08 {
+                        pts.clamp(0.0, total_dur)
+                    } else {
+                        t
+                    }
                 } else {
                     t
                 };
                 push_frame_to_shared(&shared, frame, Some(effective), &pool, ctx.as_ref(), &repaint_pending);
-                effective
+                (effective, pts.clamp(0.0, total_dur))
             } else {
                 if let Ok(mut g) = shared.lock() {
                     g.pos_secs = t;
                 }
-                t
+                (t, t)
             };
             audio_cursor = (((synced_t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             audio_anchor_bytes = audio_cursor;
             last_presented_pts = synced_t;
-            last_video_pts = synced_t;
+            last_video_pts = vid_pts;
             last_catchup_kf = None;
             last_av_sync_at = Instant::now();
             play_anchor = if playing {
@@ -3310,6 +3391,7 @@ fn run_player_worker(
             audio_anchor_bytes = audio_cursor;
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
+            decode_errors = 0;
             if let Some((_pts, frame)) = video.seek_and_land(t, &pool, &cancel, None) {
                 push_frame_to_shared(&shared, frame, Some(t), &pool, ctx.as_ref(), &repaint_pending);
             } else if let Ok(mut g) = shared.lock() {
@@ -3330,6 +3412,7 @@ fn run_player_worker(
             audio_anchor_bytes = 0;
             drain_queue_to_pool(&mut queue, &pool);
             eof = false;
+            decode_errors = 0;
             if let Some((_pts, frame)) = video.seek_and_land(0.0, &pool, &cancel, None) {
                 push_frame_to_shared(&shared, frame, Some(0.0), &pool, ctx.as_ref(), &repaint_pending);
             } else if let Ok(mut g) = shared.lock() {
@@ -3431,7 +3514,7 @@ fn run_player_worker(
                 if let Some(kf) = kf_opt {
                     if last_catchup_kf.is_none_or(|prev| (prev - kf).abs() > 0.01) {
                         drain_queue_to_pool(&mut queue, &pool);
-                        video.seek(kf);
+                        video.seek(catchup_seek_target_secs(kf));
                         last_video_pts = (kf - min_blit_interval).max(0.0);
                         last_catchup_kf = Some(kf);
                         last_catchup_seek_at = Instant::now();
@@ -3468,12 +3551,25 @@ fn run_player_worker(
                     &cancel,
                 ) {
                     Ok(Some((pts, frame))) => {
+                        decode_errors = 0;
                         total_dur = total_dur.max(pts);
                         last_video_pts = pts;
                         queue.push_back(DecodedFrame { pts, frame });
                     }
-                    Ok(None) | Err(()) => {
+                    Ok(None) => {
                         eof = true;
+                        break;
+                    }
+                    Err(()) => {
+                        decode_errors = decode_errors.saturating_add(1);
+                        if decode_errors == 1 {
+                            crate::log::warn("player", "transient video frame decode error; retrying");
+                        }
+                        if should_mark_eof_on_decode_error(decode_errors) {
+                            eof = true;
+                        } else {
+                            thread::sleep(Duration::from_millis(8));
+                        }
                         break;
                     }
                 }
@@ -3892,5 +3988,179 @@ impl Drop for HoverPreviewDecoder {
         self.cancel.store(true, Ordering::Release);
         self.req.1.notify_all();
         let _ = self.worker.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_recovery_helpers_behave_as_expected() {
+        assert!((catchup_seek_target_secs(0.0) - 0.005).abs() < 1e-6);
+        assert!((catchup_seek_target_secs(2.0) - 2.005).abs() < 1e-6);
+        assert!((catchup_seek_target_secs(-1.0) - 0.0).abs() < 1e-6);
+        for n in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
+            assert!(!should_mark_eof_on_decode_error(n));
+        }
+        assert!(should_mark_eof_on_decode_error(MAX_CONSECUTIVE_DECODE_ERRORS));
+        assert!(should_mark_eof_on_decode_error(MAX_CONSECUTIVE_DECODE_ERRORS + 3));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_playback_concurrent_with_1080p120_capture() {
+        let user_profile = std::env::var("USERPROFILE").expect("USERPROFILE unset");
+        let desktop_dir = std::path::PathBuf::from(user_profile)
+            .join("Videos")
+            .join("Rewind")
+            .join("Desktop");
+        let preferred = desktop_dir.join("Desktop_1797273500_527_1.mp4");
+        let clip_path = if preferred.exists() {
+            preferred
+        } else {
+            std::fs::read_dir(&desktop_dir)
+                .expect("Desktop clips dir missing")
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.extension().is_some_and(|ext| ext == "mp4")
+                        && std::fs::metadata(p).map(|m| m.len() > 10_000_000).unwrap_or(false)
+                })
+                .expect("No >=10MB mp4 clip found in Desktop folder")
+        };
+
+        let hw = crate::capture::detect_hardware();
+        let cfg = crate::config::AppConfig {
+            codec: if hw.supports_hevc {
+                crate::config::VideoCodec::Hevc
+            } else {
+                crate::config::VideoCodec::H264
+            },
+            encoder_preference: hw.native_encoder(),
+            rate_control: crate::config::RateControl::Cqp,
+            cqp_qp: 20,
+            resolution: crate::config::Resolution::P1080,
+            fps: crate::config::FrameRate::Fps120,
+            capture_sharpen: crate::config::SharpenLevel::Off,
+            ..crate::config::AppConfig::default()
+        };
+
+        let cap_stop = Arc::new(AtomicBool::new(false));
+        let cap_stop_w = cap_stop.clone();
+        let (cap_ready_tx, cap_ready_rx) = mpsc::channel::<()>();
+        let cap_thread = thread::spawn(move || {
+            let mut pipe = crate::capture::GpuCapturePipeline::open(&cfg, &hw)
+                .expect("GpuCapturePipeline::open failed");
+            let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
+            crate::win_ffi::boost_current_thread_priority();
+            let timer = crate::win_ffi::HighResTimer::new();
+
+            for _ in 0..12 {
+                let _ = pipe.capture_and_encode_frame();
+                thread::sleep(Duration::from_millis(8));
+            }
+            let _ = cap_ready_tx.send(());
+
+            let mut pts_list: Vec<i64> = Vec::with_capacity(640);
+            let mut origin = Instant::now();
+            let mut count = 0_u64;
+            let interval = Duration::from_nanos(1_000_000_000 / 120);
+            let run_start = Instant::now();
+            while !cap_stop_w.load(Ordering::Acquire) {
+                for p in pipe.capture_and_encode_frame() {
+                    if p.track == crate::ring_buffer::PacketTrack::Video {
+                        pts_list.push(p.pts_100ns);
+                    }
+                }
+                count += 1;
+                let target = origin + interval.saturating_mul(count as u32);
+                let now = Instant::now();
+                if now > target + interval.saturating_mul(4) {
+                    origin = now;
+                    count = 0;
+                    continue;
+                }
+                if target > now {
+                    let rem = target - now;
+                    if rem > Duration::from_micros(300) {
+                        let s = rem - Duration::from_micros(200);
+                        if let Some(t) = &timer {
+                            t.wait_100ns((s.as_nanos() / 100) as i64);
+                        } else {
+                            thread::sleep(s);
+                        }
+                    }
+                    while Instant::now() < target {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            let elapsed = run_start.elapsed().as_secs_f64();
+            let achieved = pts_list.len() as f64 / elapsed;
+            let mut drops = 0_usize;
+            for w in pts_list.windows(2) {
+                let dt_ms = (w[1] - w[0]) as f64 / 10_000.0;
+                if dt_ms > 12.0 {
+                    drops += 1;
+                }
+            }
+            (pts_list.len(), elapsed, achieved, drops)
+        });
+
+        cap_ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("capture worker failed to start");
+
+        let dec = VideoDecoder::open_with_ctx(&clip_path, 60.0, None, true)
+            .expect("VideoDecoder::open_with_ctx failed");
+        dec.set_audio_gain(0.0);
+        dec.set_playing(true);
+
+        let preload_start = Instant::now();
+        while !dec.preload_progress().0 {
+            assert!(
+                preload_start.elapsed() < Duration::from_secs(5),
+                "decoder preload timed out"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut seq = 0_u64;
+        let mut frames = 0_usize;
+        let mut last_frame_at = Instant::now();
+        let mut max_gap_ms = 0_u128;
+        let play_start = Instant::now();
+        while play_start.elapsed() < Duration::from_secs(3) {
+            let got_zc = dec.take_latest_zero_copy(&mut seq).is_some();
+            let got_img = dec.take_latest_frame(&mut seq).is_some();
+            if got_zc || got_img {
+                frames += 1;
+                let gap = last_frame_at.elapsed().as_millis();
+                if gap > max_gap_ms {
+                    max_gap_ms = gap;
+                }
+                last_frame_at = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        let pos_secs = dec.current_pos_secs();
+        drop(dec);
+
+        cap_stop.store(true, Ordering::Release);
+        let (cap_frames, cap_elapsed, cap_fps, cap_drops) =
+            cap_thread.join().expect("capture thread panicked");
+
+        println!(
+            "live_concurrent: cap_frames={cap_frames} cap_elapsed={cap_elapsed:.3}s cap_fps={cap_fps:.2} cap_drops={cap_drops} | play_frames={frames} max_gap_ms={max_gap_ms} pos_secs={pos_secs:.2}"
+        );
+        assert!(
+            cap_fps >= 119.0 && cap_drops == 0,
+            "capture regressed: fps={cap_fps:.2} drops={cap_drops}"
+        );
+        assert!(
+            frames >= 90 && max_gap_ms <= 250 && pos_secs >= 2.0,
+            "playback stalled: frames={frames} max_gap_ms={max_gap_ms} pos_secs={pos_secs:.2}"
+        );
     }
 }

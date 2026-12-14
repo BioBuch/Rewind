@@ -245,7 +245,6 @@ struct DaemonCore {
     active_hwnd: Option<isize>,
     last_detected_game: Option<String>,
     manual_source: Option<String>,
-    playback_pause_desktop: Arc<AtomicBool>,
     capture_active: bool,
     capture_dims: (u32, u32),
     capture_codec: Option<VideoCodec>,
@@ -380,7 +379,6 @@ impl DaemonCore {
             active_hwnd: initial_game.as_ref().map(|g| g.hwnd),
             last_detected_game: initial_game.as_ref().map(|g| g.display_name.clone()),
             manual_source: initial_manual,
-            playback_pause_desktop: Arc::new(AtomicBool::new(false)),
             capture_active: false,
             capture_dims: (0, 0),
             capture_codec: None,
@@ -472,15 +470,11 @@ impl DaemonCore {
         } else {
             0
         };
-        let paused_desktop = self.playback_pause_desktop.load(Ordering::Acquire)
-            && !rec_active
-            && self.active_game.is_none()
-            && self.manual_source.as_deref() == Some("Desktop");
         DaemonSnapshot {
             config: self.config.clone(),
             hardware: self.hardware.clone(),
             replay_on: self.config.replay_on,
-            capture_active: self.capture_active || (self.config.replay_on && paused_desktop),
+            capture_active: self.capture_active,
             active_game: self.active_game.clone(),
             manual_source: self.manual_source.clone(),
             ring_buffer_bytes: self.ring_buffer_bytes.load(Ordering::Relaxed) as usize,
@@ -1099,19 +1093,14 @@ fn handle_ipc_request(
             };
             IpcResponse::ok_snapshot(g.snapshot(), Some("Capture source updated".to_owned()))
         }
-        IpcRequest::SetPlaybackPause(paused) => {
-            if let Ok(g) = core.lock() {
-                g.playback_pause_desktop.store(paused, Ordering::Release);
-            }
-            IpcResponse {
-                ok: true,
-                message: None,
-                picked_folder: None,
-                snapshot: None,
-                restarting: false,
-                external_sources: None,
-            }
-        }
+        IpcRequest::SetPlaybackPause(_) => IpcResponse {
+            ok: true,
+            message: None,
+            picked_folder: None,
+            snapshot: None,
+            restarting: false,
+            external_sources: None,
+        },
         IpcRequest::SaveClipNow => match trigger_save_clip(core) {
             Ok(msg) => {
                 thread::sleep(Duration::from_millis(80));
@@ -1923,11 +1912,6 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut pace_frame_count: u64 = 0;
     let mut empty_video_ticks: u32 = 0;
     let mut overshoot_ema_100ns: i64 = 2_000;
-    let playback_pause_desktop = core
-        .lock()
-        .map(|g| g.playback_pause_desktop.clone())
-        .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
-    let mut last_playback_pause = false;
     while !stop.load(Ordering::Acquire) {
         if PROBE_ACTIVE.load(Ordering::Acquire) {
             pipeline = None;
@@ -1936,9 +1920,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             continue;
         }
         PROBE_CAPTURE_IDLE.store(false, Ordering::Release);
-        let cur_playback_pause = playback_pause_desktop.load(Ordering::Acquire);
-        let pause_changed = cur_playback_pause != last_playback_pause;
-        let refresh_due = if cached_cfg.is_none() || pause_changed {
+        let refresh_due = if cached_cfg.is_none() {
             true
         } else if cached_should_capture {
             last_cfg_refresh.elapsed() >= Duration::from_millis(200)
@@ -1946,12 +1928,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             last_cfg_refresh.elapsed() >= Duration::from_millis(400)
         };
         if refresh_due {
-            let mut pb_paused = cur_playback_pause;
-            if pb_paused && !rewind::win_ffi::is_ui_instance_alive() {
-                playback_pause_desktop.store(false, Ordering::Release);
-                pb_paused = false;
-            }
-            let guard = if cached_cfg.is_some() && cached_should_capture && !pause_changed {
+            let guard = if cached_cfg.is_some() && cached_should_capture {
                 core.try_lock().ok()
             } else {
                 core.lock().ok()
@@ -1960,13 +1937,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 let has_capture_source =
                     g.active_game.is_some() || g.manual_source.as_deref() == Some("Desktop");
                 let rec_now = g.recording_active.load(Ordering::Relaxed);
-                let paused_for_playback = pb_paused
-                    && !rec_now
-                    && g.active_game.is_none()
-                    && g.manual_source.as_deref() == Some("Desktop");
-                let active = (g.config.replay_on || rec_now)
-                    && has_capture_source
-                    && !paused_for_playback;
+                let active = (g.config.replay_on || rec_now) && has_capture_source;
                 g.capture_active = active;
                 cached_should_capture = active;
                 cached_recording_active = rec_now;
@@ -1977,7 +1948,6 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 } else {
                     g.active_hwnd
                 };
-                last_playback_pause = pb_paused;
                 last_cfg_refresh = Instant::now();
             } else if cached_cfg.is_none() {
                 thread::sleep(Duration::from_millis(50));

@@ -17,10 +17,15 @@ struct RewindApp {
 }
 
 impl RewindApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, win_w: f32) -> Self {
         setup_fonts(&cc.egui_ctx);
         apply_dark_fluent_visuals(&cc.egui_ctx);
         let mut state = RewindUiState::connect_and_init();
+        let zc_ok = cc.gl.as_deref().is_some_and(gl_interop::probe_support);
+        state
+            .player_zc_supported
+            .store(zc_ok, std::sync::atomic::Ordering::Release);
+        state.preload_background_sync(&cc.egui_ctx, win_w);
         for arg in std::env::args().skip(1) {
             if arg == "--onboarding" {
                 state.force_onboarding_preview = true;
@@ -275,6 +280,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rewind",
         options,
-        Box::new(|cc| Ok(Box::new(RewindApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RewindApp::new(cc, win_w)))),
     )
 }

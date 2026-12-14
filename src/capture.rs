@@ -73,7 +73,7 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -373,7 +373,23 @@ const NV12_VRAM_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
 
 fn nv12_pool_size_for(w: u32, h: u32) -> usize {
     let bytes_per_surface = ((w.max(1) as u64) * (h.max(1) as u64) * 3) / 2;
-    ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(6, 10)
+    ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(6, 12)
+}
+
+fn advance_cfr_slot(start_qpc: i64, last_slot: i64, feed_qpc: i64, fps: u32) -> (i64, i64, i64) {
+    let fps_i = fps.max(1) as i128;
+    let nominal_dur = (10_000_000_i128 / fps_i) as i64;
+    let next_slot = last_slot.saturating_add(1).max(0);
+    let expected_rel = ((next_slot as i128 * 10_000_000) / fps_i) as i64;
+    let actual_rel = feed_qpc.saturating_sub(start_qpc).max(0);
+    let slot = if actual_rel <= expected_rel.saturating_add((nominal_dur * 3) / 4) {
+        next_slot
+    } else {
+        (((actual_rel as i128) * fps_i + 5_000_000) / 10_000_000).max(next_slot as i128) as i64
+    };
+    let rel_pts = ((slot as i128 * 10_000_000) / fps_i) as i64;
+    let abs_pts = start_qpc.saturating_add(rel_pts);
+    (slot, rel_pts, abs_pts)
 }
 
 struct WgcCapture {
@@ -1422,7 +1438,7 @@ impl GpuCapturePipeline {
                     self.context.CopyResource(&self.nv12_pool[slot].0, &tex);
                     Some((self.nv12_pool[slot].0.clone(), Some(slot)))
                 } else {
-                    None
+                    Some((tex, None))
                 }
             } else {
                 self.last_bgra_tex.clone().map(|t| (t, None))
@@ -1430,16 +1446,14 @@ impl GpuCapturePipeline {
 
             if let Some((gpu_tex, used_slot)) = prepared_tex {
                 let feed_qpc = qpc_now_100ns();
-                let (cfr_rel_pts, abs_pts) = if !self.started {
+                let (slot_idx, cfr_rel_pts, abs_pts) = if !self.started {
                     self.start_qpc = feed_qpc;
                     self.started = true;
-                    (0_i64, feed_qpc)
+                    (0_i64, 0_i64, feed_qpc)
                 } else {
-                    let min_pts = self.last_submitted_slot.saturating_add(10_000);
-                    let abs = feed_qpc.max(min_pts);
-                    (abs.saturating_sub(self.start_qpc), abs)
+                    advance_cfr_slot(self.start_qpc, self.last_submitted_slot, feed_qpc, self.fps)
                 };
-                self.last_submitted_slot = abs_pts;
+                self.last_submitted_slot = slot_idx;
 
                 if let Some(tx) = &self.job_tx {
                     let cur_epoch = self.pool_epoch.load(Ordering::Acquire);
@@ -1622,7 +1636,7 @@ fn run_encode_worker(
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
         let wait_timer = HighResTimer::new();
         let codec_api = send_mft.mft.cast::<ICodecAPI>().ok();
@@ -1720,8 +1734,54 @@ fn run_encode_worker(
             }
         };
 
+        let last_nominal_dur = 10_000_000_i64 / (fps.max(1) as i64);
         while !stop.load(Ordering::Acquire) {
-            let Ok(job) = job_rx.recv() else {
+            let job = if send_mft.is_async && !in_flight_slots.is_empty() {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break None;
+                    }
+                    poll_async_events(
+                        &send_mft.ev_gen,
+                        &mut need_input_count,
+                        &mut have_output_count,
+                    );
+                    if have_output_count > 0 {
+                        drain_and_release(
+                            &mut send_mft,
+                            start_qpc,
+                            qpc_now_100ns(),
+                            last_nominal_dur,
+                            &mut in_flight_abs_pts,
+                            &mut in_flight_slots,
+                            Some(&mut have_output_count),
+                            &pkt_tx,
+                            &mut ema_pkt_bytes,
+                            &mut last_idr_at,
+                            &force_idr,
+                            &mut window_bytes,
+                            &mut window_frames,
+                        );
+                        poll_async_events(
+                            &send_mft.ev_gen,
+                            &mut need_input_count,
+                            &mut have_output_count,
+                        );
+                    }
+                    match job_rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                        Ok(j) => break Some(j),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if in_flight_slots.is_empty() {
+                                break job_rx.recv().ok();
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                    }
+                }
+            } else {
+                job_rx.recv().ok()
+            };
+            let Some(job) = job else {
                 break;
             };
             if stop.load(Ordering::Acquire) {
@@ -1750,9 +1810,9 @@ fn run_encode_worker(
                     poll_async_events(&send_mft.ev_gen, &mut need_input_count, &mut have_output_count);
                 }
                 if need_input_count == 0 {
-                    let wait_budget = job.nominal_dur.clamp(50_000, 120_000);
+                    let wait_budget = (job.nominal_dur * 4).clamp(250_000, 500_000);
                     let deadline = qpc_now_100ns() + wait_budget;
-                    let mut wait_us = 125_u64;
+                    let mut wait_us = 100_u64;
                     while qpc_now_100ns() < deadline && !stop.load(Ordering::Acquire) {
                         if have_output_count > 0 {
                             drain_and_release(
@@ -1784,7 +1844,7 @@ fn run_encode_worker(
                         } else {
                             thread::sleep(std::time::Duration::from_micros(wait_us));
                         }
-                        wait_us = (wait_us * 2).min(1_000);
+                        wait_us = (wait_us * 2).min(500);
                     }
                 }
             }
@@ -2281,7 +2341,10 @@ unsafe fn create_hardware_encoder_mft(
             let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             is_async = true;
         }
-        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, u32::from(cfg.rate_control == RateControl::Cqp));
+        let _ = attrs.SetUINT32(
+            &MF_LOW_LATENCY,
+            u32::from(cfg.rate_control == RateControl::Cqp && fps < 100),
+        );
     }
 
     let mgr_raw = dxgi_mgr.as_raw() as usize;
@@ -2379,7 +2442,7 @@ unsafe fn create_hardware_encoder_mft(
         None
     };
 
-    let tuning = tuning_for(vendor, cfg, full_range);
+    let tuning = tuning_for(vendor, cfg, full_range, fps);
     let pool_count = nv12_pool_size_for(w, h);
     log_encoder_startup(
         vendor,
@@ -2406,7 +2469,22 @@ struct EncoderTuning {
     full_range_output: bool,
 }
 
-fn tuning_for(vendor: GpuVendor, cfg: &AppConfig, full_range_output: bool) -> EncoderTuning {
+fn quality_vs_speed_for(fps: u32, eco_active: bool) -> u32 {
+    if fps >= 100 {
+        10
+    } else if eco_active {
+        25
+    } else {
+        75
+    }
+}
+
+fn tuning_for(
+    vendor: GpuVendor,
+    cfg: &AppConfig,
+    full_range_output: bool,
+    fps: u32,
+) -> EncoderTuning {
     let quality_mode = cfg.rate_control == RateControl::Cqp;
     let b_frames = if vendor.allows_b_frames() && quality_mode {
         DEFAULT_B_FRAMES
@@ -2414,7 +2492,7 @@ fn tuning_for(vendor: GpuVendor, cfg: &AppConfig, full_range_output: bool) -> En
         0
     };
     EncoderTuning {
-        low_latency: true,
+        low_latency: fps < 100,
         b_frames,
         spatial_aq: quality_mode && vendor != GpuVendor::Amd && vendor != GpuVendor::Unknown,
         full_range_output,
@@ -2473,7 +2551,7 @@ unsafe fn apply_codec_api_settings(
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bps));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(bps / 2));
         }
-        let tuning = tuning_for(vendor, cfg, full_range_output);
+        let tuning = tuning_for(vendor, cfg, full_range_output, fps);
         let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
         let _ = codec_api.SetValue(
@@ -2495,11 +2573,7 @@ unsafe fn apply_codec_api_settings(
             &CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE,
             u32::from(tuning.full_range_output),
         );
-        let qvs: u32 = if fps >= 100 || eco_active {
-            40
-        } else {
-            75
-        };
+        let qvs = quality_vs_speed_for(fps, eco_active);
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
     }
 }
@@ -2746,4 +2820,134 @@ fn extract_param_set_prefix(data: &[u8], codec: VideoCodec) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfr_slot_snaps_jitter_to_exact_120fps_and_preserves_sync_on_stall() {
+        let start = 100_000_000_i64;
+        let mut last_slot = 0_i64;
+        let mut last_rel = 0_i64;
+        for i in 1..120_i64 {
+            let jitter = if i % 2 == 0 { 22_000 } else { -22_000 };
+            let feed = start + ((i * 10_000_000) / 120) + jitter;
+            let (slot, rel_pts, abs_pts) = advance_cfr_slot(start, last_slot, feed, 120);
+            assert_eq!(slot, i, "jitter within 2.2ms must stay on slot {i}");
+            assert_eq!(abs_pts - start, rel_pts);
+            last_slot = slot;
+            last_rel = rel_pts;
+        }
+        assert_eq!(last_rel, 9_916_666);
+
+        let stall_feed = start + 10_000_000 + 166_666;
+        let (slot_after_stall, _, _) = advance_cfr_slot(start, last_slot, stall_feed, 120);
+        assert_eq!(slot_after_stall, 122);
+    }
+
+    #[test]
+    fn high_fps_tuning_enables_pipelining_and_speed_preset() {
+        let cfg = AppConfig::default();
+        assert!(!tuning_for(GpuVendor::Amd, &cfg, false, 120).low_latency);
+        assert!(tuning_for(GpuVendor::Amd, &cfg, false, 60).low_latency);
+        assert!(quality_vs_speed_for(120, false) <= 15);
+        assert_eq!(quality_vs_speed_for(60, false), 75);
+        assert_eq!(nv12_pool_size_for(1920, 1080), 12);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_1080p120_steady_fps() {
+        let hw = detect_hardware();
+        let cfg = AppConfig {
+            codec: if hw.supports_hevc {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            },
+            encoder_preference: hw.native_encoder(),
+            rate_control: RateControl::Cqp,
+            cqp_qp: 22,
+            resolution: Resolution::P1080,
+            fps: FrameRate::Fps120,
+            capture_sharpen: crate::config::SharpenLevel::Off,
+            ..AppConfig::default()
+        };
+        let mut pipe = GpuCapturePipeline::open_inner(&cfg, &hw, None, true, None)
+            .expect("GpuCapturePipeline open failed");
+        let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
+        crate::win_ffi::boost_current_thread_priority();
+        let timer = crate::win_ffi::HighResTimer::new();
+
+        for _ in 0..12 {
+            let _ = pipe.capture_and_encode_frame();
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+
+        let mut pts_list: Vec<i64> = Vec::with_capacity(420);
+        let mut origin = qpc_now_100ns();
+        let mut count = 0_u64;
+        let mut overshoot_ema = 2_000_i64;
+        let interval = 10_000_000_i64 / 120;
+        let run_start = std::time::Instant::now();
+        while run_start.elapsed().as_secs_f32() < 3.0 {
+            for p in pipe.capture_and_encode_frame() {
+                if p.track == PacketTrack::Video {
+                    pts_list.push(p.pts_100ns);
+                }
+            }
+            count += 1;
+            let now = qpc_now_100ns();
+            let mut target = origin + (((count as i128) * 10_000_000) / 120) as i64;
+            if target <= now - interval * 4 || target > now + interval * 4 {
+                origin = now;
+                count = 0;
+                target = now;
+            }
+            let rem = target - qpc_now_100ns();
+            let guard = overshoot_ema.clamp(800, 2_200);
+            if rem > guard + 500 {
+                let s = rem - guard;
+                let before = qpc_now_100ns();
+                if let Some(t) = &timer {
+                    t.wait_100ns(s);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros((s / 10) as u64));
+                }
+                let actual = qpc_now_100ns() - before;
+                overshoot_ema = (overshoot_ema * 7 + (actual - s).clamp(0, 4_000)) / 8;
+            }
+            while qpc_now_100ns() < target {
+                std::hint::spin_loop();
+            }
+        }
+        let elapsed = run_start.elapsed().as_secs_f64();
+        let achieved = pts_list.len() as f64 / elapsed;
+        let mut drops = 0_usize;
+        let mut max_gap_ms = 0.0_f64;
+        for w in pts_list.windows(2) {
+            let dt_ms = (w[1] - w[0]) as f64 / 10_000.0;
+            if dt_ms > 12.0 {
+                drops += 1;
+            }
+            if dt_ms > max_gap_ms {
+                max_gap_ms = dt_ms;
+            }
+        }
+        println!(
+            "live_1080p120: frames={} elapsed={:.3}s achieved_fps={:.2} drops={} max_gap={:.2}ms internal_drops={}",
+            pts_list.len(),
+            elapsed,
+            achieved,
+            drops,
+            max_gap_ms,
+            pipe.dropped_frames
+        );
+        assert!(
+            achieved >= 119.0,
+            "expected >=119.0 fps, got {achieved:.2} fps (drops={drops})"
+        );
+    }
 }

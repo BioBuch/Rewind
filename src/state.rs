@@ -192,6 +192,55 @@ pub enum UpdateStatus {
 
 type ThumbDecodeJob = (String, mpsc::Sender<(String, Option<ColorImage>)>);
 
+fn bg_video_target_width(ctx: &egui::Context, blur_px: u32, fallback_win_w: f32) -> u32 {
+    const BG_SHARP_MIN_W: u32 = 512;
+    const BG_SHARP_MAX_W: u32 = 960;
+    const BG_BLUR_W: u32 = 640;
+    const BG_BLUR_STRONG_W: u32 = 420;
+    let raw_w = ctx.screen_rect().width();
+    let logical_w = if raw_w.is_finite() && raw_w > 100.0 && raw_w < 10_000.0 {
+        raw_w
+    } else {
+        fallback_win_w.max(640.0)
+    };
+    let win_w = logical_w * ctx.pixels_per_point();
+    if blur_px == 0 {
+        (((win_w * 0.75) as u32).max(BG_SHARP_MIN_W) / 64 * 64)
+            .clamp(BG_SHARP_MIN_W, BG_SHARP_MAX_W)
+    } else if blur_px <= 10 {
+        BG_BLUR_W
+    } else {
+        BG_BLUR_STRONG_W
+    }
+}
+
+fn decode_background_image(path: &Path, blur: u32) -> Option<(ColorImage, [u8; 3], Color32)> {
+    image::ImageReader::open(path)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.decode().ok())
+        .map(|dyn_img| {
+            let sample_rgba = dyn_img
+                .resize_exact(256, 144, FilterType::Triangle)
+                .to_rgba8();
+            let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&sample_rgba);
+            let display_rgba = if blur == 0 {
+                if dyn_img.width() > 1600 || dyn_img.height() > 900 {
+                    dyn_img.resize(1600, 900, FilterType::Triangle).to_rgba8()
+                } else {
+                    dyn_img.to_rgba8()
+                }
+            } else {
+                let (mw, mh) = if blur <= 10 { (640, 360) } else { (420, 236) };
+                let scaled = dyn_img.resize(mw, mh, FilterType::Triangle).to_rgba8();
+                image::imageops::blur(&scaled, (blur as f32) * 0.45)
+            };
+            let size = [display_rgba.width() as usize, display_rgba.height() as usize];
+            let color_img = ColorImage::from_rgba_unmultiplied(size, display_rgba.as_raw());
+            (color_img, accent_rgb, ambient)
+        })
+}
+
 fn bg_video_path_from(cfg_path: &str) -> Option<String> {
     let p = cfg_path.trim();
     if p.is_empty() {
@@ -1492,7 +1541,6 @@ impl RewindUiState {
             self.modal_blur_tex = None;
             self.modal_blur_requested_at = None;
             self.modal_opened_at = now_secs;
-            self.send_async(IpcRequest::SetPlaybackPause(true));
         }
         self.selected_clip_id = Some(clip.id);
         self.player_pos_secs = 0.0;
@@ -1532,13 +1580,17 @@ impl RewindUiState {
         if let Some(old_hp) = self.hover_preview.take() {
             std::thread::spawn(move || drop(old_hp));
         }
-        let dec =
-            VideoDecoder::open_with_ctx(Path::new(&clip.file_path), clip.duration_secs, ctx_opt)
-                .ok();
+        let zc_ok = self.player_zc_supported.load(Ordering::Acquire);
+        let dec = VideoDecoder::open_with_ctx(
+            Path::new(&clip.file_path),
+            clip.duration_secs,
+            ctx_opt,
+            zc_ok,
+        )
+        .ok();
         if let Some(d) = &dec {
             let gain = if self.player_muted { 0.0 } else { self.player_volume };
             d.set_audio_gain(gain);
-            d.set_zero_copy(self.player_zc_supported.load(Ordering::Acquire));
             d.set_playing(true);
         }
         if let Some(old) = self.decoder.take() {
@@ -1548,9 +1600,6 @@ impl RewindUiState {
     }
 
     pub fn close_clip_modal(&mut self) {
-        if self.selected_clip_id.is_some() {
-            self.send_async(IpcRequest::SetPlaybackPause(false));
-        }
         self.selected_clip_id = None;
         self.export_preset_menu_clip = None;
         self.last_player_frame = None;
@@ -1635,24 +1684,112 @@ impl RewindUiState {
         }
     }
 
+    pub fn preload_background_sync(&mut self, ctx: &egui::Context, win_w: f32) {
+        if let Some(vp) = bg_video_path_from(&self.snapshot.config.background_image_path) {
+            let blur_px = self.snapshot.config.background_blur.min(40);
+            let max_w = bg_video_target_width(ctx, blur_px, win_w);
+            self.bg_video_path = Some(vp.clone());
+            self.bg_video_w = max_w;
+            self.bg_video_blur = blur_px;
+            self.bg_video_seq = 0;
+            if let Ok(d) = rewind::player::BgVideoDecoder::open(Path::new(&vp), max_w, blur_px) {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < deadline {
+                    if let Some((seq, w, h, rgba)) = d.take_frame() {
+                        if let Some(rgb) = self.apply_bg_video_frame(ctx, seq, w, h, rgba) {
+                            if self.snapshot.config.auto_adjust_palette {
+                                self.snapshot.config.custom_accent_rgb = Some(rgb);
+                            }
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                self.bg_video = Some(d);
+            }
+            return;
+        }
+        let path = self.snapshot.config.background_image_path.clone();
+        let blur = self.snapshot.config.background_blur.min(40);
+        if path.is_empty() || !Path::new(&path).exists() {
+            return;
+        }
+        if let Some((color_img, accent_rgb, ambient)) =
+            decode_background_image(Path::new(&path), blur)
+        {
+            self.bg_cache_key = Some((path, blur));
+            self.bg_texture = Some(ctx.load_texture(
+                "custom_user_bg",
+                color_img,
+                TextureOptions::LINEAR,
+            ));
+            self.bg_ambient_tint = Some(ambient);
+            if self.snapshot.config.auto_adjust_palette {
+                self.snapshot.config.custom_accent_rgb = Some(accent_rgb);
+            }
+        }
+    }
+
+    fn apply_bg_video_frame(
+        &mut self,
+        ctx: &egui::Context,
+        seq: u64,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+    ) -> Option<[u8; 3]> {
+        let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if seq == self.bg_video_seq || w <= 1 || h <= 1 || rgba.len() < need {
+            return None;
+        }
+        let mut out_rgb = None;
+        self.bg_video_seq = seq;
+        let want_sample = !self.bg_video_accent_done
+            || (self.snapshot.config.auto_adjust_palette
+                && self.snapshot.config.custom_accent_rgb.is_none());
+        if want_sample {
+            self.bg_video_accent_done = true;
+            let sw = 96_u32;
+            let sh = 54_u32;
+            let mut small = image::RgbaImage::new(sw, sh);
+            for sy in 0..sh {
+                let py = (sy * h / sh) as usize;
+                for sx in 0..sw {
+                    let px = ((py * w as usize) + (sx * w / sw) as usize) * 4;
+                    if px + 3 < rgba.len() {
+                        small.put_pixel(
+                            sx,
+                            sy,
+                            image::Rgba([rgba[px], rgba[px + 1], rgba[px + 2], rgba[px + 3]]),
+                        );
+                    }
+                }
+            }
+            let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&small);
+            self.bg_ambient_tint = Some(ambient);
+            out_rgb = Some(accent_rgb);
+        }
+        let size = [w as usize, h as usize];
+        let img = ColorImage::from_rgba_unmultiplied(size, &rgba);
+        match self.bg_texture.as_mut() {
+            Some(t) if t.size() == size => t.set(img, TextureOptions::LINEAR),
+            _ => {
+                self.bg_texture = Some(ctx.load_texture(
+                    "custom_user_bg",
+                    img,
+                    TextureOptions::LINEAR,
+                ))
+            }
+        }
+        out_rgb
+    }
+
     pub fn ensure_background_loaded(&mut self, ctx: &egui::Context) -> Option<[u8; 3]> {
         if let Some(vp) = bg_video_path_from(&self.snapshot.config.background_image_path) {
             self.bg_cache_key = None;
             self.bg_inflight_key = None;
-            const BG_SHARP_MIN_W: u32 = 512;
-            const BG_SHARP_MAX_W: u32 = 960;
-            const BG_BLUR_W: u32 = 640;
-            const BG_BLUR_STRONG_W: u32 = 420;
             let blur_px = self.snapshot.config.background_blur.min(40);
-            let win_w = ctx.screen_rect().width() * ctx.pixels_per_point();
-            let max_w = if blur_px == 0 {
-                (((win_w * 0.75) as u32).max(BG_SHARP_MIN_W) / 64 * 64)
-                    .clamp(BG_SHARP_MIN_W, BG_SHARP_MAX_W)
-            } else if blur_px <= 10 {
-                BG_BLUR_W
-            } else {
-                BG_BLUR_STRONG_W
-            };
+            let max_w = bg_video_target_width(ctx, blur_px, 1280.0);
             let path_changed = self.bg_video_path.as_deref() != Some(vp.as_str());
             let look_changed =
                 path_changed || self.bg_video_w != max_w || self.bg_video_blur != blur_px;
@@ -1690,47 +1827,7 @@ impl RewindUiState {
             let mut out_rgb: Option<[u8; 3]> = None;
             let frame = self.bg_video.as_ref().and_then(|d| d.take_frame());
             if let Some((seq, w, h, rgba)) = frame {
-                let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-                if seq != self.bg_video_seq && w > 1 && h > 1 && rgba.len() >= need {
-                    self.bg_video_seq = seq;
-                    let want_sample = !self.bg_video_accent_done
-                        || (self.snapshot.config.auto_adjust_palette
-                            && self.snapshot.config.custom_accent_rgb.is_none());
-                    if want_sample {
-                        self.bg_video_accent_done = true;
-                        let sw = 96_u32;
-                        let sh = 54_u32;
-                        let mut small = image::RgbaImage::new(sw, sh);
-                        for sy in 0..sh {
-                            let py = (sy * h / sh) as usize;
-                            for sx in 0..sw {
-                                let px = ((py * w as usize) + (sx * w / sw) as usize) * 4;
-                                if px + 3 < rgba.len() {
-                                    small.put_pixel(
-                                        sx,
-                                        sy,
-                                        image::Rgba([rgba[px], rgba[px + 1], rgba[px + 2], rgba[px + 3]]),
-                                    );
-                                }
-                            }
-                        }
-                        let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&small);
-                        self.bg_ambient_tint = Some(ambient);
-                        out_rgb = Some(accent_rgb);
-                    }
-                    let size = [w as usize, h as usize];
-                    let img = ColorImage::from_rgba_unmultiplied(size, &rgba);
-                    match self.bg_texture.as_mut() {
-                        Some(t) if t.size() == size => t.set(img, TextureOptions::LINEAR),
-                        _ => {
-                            self.bg_texture = Some(ctx.load_texture(
-                                "custom_user_bg",
-                                img,
-                                TextureOptions::LINEAR,
-                            ))
-                        }
-                    }
-                }
+                out_rgb = self.apply_bg_video_frame(ctx, seq, w, h, rgba);
             }
             let live = self
                 .bg_video
@@ -1844,30 +1941,7 @@ impl RewindUiState {
         let tx = self.bg_tx.clone();
         let ctx_bg = ctx.clone();
         thread::spawn(move || {
-            let decoded = image::ImageReader::open(Path::new(&wanted.0))
-                .ok()
-                .and_then(|r| r.with_guessed_format().ok())
-                .and_then(|r| r.decode().ok())
-                .map(|dyn_img| {
-                    let sample_rgba = dyn_img
-                        .resize_exact(256, 144, FilterType::Triangle)
-                        .to_rgba8();
-                    let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&sample_rgba);
-                    let display_rgba = if wanted.1 == 0 {
-                        if dyn_img.width() > 1600 || dyn_img.height() > 900 {
-                            dyn_img.resize(1600, 900, FilterType::Triangle).to_rgba8()
-                        } else {
-                            dyn_img.to_rgba8()
-                        }
-                    } else {
-                        let (mw, mh) = if wanted.1 <= 10 { (640, 360) } else { (420, 236) };
-                        let scaled = dyn_img.resize(mw, mh, FilterType::Triangle).to_rgba8();
-                        image::imageops::blur(&scaled, (wanted.1 as f32) * 0.45)
-                    };
-                    let size = [display_rgba.width() as usize, display_rgba.height() as usize];
-                    let color_img = ColorImage::from_rgba_unmultiplied(size, display_rgba.as_raw());
-                    (color_img, accent_rgb, ambient)
-                });
+            let decoded = decode_background_image(Path::new(&wanted.0), wanted.1);
             let _ = tx.send((wanted, decoded));
             ctx_bg.request_repaint();
         });

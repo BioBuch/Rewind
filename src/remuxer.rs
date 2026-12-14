@@ -172,7 +172,7 @@ pub fn mux_packets_to_mp4(
             ((vp.pts_100ns - v_start).max(0) + vp.duration_100ns.max(50_000)) as u64
         };
         let target_ticks =
-            ((next_end_rel_100ns as u128 * video_timescale as u128) / 10_000_000) as u64;
+            ((next_end_rel_100ns as u128 * video_timescale as u128 + 5_000_000) / 10_000_000) as u64;
         let ticks = target_ticks
             .saturating_sub(prev_vid_ticks)
             .max(1)
@@ -2589,5 +2589,33 @@ mod tests {
 
         let fixed = ensure_video_stsd_pasp(&without_pasp);
         assert_eq!(fixed, with_pasp);
+    }
+
+    #[test]
+    fn remux_120fps_cfr_timestamps_produce_exact_750_tick_stts() {
+        let mut pkts = Vec::with_capacity(120);
+        for i in 0..120_i64 {
+            let pts = ((i as i128 * 10_000_000) / 120) as i64;
+            pkts.push(EncodedPacket {
+                track: PacketTrack::Video,
+                pts_100ns: pts,
+                dts_100ns: pts,
+                duration_100ns: 83_333,
+                is_idr_keyframe: i == 0,
+                data: vec![0, 0, 0, 1, 0x65, 0x88].into(),
+            });
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_remux_120_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("cfr120.mp4");
+        mux_packets_to_mp4(&out, &pkts, 1920, 1080, 120, VideoCodec::H264, false)
+            .expect("mux_packets_to_mp4");
+        let meta = probe_mp4_metadata(&out).expect("probe_mp4_metadata");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(meta.fps, 120);
+        assert!((meta.duration_secs - 1.0).abs() < 0.002, "dur={}", meta.duration_secs);
     }
 }

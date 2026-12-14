@@ -7,6 +7,7 @@ use rewind::player::ZeroCopyFrame;
 
 const GL_TEXTURE_2D: u32 = 0x0DE1;
 const WGL_ACCESS_READ_ONLY_NV: u32 = 0x0000;
+pub const DXGI_VENDOR_AMD: u32 = 0x1002;
 
 type FnWglDxOpenDeviceNv = unsafe extern "system" fn(*mut c_void) -> isize;
 type FnWglDxCloseDeviceNv = unsafe extern "system" fn(isize) -> i32;
@@ -15,10 +16,77 @@ type FnWglDxRegisterObjectNv =
 type FnWglDxUnregisterObjectNv = unsafe extern "system" fn(isize, isize) -> i32;
 type FnWglDxLockObjectsNv = unsafe extern "system" fn(isize, i32, *mut isize) -> i32;
 type FnWglDxUnlockObjectsNv = unsafe extern "system" fn(isize, i32, *mut isize) -> i32;
+type FnWglGetExtensionsStringArb = unsafe extern "system" fn(isize) -> *const i8;
+type FnWglGetExtensionsStringExt = unsafe extern "system" fn() -> *const i8;
 
 #[link(name = "opengl32")]
 extern "system" {
     fn wglGetProcAddress(name: *const i8) -> *const c_void;
+    fn wglGetCurrentDC() -> isize;
+}
+
+fn is_valid_wgl_proc(p: *const c_void) -> bool {
+    !p.is_null() && (p as usize) > 3 && (p as isize) != -1
+}
+
+unsafe fn has_wgl_dx_interop2_extension() -> bool {
+    let p_arb = wglGetProcAddress(c"wglGetExtensionsStringARB".as_ptr());
+    if is_valid_wgl_proc(p_arb) {
+        let hdc = wglGetCurrentDC();
+        if hdc != 0 {
+            let get_ext: FnWglGetExtensionsStringArb = std::mem::transmute(p_arb);
+            let s = get_ext(hdc);
+            if !s.is_null() {
+                return std::ffi::CStr::from_ptr(s)
+                    .to_string_lossy()
+                    .split_ascii_whitespace()
+                    .any(|t| t == "WGL_NV_DX_interop2");
+            }
+        }
+    }
+    let p_ext = wglGetProcAddress(c"wglGetExtensionsStringEXT".as_ptr());
+    if is_valid_wgl_proc(p_ext) {
+        let get_ext: FnWglGetExtensionsStringExt = std::mem::transmute(p_ext);
+        let s = get_ext();
+        if !s.is_null() {
+            return std::ffi::CStr::from_ptr(s)
+                .to_string_lossy()
+                .split_ascii_whitespace()
+                .any(|t| t == "WGL_NV_DX_interop2");
+        }
+    }
+    true
+}
+
+pub fn is_vendor_allowlisted(
+    gl_vendor: &str,
+    gl_renderer: &str,
+    dxgi_vendor_id: Option<u32>,
+) -> bool {
+    let v = gl_vendor.to_ascii_lowercase();
+    let r = gl_renderer.to_ascii_lowercase();
+    let combined = format!("{v} {r}");
+    if combined.contains("nvidia")
+        || combined.contains("intel")
+        || combined.contains("microsoft")
+        || combined.contains("llvmpipe")
+        || combined.contains("swiftshader")
+        || combined.contains("gdi generic")
+        || combined.contains("mesa")
+    {
+        return false;
+    }
+    let gl_is_amd = combined.contains("amd")
+        || combined.contains("radeon")
+        || v.contains("ati technologies")
+        || v == "ati";
+    if !gl_is_amd {
+        return false;
+    }
+    match dxgi_vendor_id {
+        Some(vid) => vid == DXGI_VENDOR_AMD,
+        None => true,
+    }
 }
 
 struct WglDxFns {
@@ -33,10 +101,10 @@ struct WglDxFns {
 unsafe fn load_wgl_dx_fns() -> Option<WglDxFns> {
     let get = |name: &[u8]| -> Option<*const c_void> {
         let p = wglGetProcAddress(name.as_ptr() as *const i8);
-        if p.is_null() {
-            None
-        } else {
+        if is_valid_wgl_proc(p) {
             Some(p)
+        } else {
+            None
         }
     };
     Some(WglDxFns {
@@ -87,9 +155,37 @@ unsafe impl Send for InteropState {}
 
 static INTEROP: OnceLock<Mutex<Option<InteropState>>> = OnceLock::new();
 static HAS_ACTIVE_RING: AtomicBool = AtomicBool::new(false);
+static INTEROP_DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn has_active_ring() -> bool {
     HAS_ACTIVE_RING.load(Ordering::Acquire)
+}
+
+pub fn probe_support(gl: &glow::Context) -> bool {
+    let (vendor, renderer, ext_ok, fns_ok) = unsafe {
+        (
+            gl.get_parameter_string(glow::VENDOR),
+            gl.get_parameter_string(glow::RENDERER),
+            has_wgl_dx_interop2_extension(),
+            load_wgl_dx_fns().is_some(),
+        )
+    };
+    let ok = is_vendor_allowlisted(&vendor, &renderer, None) && ext_ok && fns_ok;
+    if ok {
+        rewind::log::info(
+            "gl_interop",
+            &format!("Zero-copy DX11/GL interop enabled (vendor={vendor}, renderer={renderer})"),
+        );
+    } else {
+        INTEROP_DISABLED.store(true, Ordering::Release);
+        rewind::log::info(
+            "gl_interop",
+            &format!(
+                "Zero-copy DX11/GL interop disabled, using DXVA staging (vendor={vendor}, renderer={renderer}, ext_ok={ext_ok}, fns_ok={fns_ok})"
+            ),
+        );
+    }
+    ok
 }
 
 fn state_mutex() -> &'static Mutex<Option<InteropState>> {
@@ -182,8 +278,12 @@ unsafe fn ensure_ring_ready(
     guard: &mut Option<InteropState>,
     frame: &ZeroCopyFrame,
 ) -> bool {
+    if INTEROP_DISABLED.load(Ordering::Acquire) {
+        return false;
+    }
     if guard.is_none() {
         let Some(fns) = load_wgl_dx_fns() else {
+            INTEROP_DISABLED.store(true, Ordering::Release);
             return false;
         };
         *guard = Some(InteropState {
@@ -222,16 +322,33 @@ unsafe fn ensure_ring_ready(
         }
     }
     if st.device_gen != frame.device_gen || st.h_dev == 0 {
+        let vendor = gl.get_parameter_string(glow::VENDOR);
+        let renderer = gl.get_parameter_string(glow::RENDERER);
+        if !is_vendor_allowlisted(&vendor, &renderer, Some(frame.adapter_vendor_id)) {
+            rewind::log::info(
+                "gl_interop",
+                &format!(
+                    "Zero-copy DX11/GL interop disabled due to adapter mismatch (gl_vendor={vendor}, dxgi_vendor=0x{:04X})",
+                    frame.adapter_vendor_id
+                ),
+            );
+            st.failed = true;
+            INTEROP_DISABLED.store(true, Ordering::Release);
+            return false;
+        }
+        let _dx = rewind::player::dx_interop_lock();
         release_entries(gl, st);
         let h_dev = (st.fns.open_device)(frame.device_raw as *mut c_void);
         if h_dev == 0 {
             st.failed = true;
+            INTEROP_DISABLED.store(true, Ordering::Release);
             return false;
         }
         st.device_gen = frame.device_gen;
         st.h_dev = h_dev;
     }
     if st.ring_gen != frame.ring_gen {
+        let _dx = rewind::player::dx_interop_lock();
         release_ring_only(gl, st);
         st._keep_frame = Some(frame.clone());
         st.ring_gen = frame.ring_gen;
@@ -242,6 +359,7 @@ unsafe fn ensure_ring_ready(
             let Ok(gl_tex) = gl.create_texture() else {
                 release_ring_only(gl, st);
                 st.failed = true;
+                INTEROP_DISABLED.store(true, Ordering::Release);
                 return false;
             };
             let h_obj = (st.fns.register_object)(
@@ -255,6 +373,7 @@ unsafe fn ensure_ring_ready(
                 gl.delete_texture(gl_tex);
                 release_ring_only(gl, st);
                 st.failed = true;
+                INTEROP_DISABLED.store(true, Ordering::Release);
                 return false;
             }
             st.entries.push(RegisteredTex {
@@ -280,6 +399,7 @@ pub fn prewarm_ring(gl: &glow::Context, frame: &ZeroCopyFrame) -> bool {
 pub fn release_ring_keep_device(gl: &glow::Context) {
     if let Ok(mut guard) = state_mutex().lock() {
         if let Some(st) = guard.as_mut() {
+            let _dx = rewind::player::dx_interop_lock();
             unsafe {
                 release_ring_only(gl, st);
             }
@@ -309,9 +429,13 @@ pub fn paint_dx11_frame(
             return false;
         };
 
+        frame.mark_displayed();
+        let _dx = rewind::player::dx_interop_lock();
         let mut h_obj = st.entries[idx].h_obj;
         let gl_tex = st.entries[idx].gl_tex;
         if (st.fns.lock_objects)(st.h_dev, 1, &mut h_obj) == 0 {
+            st.failed = true;
+            INTEROP_DISABLED.store(true, Ordering::Release);
             return false;
         }
 
@@ -355,6 +479,7 @@ pub fn paint_dx11_frame(
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.use_program(None);
         gl.enable(glow::BLEND);
+        gl.flush();
 
         let _ = (st.fns.unlock_objects)(st.h_dev, 1, &mut h_obj);
         true
@@ -364,6 +489,7 @@ pub fn paint_dx11_frame(
 pub fn cleanup(gl: &glow::Context) {
     if let Ok(mut guard) = state_mutex().lock() {
         if let Some(st) = guard.as_mut() {
+            let _dx = rewind::player::dx_interop_lock();
             unsafe {
                 release_entries(gl, st);
                 if let Some(p) = st.program.take() {
@@ -374,5 +500,69 @@ pub fn cleanup(gl: &glow::Context) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_vendor_allowlisted, DXGI_VENDOR_AMD};
+
+    #[test]
+    fn vendor_allowlist_blocks_nvidia_intel_and_software() {
+        assert!(!is_vendor_allowlisted(
+            "NVIDIA Corporation",
+            "NVIDIA GeForce RTX 4070/PCIe/SSE2",
+            None
+        ));
+        assert!(!is_vendor_allowlisted(
+            "NVIDIA Corporation",
+            "NVIDIA GeForce RTX 4070/PCIe/SSE2",
+            Some(0x10DE)
+        ));
+        assert!(!is_vendor_allowlisted(
+            "NVIDIA Corporation",
+            "NVIDIA GeForce RTX 4070/PCIe/SSE2",
+            Some(DXGI_VENDOR_AMD)
+        ));
+        assert!(!is_vendor_allowlisted(
+            "Intel",
+            "Intel(R) UHD Graphics 770",
+            None
+        ));
+        assert!(!is_vendor_allowlisted(
+            "Intel",
+            "Intel(R) UHD Graphics 770",
+            Some(0x8086)
+        ));
+        assert!(!is_vendor_allowlisted(
+            "Microsoft Corporation",
+            "GDI Generic",
+            None
+        ));
+        assert!(!is_vendor_allowlisted("Mesa", "llvmpipe", None));
+    }
+
+    #[test]
+    fn vendor_allowlist_permits_only_same_adapter_amd() {
+        assert!(is_vendor_allowlisted(
+            "ATI Technologies Inc.",
+            "AMD Radeon RX 580 Series",
+            None
+        ));
+        assert!(is_vendor_allowlisted(
+            "ATI Technologies Inc.",
+            "AMD Radeon RX 580 Series",
+            Some(DXGI_VENDOR_AMD)
+        ));
+        assert!(!is_vendor_allowlisted(
+            "ATI Technologies Inc.",
+            "AMD Radeon(TM) Graphics",
+            Some(0x10DE)
+        ));
+        assert!(!is_vendor_allowlisted(
+            "ATI Technologies Inc.",
+            "AMD Radeon RX 580 Series",
+            Some(0)
+        ));
     }
 }

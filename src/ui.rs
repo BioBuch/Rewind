@@ -6958,9 +6958,7 @@ fn render_settings_sidebar_medal(ui: &mut Ui, state: &mut RewindUiState) {
                     Color32::from_rgb(0x28, 0x28, 0x29),
                 );
             }
-            let fg_col = if active {
-                MEDAL_PRIMARY
-            } else if resp.hovered() {
+            let fg_col = if active || resp.hovered() {
                 MEDAL_PRIMARY
             } else {
                 MEDAL_TOP_SECONDARY
@@ -12050,10 +12048,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         true,
                         None,
                         Some(side_w),
-                    ) {
-                        if copy_file_to_clipboard(&clip.file_path) {
-                            state.status_banner = Some(("Copied video file to clipboard".to_owned(), now_secs));
-                        }
+                    ) && copy_file_to_clipboard(&clip.file_path) {
+                        state.status_banner = Some(("Copied video file to clipboard".to_owned(), now_secs));
                     }
                 });
 

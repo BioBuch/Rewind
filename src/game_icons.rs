@@ -560,8 +560,8 @@ fn extract_exe_icon_64(exe: &Path) -> Option<image::RgbaImage> {
         if lines == 0 {
             return None;
         }
-        let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
-        for px in bgra.chunks_exact_mut(4) {
+        let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+        for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if !has_alpha {
                 px[3] = 255;

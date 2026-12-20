@@ -1066,7 +1066,7 @@ fn ebml_slice_size(buf: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
-fn unpack_mkv_lacing<'a>(payload: &'a [u8], lacing: u8) -> Vec<&'a [u8]> {
+fn unpack_mkv_lacing(payload: &[u8], lacing: u8) -> Vec<&[u8]> {
     if lacing == 0 || payload.is_empty() {
         return vec![payload];
     }

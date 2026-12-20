@@ -415,6 +415,25 @@ impl EcoMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiTheme {
+    #[default]
+    Rewind,
+    #[serde(alias = "Normal", alias = "normal")]
+    Medal,
+}
+
+impl UiTheme {
+    pub const ALL: [UiTheme; 2] = [UiTheme::Rewind, UiTheme::Medal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rewind => "Rewind",
+            Self::Medal => "Medal",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -482,6 +501,8 @@ pub struct AppConfig {
     pub background_brightness: u32,
     pub auto_adjust_palette: bool,
     pub custom_accent_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub medal_accent_rgb: Option<[u8; 3]>,
     pub steamgriddb_api_key: String,
     pub custom_games: Vec<String>,
     pub ignored_games: Vec<String>,
@@ -532,6 +553,8 @@ pub struct AppConfig {
     pub eco_mode: EcoMode,
     #[serde(default)]
     pub h264_120fps_ok: bool,
+    #[serde(default)]
+    pub ui_theme: UiTheme,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -607,6 +630,7 @@ impl Default for AppConfig {
             background_brightness: 55,
             auto_adjust_palette: true,
             custom_accent_rgb: None,
+            medal_accent_rgb: None,
             steamgriddb_api_key: String::new(),
             custom_games: Vec::new(),
             ignored_games: Vec::new(),
@@ -634,6 +658,7 @@ impl Default for AppConfig {
             custom_export_cap_mb: default_custom_export_cap_mb(),
             eco_mode: EcoMode::Auto,
             h264_120fps_ok: false,
+            ui_theme: UiTheme::Rewind,
         }
     }
 }
@@ -689,6 +714,11 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     }
     if cfg.discord_app_id.trim().is_empty() {
         cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
+    }
+    if cfg.hotkey_toggle_recording.trim().is_empty()
+        || cfg.hotkey_toggle_recording.eq_ignore_ascii_case("none")
+    {
+        cfg.hotkey_toggle_recording = default_hotkey_toggle_recording();
     }
     if cfg.clips_folder.trim().is_empty() {
         cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
@@ -899,7 +929,7 @@ impl AppConfig {
         let audio_mb = (self.total_replay_window_secs() as u64 * 384) / 1024;
         let headroom_pct = match self.rate_control {
             RateControl::Cqp => 300,
-            RateControl::Cbr => 125,
+            RateControl::Cbr => 180,
         };
         let with_headroom = (clip_mb.saturating_mul(headroom_pct) / 100) + audio_mb + 16;
         with_headroom.clamp(48, 4096) as usize * 1024 * 1024
@@ -979,10 +1009,32 @@ impl AppConfig {
     }
 
     pub fn effective_accent_color(&self) -> Color32 {
+        if self.ui_theme == UiTheme::Medal {
+            if let Some([r, g, b]) = self.medal_accent_rgb {
+                return Color32::from_rgb(r, g, b);
+            }
+            return Color32::from_rgb(0xFF, 0xFF, 0xFF);
+        }
         if let Some([r, g, b]) = self.custom_accent_rgb {
             return Color32::from_rgb(r, g, b);
         }
         self.accent_color.color()
+    }
+
+    pub fn theme_accent_rgb(&self) -> Option<[u8; 3]> {
+        if self.ui_theme == UiTheme::Medal {
+            self.medal_accent_rgb
+        } else {
+            self.custom_accent_rgb
+        }
+    }
+
+    pub fn set_theme_accent_rgb(&mut self, rgb: Option<[u8; 3]>) {
+        if self.ui_theme == UiTheme::Medal {
+            self.medal_accent_rgb = rgb;
+        } else {
+            self.custom_accent_rgb = rgb;
+        }
     }
 }
 
@@ -1126,5 +1178,77 @@ mod tests {
         let cfg: AppConfig = toml::from_str("").expect("empty toml is a valid config");
         assert_eq!(cfg.last_export_preset, "discord");
         assert_eq!(cfg.custom_export_cap_mb, DEFAULT_CUSTOM_EXPORT_CAP_MB);
+    }
+
+    #[test]
+    fn ui_theme_defaults_to_rewind_and_round_trips() {
+        assert_eq!(UiTheme::default(), UiTheme::Rewind);
+        assert_eq!(UiTheme::ALL[0], UiTheme::Rewind);
+        assert_eq!(AppConfig::default().ui_theme, UiTheme::Rewind);
+
+        let cfg = AppConfig {
+            ui_theme: UiTheme::Medal,
+            ..AppConfig::default()
+        };
+
+        let toml_txt = toml::to_string_pretty(&cfg).expect("serialize toml");
+        let back_toml: AppConfig = toml::from_str(&toml_txt).expect("parse toml");
+        assert_eq!(back_toml.ui_theme, UiTheme::Medal);
+        assert!(toml_txt.contains("Medal"));
+
+        let json_txt = serde_json::to_string(&cfg).expect("serialize json");
+        let back_json: AppConfig = serde_json::from_str(&json_txt).expect("parse json");
+        assert_eq!(back_json.ui_theme, UiTheme::Medal);
+        assert!(json_txt.contains("\"Medal\""));
+
+        let legacy_toml: AppConfig = toml::from_str("").expect("legacy toml");
+        assert_eq!(legacy_toml.ui_theme, UiTheme::Rewind);
+        let legacy_json: AppConfig = serde_json::from_str("{}").expect("legacy json");
+        assert_eq!(legacy_json.ui_theme, UiTheme::Rewind);
+    }
+
+    #[test]
+    fn medal_theme_accepts_legacy_normal_aliases() {
+        assert_eq!(UiTheme::ALL, [UiTheme::Rewind, UiTheme::Medal]);
+        assert_eq!(UiTheme::Rewind.label(), "Rewind");
+        assert_eq!(UiTheme::Medal.label(), "Medal");
+        assert_eq!(serde_json::from_str::<UiTheme>("\"Normal\"").unwrap(), UiTheme::Medal);
+        assert_eq!(serde_json::from_str::<UiTheme>("\"normal\"").unwrap(), UiTheme::Medal);
+        assert_eq!(serde_json::from_str::<UiTheme>("\"Medal\"").unwrap(), UiTheme::Medal);
+        assert_eq!(serde_json::from_str::<UiTheme>("\"Rewind\"").unwrap(), UiTheme::Rewind);
+        assert_eq!(serde_json::to_string(&UiTheme::Medal).unwrap(), "\"Medal\"");
+
+        let legacy_json: AppConfig =
+            serde_json::from_str("{\"ui_theme\":\"Normal\"}").expect("legacy json Normal");
+        assert_eq!(legacy_json.ui_theme, UiTheme::Medal);
+        let legacy_json_lower: AppConfig =
+            serde_json::from_str("{\"ui_theme\":\"normal\"}").expect("legacy json normal");
+        assert_eq!(legacy_json_lower.ui_theme, UiTheme::Medal);
+        let legacy_toml: AppConfig =
+            toml::from_str("ui_theme = \"Normal\"").expect("legacy toml Normal");
+        assert_eq!(legacy_toml.ui_theme, UiTheme::Medal);
+        let legacy_toml_lower: AppConfig =
+            toml::from_str("ui_theme = \"normal\"").expect("legacy toml normal");
+        assert_eq!(legacy_toml_lower.ui_theme, UiTheme::Medal);
+        let medal_toml: AppConfig =
+            toml::from_str("ui_theme = \"Medal\"").expect("toml Medal");
+        assert_eq!(medal_toml.ui_theme, UiTheme::Medal);
+    }
+
+    #[test]
+    fn medal_accent_defaults_white_and_accepts_override() {
+        let mut cfg = AppConfig {
+            ui_theme: UiTheme::Medal,
+            ..AppConfig::default()
+        };
+        assert_eq!(cfg.effective_accent_color(), Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        cfg.set_theme_accent_rgb(Some([16, 185, 129]));
+        assert_eq!(cfg.effective_accent_color(), Color32::from_rgb(16, 185, 129));
+        assert_eq!(cfg.custom_accent_rgb, None);
+        cfg.ui_theme = UiTheme::Rewind;
+        assert_eq!(cfg.effective_accent_color(), AccentColor::Blue.color());
+        cfg.set_theme_accent_rgb(Some([1, 2, 3]));
+        assert_eq!(cfg.medal_accent_rgb, Some([16, 185, 129]));
+        assert_eq!(cfg.custom_accent_rgb, Some([1, 2, 3]));
     }
 }

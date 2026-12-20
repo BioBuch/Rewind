@@ -2,19 +2,19 @@
 name: Rewind
 description: Local-only Windows 11 instant-replay clipper and gameplay recorder
 colors:
-  bar-bg: "#0e0e11"
-  sidebar-bg: "#0d0d10"
-  card-bg: "#141418"
-  card-hover: "#1c1c21"
-  pill-bg: "#18181c"
-  popover-bg: "#141418"
-  icon-box-bg: "#242428"
-  divider: "#222226"
-  track-bg: "#2a2a2e"
-  nav-hover-bg: "#202024"
-  text-primary: "#eef2f8"
-  text-muted: "#8691a5"
-  text-dim: "#7a869a"
+  bar-bg: "#0d0d10"
+  sidebar-bg: "#0b0b0e"
+  card-bg: "#131317"
+  card-hover: "#1a1a20"
+  pill-bg: "#16161b"
+  popover-bg: "#131317"
+  icon-box-bg: "#1d1d24"
+  divider: "rgba(255,255,255,0.06)"
+  track-bg: "#27272e"
+  nav-hover-bg: "rgba(255,255,255,0.06)"
+  text-primary: "#f4f4f6"
+  text-muted: "#a1a1aa"
+  text-dim: "#8a8a94"
   replay-green: "#34d399"
   star-gold: "#facc15"
 typography:
@@ -35,9 +35,9 @@ typography:
     lineHeight: 1.3
 rounded:
   sm: "6px"
-  pill: "7px"
+  pill: "8px"
   card: "10px"
-  modal: "18px"
+  modal: "12px"
   full: "9999px"
 spacing:
   xs: "4px"
@@ -68,8 +68,8 @@ Rewind (`rewind.exe`) is a native Windows 11 `eframe`/`egui` desktop clipper ope
 
 ## Colors
 
-- **Surfaces**: Deep neutral charcoal hierarchy (`bar-bg` `#0e0e11`, `sidebar-bg` `#0d0d10`, `card-bg` `#141418`, `card-hover` `#1c1c21`). When a custom wallpaper or ambient theme is active, `UiPalette::from_ambient` derives translucent surfaces from the wallpaper's ambient color with a radial `THEME_SWEEP` transition.
-- **Text**: `text-primary` (`#eef2f8`) for headings, active labels, and clip titles; `text-muted` (`#8691a5`) for metadata and descriptions; `text-dim` (`#7a869a`) for secondary readouts like storage capacity.
+- **Surfaces**: Deep neutral obsidian & graphite hierarchy (`bar-bg` `#0d0d10`, `sidebar-bg` `#0b0b0e`, `card-bg` `#131317`, `card-hover` `#1a1a20`) with crisp 1px translucent white hairlines (`rgba(255,255,255,0.08)` idle, `0.18` hover). When a custom wallpaper or ambient theme is active, `UiPalette::from_ambient` derives translucent surfaces from the wallpaper's ambient color with a radial `THEME_SWEEP` transition.
+- **Text**: Neutral alabaster/zinc hierarchy: `text-primary` (`#f4f4f6`) for headings, active labels, and clip titles (with `segoe_semibold` weight); `text-muted` (`#a1a1aa`) for metadata and descriptions; `text-dim` (`#8a8a94`, WCAG AA >= 4.5:1) for secondary readouts like storage capacity.
 - **Semantic Accents**: `replay-green` (`#34d399`) indicates active Instant Replay readiness; `star-gold` (`#facc15`) marks favorited clips; destructive actions use muted crimson fills with `#fca5a5` text. User-selected `AccentColor` drives active navigation highlights, toggles, and focus strokes, with automatic foreground contrast via `contrasting_fg` (`lum > 175` -> dark ink `#101216`, else `#ffffff`).
 
 ## Typography

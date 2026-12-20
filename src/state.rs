@@ -60,6 +60,7 @@ pub enum SortOrder {
     Newest,
     Oldest,
     Longest,
+    Largest,
 }
 
 impl SortOrder {
@@ -70,7 +71,34 @@ impl SortOrder {
             SortOrder::Newest => "Newest",
             SortOrder::Oldest => "Oldest",
             SortOrder::Longest => "Longest",
+            SortOrder::Largest => "Largest",
         }
+    }
+}
+
+fn sort_clip_refs(out: &mut Vec<&ClipRecord>, order: SortOrder) {
+    match order {
+        SortOrder::Newest => out.sort_by(|a, b| {
+            b.created_at_unix
+                .cmp(&a.created_at_unix)
+                .then_with(|| b.id.cmp(&a.id))
+        }),
+        SortOrder::Oldest => out.sort_by(|a, b| {
+            a.created_at_unix
+                .cmp(&b.created_at_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        SortOrder::Longest => out.sort_by(|a, b| {
+            b.duration_secs
+                .total_cmp(&a.duration_secs)
+                .then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
+        }),
+        SortOrder::Largest => out.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
+                .then_with(|| b.id.cmp(&a.id))
+        }),
     }
 }
 
@@ -378,6 +406,7 @@ pub struct RewindUiState {
     pub decoder: Option<VideoDecoder>,
     pub player_texture: Option<TextureHandle>,
     pub player_zero_copy: Option<rewind::player::ZeroCopyFrame>,
+    pub player_nv12: Option<rewind::player::Nv12Frame>,
     pub player_warmup_zc: Option<rewind::player::ZeroCopyFrame>,
     pub player_zc_supported: Arc<AtomicBool>,
     pub player_last_target_dims: (u32, u32),
@@ -391,6 +420,17 @@ pub struct RewindUiState {
     pub hover_preview_cache: VecDeque<(u32, TextureHandle)>,
     pub hover_preview_bucket: Option<(u32, f32)>,
     pub hover_preview_requested_at: f64,
+    pub card_hover_id: Option<i64>,
+    pub card_hover_since: f64,
+    pub card_preview: Option<rewind::player::PreviewPlaybackDecoder>,
+    pub card_preview_audio: Option<rewind::player::PreviewAudioPlayer>,
+    pub card_preview_path: Option<String>,
+    pub card_preview_tex: Option<(String, TextureHandle)>,
+    pub card_preview_muted: bool,
+    pub filmstrip_clip: Option<i64>,
+    pub filmstrip_path: Option<String>,
+    pub filmstrip_rx: Option<Receiver<(u32, u32, Vec<u8>)>>,
+    pub filmstrip_tex: Vec<TextureHandle>,
     pub player_playing: bool,
     pub player_pos_secs: f32,
     pub player_speed: f32,
@@ -444,6 +484,7 @@ pub struct RewindUiState {
     avatar_rx: Receiver<(String, Option<ColorImage>)>,
     avatar_tx: Sender<(String, Option<ColorImage>)>,
     pub game_icon_cache: HashMap<String, Option<TextureHandle>>,
+    pub game_icon_padded: HashSet<String>,
     game_icon_inflight: HashSet<String>,
     game_icon_rx: Receiver<(String, Option<ColorImage>)>,
     game_icon_tx: Sender<(String, Option<ColorImage>)>,
@@ -629,6 +670,7 @@ impl RewindUiState {
             decoder: None,
             player_texture: None,
             player_zero_copy: None,
+            player_nv12: None,
             player_warmup_zc: None,
             player_zc_supported: Arc::new(AtomicBool::new(true)),
             player_last_target_dims: (0, 0),
@@ -642,6 +684,17 @@ impl RewindUiState {
             hover_preview_cache: VecDeque::with_capacity(40),
             hover_preview_bucket: None,
             hover_preview_requested_at: 0.0,
+            card_hover_id: None,
+            card_hover_since: 0.0,
+            card_preview: None,
+            card_preview_audio: None,
+            card_preview_path: None,
+            card_preview_tex: None,
+            card_preview_muted: false,
+            filmstrip_clip: None,
+            filmstrip_path: None,
+            filmstrip_rx: None,
+            filmstrip_tex: Vec::new(),
             player_playing: false,
             player_pos_secs: 0.0,
             player_speed: 1.0,
@@ -695,6 +748,7 @@ impl RewindUiState {
             avatar_rx,
             avatar_tx,
             game_icon_cache: HashMap::new(),
+            game_icon_padded: HashSet::new(),
             game_icon_inflight: HashSet::new(),
             game_icon_rx,
             game_icon_tx,
@@ -919,12 +973,19 @@ impl RewindUiState {
         }
         while let Ok((game_name, img_opt)) = self.game_icon_rx.try_recv() {
             self.game_icon_inflight.remove(&game_name);
+            let needs_padding = img_opt.as_ref().is_some_and(game_icon_needs_padding);
+            if needs_padding {
+                self.game_icon_padded.insert(game_name.clone());
+            } else {
+                self.game_icon_padded.remove(&game_name);
+            }
             let tex = img_opt.map(|img| {
                 ctx.load_texture(format!("game_icon_{game_name}"), img, TextureOptions::LINEAR)
             });
             if self.game_icon_cache.len() >= 64 && !self.game_icon_cache.contains_key(&game_name) {
                 if let Some(old_k) = self.game_icon_cache.keys().next().cloned() {
                     self.game_icon_cache.remove(&old_k);
+                    self.game_icon_padded.remove(&old_k);
                 }
             }
             self.game_icon_cache.insert(game_name, tex);
@@ -1477,23 +1538,7 @@ impl RewindUiState {
             })
             .collect();
 
-        match self.sort_order {
-            SortOrder::Newest => out.sort_by(|a, b| {
-                b.created_at_unix
-                    .cmp(&a.created_at_unix)
-                    .then_with(|| b.id.cmp(&a.id))
-            }),
-            SortOrder::Oldest => out.sort_by(|a, b| {
-                a.created_at_unix
-                    .cmp(&b.created_at_unix)
-                    .then_with(|| a.id.cmp(&b.id))
-            }),
-            SortOrder::Longest => out.sort_by(|a, b| {
-                b.duration_secs
-                    .total_cmp(&a.duration_secs)
-                    .then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
-            }),
-        }
+        sort_clip_refs(&mut out, self.sort_order);
         out
     }
 
@@ -1567,6 +1612,7 @@ impl RewindUiState {
         self.modal_fullscreen = false;
         self.player_texture = None;
         self.player_zero_copy = None;
+        self.player_nv12 = None;
         self.player_warmup_zc = None;
         self.player_last_target_dims = (0, 0);
         self.player_texture_nearest = false;
@@ -1574,6 +1620,12 @@ impl RewindUiState {
         self.player_ambient_tex = None;
         self.player_ambient_seq = 0;
         self.last_player_frame = None;
+        self.card_hover_id = None;
+        self.filmstrip_clip = None;
+        self.filmstrip_path = None;
+        self.filmstrip_rx = None;
+        self.filmstrip_tex.clear();
+        self.clear_card_preview();
         self.hover_preview_cache.clear();
         self.hover_preview_bucket = None;
         self.hover_preview_path = Some(clip.file_path.clone());
@@ -1604,6 +1656,7 @@ impl RewindUiState {
         self.export_preset_menu_clip = None;
         self.last_player_frame = None;
         self.player_zero_copy = None;
+        self.player_nv12 = None;
         self.player_warmup_zc = None;
         self.player_last_target_dims = (0, 0);
         self.hover_preview_cache.clear();
@@ -1698,7 +1751,7 @@ impl RewindUiState {
                     if let Some((seq, w, h, rgba)) = d.take_frame() {
                         if let Some(rgb) = self.apply_bg_video_frame(ctx, seq, w, h, rgba) {
                             if self.snapshot.config.auto_adjust_palette {
-                                self.snapshot.config.custom_accent_rgb = Some(rgb);
+                                self.snapshot.config.set_theme_accent_rgb(Some(rgb));
                             }
                         }
                         break;
@@ -1725,7 +1778,7 @@ impl RewindUiState {
             ));
             self.bg_ambient_tint = Some(ambient);
             if self.snapshot.config.auto_adjust_palette {
-                self.snapshot.config.custom_accent_rgb = Some(accent_rgb);
+                self.snapshot.config.set_theme_accent_rgb(Some(accent_rgb));
             }
         }
     }
@@ -2130,8 +2183,16 @@ impl RewindUiState {
         self.thumb_inflight.remove(thumb_path);
     }
 
+    pub fn clear_card_preview(&mut self) {
+        self.card_preview = None;
+        self.card_preview_audio = None;
+        self.card_preview_path = None;
+        self.card_preview_tex = None;
+    }
+
     pub fn clear_game_icon_cache(&mut self) {
         self.game_icon_cache.clear();
+        self.game_icon_padded.clear();
         self.game_icon_inflight.clear();
         self.game_cover_cache.clear();
         self.game_cover_inflight.clear();
@@ -2278,5 +2339,75 @@ fn empty_snapshot() -> DaemonSnapshot {
         recording_target_name: None,
         active_audio_apps: Vec::new(),
         voice_trigger_status: None,
+    }
+}
+
+fn game_icon_needs_padding(img: &ColorImage) -> bool {
+    let [w, h] = img.size;
+    if w == 0 || h == 0 || img.pixels.len() < w * h {
+        return false;
+    }
+    let probes = [
+        (0, 0),
+        (w - 1, 0),
+        (0, h - 1),
+        (w - 1, h - 1),
+        (w / 2, 0),
+        (w / 2, h - 1),
+        (0, h / 2),
+        (w - 1, h / 2),
+    ];
+    probes
+        .iter()
+        .any(|&(x, y)| img.pixels[y * w + x].a() < 200)
+}
+
+#[cfg(test)]
+mod medal_state_tests {
+    use super::*;
+
+    fn clip(id: i64, size_bytes: u64, duration_secs: f32, created_at_unix: i64) -> ClipRecord {
+        ClipRecord {
+            id,
+            file_path: format!("C:/clips/{id}.mp4"),
+            thumb_path: String::new(),
+            title: format!("Clip {id}"),
+            game: "Valorant".to_owned(),
+            duration_secs,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: "h264".to_owned(),
+            size_bytes,
+            created_at_unix,
+            favorite: false,
+            collection: None,
+        }
+    }
+
+    #[test]
+    fn largest_sorts_by_size_bytes_descending_with_newest_tiebreak() {
+        assert_eq!(SortOrder::Largest.label(), "Largest");
+        assert_eq!(SortOrder::ALL.len(), 3);
+        assert!(!SortOrder::ALL.contains(&SortOrder::Largest));
+        let clips = [
+            clip(1, 100, 30.0, 10),
+            clip(2, 500, 5.0, 20),
+            clip(3, 500, 30.0, 40),
+            clip(4, 900, 2.0, 5),
+        ];
+        let mut refs: Vec<&ClipRecord> = clips.iter().collect();
+        sort_clip_refs(&mut refs, SortOrder::Largest);
+        let ids: Vec<i64> = refs.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn padded_game_icon_detection_checks_outer_alpha() {
+        let opaque = ColorImage::new([8, 8], Color32::WHITE);
+        assert!(!game_icon_needs_padding(&opaque));
+        let mut transparent = ColorImage::new([8, 8], Color32::WHITE);
+        transparent.pixels[0] = Color32::TRANSPARENT;
+        assert!(game_icon_needs_padding(&transparent));
     }
 }

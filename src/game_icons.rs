@@ -365,3 +365,282 @@ pub fn fetch_and_cache_game_cover(game_name: &str, api_key: &str) -> Option<Path
     }
     save_png_atomic(&dyn_img, &cache_path)
 }
+
+fn exe_path_for_hwnd(hwnd: isize) -> Option<PathBuf> {
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0_u32;
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut buf = vec![0_u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+fn is_anti_cheat_or_helper_exe(path: &Path) -> bool {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    const SKIP: &[&str] = &[
+        "easyanticheat",
+        "eac_",
+        "battleye",
+        "beclient",
+        "beservice",
+        "vanguard",
+        "vgtray",
+        "gameguard",
+        "nprotect",
+        "xhunter",
+        "wellbia",
+        "ricochet",
+        "punkbuster",
+        "pbcl",
+        "pbsvc",
+        "crashreport",
+        "crashhandler",
+        "unins",
+        "setup",
+        "redist",
+        "vc_redist",
+        "dxsetup",
+        "bootstrapper",
+    ];
+    SKIP.iter().any(|k| stem.contains(k))
+}
+
+fn pick_real_game_exe(exe: &Path) -> PathBuf {
+    if !is_anti_cheat_or_helper_exe(exe) {
+        return exe.to_path_buf();
+    }
+    let mut best: Option<(u64, PathBuf)> = None;
+    let mut dirs = Vec::new();
+    if let Some(p) = exe.parent() {
+        dirs.push(p.to_path_buf());
+        if let Some(gp) = p.parent() {
+            dirs.push(gp.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                && !is_anti_cheat_or_helper_exe(&p)
+            {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if best.as_ref().is_none_or(|(b, _)| sz > *b) {
+                    best = Some((sz, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p).unwrap_or_else(|| exe.to_path_buf())
+}
+
+fn extract_exe_icon_64(exe: &Path) -> Option<image::RgbaImage> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::UI::Shell::{ExtractIconExW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+
+    let wide = crate::win_ffi::to_wide_null(&exe.to_string_lossy());
+    unsafe {
+        let mut hicon = HICON::default();
+        let count = ExtractIconExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            0,
+            Some(&mut hicon),
+            None,
+            1,
+        );
+        if count == 0 || hicon.is_invalid() {
+            let mut sfi = SHFILEINFOW::default();
+            let res = SHGetFileInfoW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                Default::default(),
+                Some(&mut sfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if res == 0 || sfi.hIcon.is_invalid() {
+                return None;
+            }
+            hicon = sfi.hIcon;
+        }
+
+        let mut ii = ICONINFO::default();
+        if GetIconInfo(hicon, &mut ii).is_err() {
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+        let bmp_h = if !ii.hbmColor.is_invalid() {
+            ii.hbmColor
+        } else {
+            ii.hbmMask
+        };
+        let mut bmp = BITMAP::default();
+        let got_obj = GetObjectW(
+            bmp_h,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut _ as *mut core::ffi::c_void),
+        );
+        if got_obj == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 || bmp.bmWidth > 512 || bmp.bmHeight > 512 {
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(ii.hbmColor);
+            }
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(ii.hbmMask);
+            }
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+        let w = bmp.bmWidth as u32;
+        let h = bmp.bmHeight as u32;
+        let hdc = CreateCompatibleDC(None);
+        let old = SelectObject(hdc, bmp_h);
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0_u8; (w * h * 4) as usize];
+        let lines = GetDIBits(
+            hdc,
+            bmp_h,
+            0,
+            h,
+            Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(hdc, old);
+        let _ = DeleteDC(hdc);
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(ii.hbmColor);
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(ii.hbmMask);
+        }
+        let _ = DestroyIcon(hicon);
+        if lines == 0 {
+            return None;
+        }
+        let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            if !has_alpha {
+                px[3] = 255;
+            }
+        }
+        let img = image::RgbaImage::from_raw(w, h, bgra)?;
+        Some(if w == 64 && h == 64 {
+            img
+        } else {
+            image::imageops::resize(&img, 64, 64, FilterType::Lanczos3)
+        })
+    }
+}
+
+pub fn queue_local_game_icon(game_name: &str, hwnd: isize) {
+    if hwnd == 0 || !is_fetchable_game(game_name) {
+        return;
+    }
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static SEEN: OnceLock<Mutex<HashMap<(String, isize), Instant>>> = OnceLock::new();
+    {
+        let mut seen = SEEN
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (game_name.to_owned(), hwnd);
+        if seen
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
+        {
+            return;
+        }
+        seen.retain(|_, t| t.elapsed() < Duration::from_secs(300));
+        seen.insert(key, Instant::now());
+    }
+
+    static TX: OnceLock<Mutex<mpsc::Sender<(String, isize)>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, isize)>();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetThreadPriority(
+                    windows::Win32::System::Threading::GetCurrentThread(),
+                    windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
+                );
+            }
+            while let Ok((name, h)) = rx.recv() {
+                let out = cache_path_for_game(&name);
+                let Some(exe) = exe_path_for_hwnd(h) else {
+                    continue;
+                };
+                if out.exists() {
+                    if is_anti_cheat_or_helper_exe(&exe) {
+                        if let Some(ac_icon) = extract_exe_icon_64(&exe) {
+                            let cached = image::open(&out).ok().map(|i| i.to_rgba8());
+                            if cached.as_ref() == Some(&ac_icon) {
+                                let _ = fs::remove_file(&out);
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                let target_exe = pick_real_game_exe(&exe);
+                if let Some(icon) = extract_exe_icon_64(&target_exe) {
+                    let _ = save_png_atomic(&image::DynamicImage::ImageRgba8(icon), &out);
+                }
+            }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(sender) = tx.lock() {
+        let _ = sender.send((game_name.to_owned(), hwnd));
+    }
+}

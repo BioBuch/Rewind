@@ -1397,6 +1397,8 @@ pub struct AudioCaptureManager {
     last_session_scan: std::time::Instant,
     last_cfg_sig: u64,
     cached_apps: Vec<String>,
+    event_handles: Vec<HANDLE>,
+    handles_dirty: bool,
     pub audio_fallback_warned: bool,
 }
 
@@ -1426,6 +1428,8 @@ impl AudioCaptureManager {
             last_session_scan: std::time::Instant::now() - std::time::Duration::from_secs(5),
             last_cfg_sig: 0,
             cached_apps: Vec::new(),
+            event_handles: Vec::new(),
+            handles_dirty: true,
             audio_fallback_warned: false,
         }
     }
@@ -1447,6 +1451,8 @@ impl AudioCaptureManager {
         self.music_qpc = 0;
         self.mic_qpc = 0;
         self.last_cfg_sig = 0;
+        self.event_handles.clear();
+        self.handles_dirty = true;
     }
 
     fn routing_cfg_sig(cfg: &AppConfig) -> u64 {
@@ -1473,10 +1479,11 @@ impl AudioCaptureManager {
             || self.active_plan.is_none()
             || cfg_sig != self.last_cfg_sig
             || any_lost
-            || self.last_session_scan.elapsed() >= std::time::Duration::from_millis(1500);
+            || self.last_session_scan.elapsed() >= std::time::Duration::from_millis(3000);
         if !scan_due {
             return false;
         }
+        self.handles_dirty = true;
         self.last_cfg_sig = cfg_sig;
         let sessions = enumerate_active_audio_sessions();
         let mut apps: Vec<String> = Vec::with_capacity(sessions.len());
@@ -1609,25 +1616,27 @@ impl AudioCaptureManager {
         any_lost
     }
 
-    pub fn wait_for_audio_event(&self, timeout_ms: u32) {
+    pub fn wait_for_audio_event(&mut self, timeout_ms: u32) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const MAX_WAIT: usize = 64;
-        let mut handles: Vec<HANDLE> = Vec::new();
-        for s in self
-            .game_streams
-            .iter()
-            .chain(self.voice_streams.iter())
-            .chain(self.music_streams.iter())
-        {
-            if let Some(h) = s.event_handle() {
-                handles.push(h);
+        if self.handles_dirty {
+            self.handles_dirty = false;
+            self.event_handles.clear();
+            for s in self
+                .game_streams
+                .iter()
+                .chain(self.voice_streams.iter())
+                .chain(self.music_streams.iter())
+            {
+                if let Some(h) = s.event_handle() {
+                    self.event_handles.push(h);
+                }
+            }
+            if let Some(h) = self.mic_stream.as_ref().and_then(|m| m.event_handle()) {
+                self.event_handles.push(h);
             }
         }
-        if let Some(m) = &self.mic_stream {
-            if let Some(h) = m.event_handle() {
-                handles.push(h);
-            }
-        }
+        let handles = &self.event_handles;
         static LAST_HANDLE_COUNT: AtomicUsize = AtomicUsize::new(usize::MAX);
         if LAST_HANDLE_COUNT.swap(handles.len(), Ordering::Relaxed) != handles.len() {
             log_audio_diag(&format!("audio wait handles={}", handles.len()));
@@ -1638,7 +1647,7 @@ impl AudioCaptureManager {
         }
         if handles.len() <= MAX_WAIT {
             unsafe {
-                let _ = WaitForMultipleObjects(&handles, false, timeout_ms);
+                let _ = WaitForMultipleObjects(handles, false, timeout_ms);
             }
             return;
         }

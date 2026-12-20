@@ -38,6 +38,7 @@ pub enum UiIcon {
     Scissors,
     Link,
     Edit,
+    Gamepad,
 }
 
 pub fn paint_fluent_background(
@@ -77,16 +78,16 @@ pub fn paint_fluent_background(
         return;
     }
 
-    let base = Color32::from_rgb(11, 14, 20);
+    let base = Color32::from_rgb(12, 12, 14);
     let ac = accent_color;
     let tl = Color32::from_rgb(
         (base.r() as u16 + (ac.r() as u16 / 10)) as u8,
         (base.g() as u16 + (ac.g() as u16 / 10)) as u8,
-        (base.b() as u16 + (ac.b() as u16 / 9)) as u8,
+        (base.b() as u16 + (ac.b() as u16 / 10)) as u8,
     );
-    let tr = Color32::from_rgb(16, 21, 31);
-    let br = Color32::from_rgb(10, 13, 19);
-    let bl = Color32::from_rgb(12, 15, 22);
+    let tr = Color32::from_rgb(18, 18, 20);
+    let br = Color32::from_rgb(10, 10, 12);
+    let bl = Color32::from_rgb(14, 14, 16);
 
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), tl);
@@ -99,22 +100,40 @@ pub fn paint_fluent_background(
 }
 
 pub fn paint_empty_thumb_surface(painter: &Painter, rect: Rect, rounding: Rounding) {
-    painter.rect_filled(rect, rounding, Color32::from_rgb(20, 25, 36));
+    painter.rect_filled(rect, rounding, Color32::from_rgb(22, 22, 24));
+    let phase = (painter.ctx().input(|i| i.time) as f32 * 0.85) % 1.8 - 0.4;
+    let band_w = rect.width() * 0.38;
+    let bx = rect.left() + phase * rect.width();
+    let shimmer_r = Rect::from_min_max(
+        Pos2::new(bx - band_w * 0.5, rect.top()),
+        Pos2::new(bx + band_w * 0.5, rect.bottom()),
+    )
+    .intersect(rect);
+    if shimmer_r.width() > 1.0 {
+        painter.with_clip_rect(rect).rect_filled(
+            shimmer_r,
+            rounding,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 11),
+        );
+    }
+    painter
+        .ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
     let c = rect.center();
     let r = (rect.height() * 0.16).clamp(10.0, 20.0);
-    painter.circle_stroke(c, r, Stroke::new(1.4_f32, Color32::from_rgb(68, 79, 102)));
+    painter.circle_stroke(c, r, Stroke::new(1.4_f32, Color32::from_rgb(74, 74, 78)));
     paint_icon(
         painter,
         Rect::from_center_size(c, Vec2::splat(r * 1.1)),
         UiIcon::Play,
-        Color32::from_rgb(118, 130, 154),
+        Color32::from_rgb(128, 128, 134),
     );
 }
 
 pub fn paint_game_badge_initial(painter: &Painter, rect: Rect, game_name: &str, accent: Color32) {
     let rad = rect.width().min(rect.height()) * 0.5;
-    painter.circle_filled(rect.center(), rad, Color32::from_rgb(26, 34, 49));
-    painter.circle_stroke(rect.center(), rad, Stroke::new(1.0_f32, Color32::from_rgb(48, 60, 84)));
+    painter.circle_filled(rect.center(), rad, Color32::from_rgb(28, 28, 30));
+    painter.circle_stroke(rect.center(), rad, Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 58)));
     let ch = game_name
         .chars()
         .find(|c| c.is_alphanumeric())
@@ -130,9 +149,20 @@ pub fn paint_game_badge_initial(painter: &Painter, rect: Rect, game_name: &str, 
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
+    let s = rect.width().min(rect.height()) * 0.5;
+    paint_icon_stroke(painter, rect, icon, color, (s * 0.16).clamp(1.2, 2.0));
+}
+
+pub fn paint_icon_stroke(
+    painter: &Painter,
+    rect: Rect,
+    icon: UiIcon,
+    color: Color32,
+    width: f32,
+) {
     let c = rect.center();
     let s = rect.width().min(rect.height()) * 0.5;
-    let stroke = Stroke::new((s * 0.16).clamp(1.2, 2.0), color);
+    let stroke = Stroke::new(width, color);
 
     match icon {
         UiIcon::ChevronLeft => {
@@ -480,6 +510,24 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
             );
             let _ = top;
         }
+        UiIcon::Gamepad => {
+            let cut = Color32::from_rgb(20, 20, 22);
+            let body = Rect::from_center_size(
+                Pos2::new(c.x, c.y - s * 0.08),
+                Vec2::new(s * 1.48, s * 0.88),
+            );
+            painter.circle_filled(Pos2::new(c.x - s * 0.56, c.y + s * 0.24), s * 0.34, color);
+            painter.circle_filled(Pos2::new(c.x + s * 0.56, c.y + s * 0.24), s * 0.34, color);
+            painter.rect_filled(body, Rounding::same(s * 0.42), color);
+            let d = s * 0.22;
+            let dc = Pos2::new(c.x - s * 0.36, c.y - s * 0.06);
+            let ds = Stroke::new((s * 0.14).max(1.2), cut);
+            painter.line_segment([Pos2::new(dc.x - d, dc.y), Pos2::new(dc.x + d, dc.y)], ds);
+            painter.line_segment([Pos2::new(dc.x, dc.y - d), Pos2::new(dc.x, dc.y + d)], ds);
+            let br = (s * 0.1).max(1.0);
+            painter.circle_filled(Pos2::new(c.x + s * 0.32, c.y - s * 0.18), br, cut);
+            painter.circle_filled(Pos2::new(c.x + s * 0.48, c.y + s * 0.02), br, cut);
+        }
     }
 }
 
@@ -613,7 +661,7 @@ pub fn paint_fluent_background_reveal(
             }
             painter.add(mesh);
         } else {
-            let base = Color32::from_rgb(11, 14, 20);
+            let base = Color32::from_rgb(12, 12, 14);
             let fill = Color32::from_rgb(
                 (base.r() as u16 + (accent_color.r() as u16 / 10)) as u8,
                 (base.g() as u16 + (accent_color.g() as u16 / 10)) as u8,

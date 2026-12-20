@@ -576,7 +576,7 @@ fn encode_for_preset_inner(
             if actual_size <= limit {
                 break;
             }
-            let scaled_bps = ((plan.video_bps as u128 * (planning_target as u128 * 94 / 100))
+            let scaled_bps = ((plan.video_bps as u128 * (planning_target as u128 * 90 / 100))
                 / (actual_size as u128))
                 .clamp(80_000, plan.video_bps.saturating_sub(10_000).max(80_000) as u128)
                 as u32;

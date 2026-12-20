@@ -7,6 +7,8 @@ use crate::player::extract_mp4_thumbnail_jpg;
 use crate::remuxer::probe_mp4_metadata;
 use crate::win_ffi::unix_now_secs;
 
+const CLIP_COLUMNS: &str = "id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix, favorite, collection";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClipRecord {
     pub id: i64,
@@ -427,16 +429,10 @@ impl ClipLibrary {
     }
 
     pub fn list_active_clips(&self) -> Result<Vec<ClipRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec,
-                        size_bytes, created_at_unix, favorite, collection
-                 FROM clips
-                 WHERE deleted_at_unix IS NULL
-                 ORDER BY created_at_unix DESC, id DESC",
-            )
-            .map_err(|e| e.to_string())?;
+        let sql = format!(
+            "SELECT {CLIP_COLUMNS} FROM clips WHERE deleted_at_unix IS NULL ORDER BY created_at_unix DESC, id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], row_to_clip)
             .map_err(|e| e.to_string())?;
@@ -450,11 +446,7 @@ impl ClipLibrary {
     fn list_all_including_deleted(&self) -> Result<Vec<ClipRecord>, String> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec,
-                        size_bytes, created_at_unix, favorite, collection
-                 FROM clips",
-            )
+            .prepare(&format!("SELECT {CLIP_COLUMNS} FROM clips"))
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], row_to_clip).map_err(|e| e.to_string())?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -463,11 +455,7 @@ impl ClipLibrary {
     pub fn get_by_id(&self, id: i64) -> Result<Option<ClipRecord>, String> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec,
-                        size_bytes, created_at_unix, favorite, collection
-                 FROM clips WHERE id = ?1",
-            )
+            .prepare(&format!("SELECT {CLIP_COLUMNS} FROM clips WHERE id = ?1"))
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query_map(params![id], row_to_clip).map_err(|e| e.to_string())?;
         Ok(rows.next().and_then(Result::ok))
@@ -476,11 +464,7 @@ impl ClipLibrary {
     fn get_by_path(&self, fp: &str) -> Result<Option<ClipRecord>, String> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec,
-                        size_bytes, created_at_unix, favorite, collection
-                 FROM clips WHERE file_path = ?1",
-            )
+            .prepare(&format!("SELECT {CLIP_COLUMNS} FROM clips WHERE file_path = ?1"))
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query_map(params![fp], row_to_clip).map_err(|e| e.to_string())?;
         Ok(rows.next().and_then(Result::ok))
@@ -585,6 +569,25 @@ impl ClipLibrary {
             .execute(
                 "UPDATE clips SET deleted_at_unix = NULL WHERE id = ?1",
                 params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_clip_file_and_thumb_path(
+        &self,
+        id: i64,
+        file_path: &Path,
+        thumb_path: &Path,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE clips SET file_path = ?1, thumb_path = ?2 WHERE id = ?3",
+                params![
+                    file_path.to_string_lossy().as_ref(),
+                    thumb_path.to_string_lossy().as_ref(),
+                    id
+                ],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -788,6 +791,40 @@ pub fn free_disk_space_bytes(path: &Path) -> Option<u64> {
         .is_ok()
     };
     if ok { Some(avail) } else { None }
+}
+
+static DISK_SPACE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(PathBuf, std::time::Instant, Option<u64>)>>,
+> = std::sync::OnceLock::new();
+
+pub fn total_disk_space_bytes(path: &Path) -> Option<u64> {
+    use std::time::{Duration, Instant};
+
+    let lock = DISK_SPACE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, at, bytes)) = guard.as_ref() {
+            if cached_path == path && at.elapsed() < Duration::from_secs(5) {
+                return *bytes;
+            }
+        }
+    }
+    let bytes = query_total_disk_space(path);
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((path.to_path_buf(), Instant::now(), bytes));
+    bytes
+}
+
+fn query_total_disk_space(path: &Path) -> Option<u64> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide = crate::win_ffi::to_wide_null(&path.to_string_lossy());
+    let mut total = 0_u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), None, Some(&mut total), None).is_ok()
+    };
+    if ok && total > 0 { Some(total) } else { None }
 }
 
 fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
@@ -1159,6 +1196,26 @@ pub fn scan_external_clip_sources(rewind_clips_root: &Path) -> Vec<ExternalClipS
     found
 }
 
+fn files_have_identical_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let Ok(fa) = fs::File::open(a) else { return false };
+    let Ok(fb) = fs::File::open(b) else { return false };
+    let mut ra = std::io::BufReader::with_capacity(64 * 1024, fa);
+    let mut rb = std::io::BufReader::with_capacity(64 * 1024, fb);
+    let mut ba = [0_u8; 64 * 1024];
+    let mut bb = [0_u8; 64 * 1024];
+    loop {
+        let Ok(na) = ra.read(&mut ba) else { return false };
+        let Ok(nb) = rb.read(&mut bb) else { return false };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
 pub fn import_external_clips(
     sources: &[PathBuf],
     clips_root: &Path,
@@ -1169,14 +1226,19 @@ pub fn import_external_clips(
         .unwrap_or_else(|_| clips_root.to_path_buf())
         .to_string_lossy()
         .to_ascii_lowercase();
-    let mut existing_keys: std::collections::HashSet<(String, u64)> = scan_media_files(clips_root)
-        .into_iter()
-        .filter_map(|p| {
-            let name = p.file_name()?.to_str()?.to_ascii_lowercase();
-            let len = fs::metadata(&p).ok()?.len();
-            Some((name, len))
-        })
-        .collect();
+    let mut existing_by_key: std::collections::HashMap<(String, u64), Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    for p in scan_media_files(clips_root) {
+        if let (Some(name), Ok(meta)) = (
+            p.file_name().and_then(|s| s.to_str()),
+            fs::metadata(&p),
+        ) {
+            existing_by_key
+                .entry((name.to_ascii_lowercase(), meta.len()))
+                .or_default()
+                .push(p);
+        }
+    }
     let mut imported = 0_usize;
     let mut skipped = 0_usize;
     let mut dup_skipped = 0_usize;
@@ -1206,7 +1268,10 @@ pub fn import_external_clips(
                 continue;
             }
             let key = (file_name.to_ascii_lowercase(), src_len);
-            if existing_keys.contains(&key) {
+            if existing_by_key
+                .get(&key)
+                .is_some_and(|paths| paths.iter().any(|p| files_have_identical_bytes(&file, p)))
+            {
                 skipped += 1;
                 dup_skipped += 1;
                 continue;
@@ -1221,8 +1286,9 @@ pub fn import_external_clips(
             let mut dest = dest_dir.join(file_name);
             if dest.exists() {
                 let dst_len = fs::metadata(&dest).map(|m| m.len()).unwrap_or(u64::MAX);
-                if dst_len == src_len {
+                if dst_len == src_len && files_have_identical_bytes(&file, &dest) {
                     skipped += 1;
+                    dup_skipped += 1;
                     continue;
                 }
                 let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
@@ -1251,7 +1317,7 @@ pub fn import_external_clips(
                 fs::copy(&file, &dest).is_ok()
             };
             if ok {
-                existing_keys.insert(key);
+                existing_by_key.entry(key).or_default().push(dest);
                 imported += 1;
             } else {
                 skipped += 1;
@@ -1342,6 +1408,40 @@ mod tests {
         assert_eq!(healed.width, 1280);
         assert_eq!(healed.codec, "H.264");
         assert!(healed.duration_secs > 0.0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_keeps_distinct_clips_with_same_filename_and_size() {
+        let base = std::env::temp_dir().join(format!(
+            "rewind_import_same_size_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let clips_root = base.join("clips");
+        let parent_src = base.join("parent");
+        let sub_a = parent_src.join("a");
+        let sub_b = parent_src.join("b");
+        fs::create_dir_all(&clips_root).expect("mkdir clips");
+        fs::create_dir_all(&sub_a).expect("mkdir a");
+        fs::create_dir_all(&sub_b).expect("mkdir b");
+
+        let clip_a = sub_a.join("clip.mp4");
+        let clip_b = sub_b.join("clip.mp4");
+        fs::write(&clip_a, b"AAAA_SAME_SIZE_CLIP_01").expect("write a");
+        fs::write(&clip_b, b"BBBB_SAME_SIZE_CLIP_02").expect("write b");
+
+        let (imp1, skip1) =
+            import_external_clips(std::slice::from_ref(&parent_src), &clips_root, false)
+                .expect("import distinct");
+        assert_eq!(imp1, 2);
+        assert_eq!(skip1, 0);
+
+        let (imp2, skip2) = import_external_clips(&[parent_src], &clips_root, false)
+            .expect("re-import duplicates");
+        assert_eq!(imp2, 0);
+        assert_eq!(skip2, 2);
 
         let _ = fs::remove_dir_all(&base);
     }

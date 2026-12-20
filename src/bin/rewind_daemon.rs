@@ -33,12 +33,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use rewind::app_icon::render_icon_rgba;
@@ -318,7 +317,6 @@ impl DaemonCore {
                 }
             }
         };
-        let _ = library.sync_folder(Path::new(&config.clips_folder));
         let _ = library.purge_expired_deletes(unix_now_secs(), 0);
         if let Ok(entries) = std::fs::read_dir(Path::new(&config.clips_folder)) {
             for entry in entries.flatten() {
@@ -495,6 +493,24 @@ impl DaemonCore {
             active_audio_apps: self.active_audio_apps.clone(),
             voice_trigger_status: self.voice_trigger.status(),
         }
+    }
+}
+
+fn sync_library_folder(clips_root: &Path) -> bool {
+    let db_path = AppConfig::app_data_dir().join("clips.db");
+    match ClipLibrary::open(&db_path).and_then(|lib| lib.sync_folder(clips_root)) {
+        Ok(()) => true,
+        Err(e) => {
+            rewind::log::warn("daemon", &format!("library sync failed: {e}"));
+            false
+        }
+    }
+}
+
+fn enforce_library_quota(clips_root: &Path, max_bytes: u64, auto_delete_oldest: bool) {
+    let db_path = AppConfig::app_data_dir().join("clips.db");
+    if let Ok(lib) = ClipLibrary::open(&db_path) {
+        let _ = lib.enforce_quota(clips_root, max_bytes, auto_delete_oldest, None);
     }
 }
 
@@ -925,6 +941,7 @@ fn spawn_finalize_recording(
     let core_bg = core.clone();
 
     let handle = thread::spawn(move || {
+        let dropped = spooler.dropped_packets();
         let res = spooler.finish().and_then(|(_, packets)| {
             finalize_packets_to_library(
                 &core_bg,
@@ -948,6 +965,11 @@ fn spawn_finalize_recording(
                     g.push_event(format!("Recording saved: {title}"));
                 }
                 Err(e) => g.push_event(format!("Recording failed: {e}")),
+            }
+            if dropped > 0 {
+                g.push_event(format!(
+                    "Recording dropped {dropped} packet(s) — disk was too slow"
+                ));
             }
         }
     });
@@ -1174,8 +1196,11 @@ fn handle_ipc_request(
             };
             if let Ok(mut sink) = g.packet_sink.lock() {
                 sink.keep_replay = new_cfg.replay_on;
+                let buf_secs = new_cfg
+                    .total_replay_window_secs()
+                    .saturating_add(new_cfg.gop_secs.max(2) + 2);
                 sink.ring_buffer
-                    .set_budget(new_cfg.total_replay_window_secs(), new_cfg.ring_buffer_budget_bytes());
+                    .set_budget(buf_secs, new_cfg.ring_buffer_budget_bytes());
                 if video_stream_changed {
                     sink.ring_buffer.clear();
                 }
@@ -1188,18 +1213,16 @@ fn handle_ipc_request(
                 || g.config.mic_device != new_cfg.mic_device
                 || g.config.language != new_cfg.language;
             g.config = new_cfg.clone();
-            if folder_changed {
-                if let Err(e) = g.library.sync_folder(Path::new(&g.config.clips_folder)) {
-                    g.push_event(e);
-                }
-            }
-            if quota_changed {
-                let max_bytes = (g.config.max_storage_gb as u64) * 1024 * 1024 * 1024;
-                let clips_root = PathBuf::from(&g.config.clips_folder);
-                let auto_del = g.config.auto_delete_oldest;
-                let _ = g.library.enforce_quota(&clips_root, max_bytes, auto_del, None);
-            }
             g.clips_dirty = true;
+            let clips_root = PathBuf::from(&new_cfg.clips_folder);
+            let quota = if quota_changed {
+                Some((
+                    (new_cfg.max_storage_gb as u64) * 1024 * 1024 * 1024,
+                    new_cfg.auto_delete_oldest,
+                ))
+            } else {
+                None
+            };
 
             if new_accent != prev_accent {
                 let hwnd_val = TRAY_HWND.load(Ordering::Acquire);
@@ -1228,6 +1251,12 @@ fn handle_ipc_request(
                 }
             }
             drop(g);
+            if folder_changed {
+                sync_library_folder(&clips_root);
+            }
+            if let Some((max_bytes, auto_del)) = quota {
+                enforce_library_quota(&clips_root, max_bytes, auto_del);
+            }
             let _ = new_cfg.save_to_dir(&AppConfig::app_data_dir());
             if prev_start_win != new_start_win {
                 if let Ok(exe) = std::env::current_exe() {
@@ -1377,20 +1406,30 @@ fn handle_ipc_request(
                 (rec, PathBuf::from(&g.config.clips_folder))
             };
             let src_path = PathBuf::from(&src_rec.file_path);
-            if src_path
+            let src_is_mkv = src_path
                 .extension()
                 .and_then(|s| s.to_str())
                 .map(|s| s.eq_ignore_ascii_case("mkv"))
-                .unwrap_or(false)
-            {
-                return IpcResponse::err("Lossless Quick Trim requires an MP4 clip");
-            }
+                .unwrap_or(false);
             let has_non_trim_edits = !muted_audio_tracks.is_empty()
                 || !cut_ranges.is_empty()
                 || !audio_mute_ranges.is_empty();
             let created_unix = unix_now_secs();
             let dst_path = if overwrite {
-                src_path.clone()
+                if src_is_mkv {
+                    let cand = src_path.with_extension("mp4");
+                    if cand.exists() {
+                        let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+                        src_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(format!("{stem}_{created_unix}.mp4"))
+                    } else {
+                        cand
+                    }
+                } else {
+                    src_path.clone()
+                }
             } else {
                 let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
                 let suffix = if vertical_9_16 {
@@ -1448,6 +1487,20 @@ fn handle_ipc_request(
                         return IpcResponse::err("Daemon lock failed");
                     };
                     if overwrite {
+                        if dst_path != src_path {
+                            let _ = std::fs::remove_file(&src_path);
+                            let old_thumb = PathBuf::from(&src_rec.thumb_path);
+                            if old_thumb != thumb_path {
+                                let _ = std::fs::remove_file(&old_thumb);
+                            }
+                            if let Err(e) = g.library.update_clip_file_and_thumb_path(
+                                id,
+                                &dst_path,
+                                &thumb_path,
+                            ) {
+                                return IpcResponse::err(format!("Update clip path: {e}"));
+                            }
+                        }
                         if let Err(e) = g.library.update_clip_after_edit(
                             id,
                             meta.duration_secs,
@@ -1521,8 +1574,12 @@ fn handle_ipc_request(
                 };
                 g.config.clips_folder = picked.clone();
                 let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
-                let _ = g.library.sync_folder(Path::new(&picked));
                 g.clips_dirty = true;
+                drop(g);
+                sync_library_folder(Path::new(&picked));
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
                 let mut resp = IpcResponse::ok_snapshot(g.snapshot(), Some("Clips folder updated".to_owned()));
                 resp.picked_folder = Some(picked);
                 resp
@@ -1592,14 +1649,12 @@ fn handle_ipc_request(
                     let Ok(mut g) = core.lock() else {
                         return IpcResponse::err("Daemon lock failed");
                     };
-                    let sync_failed = match g.library.sync_folder(&clips_root) {
-                        Ok(()) => false,
-                        Err(e) => {
-                            rewind::log::warn("daemon", &format!("import sync failed: {e}"));
-                            true
-                        }
-                    };
                     g.clips_dirty = true;
+                    drop(g);
+                    let sync_failed = !sync_library_folder(&clips_root);
+                    let Ok(mut g) = core.lock() else {
+                        return IpcResponse::err("Daemon lock failed");
+                    };
                     let msg = if sync_failed {
                         format!("Imported {imported} clip(s) — library refresh failed, see log")
                     } else if skipped > 0 {
@@ -1676,6 +1731,9 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
             if let Some(dg) = detected {
                 let newly_detected = tracked_game_hwnd != Some(dg.hwnd);
                 tracked_game_hwnd = Some(dg.hwnd);
+                if newly_detected {
+                    rewind::game_icons::queue_local_game_icon(&dg.display_name, dg.hwnd);
+                }
                 let in_exit_cooldown = last_game_exit_at
                     .map(|t| t.elapsed() < Duration::from_secs(2))
                     .unwrap_or(false);
@@ -1999,7 +2057,6 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         );
         let format_changed = active_video_cfg.as_ref().is_some_and(|prev| {
             (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.fps.as_u32(), cfg.codec)
-                || prev.10 != cached_hwnd
         });
         let vid_retry_due = last_video_retry.elapsed() >= Duration::from_secs(2);
         if (pipeline.is_none() && vid_retry_due) || active_video_cfg != Some(vid_cfg) {
@@ -2012,8 +2069,11 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 if format_changed {
                     sink.ring_buffer.clear();
                 }
+                let buf_secs = cfg
+                    .total_replay_window_secs()
+                    .saturating_add(cfg.gop_secs.max(2) + 2);
                 sink.ring_buffer
-                    .set_budget(cfg.total_replay_window_secs(), cfg.ring_buffer_budget_bytes());
+                    .set_budget(buf_secs, cfg.ring_buffer_budget_bytes());
                 sink.ring_buffer.preallocate();
                 sink.sync_stats();
             }
@@ -2180,11 +2240,17 @@ unsafe fn register_raw_keyboard_input(hwnd: HWND) {
     let _ = RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
 }
 
+const TIMER_HOTKEY_POLL: usize = 101;
+static TAKEN_HOTKEYS: OnceLock<Mutex<Vec<(i32, u32, u32, String)>>> = OnceLock::new();
+static TAKEN_POLL_DOWN: OnceLock<Mutex<[bool; 256]>> = OnceLock::new();
+static TAKEN_RETRY_TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     for id in [HK_ID_SAVE, HK_ID_MIC, HK_ID_BOOKMARK, HK_ID_TOGGLE_RECORDING, HK_ID_TOGGLE_REPLAY] {
         let _ = UnregisterHotKey(hwnd, id);
     }
     let mut raw_list = Vec::with_capacity(5);
+    let mut taken_list = Vec::new();
     let mod_mask = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
     for (id, combo) in [
         (HK_ID_SAVE, cfg.hotkey_save_clip.as_str()),
@@ -2194,20 +2260,89 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         (HK_ID_TOGGLE_REPLAY, cfg.hotkey_toggle_replay.as_str()),
     ] {
         if let Some((mods, vk)) = parse_hotkey_combo(combo) {
-            raw_list.push((id, mods & mod_mask, vk));
+            let clean_mods = mods & mod_mask;
+            raw_list.push((id, clean_mods, vk));
             if let Err(e) = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk) {
-                rewind::log::warn("hotkeys", &format!("hotkey \"{combo}\" failed to register: {e}"));
-                if let Some(core) = TRAY_CORE.get() {
-                    if let Ok(mut g) = core.lock() {
-                        g.push_event(format!("Hotkey \"{combo}\" failed to register: {e}"));
-                    }
-                }
+                rewind::log::warn(
+                    "hotkeys",
+                    &format!("hotkey \"{combo}\" held by another app ({e}); using fallback listener"),
+                );
+                taken_list.push((id, clean_mods, vk, combo.to_owned()));
             }
         }
     }
     let store = RAW_HOTKEY_BINDINGS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut guard) = store.lock() {
         *guard = raw_list;
+    }
+    let has_taken = !taken_list.is_empty();
+    let taken_store = TAKEN_HOTKEYS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = taken_store.lock() {
+        *guard = taken_list;
+    }
+    TAKEN_RETRY_TICKS.store(0, Ordering::Relaxed);
+    if has_taken {
+        let _ = SetTimer(hwnd, TIMER_HOTKEY_POLL, 50, None);
+    } else {
+        let _ = KillTimer(hwnd, TIMER_HOTKEY_POLL);
+    }
+}
+
+unsafe fn poll_and_retry_taken_hotkeys(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let Some(taken_store) = TAKEN_HOTKEYS.get() else {
+        let _ = KillTimer(hwnd, TIMER_HOTKEY_POLL);
+        return;
+    };
+    let mut async_mods = 0_u32;
+    if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+        async_mods |= MOD_SHIFT.0;
+    }
+    if (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+        async_mods |= MOD_CONTROL.0;
+    }
+    if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+        async_mods |= MOD_ALT.0;
+    }
+    if ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 | GetAsyncKeyState(VK_RWIN.0 as i32) as u16)
+        & 0x8000)
+        != 0
+    {
+        async_mods |= MOD_WIN.0;
+    }
+    let mut triggered = Vec::new();
+    let do_retry = TAKEN_RETRY_TICKS
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(100);
+    let down_store = TAKEN_POLL_DOWN.get_or_init(|| Mutex::new([false; 256]));
+    if let (Ok(mut taken), Ok(mut down)) = (taken_store.lock(), down_store.lock()) {
+        for &(id, req_mods, vk, _) in taken.iter() {
+            if vk > 0 && vk < 256 {
+                let is_down = (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+                let was_down = down[vk as usize];
+                down[vk as usize] = is_down;
+                if is_down && !was_down && async_mods == req_mods {
+                    triggered.push(id);
+                }
+            }
+        }
+        if do_retry {
+            taken.retain(|&(id, req_mods, vk, ref combo)| {
+                let mods = req_mods | 0x4000;
+                if RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk).is_ok() {
+                    rewind::log::info("hotkeys", &format!("reclaimed hotkey \"{combo}\""));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if taken.is_empty() {
+            let _ = KillTimer(hwnd, TIMER_HOTKEY_POLL);
+        }
+    }
+    for id in triggered {
+        dispatch_hotkey_action(id);
     }
 }
 
@@ -2431,7 +2566,7 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Ok(menu) = CreatePopupMenu() {
                 let is_rec = TRAY_CORE
                     .get()
-                    .and_then(|c| c.lock().ok())
+                    .and_then(|c| c.try_lock().ok())
                     .is_some_and(|g| g.recording_active.load(Ordering::Relaxed));
                 let open_w = to_wide_null("Open Rewind");
                 let save_w = to_wide_null("Save Clip Now");
@@ -2483,26 +2618,28 @@ unsafe extern "system" fn tray_wnd_proc(
                     }
                     MENU_TOGGLE_REPLAY => {
                         if let Some(core) = TRAY_CORE.get() {
-                            if let Ok(mut g) = core.lock() {
-                                let on = !g.config.replay_on;
-                                g.config.replay_on = on;
-                                let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
-                                if let Ok(mut sink) = g.packet_sink.lock() {
-                                    sink.keep_replay = on;
-                                    if !on {
-                                        sink.ring_buffer.clear();
-                                        sink.sync_stats();
+                            std::thread::spawn(move || {
+                                if let Ok(mut g) = core.lock() {
+                                    let on = !g.config.replay_on;
+                                    g.config.replay_on = on;
+                                    let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+                                    if let Ok(mut sink) = g.packet_sink.lock() {
+                                        sink.keep_replay = on;
+                                        if !on {
+                                            sink.ring_buffer.clear();
+                                            sink.sync_stats();
+                                        }
                                     }
+                                    if !on {
+                                        g.capture_active = false;
+                                    }
+                                    g.push_event(if on {
+                                        "Instant Replay enabled"
+                                    } else {
+                                        "Instant Replay paused"
+                                    });
                                 }
-                                if !on {
-                                    g.capture_active = false;
-                                }
-                                g.push_event(if on {
-                                    "Instant Replay enabled"
-                                } else {
-                                    "Instant Replay paused"
-                                });
-                            }
+                            });
                         }
                     }
                     MENU_EXIT_DAEMON => {
@@ -2552,6 +2689,9 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
             }
         }
+        return LRESULT(0);
+    } else if msg == WM_TIMER && wparam.0 == TIMER_HOTKEY_POLL {
+        poll_and_retry_taken_hotkeys(hwnd);
         return LRESULT(0);
     } else if msg == WM_HOTKEY {
         dispatch_hotkey_action(wparam.0 as i32);
@@ -2707,6 +2847,20 @@ fn main() {
 
     let core = Arc::new(Mutex::new(DaemonCore::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    {
+        let boot_core = core.clone();
+        thread::spawn(move || {
+            let folder = match boot_core.lock() {
+                Ok(g) => PathBuf::from(&g.config.clips_folder),
+                Err(_) => return,
+            };
+            if sync_library_folder(&folder) {
+                if let Ok(mut g) = boot_core.lock() {
+                    g.clips_dirty = true;
+                }
+            }
+        });
+    }
 
     let _ = TRAY_CORE.set(core.clone());
     let _ = TRAY_STOP.set(stop.clone());

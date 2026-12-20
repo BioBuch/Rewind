@@ -180,7 +180,7 @@ fn send_request_on_pipe_with_timeout(
     let wide = to_wide_null(pipe_name);
 
     let mut handle = INVALID_HANDLE_VALUE;
-    for attempt in 0..8 {
+    for attempt in 0..3 {
         let h = unsafe {
             CreateFileW(
                 PCWSTR(wide.as_ptr()),
@@ -199,10 +199,10 @@ fn send_request_on_pipe_with_timeout(
             }
         }
         unsafe {
-            let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 150);
+            let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 100);
         }
-        if attempt < 7 {
-            thread::sleep(Duration::from_millis(30));
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -559,6 +559,8 @@ where
     }
 }
 
+const MAX_PIPE_LINE_BYTES: usize = 64 * 1024 * 1024;
+
 struct PipeLineReader {
     handle: HANDLE,
     ev: Option<HANDLE>,
@@ -583,7 +585,7 @@ impl PipeLineReader {
                 self.carry.drain(..=pos);
                 return Some(line);
             }
-            if self.carry.len() > 2 * 1024 * 1024 {
+            if self.carry.len() > MAX_PIPE_LINE_BYTES {
                 self.carry.clear();
                 return None;
             }

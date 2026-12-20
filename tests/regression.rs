@@ -414,3 +414,58 @@ fn multitrack_mix_name_and_trim_keeps_stems_disabled() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mkv_remux_and_lossless_trim_roundtrip() {
+    let dir = make_temp_dir("mkv_trim");
+    let fps = 30_u32;
+    let frame_dur = 10_000_000_i64 / fps as i64;
+    let mut packets = Vec::new();
+    for i in 0..90_usize {
+        packets.push(make_h264_packet(i, i % 15 == 0, (i as i64) * frame_dur, frame_dur));
+    }
+    let pcm_1s = vec![0_u8; 48_000 * 4];
+    for sec in 0..3_i64 {
+        packets.push(EncodedPacket {
+            track: PacketTrack::GameAudio,
+            pts_100ns: sec * 10_000_000,
+            dts_100ns: sec * 10_000_000,
+            duration_100ns: 10_000_000,
+            is_idr_keyframe: false,
+            data: Arc::from(pcm_1s.clone()),
+        });
+    }
+
+    let mkv_path = dir.join("clip.mkv");
+    mux_packets_to_file(
+        &mkv_path,
+        &packets,
+        640,
+        360,
+        fps,
+        VideoCodec::H264,
+        ContainerFormat::Mkv,
+        false,
+    )
+    .expect("mux mkv");
+    assert!(mkv_path.exists());
+
+    let trimmed_mp4 = dir.join("clip_trim.mp4");
+    let meta = edit_mp4_lossless(
+        &mkv_path,
+        &trimmed_mp4,
+        &ClipEditSpec {
+            start_secs: 0.5,
+            end_secs: 2.0,
+            ..Default::default()
+        },
+    )
+    .expect("trim mkv via auto-remux");
+    assert!(trimmed_mp4.exists());
+    assert!(meta.duration_secs >= 1.3 && meta.duration_secs <= 2.2);
+    assert_eq!(meta.width, 640);
+    assert_eq!(meta.height, 360);
+    assert!(!rewind::remuxer::probe_mp4_keyframe_times(&trimmed_mp4).is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}

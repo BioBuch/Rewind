@@ -9,8 +9,10 @@ use std::thread::{self, JoinHandle};
 
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
 
-const SPOOL_CHANNEL_CAPACITY: usize = 512;
+const SPOOL_CHANNEL_CAPACITY: usize = 1024;
 const MAX_SPOOL_PACKET_BYTES: usize = 64 * 1024 * 1024;
+const PRE_IDR_AUDIO_CAP: usize = 256;
+const SPOOL_FLUSH_INTERVAL: u64 = 128;
 
 pub struct RecordingSpooler {
     spool_path: PathBuf,
@@ -32,7 +34,7 @@ impl RecordingSpooler {
         let writer_handle = thread::spawn(move || -> Result<u64, String> {
             let mut w = BufWriter::with_capacity(256 * 1024, file);
             let mut seen_idr = false;
-            let mut pre_idr_audio: VecDeque<EncodedPacket> = VecDeque::with_capacity(64);
+            let mut pre_idr_audio: VecDeque<EncodedPacket> = VecDeque::with_capacity(PRE_IDR_AUDIO_CAP);
             let mut count = 0_u64;
             while let Ok(pkt) = rx.recv() {
                 if !seen_idr {
@@ -40,14 +42,14 @@ impl RecordingSpooler {
                         seen_idr = true;
                         let idr_pts = pkt.pts_100ns;
                         for ap in pre_idr_audio.drain(..) {
-                            if ap.pts_100ns >= idr_pts {
+                            if ap.pts_100ns.saturating_add(ap.duration_100ns) > idr_pts {
                                 write_packet(&mut w, &ap)?;
                                 count += 1;
                             }
                         }
                     } else {
                         if pkt.track != PacketTrack::Video {
-                            if pre_idr_audio.len() >= 64 {
+                            if pre_idr_audio.len() >= PRE_IDR_AUDIO_CAP {
                                 pre_idr_audio.pop_front();
                             }
                             pre_idr_audio.push_back(pkt);
@@ -57,6 +59,9 @@ impl RecordingSpooler {
                 }
                 write_packet(&mut w, &pkt)?;
                 count += 1;
+                if count.is_multiple_of(SPOOL_FLUSH_INTERVAL) {
+                    let _ = w.flush();
+                }
             }
             w.flush().map_err(|e| format!("flush spool failed: {e}"))?;
             Ok(count)
@@ -69,6 +74,10 @@ impl RecordingSpooler {
             dropped_packets,
             finished: false,
         })
+    }
+
+    pub fn dropped_packets(&self) -> u64 {
+        self.dropped_packets.load(Ordering::Relaxed)
     }
 
     pub fn push(&self, pkt: EncodedPacket) {
@@ -181,7 +190,6 @@ pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
             Err(e) => return Err(format!("read spool header failed: {e}")),
         }
         pos += 30;
-        let mut unknown_track = false;
         let track = match hdr[0] {
             0 => PacketTrack::Video,
             1 => PacketTrack::GameAudio,
@@ -189,8 +197,15 @@ pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
             3 => PacketTrack::VoiceAudio,
             4 => PacketTrack::MusicAudio,
             _ => {
-                unknown_track = true;
-                PacketTrack::MicAudio
+                crate::log::warn(
+                    "recorder",
+                    &format!(
+                        "spool packet at offset {pos} has unknown track byte {}; keeping {} packet(s)",
+                        hdr[0],
+                        out.len()
+                    ),
+                );
+                break;
             }
         };
         let pts_100ns = i64::from_le_bytes([
@@ -227,16 +242,21 @@ pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
             break;
         }
         let mut data = vec![0_u8; len];
-        r.read_exact(&mut data)
-            .map_err(|e| format!("read spool payload failed: {e}"))?;
-        pos += len_u64;
-        if unknown_track {
-            crate::log::warn(
-                "recorder",
-                &format!("spool packet at offset {pos} has an unknown track byte; skipped"),
-            );
-            continue;
+        match r.read_exact(&mut data) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                crate::log::warn(
+                    "recorder",
+                    &format!(
+                        "spool payload truncated at offset {pos}; keeping {} packet(s)",
+                        out.len()
+                    ),
+                );
+                break;
+            }
+            Err(e) => return Err(format!("read spool payload failed: {e}")),
         }
+        pos += len_u64;
         out.push(EncodedPacket {
             track,
             pts_100ns,

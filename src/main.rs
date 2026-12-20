@@ -135,6 +135,25 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     }
 
+    let base_chain = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut semibold_chain = Vec::with_capacity(base_chain.len() + 1);
+    #[cfg(target_os = "windows")]
+    if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+        fonts
+            .font_data
+            .insert("segoe_ui_semibold".to_owned(), egui::FontData::from_owned(data));
+        semibold_chain.push("segoe_ui_semibold".to_owned());
+    }
+    semibold_chain.extend(base_chain.iter().cloned());
+    fonts.families.insert(
+        egui::FontFamily::Name("segoe_semibold".into()),
+        semibold_chain,
+    );
+
     ctx.set_fonts(fonts);
 }
 
@@ -274,6 +293,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        vsync: true,
         ..Default::default()
     };
 

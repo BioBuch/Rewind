@@ -1689,7 +1689,7 @@ fn run_encode_worker(
                                  pkt_tx: &mpsc::Sender<EncodedPacket>,
                                  ema_pkt_bytes: &mut f64,
                                  last_idr_at: &mut std::time::Instant,
-                                 force_idr: &Arc<AtomicBool>,
+                                 _force_idr: &Arc<AtomicBool>,
                                  window_bytes: &mut u64,
                                  window_frames: &mut u32| {
             let pkts = drain_encoder_outputs(
@@ -1713,12 +1713,6 @@ fn run_encode_worker(
                     *last_idr_at = std::time::Instant::now();
                 } else {
                     let sz_f = sz as f64;
-                    if *ema_pkt_bytes > 4096.0
-                        && sz_f > (*ema_pkt_bytes * 2.8)
-                        && last_idr_at.elapsed() >= std::time::Duration::from_secs(1)
-                    {
-                        force_idr.store(true, Ordering::Release);
-                    }
                     *ema_pkt_bytes = if *ema_pkt_bytes <= 0.0 {
                         sz_f
                     } else {
@@ -1814,6 +1808,11 @@ fn run_encode_worker(
                     let deadline = qpc_now_100ns() + wait_budget;
                     let mut wait_us = 100_u64;
                     while qpc_now_100ns() < deadline && !stop.load(Ordering::Acquire) {
+                        poll_async_events(
+                            &send_mft.ev_gen,
+                            &mut need_input_count,
+                            &mut have_output_count,
+                        );
                         if have_output_count > 0 {
                             drain_and_release(
                                 &mut send_mft,
@@ -1830,12 +1829,12 @@ fn run_encode_worker(
                                 &mut window_bytes,
                                 &mut window_frames,
                             );
+                            poll_async_events(
+                                &send_mft.ev_gen,
+                                &mut need_input_count,
+                                &mut have_output_count,
+                            );
                         }
-                        poll_async_events(
-                            &send_mft.ev_gen,
-                            &mut need_input_count,
-                            &mut have_output_count,
-                        );
                         if need_input_count > 0 {
                             break;
                         }
@@ -1923,6 +1922,7 @@ fn run_encode_worker(
                 }
             }
             if !submitted {
+                force_idr.store(true, Ordering::Release);
                 release_slot((job.slot, job.pool_epoch));
             }
 
@@ -2549,7 +2549,7 @@ unsafe fn apply_codec_api_settings(
             let bps = cfg.bitrate_mbps.clamp(5, 150).saturating_mul(1_000_000);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bps));
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(bps / 2));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(bps));
         }
         let tuning = tuning_for(vendor, cfg, full_range_output, fps);
         let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);

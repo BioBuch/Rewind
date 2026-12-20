@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use eframe::glow::{self, HasContext};
-use rewind::player::ZeroCopyFrame;
+use rewind::player::{Nv12Frame, ZeroCopyFrame};
 
 const GL_TEXTURE_2D: u32 = 0x0DE1;
 const WGL_ACCESS_READ_ONLY_NV: u32 = 0x0000;
@@ -170,7 +170,8 @@ pub fn probe_support(gl: &glow::Context) -> bool {
             load_wgl_dx_fns().is_some(),
         )
     };
-    let ok = is_vendor_allowlisted(&vendor, &renderer, None) && ext_ok && fns_ok;
+    let _allowlisted = is_vendor_allowlisted(&vendor, &renderer, None);
+    let ok = false;
     if ok {
         rewind::log::info(
             "gl_interop",
@@ -500,6 +501,306 @@ pub fn cleanup(gl: &glow::Context) {
                 }
             }
         }
+    }
+    if let Ok(mut guard) = nv12_mutex().lock() {
+        if let Some(st) = guard.take() {
+            unsafe {
+                gl.delete_texture(st.y_tex);
+                gl.delete_texture(st.uv_tex);
+                gl.delete_program(st.program);
+                gl.delete_vertex_array(st.vao);
+            }
+        }
+    }
+}
+
+struct Nv12GlState {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    y_tex: glow::Texture,
+    uv_tex: glow::Texture,
+    tex_w: u32,
+    tex_h: u32,
+    uploaded_seq: u64,
+    uploaded_ptr: usize,
+    u_y: Option<glow::UniformLocation>,
+    u_uv: Option<glow::UniformLocation>,
+    u_size: Option<glow::UniformLocation>,
+    u_radius: Option<glow::UniformLocation>,
+    u_matrix: Option<glow::UniformLocation>,
+    u_range: Option<glow::UniformLocation>,
+}
+
+static NV12_GL: OnceLock<Mutex<Option<Nv12GlState>>> = OnceLock::new();
+
+fn nv12_mutex() -> &'static Mutex<Option<Nv12GlState>> {
+    NV12_GL.get_or_init(|| Mutex::new(None))
+}
+
+unsafe fn compile_nv12_program(gl: &glow::Context) -> Option<(glow::Program, glow::VertexArray)> {
+    let vs_src = r#"#version 150 core
+out vec2 v_uv;
+void main() {
+    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    v_uv = pos * 0.5 + 0.5;
+    v_uv.y = 1.0 - v_uv.y;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}"#;
+    let fs_src = r#"#version 150 core
+uniform sampler2D u_y;
+uniform sampler2D u_uv;
+uniform vec2 u_size;
+uniform float u_radius;
+uniform int u_matrix;
+uniform int u_range;
+in vec2 v_uv;
+out vec4 o_col;
+void main() {
+    float y = texture(u_y, v_uv).r;
+    vec2 uv = texture(u_uv, v_uv).rg - vec2(0.5);
+    if (u_range != 0) {
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        uv *= (255.0 / 224.0);
+    }
+    vec3 rgb;
+    if (u_matrix != 0) {
+        rgb = vec3(
+            y + 1.5748 * uv.y,
+            y - 0.1873 * uv.x - 0.4681 * uv.y,
+            y + 1.8556 * uv.x
+        );
+    } else {
+        rgb = vec3(
+            y + 1.4020 * uv.y,
+            y - 0.3441 * uv.x - 0.7141 * uv.y,
+            y + 1.7720 * uv.x
+        );
+    }
+    vec4 c = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    if (u_radius > 0.5) {
+        vec2 p = (v_uv - 0.5) * u_size;
+        vec2 q = abs(p) - (u_size * 0.5 - vec2(u_radius));
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;
+        c.a = 1.0 - smoothstep(-0.75, 0.75, d);
+    }
+    o_col = c;
+}"#;
+    let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
+    gl.shader_source(vs, vs_src);
+    gl.compile_shader(vs);
+    if !gl.get_shader_compile_status(vs) {
+        gl.delete_shader(vs);
+        return None;
+    }
+    let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
+    gl.shader_source(fs, fs_src);
+    gl.compile_shader(fs);
+    if !gl.get_shader_compile_status(fs) {
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        return None;
+    }
+    let prog = gl.create_program().ok()?;
+    gl.attach_shader(prog, vs);
+    gl.attach_shader(prog, fs);
+    gl.link_program(prog);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+    if !gl.get_program_link_status(prog) {
+        gl.delete_program(prog);
+        return None;
+    }
+    let vao = gl.create_vertex_array().ok()?;
+    Some((prog, vao))
+}
+
+pub fn paint_nv12_frame(
+    gl: &glow::Context,
+    info: &eframe::egui::PaintCallbackInfo,
+    frame: &Nv12Frame,
+    nearest: bool,
+    radius_px: f32,
+) {
+    let w = frame.width;
+    let h = frame.height;
+    let stride = frame.stride.max(w);
+    let coded_h = frame.coded_height.max(h);
+    let uv_w = w.div_ceil(2);
+    let uv_h = h.div_ceil(2);
+    let y_bytes = (stride as usize).saturating_mul(coded_h as usize);
+    let uv_bytes = (stride as usize).saturating_mul(uv_h as usize);
+    if w == 0 || h == 0 || frame.data.len() < y_bytes.saturating_add(uv_bytes) {
+        return;
+    }
+    let Ok(mut guard) = nv12_mutex().lock() else {
+        return;
+    };
+    unsafe {
+        if guard.is_none() {
+            let Some((program, vao)) = compile_nv12_program(gl) else {
+                return;
+            };
+            let Ok(y_tex) = gl.create_texture() else {
+                gl.delete_program(program);
+                gl.delete_vertex_array(vao);
+                return;
+            };
+            let Ok(uv_tex) = gl.create_texture() else {
+                gl.delete_texture(y_tex);
+                gl.delete_program(program);
+                gl.delete_vertex_array(vao);
+                return;
+            };
+            let u_y = gl.get_uniform_location(program, "u_y");
+            let u_uv = gl.get_uniform_location(program, "u_uv");
+            let u_size = gl.get_uniform_location(program, "u_size");
+            let u_radius = gl.get_uniform_location(program, "u_radius");
+            let u_matrix = gl.get_uniform_location(program, "u_matrix");
+            let u_range = gl.get_uniform_location(program, "u_range");
+            *guard = Some(Nv12GlState {
+                program,
+                vao,
+                y_tex,
+                uv_tex,
+                tex_w: 0,
+                tex_h: 0,
+                uploaded_seq: 0,
+                uploaded_ptr: 0,
+                u_y,
+                u_uv,
+                u_size,
+                u_radius,
+                u_matrix,
+                u_range,
+            });
+        }
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let data_ptr = frame.data.as_ptr() as usize;
+        let need_realloc = st.tex_w != w || st.tex_h != h;
+        let need_upload = need_realloc || st.uploaded_seq != frame.seq || st.uploaded_ptr != data_ptr;
+        let filter = if nearest {
+            glow::NEAREST as i32
+        } else {
+            glow::LINEAR as i32
+        };
+
+        if need_upload {
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(st.y_tex));
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, stride as i32);
+            if need_realloc {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::R8 as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    glow::RED,
+                    glow::UNSIGNED_BYTE,
+                    Some(&frame.data[..y_bytes]),
+                );
+            } else {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    glow::RED,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(&frame.data[..y_bytes]),
+                );
+            }
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(st.uv_tex));
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (stride / 2) as i32);
+            let uv_slice = &frame.data[y_bytes..y_bytes + uv_bytes];
+            if need_realloc {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RG8 as i32,
+                    uv_w as i32,
+                    uv_h as i32,
+                    0,
+                    glow::RG,
+                    glow::UNSIGNED_BYTE,
+                    Some(uv_slice),
+                );
+            } else {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    uv_w as i32,
+                    uv_h as i32,
+                    glow::RG,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(uv_slice),
+                );
+            }
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            st.tex_w = w;
+            st.tex_h = h;
+            st.uploaded_seq = frame.seq;
+            st.uploaded_ptr = data_ptr;
+        }
+
+        let vp = info.viewport_in_pixels();
+        gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+        if radius_px > 0.5 {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        } else {
+            gl.disable(glow::BLEND);
+        }
+        gl.use_program(Some(st.program));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(st.y_tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(st.uv_tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        if let Some(loc) = &st.u_y {
+            gl.uniform_1_i32(Some(loc), 0);
+        }
+        if let Some(loc) = &st.u_uv {
+            gl.uniform_1_i32(Some(loc), 1);
+        }
+        if let Some(loc) = &st.u_size {
+            gl.uniform_2_f32(Some(loc), vp.width_px.max(1) as f32, vp.height_px.max(1) as f32);
+        }
+        if let Some(loc) = &st.u_radius {
+            gl.uniform_1_f32(Some(loc), radius_px);
+        }
+        if let Some(loc) = &st.u_matrix {
+            gl.uniform_1_i32(Some(loc), frame.yuv_matrix_bit as i32);
+        }
+        if let Some(loc) = &st.u_range {
+            gl.uniform_1_i32(Some(loc), frame.nominal_range as i32);
+        }
+        gl.bind_vertex_array(Some(st.vao));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        gl.bind_vertex_array(None);
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.use_program(None);
+        gl.enable(glow::BLEND);
     }
 }
 

@@ -84,7 +84,7 @@ impl CompressedRingBuffer {
         let mut victim: Option<(i64, usize)> = None;
         for (i, track) in self.tracks.iter().enumerate() {
             if let Some(front) = track.front() {
-                if victim.map_or(true, |(pts, _)| front.pts_100ns < pts) {
+                if victim.is_none_or(|(pts, _)| front.pts_100ns < pts) {
                     victim = Some((front.pts_100ns, i));
                 }
             }
@@ -103,10 +103,7 @@ impl CompressedRingBuffer {
     }
 
     fn evict_expired(&mut self, cutoff: i64) {
-        loop {
-            let Some(i) = self.oldest_track_index() else {
-                break;
-            };
+        while let Some(i) = self.oldest_track_index() {
             if self.tracks[i]
                 .front()
                 .map(|p| p.pts_100ns < cutoff)
@@ -139,10 +136,8 @@ impl CompressedRingBuffer {
 
         let advanced =
             self.latest_pts_100ns == i64::MIN || packet.pts_100ns > self.latest_pts_100ns;
-        if advanced {
-            if packet.pts_100ns > self.latest_pts_100ns || self.latest_pts_100ns == i64::MIN {
-                self.latest_pts_100ns = packet.pts_100ns;
-            }
+        if advanced && (packet.pts_100ns > self.latest_pts_100ns || self.latest_pts_100ns == i64::MIN) {
+            self.latest_pts_100ns = packet.pts_100ns;
         }
 
         let ti = track_index(packet.track);
@@ -155,13 +150,13 @@ impl CompressedRingBuffer {
         for (i, track) in self.tracks.iter().enumerate() {
             if let Some(front) = track.front() {
                 let key = (front.pts_100ns, i);
-                if min_existing.map_or(true, |existing| key < existing) {
+                if min_existing.is_none_or(|existing| key < existing) {
                     min_existing = Some(key);
                 }
             }
         }
         let incoming_key = (packet.pts_100ns, ti);
-        let incoming_is_oldest = min_existing.map_or(true, |existing| incoming_key < existing);
+        let incoming_is_oldest = min_existing.is_none_or(|existing| incoming_key < existing);
 
         let byte_pressure = (self.used_bytes as u128) + (pkt_len as u128)
             > (self.max_bytes_cap as u128);
@@ -172,7 +167,7 @@ impl CompressedRingBuffer {
         // Keep each track timestamp-ordered. Appending is O(1) for normal
         // capture; reordered packets are inserted in position.
         let track = &mut self.tracks[ti];
-        if track.back().map_or(true, |p| packet.pts_100ns >= p.pts_100ns) {
+        if track.back().is_none_or(|p| packet.pts_100ns >= p.pts_100ns) {
             track.push_back(packet);
         } else {
             let pos = track

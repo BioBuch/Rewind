@@ -14,7 +14,7 @@ const TRACKS: [PacketTrack; 5] = [
 fn make_packet(i: usize) -> EncodedPacket {
     let track = TRACKS[i % TRACKS.len()];
     let pts = (i as i64) * (10_000_000_i64 / 260);
-    let is_idr = track == PacketTrack::Video && i % (260 / 2) == 0; // ~2 fps IDR-ish, not important
+    let is_idr = track == PacketTrack::Video && i.is_multiple_of(260 / 2); // ~2 fps IDR-ish, not important
     EncodedPacket {
         track,
         pts_100ns: pts,
@@ -34,7 +34,7 @@ fn run(duration_secs: u32) {
     }
     // Measure sustained pushes after the buffer is full.
     let measured = 2600usize.min(capacity_packets);
-    let start = (capacity_packets as usize)..(capacity_packets + measured);
+    let start = capacity_packets..(capacity_packets + measured);
     let t0 = Instant::now();
     for i in start {
         buf.push(make_packet(i));

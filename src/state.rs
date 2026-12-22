@@ -24,7 +24,8 @@ use rewind::player::VideoDecoder;
 use rewind::transcoder::{ExportPreset, ExportPresetKind};
 use rewind::updater::{check_latest_release, download_and_launch_installer, ReleaseInfo};
 use rewind::win_ffi::{
-    set_active_window_borderless_fullscreen, set_active_window_icons_rgba, unix_now_secs,
+    capture_monitor_thumbnail, enumerate_monitors, set_active_window_borderless_fullscreen,
+    set_active_window_icons_rgba, unix_now_secs, MonitorInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,7 @@ impl NavTab {
 pub enum FilterPill {
     AllClips,
     Favorites,
+    AutoClips,
     Game(String),
 }
 
@@ -111,6 +113,7 @@ pub enum ViewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePopup {
     None,
+    Recorder,
     CaptureSource,
     ClipLength,
     VideoQuality,
@@ -157,6 +160,7 @@ pub struct GameDeckSummary {
 pub enum SettingsCategory {
     Capture,
     Clipping,
+    AutoClipping,
     Audio,
     Hotkeys,
     Games,
@@ -168,9 +172,10 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Capture,
         Self::Clipping,
+        Self::AutoClipping,
         Self::Audio,
         Self::Hotkeys,
         Self::Games,
@@ -185,6 +190,7 @@ impl SettingsCategory {
         match self {
             Self::Capture => "Capture & Quality",
             Self::Clipping => "Clipping",
+            Self::AutoClipping => "Auto Clipping",
             Self::Audio => "Audio",
             Self::Hotkeys => "Hotkeys",
             Self::Games => "Game Detection",
@@ -373,6 +379,10 @@ pub struct RewindUiState {
     pub sort_order: SortOrder,
     pub view_mode: ViewMode,
     pub active_popup: ActivePopup,
+    pub recorder_mic_dropdown_open: bool,
+    pub recorder_monitors: Vec<MonitorInfo>,
+    pub recorder_monitor_thumbs: Vec<Option<TextureHandle>>,
+    pub recorder_monitors_refresh_at: f64,
     pub rebind_target: RebindTarget,
     pub custom_game_input: String,
     pub ignored_game_input: String,
@@ -519,6 +529,7 @@ pub struct RewindUiState {
     pub tour_step: Option<usize>,
     pub settings_category: SettingsCategory,
     pub settings_search: String,
+    pub auto_clip_game_search: String,
     pub external_sources: Vec<ExternalClipSource>,
     pub external_selected: Vec<bool>,
     pub external_move_files: bool,
@@ -639,6 +650,10 @@ impl RewindUiState {
             sort_order: SortOrder::Newest,
             view_mode: ViewMode::Grid,
             active_popup: ActivePopup::None,
+            recorder_mic_dropdown_open: false,
+            recorder_monitors: Vec::new(),
+            recorder_monitor_thumbs: Vec::new(),
+            recorder_monitors_refresh_at: 0.0,
             rebind_target: RebindTarget::None,
             custom_game_input: String::new(),
             ignored_game_input: String::new(),
@@ -782,6 +797,7 @@ impl RewindUiState {
             tour_step: None,
             settings_category: SettingsCategory::Capture,
             settings_search: String::new(),
+            auto_clip_game_search: String::new(),
             external_sources: Vec::new(),
             external_selected: Vec::new(),
             external_move_files: false,
@@ -840,6 +856,9 @@ impl RewindUiState {
                 if !*on {
                     self.snapshot.capture_active = false;
                 }
+            }
+            IpcRequest::SetAutoClipEnabled(on) => {
+                self.snapshot.config.auto_clip.enabled = *on;
             }
             IpcRequest::SetCaptureSource(src) => {
                 self.snapshot.manual_source = src.clone();
@@ -1307,6 +1326,17 @@ impl RewindUiState {
         } else {
             None
         };
+        let seg_dur = trim_range
+            .map(|(start, end)| (end - start).max(0.0))
+            .unwrap_or(clip.duration_secs);
+        if preset.requires_encode() && seg_dur > rewind::transcoder::MAX_ENCODE_DURATION_SECS {
+            self.export_preset_menu_clip = None;
+            self.status_banner = Some((
+                "Too long to encode (max 10 min) — trim first or use Original Quality".to_owned(),
+                now_secs,
+            ));
+            return;
+        }
         let prog = Arc::new(AtomicU32::new(0));
         let prog_w = prog.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1317,9 +1347,6 @@ impl RewindUiState {
         self.export_rx = Some(rx);
         self.export_active_kind = Some(preset.kind);
         self.export_preset_menu_clip = None;
-        let seg_dur = trim_range
-            .map(|(start, end)| (end - start).max(0.0))
-            .unwrap_or(clip.duration_secs);
         let banner = if !preset.requires_encode() {
             "Saving original quality export...".to_owned()
         } else if let Some(limit) = preset.target_bytes {
@@ -1438,6 +1465,7 @@ impl RewindUiState {
 
     pub fn navigate(&mut self, tab: NavTab) {
         self.active_popup = ActivePopup::None;
+        self.recorder_mic_dropdown_open = false;
         if self.active_tab != tab {
             self.history.truncate(self.history_idx + 1);
             self.history.push(tab);
@@ -1456,6 +1484,7 @@ impl RewindUiState {
 
     pub fn go_back(&mut self) {
         self.active_popup = ActivePopup::None;
+        self.recorder_mic_dropdown_open = false;
         if self.can_go_back() {
             self.history_idx -= 1;
             self.active_tab = self.history[self.history_idx];
@@ -1464,6 +1493,7 @@ impl RewindUiState {
 
     pub fn go_forward(&mut self) {
         self.active_popup = ActivePopup::None;
+        self.recorder_mic_dropdown_open = false;
         if self.can_go_forward() {
             self.history_idx += 1;
             self.active_tab = self.history[self.history_idx];
@@ -1473,9 +1503,47 @@ impl RewindUiState {
     pub fn toggle_popup(&mut self, popup: ActivePopup) {
         if self.active_popup == popup {
             self.active_popup = ActivePopup::None;
+            self.recorder_mic_dropdown_open = false;
         } else {
             self.active_popup = popup;
+            if popup != ActivePopup::Recorder {
+                self.recorder_mic_dropdown_open = false;
+            }
         }
+    }
+
+    pub fn ensure_recorder_monitors(&mut self, ctx: &egui::Context, now_secs: f64) {
+        if self.active_popup != ActivePopup::Recorder
+            || self.snapshot.manual_source.as_deref() != Some("Desktop")
+        {
+            return;
+        }
+        if !self.recorder_monitors.is_empty()
+            && now_secs >= self.recorder_monitors_refresh_at
+            && now_secs - self.recorder_monitors_refresh_at < 2.0
+        {
+            return;
+        }
+        self.recorder_monitors_refresh_at = now_secs;
+        let monitors = enumerate_monitors();
+        let mut thumbs = Vec::with_capacity(monitors.len());
+        for mon in &monitors {
+            let tex = capture_monitor_thumbnail(mon.rect, 220, 124)
+                .filter(|(w, h, rgba)| {
+                    *w > 0 && *h > 0 && rgba.len() == (*w as usize) * (*h as usize) * 4
+                })
+                .map(|(w, h, rgba)| {
+                    let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    ctx.load_texture(
+                        format!("recorder_monitor_thumb_{}", mon.index),
+                        img,
+                        TextureOptions::LINEAR,
+                    )
+                });
+            thumbs.push(tex);
+        }
+        self.recorder_monitors = monitors;
+        self.recorder_monitor_thumbs = thumbs;
     }
 
     pub fn dynamic_games(&self) -> Vec<GameDeckSummary> {
@@ -1518,6 +1586,11 @@ impl RewindUiState {
                     FilterPill::AllClips => {}
                     FilterPill::Favorites => {
                         if !clip.favorite {
+                            return false;
+                        }
+                    }
+                    FilterPill::AutoClips => {
+                        if !clip.auto_clip {
                             return false;
                         }
                     }
@@ -2124,7 +2197,7 @@ impl RewindUiState {
             return None;
         }
         let api_key = self.snapshot.config.steamgriddb_api_key.trim().to_owned();
-        if api_key.is_empty() {
+        if api_key.is_empty() && !rewind::game_icons::has_public_icon_fallback(game_name) {
             return None;
         }
         self.game_icon_inflight.insert(game_name.to_owned());
@@ -2164,7 +2237,7 @@ impl RewindUiState {
             return None;
         }
         let api_key = self.snapshot.config.steamgriddb_api_key.trim().to_owned();
-        if api_key.is_empty() {
+        if api_key.is_empty() && !rewind::game_icons::has_public_icon_fallback(game_name) {
             return None;
         }
         self.game_cover_inflight.insert(game_name.to_owned());
@@ -2339,6 +2412,7 @@ fn empty_snapshot() -> DaemonSnapshot {
         recording_target_name: None,
         active_audio_apps: Vec::new(),
         voice_trigger_status: None,
+        auto_clip_status: None,
     }
 }
 
@@ -2382,6 +2456,8 @@ mod medal_state_tests {
             created_at_unix,
             favorite: false,
             collection: None,
+            auto_clip: false,
+            event_label: None,
         }
     }
 
@@ -2409,5 +2485,25 @@ mod medal_state_tests {
         let mut transparent = ColorImage::new([8, 8], Color32::WHITE);
         transparent.pixels[0] = Color32::TRANSPARENT;
         assert!(game_icon_needs_padding(&transparent));
+    }
+
+    #[test]
+    fn start_export_rejects_long_encode_without_stuck_progress() {
+        let mut st = RewindUiState::from_initial_snapshot(false, empty_snapshot(), false);
+        let long_clip = clip(42, 1024, 900.0, 100);
+        st.start_export(
+            &long_clip,
+            rewind::transcoder::discord_preset(),
+            None,
+            10.0,
+        );
+        assert!(st.export_progress.is_none());
+        assert!(st.export_cancel.is_none());
+        assert!(st.export_rx.is_none());
+        assert!(st.export_active_kind.is_none());
+        assert!(st
+            .status_banner
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Too long to encode")));
     }
 }

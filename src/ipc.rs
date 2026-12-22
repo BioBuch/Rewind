@@ -79,6 +79,8 @@ pub struct DaemonSnapshot {
     pub active_audio_apps: Vec<String>,
     #[serde(default)]
     pub voice_trigger_status: Option<String>,
+    #[serde(default)]
+    pub auto_clip_status: Option<String>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -88,6 +90,7 @@ pub enum IpcRequest {
     GetSnapshot,
     SetReplay(bool),
     SetMicEnabled(bool),
+    SetAutoClipEnabled(bool),
     SetCaptureSource(Option<String>),
     SetPlaybackPause(bool),
     SaveClipNow,

@@ -624,12 +624,21 @@ pub fn paint_nv12_frame(
     let w = frame.width;
     let h = frame.height;
     let stride = frame.stride.max(w);
-    let coded_h = frame.coded_height.max(h);
+    let coded_h = frame.coded_height.max(h.saturating_add(frame.crop_y));
+    let cx = (frame.crop_x as usize).min(stride as usize);
+    let cy = (frame.crop_y as usize).min(coded_h as usize);
     let uv_w = w.div_ceil(2);
     let uv_h = h.div_ceil(2);
     let y_bytes = (stride as usize).saturating_mul(coded_h as usize);
-    let uv_bytes = (stride as usize).saturating_mul(uv_h as usize);
-    if w == 0 || h == 0 || frame.data.len() < y_bytes.saturating_add(uv_bytes) {
+    let uv_bytes = (stride as usize).saturating_mul((cy / 2).saturating_add(uv_h as usize));
+    let y_off = cy.saturating_mul(stride as usize).saturating_add(cx);
+    let uv_off = (cy / 2).saturating_mul(stride as usize).saturating_add(cx & !1);
+    if w == 0
+        || h == 0
+        || frame.data.len() < y_bytes.saturating_add(uv_bytes)
+        || y_off >= y_bytes
+        || uv_off >= uv_bytes
+    {
         return;
     }
     let Ok(mut guard) = nv12_mutex().lock() else {
@@ -701,7 +710,7 @@ pub fn paint_nv12_frame(
                     0,
                     glow::RED,
                     glow::UNSIGNED_BYTE,
-                    Some(&frame.data[..y_bytes]),
+                    Some(&frame.data[y_off..y_bytes]),
                 );
             } else {
                 gl.tex_sub_image_2d(
@@ -713,13 +722,13 @@ pub fn paint_nv12_frame(
                     h as i32,
                     glow::RED,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(&frame.data[..y_bytes]),
+                    glow::PixelUnpackData::Slice(&frame.data[y_off..y_bytes]),
                 );
             }
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(st.uv_tex));
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (stride / 2) as i32);
-            let uv_slice = &frame.data[y_bytes..y_bytes + uv_bytes];
+            let uv_slice = &frame.data[y_bytes + uv_off..y_bytes + uv_bytes];
             if need_realloc {
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,

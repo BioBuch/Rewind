@@ -1410,6 +1410,192 @@ pub fn is_on_battery_or_power_saver() -> bool {
     status.ac_line_status == 0 || (status.system_status_flag & 1) != 0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub label: String,
+    pub is_primary: bool,
+    pub rect: (i32, i32, i32, i32),
+    pub hmon_raw: isize,
+}
+
+unsafe extern "system" fn enum_monitors_cb(
+    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    use windows::Win32::Graphics::Gdi::MONITORINFOEXW;
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+    let out = &mut *(lparam.0 as *mut Vec<(String, bool, (i32, i32, i32, i32), isize)>);
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _).as_bool() {
+        let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+        let rc = mi.monitorInfo.rcMonitor;
+        let raw_dev = from_wide_slice(&mi.szDevice);
+        let dev = raw_dev.strip_prefix(r"\\.\").unwrap_or(&raw_dev).to_string();
+        let label = if is_primary {
+            format!("{dev} (primary)")
+        } else {
+            dev
+        };
+        out.push((label, is_primary, (rc.left, rc.top, rc.right, rc.bottom), hmon.0 as isize));
+    }
+    TRUE
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    use windows::Win32::Graphics::Gdi::EnumDisplayMonitors;
+    let mut raw: Vec<(String, bool, (i32, i32, i32, i32), isize)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_cb),
+            LPARAM(&mut raw as *mut _ as isize),
+        );
+    }
+    raw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    raw.into_iter()
+        .enumerate()
+        .map(|(index, (label, is_primary, rect, hmon_raw))| MonitorInfo {
+            index,
+            label,
+            is_primary,
+            rect,
+            hmon_raw,
+        })
+        .collect()
+}
+
+pub fn capture_monitor_thumbnail(
+    rect: (i32, i32, i32, i32),
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetDIBits, ReleaseDC,
+        SelectObject, SetStretchBltMode, StretchBlt, HALFTONE, SRCCOPY,
+    };
+
+    let src_w = (rect.2 - rect.0).max(0) as u32;
+    let src_h = (rect.3 - rect.1).max(0) as u32;
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+
+    let scale = (max_w as f64 / src_w as f64)
+        .min(max_h as f64 / src_h as f64)
+        .min(1.0);
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = ReleaseDC(HWND::default(), self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct GdiObjGuard(HGDIOBJ);
+    impl Drop for GdiObjGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let screen_dc = ScreenDcGuard(GetDC(HWND::default()));
+        if screen_dc.0.is_invalid() {
+            return None;
+        }
+        let mem_dc = MemDcGuard(CreateCompatibleDC(screen_dc.0));
+        if mem_dc.0.is_invalid() {
+            return None;
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc.0, dst_w as i32, dst_h as i32);
+        if bmp.is_invalid() {
+            return None;
+        }
+        let _bmp_guard = GdiObjGuard(HGDIOBJ(bmp.0));
+
+        let old_obj = SelectObject(mem_dc.0, HGDIOBJ(bmp.0));
+        let _ = SetStretchBltMode(mem_dc.0, HALFTONE);
+        let blt_ok = StretchBlt(
+            mem_dc.0,
+            0,
+            0,
+            dst_w as i32,
+            dst_h as i32,
+            screen_dc.0,
+            rect.0,
+            rect.1,
+            src_w as i32,
+            src_h as i32,
+            SRCCOPY,
+        )
+        .as_bool();
+        if !old_obj.is_invalid() {
+            let _ = SelectObject(mem_dc.0, old_obj);
+        }
+        if !blt_ok {
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dst_w as i32,
+                biHeight: -(dst_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0_u8; (dst_w as usize) * (dst_h as usize) * 4];
+        let lines = GetDIBits(
+            mem_dc.0,
+            bmp,
+            0,
+            dst_h,
+            Some(buf.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if lines == 0 {
+            return None;
+        }
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Some((dst_w, dst_h, buf))
+    }
+}
+
 pub fn logical_cpu_count() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())

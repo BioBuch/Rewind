@@ -1,5 +1,6 @@
 pub mod app_icon;
 pub mod audio;
+pub mod auto_clip;
 pub mod capture;
 pub mod config;
 pub mod discord_rpc;

@@ -289,6 +289,57 @@ pub fn resolve_game_art_url(game_name: &str, api_key: &str) -> Option<String> {
     None
 }
 
+pub fn has_public_icon_fallback(game_name: &str) -> bool {
+    public_fallback_icon_source(game_name).is_some()
+}
+
+enum PublicIconSource {
+    DiscordApp(&'static str),
+    DirectUrl(&'static str),
+}
+
+fn public_fallback_icon_source(game_name: &str) -> Option<PublicIconSource> {
+    let lower = game_name.trim().to_ascii_lowercase();
+    if lower.contains("league of legends") || lower == "lol" {
+        Some(PublicIconSource::DiscordApp("401518684763586560"))
+    } else if lower.contains("valorant") {
+        Some(PublicIconSource::DiscordApp("700136079562375258"))
+    } else if lower.contains("fortnite") {
+        Some(PublicIconSource::DiscordApp("432980957394370572"))
+    } else if lower.contains("overwatch") {
+        Some(PublicIconSource::DiscordApp("356875221078245376"))
+    } else if lower.contains("counter-strike") || lower == "cs2" || lower == "csgo" {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/library_600x900.jpg"))
+    } else if lower.contains("dota") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/library_600x900.jpg"))
+    } else if lower.contains("rocket league") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/252950/library_600x900.jpg"))
+    } else if lower.contains("apex") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1172470/library_600x900.jpg"))
+    } else if lower.contains("rainbow six") || lower.contains("siege") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/359550/library_600x900.jpg"))
+    } else if lower.contains("call of duty") || lower.contains("warzone") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1938090/library_600x900.jpg"))
+    } else if lower == "rust" || lower.contains("rust ") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/252490/library_600x900.jpg"))
+    } else if lower.contains("pubg") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/578080/library_600x900.jpg"))
+    } else if lower.contains("grand theft auto") || lower.contains("gta") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/271590/library_600x900.jpg"))
+    } else if lower.contains("minecraft") {
+        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1672970/library_600x900.jpg"))
+    } else {
+        None
+    }
+}
+
+pub fn public_fallback_icon_url(game_name: &str) -> Option<String> {
+    match public_fallback_icon_source(game_name)? {
+        PublicIconSource::DiscordApp(id) => fetch_discord_app_icon_url(id),
+        PublicIconSource::DirectUrl(url) => Some(url.to_owned()),
+    }
+}
+
 pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathBuf> {
     if !is_fetchable_game(game_name) {
         return None;
@@ -297,7 +348,8 @@ pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathB
     if cache_path.exists() {
         return Some(cache_path);
     }
-    let img_url = resolve_game_art_url(game_name, api_key)?;
+    let img_url = resolve_game_art_url(game_name, api_key)
+        .or_else(|| public_fallback_icon_url(game_name))?;
 
     let img_bytes = curl_get_bytes(&img_url, None, "10")?;
     let dyn_img = decode_bounded_image(&img_bytes)?;
@@ -407,6 +459,11 @@ fn is_anti_cheat_or_helper_exe(path: &Path) -> bool {
     const SKIP: &[&str] = &[
         "easyanticheat",
         "eac_",
+        "_eac",
+        "eac_launcher",
+        "start_protected_game",
+        "anticheat",
+        "anti_cheat",
         "battleye",
         "beclient",
         "beservice",
@@ -429,12 +486,43 @@ fn is_anti_cheat_or_helper_exe(path: &Path) -> bool {
         "dxsetup",
         "bootstrapper",
     ];
-    SKIP.iter().any(|k| stem.contains(k))
+    SKIP.iter().any(|k| stem.contains(k)) || stem == "eac"
 }
 
-fn pick_real_game_exe(exe: &Path) -> PathBuf {
+fn scan_dir_for_game_exe(dir: &Path, depth: u8, best: &mut Option<(u64, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if depth > 0 {
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !name.contains("easyanticheat") && !name.contains("battleye") {
+                    scan_dir_for_game_exe(&p, depth - 1, best);
+                }
+            }
+            continue;
+        }
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            && !is_anti_cheat_or_helper_exe(&p)
+        {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if best.as_ref().is_none_or(|(b, _)| sz > *b) {
+                *best = Some((sz, p));
+            }
+        }
+    }
+}
+
+fn pick_real_game_exe(exe: &Path) -> Option<PathBuf> {
     if !is_anti_cheat_or_helper_exe(exe) {
-        return exe.to_path_buf();
+        return Some(exe.to_path_buf());
     }
     let mut best: Option<(u64, PathBuf)> = None;
     let mut dirs = Vec::new();
@@ -445,22 +533,35 @@ fn pick_real_game_exe(exe: &Path) -> PathBuf {
         }
     }
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        scan_dir_for_game_exe(&dir, 3, &mut best);
+    }
+    best.map(|(_, p)| p)
+}
+
+fn find_sibling_anticheat_exe(exe: &Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = exe.parent();
+    for _ in 0..4 {
+        let Some(d) = cur else { break };
+        dirs.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                && !is_anti_cheat_or_helper_exe(&p)
+                && is_anti_cheat_or_helper_exe(&p)
             {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if best.as_ref().is_none_or(|(b, _)| sz > *b) {
-                    best = Some((sz, p));
-                }
+                return Some(p);
             }
         }
     }
-    best.map(|(_, p)| p).unwrap_or_else(|| exe.to_path_buf())
+    None
 }
 
 fn extract_exe_icon_64(exe: &Path) -> Option<image::RgbaImage> {
@@ -617,8 +718,13 @@ pub fn queue_local_game_icon(game_name: &str, hwnd: isize) {
                     continue;
                 };
                 if out.exists() {
-                    if is_anti_cheat_or_helper_exe(&exe) {
-                        if let Some(ac_icon) = extract_exe_icon_64(&exe) {
+                    let ac_exe = if is_anti_cheat_or_helper_exe(&exe) {
+                        Some(exe.clone())
+                    } else {
+                        find_sibling_anticheat_exe(&exe)
+                    };
+                    if let Some(ac) = ac_exe {
+                        if let Some(ac_icon) = extract_exe_icon_64(&ac) {
                             let cached = image::open(&out).ok().map(|i| i.to_rgba8());
                             if cached.as_ref() == Some(&ac_icon) {
                                 let _ = fs::remove_file(&out);
@@ -632,7 +738,9 @@ pub fn queue_local_game_icon(game_name: &str, hwnd: isize) {
                         continue;
                     }
                 }
-                let target_exe = pick_real_game_exe(&exe);
+                let Some(target_exe) = pick_real_game_exe(&exe) else {
+                    continue;
+                };
                 if let Some(icon) = extract_exe_icon_64(&target_exe) {
                     let _ = save_png_atomic(&image::DynamicImage::ImageRgba8(icon), &out);
                 }
@@ -642,5 +750,48 @@ pub fn queue_local_game_icon(game_name: &str, hwnd: isize) {
     });
     if let Ok(sender) = tx.lock() {
         let _ = sender.send((game_name.to_owned(), hwnd));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anticheat_detection_catches_eac_without_false_positives() {
+        assert!(is_anti_cheat_or_helper_exe(Path::new(
+            r"C:\Games\Fortnite\start_protected_game.exe"
+        )));
+        assert!(is_anti_cheat_or_helper_exe(Path::new(
+            r"C:\Games\Apex\EasyAntiCheat_EOS.exe"
+        )));
+        assert!(is_anti_cheat_or_helper_exe(Path::new(
+            r"C:\Games\Rust\eac_launcher.exe"
+        )));
+        assert!(!is_anti_cheat_or_helper_exe(Path::new(
+            r"C:\Games\BeachBuggy\BeachBuggy.exe"
+        )));
+        assert!(!is_anti_cheat_or_helper_exe(Path::new(
+            r"C:\Games\Fortnite\FortniteClient-Win64-Shipping.exe"
+        )));
+    }
+
+    #[test]
+    fn pick_real_game_exe_finds_ue_binaries_win64_three_levels_deep() {
+        let root = std::env::temp_dir().join(format!(
+            "rewind_eac_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let win64 = root.join("GameProj").join("Binaries").join("Win64");
+        fs::create_dir_all(&win64).unwrap();
+        let eac = root.join("start_protected_game.exe");
+        let real = win64.join("GameProj-Win64-Shipping.exe");
+        fs::write(&eac, b"eac").unwrap();
+        fs::write(&real, vec![0_u8; 256]).unwrap();
+
+        assert_eq!(pick_real_game_exe(&eac).as_deref(), Some(real.as_path()));
+        assert_eq!(find_sibling_anticheat_exe(&real).as_deref(), Some(eac.as_path()));
+        let _ = fs::remove_dir_all(&root);
     }
 }

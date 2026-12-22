@@ -469,3 +469,112 @@ fn mkv_remux_and_lossless_trim_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn anticheat_safety_no_banned_win32_apis_or_unsafe_process_flags() {
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs_files(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(!files.is_empty(), "expected Rust source files under src/");
+
+    const BANNED_SYMBOLS: &[&str] = &[
+        "ReadProcessMemory",
+        "WriteProcessMemory",
+        "NtReadVirtualMemory",
+        "NtWriteVirtualMemory",
+        "ZwReadVirtualMemory",
+        "ZwWriteVirtualMemory",
+        "SetWindowsHookEx",
+        "SetWindowsHookExA",
+        "SetWindowsHookExW",
+        "WH_KEYBOARD_LL",
+        "WH_MOUSE_LL",
+        "WINEVENT_INCONTEXT",
+        "CreateRemoteThread",
+        "CreateRemoteThreadEx",
+        "VirtualAllocEx",
+        "VirtualProtectEx",
+        "QueueUserAPC",
+        "SetThreadContext",
+        "NtCreateThreadEx",
+        "NtOpenProcess",
+        "ZwOpenProcess",
+        "DeviceIoControl",
+        "CreateService",
+        "OpenSCManager",
+        "TH32CS_SNAPMODULE",
+        "Module32First",
+        "Module32Next",
+        "PROCESS_ALL_ACCESS",
+        "PROCESS_VM_READ",
+        "PROCESS_VM_WRITE",
+        "PROCESS_VM_OPERATION",
+        "PROCESS_CREATE_THREAD",
+        "PROCESS_SET_INFORMATION",
+        "PROCESS_SUSPEND_RESUME",
+        "PROCESS_TERMINATE",
+        "PROCESS_DUP_HANDLE",
+    ];
+
+    for path in &files {
+        let content = fs::read_to_string(path).expect("read src file");
+        for sym in BANNED_SYMBOLS {
+            assert!(
+                !content.contains(sym),
+                "Anticheat safety violation: banned symbol `{sym}` found in {}",
+                path.display()
+            );
+        }
+
+        // Strip `//` line comments so multiline `OpenProcess(...)` calls and
+        // exact `PROCESS_QUERY_INFORMATION` checks cannot be bypassed by line breaks.
+        let code_only: String = content
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut search_from = 0;
+        while let Some(rel) = code_only[search_from..].find("PROCESS_QUERY_INFORMATION") {
+            let abs = search_from + rel;
+            let after = &code_only[abs + "PROCESS_QUERY_INFORMATION".len()..];
+            let next_is_ident = after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            assert!(
+                next_is_ident,
+                "Anticheat safety violation: unsafe `PROCESS_QUERY_INFORMATION` in {}",
+                path.display(),
+            );
+            search_from = abs + "PROCESS_QUERY_INFORMATION".len();
+        }
+
+        let mut call_from = 0;
+        while let Some(rel) = code_only[call_from..].find("OpenProcess(") {
+            let abs = call_from + rel;
+            let rest = &code_only[abs..];
+            let end = rest.find(')').unwrap_or(rest.len());
+            let call_expr = &rest[..end];
+            assert!(
+                call_expr.contains("PROCESS_QUERY_LIMITED_INFORMATION"),
+                "Anticheat safety violation: `OpenProcess(` must use `PROCESS_QUERY_LIMITED_INFORMATION` in {}",
+                path.display(),
+            );
+            call_from = abs + "OpenProcess(".len();
+        }
+    }
+}

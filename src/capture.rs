@@ -53,9 +53,9 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFStartup, MFTEnumEx, METransformHaveOutput, METransformNeedInput,
-    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
+    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -300,8 +300,7 @@ pub fn detect_hardware() -> HardwareInfo {
         }
 
         info.supports_hevc = has_hardware_encoder(MFVideoFormat_HEVC);
-        info.supports_av1 =
-            has_hardware_encoder(MF_VIDEO_FORMAT_AV1) && has_hardware_decoder(MF_VIDEO_FORMAT_AV1);
+        info.supports_av1 = has_hardware_encoder(MF_VIDEO_FORMAT_AV1);
         info.supports_h264 = has_hardware_encoder(MFVideoFormat_H264);
     }
 
@@ -318,22 +317,6 @@ unsafe fn has_hardware_encoder(subtype: GUID) -> bool {
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         None,
         Some(&out_type),
-    )
-}
-
-unsafe fn has_hardware_decoder(subtype: GUID) -> bool {
-    let in_type = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MF_MEDIATYPE_VIDEO,
-        guidSubtype: subtype,
-    };
-    has_mft(
-        MFT_CATEGORY_VIDEO_DECODER,
-        MFT_ENUM_FLAG_HARDWARE
-            | MFT_ENUM_FLAG_ASYNCMFT
-            | MFT_ENUM_FLAG_SYNCMFT
-            | MFT_ENUM_FLAG_SORTANDFILTER,
-        Some(&in_type),
-        None,
     )
 }
 
@@ -819,12 +802,33 @@ impl GpuCapturePipeline {
             let dxgi_manager = dxgi_manager?;
             dxgi_manager.ResetDevice(&device, reset_token).ok()?;
 
-            let target_hmon = target_hwnd.and_then(crate::game_detector::monitor_for_hwnd);
+            let desktop_mon = if target_hwnd.is_none() {
+                let monitors = crate::win_ffi::enumerate_monitors();
+                monitors
+                    .iter()
+                    .find(|m| m.index == cfg.desktop_monitor_index)
+                    .or_else(|| monitors.iter().find(|m| m.is_primary))
+                    .or_else(|| monitors.first())
+                    .cloned()
+            } else {
+                None
+            };
+            let target_hmon = target_hwnd
+                .and_then(crate::game_detector::monitor_for_hwnd)
+                .or_else(|| desktop_mon.as_ref().map(|m| HMONITOR(m.hmon_raw as *mut _)));
             let native_mode = cfg.resolution.is_native();
             let preset_dims = cfg.resolution.dimensions().unwrap_or((1920, 1080));
             let fallback_dims = if native_mode {
                 target_hwnd
                     .and_then(crate::game_detector::window_client_or_monitor_size)
+                    .or_else(|| {
+                        desktop_mon.as_ref().map(|m| {
+                            (
+                                (m.rect.2 - m.rect.0).max(2) as u32,
+                                (m.rect.3 - m.rect.1).max(2) as u32,
+                            )
+                        })
+                    })
                     .unwrap_or((1920, 1080))
             } else {
                 preset_dims
@@ -1253,7 +1257,9 @@ impl GpuCapturePipeline {
                         if desc.Width < 320 || desc.Height < 240 {
                             return false;
                         }
-                        if desc.Width != self.in_width || desc.Height != self.in_height {
+                        if (desc.Width.max(2) & !1) != self.in_width
+                            || (desc.Height.max(2) & !1) != self.in_height
+                        {
                             self.rebuild_video_processor_for_input(desc.Width, desc.Height);
                             acquired_slot = self.acquire_free_nv12_slot(None);
                         }
@@ -1280,10 +1286,17 @@ impl GpuCapturePipeline {
                     self.wgc_empty_ticks = 0;
                 } else {
                     self.wgc_empty_ticks = self.wgc_empty_ticks.saturating_add(1);
-                    if !self.has_real_frame && self.wgc_empty_ticks >= self.fps.max(30) {
+                    let fg_fallback = self.has_real_frame
+                        && self.wgc_empty_ticks >= self.fps.max(30).saturating_mul(2)
+                        && self
+                            .target_hwnd
+                            .is_none_or(crate::game_detector::is_window_foreground);
+                    if (!self.has_real_frame && self.wgc_empty_ticks >= self.fps.max(30))
+                        || fg_fallback
+                    {
                         crate::log::warn(
                             "capture",
-                            "WGC produced no frames after 1s; falling back to DXGI desktop duplication",
+                            "WGC produced no frames; falling back to DXGI desktop duplication",
                         );
                         self.wgc = None;
                         self.wgc_empty_ticks = 0;
@@ -1331,7 +1344,11 @@ impl GpuCapturePipeline {
                                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                                         tex.GetDesc(&mut desc);
                                         observed_dims = Some((desc.Width, desc.Height));
-                                        if desc.Width > 0 && desc.Height > 0 && (desc.Width != self.in_width || desc.Height != self.in_height) {
+                                        if desc.Width > 0
+                                            && desc.Height > 0
+                                            && ((desc.Width.max(2) & !1) != self.in_width
+                                                || (desc.Height.max(2) & !1) != self.in_height)
+                                        {
                                             self.rebuild_video_processor_for_input(desc.Width, desc.Height);
                                         }
                                         let avoid = self.last_nv12_tex.as_ref().map(|(s, _)| *s);
@@ -1372,7 +1389,10 @@ impl GpuCapturePipeline {
             }
 
             if let Some((nw, nh)) = observed_dims {
-                if nw >= 320 && nh >= 240 && (nw != self.in_width || nh != self.in_height) {
+                if nw >= 320
+                    && nh >= 240
+                    && ((nw & !1) != self.in_width || (nh & !1) != self.in_height)
+                {
                     self.rebuild_video_processor_for_input(nw, nh);
                 }
             }
@@ -1485,8 +1505,8 @@ impl GpuCapturePipeline {
     }
 
     fn note_dup_failure(&mut self, now_qpc: i64) {
-        self.dup_fail_ticks = (self.dup_fail_ticks + 1).min(5);
-        let delay_ms = 250_u64 << self.dup_fail_ticks.min(4);
+        self.dup_fail_ticks = (self.dup_fail_ticks + 1).min(4);
+        let delay_ms = (200_u64 << self.dup_fail_ticks.min(3)).min(1000);
         self.dup_next_attempt_100ns = now_qpc + (delay_ms as i64) * 10_000;
     }
 
@@ -1516,6 +1536,8 @@ impl GpuCapturePipeline {
     }
 
     unsafe fn rebuild_video_processor_for_input(&mut self, in_w: u32, in_h: u32) {
+        let in_w = in_w.max(2) & !1;
+        let in_h = in_h.max(2) & !1;
         self.in_width = in_w;
         self.in_height = in_h;
         self.vp_in_views.clear();
@@ -1628,7 +1650,7 @@ fn run_encode_worker(
     force_idr: Arc<AtomicBool>,
     initial_qpc: i64,
     pool_len: usize,
-    _gop_frames: u32,
+    gop_frames: u32,
     is_cqp: bool,
     base_qp: u32,
     cap_bps: u32,
@@ -1729,6 +1751,8 @@ fn run_encode_worker(
         };
 
         let last_nominal_dur = 10_000_000_i64 / (fps.max(1) as i64);
+        let max_idr_interval =
+            std::time::Duration::from_secs(((gop_frames / fps.max(1)).max(1)) as u64);
         while !stop.load(Ordering::Acquire) {
             let job = if send_mft.is_async && !in_flight_slots.is_empty() {
                 loop {
@@ -1850,7 +1874,9 @@ fn run_encode_worker(
 
             let mut submitted = false;
             if !send_mft.is_async || need_input_count > 0 {
-                if force_idr.swap(false, Ordering::AcqRel) {
+                if force_idr.swap(false, Ordering::AcqRel)
+                    || last_idr_at.elapsed() >= max_idr_interval
+                {
                     if let Some(api) = &codec_api {
                         let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1_u32));
                     }
@@ -2129,6 +2155,30 @@ unsafe fn create_nv12_video_processor(
     };
     vctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
     vctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+    let bg_color = if use_nv12 {
+        windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR {
+            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
+                YCbCr: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_YCbCrA {
+                    Y: if full_range { 0.0 } else { 16.0 / 255.0 },
+                    Cb: 0.5,
+                    Cr: 0.5,
+                    A: 1.0,
+                },
+            },
+        }
+    } else {
+        windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR {
+            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
+                RGBA: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_RGBA {
+                    R: 0.0,
+                    G: 0.0,
+                    B: 0.0,
+                    A: 1.0,
+                },
+            },
+        }
+    };
+    vctx.VideoProcessorSetOutputBackgroundColor(&processor, use_nv12, &bg_color);
     if scaling {
         for filter in [
             D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
@@ -2545,6 +2595,7 @@ unsafe fn apply_codec_api_settings(
             }
             let cap_bps = scaled_cqp_cap_bps(w, h, fps, cfg.bitrate_mbps);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(cap_bps));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(cap_bps));
         } else {
             let bps = cfg.bitrate_mbps.clamp(5, 150).saturating_mul(1_000_000);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
@@ -2649,7 +2700,15 @@ unsafe fn drain_encoder_outputs(
             }
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && stream_change_retries < 4 => {
                 stream_change_retries += 1;
+                let prev_bitrate = mft
+                    .GetOutputCurrentType(0)
+                    .ok()
+                    .and_then(|mt| mt.GetUINT32(&MF_MT_AVG_BITRATE).ok())
+                    .filter(|&b| b > 0);
                 if let Ok(out_mt) = mft.GetOutputAvailableType(0, 0) {
+                    if let Some(bps) = prev_bitrate {
+                        let _ = out_mt.SetUINT32(&MF_MT_AVG_BITRATE, bps);
+                    }
                     let _ = mft.SetOutputType(0, &out_mt, 0);
                     if let Ok(cur_out_mt) = mft.GetOutputCurrentType(0) {
                         let mut blob_ptr: *mut u8 = std::ptr::null_mut();

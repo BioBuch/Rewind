@@ -38,6 +38,10 @@ pub const DISCORD_LIMIT_BYTES: u64 = 20_000_000;
 /// encoding cost (and the H.264 fallback when no hardware encoder supports it).
 const DISCORD_HEVC_MAX_VIDEO_BPS: u32 = 4_000_000;
 
+/// Maximum segment duration (seconds) allowed for re-encoding exports.
+/// Longer videos must be trimmed first or exported with Original Quality (remux).
+pub const MAX_ENCODE_DURATION_SECS: f32 = 600.0;
+
 /// Video bitrate used by presets without a size cap (compatibility exports).
 const UNCAPPED_VIDEO_BPS: u32 = 8_000_000;
 
@@ -528,6 +532,12 @@ fn encode_for_preset_inner(
         _ => (0.0, full_dur),
     };
     let seg_dur = (end_s - start_s).max(0.5);
+    if preset.requires_encode() && seg_dur > MAX_ENCODE_DURATION_SECS {
+        return Err(format!(
+            "Video is too long to encode ({:.0}s > {:.0}s max). Trim it to 10 minutes or less, or export Original Quality.",
+            seg_dur, MAX_ENCODE_DURATION_SECS
+        ));
+    }
 
     let mut plan = compute_encode_plan(src_w, src_h, src_fps, seg_dur, has_audio, preset);
 
@@ -1954,5 +1964,12 @@ mod tests {
         assert_eq!(dst[0], 200);
         assert_eq!(dst[w * h], 128);
         assert_eq!(dst[w * h + 1], 128);
+    }
+
+    #[test]
+    fn encode_duration_limit_constant_is_10_minutes() {
+        assert_eq!(MAX_ENCODE_DURATION_SECS, 600.0);
+        assert!(preset_for_kind(ExportPresetKind::Discord, 10).requires_encode());
+        assert!(!preset_for_kind(ExportPresetKind::OriginalQuality, 10).requires_encode());
     }
 }

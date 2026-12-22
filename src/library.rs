@@ -7,7 +7,7 @@ use crate::player::extract_mp4_thumbnail_jpg;
 use crate::remuxer::probe_mp4_metadata;
 use crate::win_ffi::unix_now_secs;
 
-const CLIP_COLUMNS: &str = "id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix, favorite, collection";
+const CLIP_COLUMNS: &str = "id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix, favorite, collection, auto_clip, event_label";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClipRecord {
@@ -25,6 +25,10 @@ pub struct ClipRecord {
     pub created_at_unix: i64,
     pub favorite: bool,
     pub collection: Option<String>,
+    #[serde(default)]
+    pub auto_clip: bool,
+    #[serde(default)]
+    pub event_label: Option<String>,
 }
 
 impl ClipRecord {
@@ -97,6 +101,16 @@ impl ClipLibrary {
                 ON clips(deleted_at_unix, favorite, created_at_unix ASC, id ASC);",
         )
         .map_err(|e| format!("init schema: {e}"))?;
+        for stmt in [
+            "ALTER TABLE clips ADD COLUMN auto_clip INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE clips ADD COLUMN event_label TEXT",
+        ] {
+            if let Err(e) = conn.execute(stmt, []) {
+                if !e.to_string().to_ascii_lowercase().contains("duplicate column") {
+                    return Err(format!("migrate schema: {e}"));
+                }
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -113,6 +127,38 @@ impl ClipLibrary {
         fps: u32,
         codec: &str,
         created_at_unix: i64,
+    ) -> Result<ClipRecord, String> {
+        self.register_clip_with_meta(
+            file_path,
+            clips_root,
+            title,
+            game,
+            duration_secs,
+            width,
+            height,
+            fps,
+            codec,
+            created_at_unix,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_clip_with_meta(
+        &self,
+        file_path: &Path,
+        clips_root: &Path,
+        title: &str,
+        game: &str,
+        duration_secs: f32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: &str,
+        created_at_unix: i64,
+        auto_clip: bool,
+        event_label: Option<&str>,
     ) -> Result<ClipRecord, String> {
         let size_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
         let thumb_path = thumb_path_for(clips_root, file_path);
@@ -135,8 +181,8 @@ impl ClipLibrary {
             .execute(
                 "INSERT INTO clips (
                     file_path, thumb_path, title, game, duration_secs, width, height, fps, codec,
-                    size_bytes, created_at_unix, favorite, collection, deleted_at_unix
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL, NULL)
+                    size_bytes, created_at_unix, favorite, collection, deleted_at_unix, auto_clip, event_label
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL, NULL, ?12, ?13)
                 ON CONFLICT(file_path) DO UPDATE SET
                     thumb_path = excluded.thumb_path,
                     title = excluded.title,
@@ -148,7 +194,9 @@ impl ClipLibrary {
                     codec = excluded.codec,
                     size_bytes = excluded.size_bytes,
                     created_at_unix = excluded.created_at_unix,
-                    deleted_at_unix = NULL",
+                    deleted_at_unix = NULL,
+                    auto_clip = excluded.auto_clip,
+                    event_label = excluded.event_label",
                 params![
                     fp_str,
                     tp_str,
@@ -161,6 +209,8 @@ impl ClipLibrary {
                     codec,
                     size_bytes as i64,
                     created_at_unix,
+                    if auto_clip { 1i64 } else { 0i64 },
+                    event_label,
                 ],
             )
             .map_err(|e| format!("insert clip: {e}"))?;
@@ -772,6 +822,8 @@ fn row_to_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
         created_at_unix: r.get(11)?,
         favorite: r.get::<_, i64>(12)? != 0,
         collection: r.get(13)?,
+        auto_clip: r.get::<_, i64>(14)? != 0,
+        event_label: r.get(15)?,
     })
 }
 
@@ -1442,6 +1494,83 @@ mod tests {
             .expect("re-import duplicates");
         assert_eq!(imp2, 0);
         assert_eq!(skip2, 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_clip_migration_and_roundtrip() {
+        let base = std::env::temp_dir().join(format!(
+            "rewind_autoclip_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let clips_root = base.join("clips");
+        fs::create_dir_all(&clips_root).expect("mkdir clips");
+        let db_path = base.join("clips.db");
+
+        // Create legacy DB without auto_clip / event_label columns.
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT NOT NULL UNIQUE,
+                    thumb_path TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    game TEXT NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    fps INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    created_at_unix INTEGER NOT NULL,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    collection TEXT,
+                    deleted_at_unix INTEGER
+                );
+                INSERT INTO clips (
+                    file_path, thumb_path, title, game, duration_secs, width, height, fps, codec,
+                    size_bytes, created_at_unix
+                ) VALUES ('C:\\legacy.mp4', '', 'Legacy', 'CS2', 10.0, 1920, 1080, 60, 'H.264', 1234, 100);",
+            )
+            .expect("seed legacy db");
+        }
+
+        let lib = ClipLibrary::open(&db_path).expect("migrate db");
+        let legacy = lib
+            .get_by_path("C:\\legacy.mp4")
+            .expect("query legacy")
+            .expect("legacy exists");
+        assert!(!legacy.auto_clip);
+        assert_eq!(legacy.event_label, None);
+
+        let auto_mp4 = clips_root.join("auto_kill.mp4");
+        fs::write(&auto_mp4, b"dummy").expect("write auto mp4");
+        let inserted = lib
+            .register_clip_with_meta(
+                &auto_mp4,
+                &clips_root,
+                "Triple Kill",
+                "Counter-Strike 2",
+                15.0,
+                1920,
+                1080,
+                60,
+                "HEVC",
+                200,
+                true,
+                Some("Triple Kill"),
+            )
+            .expect("register auto clip");
+        assert!(inserted.auto_clip);
+        assert_eq!(inserted.event_label.as_deref(), Some("Triple Kill"));
+
+        let listed = lib.list_active_clips().expect("list clips");
+        let found = listed.iter().find(|c| c.id == inserted.id).expect("found in list");
+        assert!(found.auto_clip);
+        assert_eq!(found.event_label.as_deref(), Some("Triple Kill"));
 
         let _ = fs::remove_dir_all(&base);
     }

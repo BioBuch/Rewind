@@ -555,6 +555,235 @@ pub struct AppConfig {
     pub h264_120fps_ok: bool,
     #[serde(default)]
     pub ui_theme: UiTheme,
+    #[serde(default)]
+    pub auto_clip: AutoClipConfig,
+    #[serde(default)]
+    pub desktop_monitor_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoClipGameRule {
+    pub game_id: String,
+    pub enabled: bool,
+    pub clip_kills: bool,
+    pub clip_multikills: bool,
+    pub clip_wins: bool,
+    pub clip_highlights: bool,
+}
+
+impl Default for AutoClipGameRule {
+    fn default() -> Self {
+        Self {
+            game_id: String::new(),
+            enabled: true,
+            clip_kills: true,
+            clip_multikills: true,
+            clip_wins: true,
+            clip_highlights: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoClipGameSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub source_kind: &'static str,
+    pub events: [&'static str; 4],
+}
+
+pub const AUTO_CLIP_GAMES: &[AutoClipGameSpec] = &[
+    AutoClipGameSpec {
+        id: "cs2",
+        name: "Counter-Strike 2",
+        source_kind: "GSI",
+        events: ["Kills", "Headshots", "Multi-Kills / Ace", "Round Wins / Clutch"],
+    },
+    AutoClipGameSpec {
+        id: "dota2",
+        name: "Dota 2",
+        source_kind: "GSI",
+        events: ["Kills", "Multi-Kills", "Roshan / Rampage", "Match Wins"],
+    },
+    AutoClipGameSpec {
+        id: "lol",
+        name: "League of Legends",
+        source_kind: "Live API",
+        events: ["Champion Kills", "Multi-Kills", "Ace / Objectives", "Victory"],
+    },
+    AutoClipGameSpec {
+        id: "valorant",
+        name: "Valorant",
+        source_kind: "Audio / HUD",
+        events: ["Eliminations", "Multi-Kills / Ace", "Round / Match Win", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "rocket_league",
+        name: "Rocket League",
+        source_kind: "Log / Audio",
+        events: ["Goals", "Saves", "Epic Highlights", "Match Wins"],
+    },
+    AutoClipGameSpec {
+        id: "fortnite",
+        name: "Fortnite",
+        source_kind: "Audio / HUD",
+        events: ["Eliminations", "Multi-Kills", "Victory Royale", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "apex",
+        name: "Apex Legends",
+        source_kind: "Audio / HUD",
+        events: ["Eliminations", "Squad Wipe", "Champion", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "minecraft",
+        name: "Minecraft",
+        source_kind: "Log / Audio",
+        events: ["Advancements", "Boss Kills", "Deaths", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "overwatch2",
+        name: "Overwatch 2",
+        source_kind: "Audio / HUD",
+        events: ["Eliminations", "Play of the Game", "Victory", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "r6_siege",
+        name: "Rainbow Six Siege",
+        source_kind: "Audio / HUD",
+        events: ["Kills", "Multi-Kills / Clutch", "Round / Match Win", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "cod",
+        name: "Call of Duty",
+        source_kind: "Audio / HUD",
+        events: ["Eliminations", "Killstreaks", "Victory", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "rust",
+        name: "Rust",
+        source_kind: "Audio / HUD",
+        events: ["PvP Kills", "Raid Highlights", "Deaths", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "pubg",
+        name: "PUBG",
+        source_kind: "Audio / HUD",
+        events: ["Kills", "Multi-Kills", "Chicken Dinner", "Audio Highlights"],
+    },
+    AutoClipGameSpec {
+        id: "gta5",
+        name: "Grand Theft Auto V",
+        source_kind: "Audio / HUD",
+        events: ["Heists / Stunts", "PvP Kills", "Missions", "Audio Highlights"],
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoClipConfig {
+    pub enabled: bool,
+    pub cs2_gsi_enabled: bool,
+    pub lol_live_enabled: bool,
+    pub audio_spike_enabled: bool,
+    pub clip_kills: bool,
+    pub clip_multikills: bool,
+    pub clip_wins: bool,
+    pub cooldown_secs: u32,
+    pub merge_window_secs: u32,
+    #[serde(default)]
+    pub game_rules: Vec<AutoClipGameRule>,
+}
+
+impl Default for AutoClipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cs2_gsi_enabled: true,
+            lol_live_enabled: true,
+            audio_spike_enabled: false,
+            clip_kills: true,
+            clip_multikills: true,
+            clip_wins: true,
+            cooldown_secs: 15,
+            merge_window_secs: 12,
+            game_rules: Vec::new(),
+        }
+    }
+}
+
+impl AutoClipConfig {
+    pub fn match_game_id(game_name: &str) -> Option<&'static str> {
+        let lower = game_name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+
+        const SUBSTRING_MATCHES: &[(&str, &[&str])] = &[
+            ("cs2", &["cs2", "counter-strike", "counter strike", "cs:go", "csgo"]),
+            ("dota2", &["dota 2", "dota2", "dota"]),
+            ("lol", &["league of legends", "leagueclient"]),
+            ("valorant", &["valorant"]),
+            ("rocket_league", &["rocket league", "rocket_league", "rocketleague"]),
+            ("fortnite", &["fortnite"]),
+            ("apex", &["apex legends", "apex"]),
+            ("minecraft", &["minecraft"]),
+            ("overwatch2", &["overwatch 2", "overwatch2", "overwatch"]),
+            ("r6_siege", &["rainbow six", "r6_siege", "r6 siege", "siege"]),
+            ("cod", &["call of duty", "warzone", "modern warfare", "black ops"]),
+            ("pubg", &["pubg", "playerunknown"]),
+            ("gta5", &["grand theft auto", "gta5", "gta v"]),
+        ];
+
+        for (id, aliases) in SUBSTRING_MATCHES {
+            if aliases.iter().any(|alias| lower.contains(alias)) {
+                return Some(id);
+            }
+        }
+
+        const TOKEN_MATCHES: &[(&str, &[&str])] = &[
+            ("lol", &["lol"]),
+            ("r6_siege", &["r6"]),
+            ("cod", &["cod"]),
+            ("rust", &["rust"]),
+            ("gta5", &["gta"]),
+        ];
+
+        for (id, tokens) in TOKEN_MATCHES {
+            if lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| tokens.contains(&part))
+            {
+                return Some(id);
+            }
+        }
+
+        None
+    }
+
+    pub fn rule_for_game(&self, game_id: &str) -> AutoClipGameRule {
+        self.game_rules
+            .iter()
+            .find(|r| r.game_id.eq_ignore_ascii_case(game_id))
+            .cloned()
+            .unwrap_or_else(|| AutoClipGameRule {
+                game_id: game_id.to_owned(),
+                ..AutoClipGameRule::default()
+            })
+    }
+
+    pub fn set_rule_for_game(&mut self, rule: AutoClipGameRule) {
+        if let Some(existing) = self
+            .game_rules
+            .iter_mut()
+            .find(|r| r.game_id.eq_ignore_ascii_case(&rule.game_id))
+        {
+            *existing = rule;
+        } else {
+            self.game_rules.push(rule);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -659,6 +888,8 @@ impl Default for AppConfig {
             eco_mode: EcoMode::Auto,
             h264_120fps_ok: false,
             ui_theme: UiTheme::Rewind,
+            auto_clip: AutoClipConfig::default(),
+            desktop_monitor_index: 0,
         }
     }
 }
@@ -763,6 +994,8 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     cfg.excluded_apps = dedup_excluded;
     cfg.cqp_qp = cfg.cqp_qp.clamp(12, 32);
     cfg.custom_export_cap_mb = cfg.custom_export_cap_mb.clamp(5, 500);
+    cfg.auto_clip.cooldown_secs = cfg.auto_clip.cooldown_secs.clamp(5, 120);
+    cfg.auto_clip.merge_window_secs = cfg.auto_clip.merge_window_secs.clamp(3, 30);
     let preset_key = cfg.last_export_preset.trim().to_ascii_lowercase();
     cfg.last_export_preset = if matches!(
         preset_key.as_str(),
@@ -1250,5 +1483,36 @@ mod tests {
         cfg.set_theme_accent_rgb(Some([1, 2, 3]));
         assert_eq!(cfg.medal_accent_rgb, Some([16, 185, 129]));
         assert_eq!(cfg.custom_accent_rgb, Some([1, 2, 3]));
+    }
+
+    #[test]
+    fn auto_clip_catalog_and_rules_work() {
+        assert_eq!(AUTO_CLIP_GAMES.len(), 14);
+        assert_eq!(AutoClipConfig::match_game_id("Counter-Strike 2"), Some("cs2"));
+        assert_eq!(AutoClipConfig::match_game_id("CS2"), Some("cs2"));
+        assert_eq!(AutoClipConfig::match_game_id("League of Legends"), Some("lol"));
+        assert_eq!(AutoClipConfig::match_game_id("lol"), Some("lol"));
+        assert_eq!(AutoClipConfig::match_game_id("Rocket League"), Some("rocket_league"));
+        assert_eq!(AutoClipConfig::match_game_id("Rainbow Six Siege"), Some("r6_siege"));
+        assert_eq!(AutoClipConfig::match_game_id("Call of Duty: Warzone"), Some("cod"));
+        assert_eq!(AutoClipConfig::match_game_id("Grand Theft Auto V"), Some("gta5"));
+        assert_eq!(AutoClipConfig::match_game_id("Rust"), Some("rust"));
+        assert_eq!(AutoClipConfig::match_game_id("Unknown Game"), None);
+
+        let mut cfg = AutoClipConfig::default();
+        let default_cs2 = cfg.rule_for_game("cs2");
+        assert!(default_cs2.enabled);
+        assert!(default_cs2.clip_kills);
+        assert!(default_cs2.clip_highlights);
+
+        cfg.set_rule_for_game(AutoClipGameRule {
+            game_id: "cs2".to_owned(),
+            enabled: false,
+            clip_kills: false,
+            ..AutoClipGameRule::default()
+        });
+        assert!(!cfg.rule_for_game("cs2").enabled);
+        assert!(!cfg.rule_for_game("cs2").clip_kills);
+        assert_eq!(cfg.game_rules.len(), 1);
     }
 }

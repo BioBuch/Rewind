@@ -119,7 +119,14 @@ impl CompressedRingBuffer {
     }
 
     pub fn snapshot_from_nearest_idr(&self, window_secs: u32) -> Vec<EncodedPacket> {
-        let Some(newest_pts) = self.packets.back().map(|p| p.pts_100ns) else {
+        let Some(newest_pts) = self
+            .packets
+            .iter()
+            .rev()
+            .find(|p| p.track == PacketTrack::Video)
+            .map(|p| p.pts_100ns)
+            .or_else(|| self.packets.back().map(|p| p.pts_100ns))
+        else {
             return Vec::new();
         };
         let window_100ns = (window_secs.max(1) as i64) * 10_000_000;
@@ -155,5 +162,40 @@ impl CompressedRingBuffer {
             out.push(pkt.clone());
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_anchors_on_newest_video_packet_when_audio_is_ahead() {
+        let mut rb = CompressedRingBuffer::new(60, 64 * 1024 * 1024);
+        for sec in 0..30_i64 {
+            rb.push(EncodedPacket {
+                track: PacketTrack::Video,
+                pts_100ns: sec * 10_000_000,
+                dts_100ns: sec * 10_000_000,
+                duration_100ns: 10_000_000,
+                is_idr_keyframe: sec % 2 == 0,
+                data: vec![1_u8; 64].into(),
+            });
+        }
+        for sec in 30..45_i64 {
+            rb.push(EncodedPacket {
+                track: PacketTrack::GameAudio,
+                pts_100ns: sec * 10_000_000,
+                dts_100ns: sec * 10_000_000,
+                duration_100ns: 10_000_000,
+                is_idr_keyframe: false,
+                data: vec![2_u8; 64].into(),
+            });
+        }
+        let snap = rb.snapshot_from_nearest_idr(30);
+        let first_vid = snap.iter().find(|p| p.track == PacketTrack::Video).unwrap();
+        let last_vid = snap.iter().rfind(|p| p.track == PacketTrack::Video).unwrap();
+        assert_eq!(first_vid.pts_100ns, 0);
+        assert_eq!(last_vid.pts_100ns, 29 * 10_000_000);
     }
 }

@@ -148,6 +148,214 @@ pub fn paint_game_badge_initial(painter: &Painter, rect: Rect, game_name: &str, 
     );
 }
 
+pub fn paint_medal_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.5;
+    let cutout = Color32::from_rgb(0x0E, 0x0E, 0x10);
+    match icon {
+        UiIcon::Home => {
+            let w = s * 0.84;
+            let h = s * 0.78;
+            let pts = vec![
+                Pos2::new(c.x, c.y - h * 0.96),
+                Pos2::new(c.x + w, c.y - h * 0.14),
+                Pos2::new(c.x + w * 0.78, c.y - h * 0.14),
+                Pos2::new(c.x + w * 0.78, c.y + h * 0.88),
+                Pos2::new(c.x + w * 0.24, c.y + h * 0.88),
+                Pos2::new(c.x + w * 0.24, c.y + h * 0.24),
+                Pos2::new(c.x - w * 0.24, c.y + h * 0.24),
+                Pos2::new(c.x - w * 0.24, c.y + h * 0.88),
+                Pos2::new(c.x - w * 0.78, c.y + h * 0.88),
+                Pos2::new(c.x - w * 0.78, c.y - h * 0.14),
+                Pos2::new(c.x - w, c.y - h * 0.14),
+            ];
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pts[0],
+                    pts[1],
+                    pts[9],
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - w * 0.78, c.y - h * 0.16),
+                Pos2::new(c.x + w * 0.78, c.y + h * 0.88),
+            );
+            painter.rect_filled(
+                body,
+                Rounding {
+                    nw: 0.0,
+                    ne: 0.0,
+                    sw: 2.0,
+                    se: 2.0,
+                },
+                color,
+            );
+            let door = Rect::from_min_max(
+                Pos2::new(c.x - w * 0.23, c.y + h * 0.26),
+                Pos2::new(c.x + w * 0.23, c.y + h * 0.90),
+            );
+            painter.rect_filled(
+                door,
+                Rounding {
+                    nw: 1.5,
+                    ne: 1.5,
+                    sw: 0.0,
+                    se: 0.0,
+                },
+                cutout,
+            );
+        }
+        UiIcon::Library => {
+            let full = Rect::from_center_size(c, Vec2::new(s * 1.62, s * 1.42));
+            let gap_y = full.top() + full.height() * 0.34;
+            let top_r = Rect::from_min_max(full.min, Pos2::new(full.right(), gap_y - 0.8));
+            let bot_r = Rect::from_min_max(Pos2::new(full.left(), gap_y + 0.8), full.max);
+            painter.rect_filled(
+                top_r,
+                Rounding {
+                    nw: 2.2,
+                    ne: 2.2,
+                    sw: 0.0,
+                    se: 0.0,
+                },
+                color,
+            );
+            painter.rect_filled(
+                bot_r,
+                Rounding {
+                    nw: 0.0,
+                    ne: 0.0,
+                    sw: 2.2,
+                    se: 2.2,
+                },
+                color,
+            );
+            for frac in [0.34_f32, 0.68_f32] {
+                let x = top_r.left() + top_r.width() * frac;
+                painter.line_segment(
+                    [Pos2::new(x + 1.4, top_r.top()), Pos2::new(x - 1.4, top_r.bottom())],
+                    Stroke::new(1.5_f32, cutout),
+                );
+            }
+        }
+        UiIcon::StarFilled => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let r = if i % 2 == 0 { s * 0.92 } else { s * 0.42 };
+                let a = -FRAC_PI_2 + (i as f32) * (TAU / 10.0);
+                pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            painter.add(Shape::convex_polygon(
+                vec![pts[0], pts[2], pts[4], pts[6], pts[8]],
+                color,
+                Stroke::NONE,
+            ));
+            for i in 0..5 {
+                let tip = pts[i * 2];
+                let prev = pts[(i * 2 + 9) % 10];
+                let next = pts[i * 2 + 1];
+                painter.add(Shape::convex_polygon(vec![tip, next, prev], color, Stroke::NONE));
+            }
+        }
+        UiIcon::StarOutline => {
+            paint_icon_stroke(painter, rect, UiIcon::StarOutline, color, (s * 0.21).clamp(1.5, 2.1));
+        }
+        UiIcon::Folder => {
+            let w = s * 1.62;
+            let h = s * 1.32;
+            let body = Rect::from_center_size(c + Vec2::new(0.0, s * 0.08), Vec2::new(w, h * 0.78));
+            let tab = Rect::from_min_size(
+                Pos2::new(body.left(), body.top() - h * 0.20),
+                Vec2::new(w * 0.44, h * 0.26),
+            );
+            painter.rect_filled(tab, Rounding::same(2.0), color);
+            painter.rect_filled(body, Rounding::same(2.4), color);
+        }
+        UiIcon::Gear => {
+            let r_outer = s * 0.62;
+            painter.circle_filled(c, r_outer, color);
+            for i in 0..8 {
+                let a = (i as f32) * (TAU / 8.0);
+                let p = Pos2::new(c.x + s * 0.76 * a.cos(), c.y + s * 0.76 * a.sin());
+                painter.circle_filled(p, (s * 0.21).max(1.5), color);
+            }
+            painter.circle_filled(c, (s * 0.28).max(2.0), cutout);
+        }
+        UiIcon::Edit => {
+            let scr = Rect::from_center_size(
+                c - Vec2::new(0.0, s * 0.18),
+                Vec2::new(s * 1.56, s * 1.12),
+            );
+            painter.rect_filled(scr, Rounding::same(2.6), color);
+            let d = s * 0.28;
+            painter.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(scr.center().x - d * 0.55, scr.center().y - d * 0.78),
+                    Pos2::new(scr.center().x + d * 0.85, scr.center().y),
+                    Pos2::new(scr.center().x - d * 0.55, scr.center().y + d * 0.78),
+                ],
+                cutout,
+                Stroke::NONE,
+            ));
+            let bar_y = scr.bottom() + s * 0.28;
+            painter.line_segment(
+                [Pos2::new(scr.left() + 1.0, bar_y), Pos2::new(scr.left() + scr.width() * 0.34, bar_y)],
+                Stroke::new(2.0_f32, color),
+            );
+            painter.line_segment(
+                [Pos2::new(scr.left() + scr.width() * 0.48, bar_y), Pos2::new(scr.right() - 1.0, bar_y)],
+                Stroke::new(2.0_f32, color),
+            );
+        }
+        UiIcon::Trash => {
+            let lid_y = c.y - s * 0.52;
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.72, lid_y), Pos2::new(c.x + s * 0.72, lid_y)],
+                Stroke::new(1.8_f32, color),
+            );
+            let cap = Rect::from_center_size(
+                Pos2::new(c.x, lid_y - s * 0.18),
+                Vec2::new(s * 0.58, s * 0.20),
+            );
+            painter.rect_filled(cap, Rounding::same(1.0), color);
+            let can = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.56, lid_y + s * 0.16),
+                Pos2::new(c.x + s * 0.56, c.y + s * 0.82),
+            );
+            painter.rect_filled(
+                can,
+                Rounding {
+                    nw: 0.5,
+                    ne: 0.5,
+                    sw: 2.5,
+                    se: 2.5,
+                },
+                color,
+            );
+            for dx in [-s * 0.24, 0.0, s * 0.24] {
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + dx, can.top() + can.height() * 0.22),
+                        Pos2::new(c.x + dx, can.bottom() - can.height() * 0.22),
+                    ],
+                    Stroke::new(1.2_f32, cutout),
+                );
+            }
+        }
+        UiIcon::Codec => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 1.46, s * 1.32));
+            painter.rect_stroke(r, Rounding::same(2.4), Stroke::new(1.8_f32, color));
+            let inner = r.shrink(s * 0.34);
+            painter.rect_filled(inner, Rounding::same(1.2), color);
+        }
+        _ => {
+            paint_icon_stroke(painter, rect, icon, color, (s * 0.19).clamp(1.5, 2.1));
+        }
+    }
+}
+
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
     let s = rect.width().min(rect.height()) * 0.5;
     paint_icon_stroke(painter, rect, icon, color, (s * 0.16).clamp(1.2, 2.0));

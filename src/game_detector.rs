@@ -149,6 +149,13 @@ pub fn is_window_alive(hwnd: isize) -> bool {
     unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
 }
 
+pub fn is_window_foreground(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { GetForegroundWindow().0 as isize == hwnd }
+}
+
 pub fn capture_mode_token(hwnd: Option<isize>) -> i32 {
     let Some(h) = hwnd else { return 0 };
     if !is_window_alive(h) {
@@ -394,7 +401,7 @@ pub fn classify_game_window(
         return None;
     }
 
-    const KNOWN: [(&str, &str); 14] = [
+    const KNOWN: [(&str, &str); 15] = [
         ("valorant", "Valorant"),
         ("fortnite", "Fortnite"),
         ("counter-strike 2", "CS2"),
@@ -406,6 +413,7 @@ pub fn classify_game_window(
         ("league of legends", "League of Legends"),
         ("grand theft auto v", "GTA V"),
         ("gta v", "GTA V"),
+        ("fivem", "FiveM"),
         ("elden ring", "Elden Ring"),
         ("cyberpunk 2077", "Cyberpunk 2077"),
         ("roblox", "Roblox"),
@@ -415,7 +423,7 @@ pub fn classify_game_window(
         .find(|(needle, _)| lower_title.contains(needle))
         .map(|(_, name)| (*name).to_owned());
 
-    const ENGINE_CLASSES: [&str; 9] = [
+    const ENGINE_CLASSES: [&str; 10] = [
         "UnrealWindow",
         "UnityWndClass",
         "RiotWindowClass",
@@ -425,6 +433,7 @@ pub fn classify_game_window(
         "CryENGINE",
         "LWJGL",
         "WINDOWSCLIENT",
+        "grcWindow",
     ];
     let engine = ENGINE_CLASSES
         .iter()
@@ -709,4 +718,23 @@ pub fn build_process_tree_roots(pids: &[u32]) -> Vec<(u32, String, u32)> {
         out.push((pid, exe, root));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fivem_detected_even_without_fullscreen_rect_match() {
+        let dg = classify_game_window(
+            1234,
+            "grcWindow",
+            "FiveM® by Cfx.re - Test Server",
+            false,
+            &[],
+            &[],
+        );
+        assert!(dg.is_some());
+        assert_eq!(dg.unwrap().display_name, "FiveM");
+    }
 }

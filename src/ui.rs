@@ -1,6 +1,6 @@
 use crate::art::{
     paint_empty_thumb_surface, paint_fluent_background_reveal, paint_game_badge_initial,
-    paint_icon, paint_icon_stroke, paint_rounded_image, UiIcon,
+    paint_icon, paint_icon_stroke, paint_medal_icon, paint_rounded_image, UiIcon,
 };
 use crate::state::{
     ActivePopup, FilterPill, NavTab, RebindTarget, RewindUiState, SettingsCategory, SortOrder,
@@ -13,7 +13,7 @@ use egui::{
 };
 use rewind::config::{
     AccentColor, AppConfig, ClipLength, ContainerFormat, EncoderPreference, FrameRate, RateControl,
-    Resolution, UiTheme, VideoCodec,
+    Resolution, UiTheme, VideoCodec, AUTO_CLIP_GAMES,
 };
 use rewind::game_detector::normalize_game_entry;
 use rewind::game_icons::STEAMGRIDDB_API_KEY_URL;
@@ -1860,6 +1860,8 @@ fn render_top_bar(
                         state.dispatch_ipc(IpcRequest::SetMicEnabled(!mic_on), now_secs);
                     }
 
+                    render_top_bar_auto_clip_pill(ui, state, now_secs, accent.color(), medal);
+
                     let search_t = ui.ctx().animate_bool_with_time(
                         Id::new("search_expand_t"),
                         state.search_open,
@@ -2044,7 +2046,7 @@ fn render_top_bar_medal(
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let accent = ThemeAccent::from_config(&state.snapshot.config);
     egui::TopBottomPanel::top("top_command_bar")
-        .exact_height(44.0)
+        .exact_height(48.0)
         .frame(
             egui::Frame::none()
                 .fill(MEDAL_BAR_BG)
@@ -2057,24 +2059,11 @@ fn render_top_bar_medal(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.add_space(14.0);
+                    ui.add_space(15.0);
 
-                    let rewind_text_w = ui
-                        .painter()
-                        .layout_no_wrap(
-                            "Rewind".to_owned(),
-                            medal_semibold(13.5),
-                            MEDAL_PRIMARY,
-                        )
-                        .size()
-                        .x;
-                    let (logo_group, logo_resp) = ui.allocate_exact_size(
-                        Vec2::new(20.0 + 7.0 + rewind_text_w, 28.0),
+                    let (logo_r, logo_resp) = ui.allocate_exact_size(
+                        Vec2::splat(22.0),
                         Sense::click(),
-                    );
-                    let logo_r = Rect::from_center_size(
-                        Pos2::new(logo_group.left() + 10.0, logo_group.center().y),
-                        Vec2::splat(20.0),
                     );
                     if let Some(tex) = &state.app_icon_texture {
                         ui.painter().image(
@@ -2084,20 +2073,13 @@ fn render_top_bar_medal(
                             Color32::WHITE,
                         );
                     } else {
-                        paint_icon(
+                        paint_medal_icon(
                             ui.painter(),
                             logo_r.shrink(2.0),
                             UiIcon::Library,
                             MEDAL_PRIMARY,
                         );
                     }
-                    ui.painter().text(
-                        Pos2::new(logo_r.right() + 7.0, logo_group.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        "Rewind",
-                        medal_semibold(13.5),
-                        MEDAL_PRIMARY,
-                    );
                     if logo_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
@@ -2108,6 +2090,7 @@ fn render_top_bar_medal(
                         }
                         state.navigate(NavTab::Home);
                     }
+                    ui.add_space(15.0);
 
                     let can_back = state.selected_clip_id.is_some() || state.can_go_back();
                     let back_resp = medal_arrow_button(ui, UiIcon::ChevronLeft, can_back);
@@ -2127,8 +2110,12 @@ fn render_top_bar_medal(
                         state.go_forward();
                     }
 
+                    let replay_on =
+                        state.restarting_from_pid.is_none() && state.snapshot.replay_on;
                     let source_text: String = if state.restarting_from_pid.is_some() {
                         tr_ui("Restarting Daemon...").to_owned()
+                    } else if !replay_on {
+                        tr_ui("Recorder Disabled").to_owned()
                     } else if let Some(game) = &state.snapshot.active_game {
                         game.clone()
                     } else if let Some(manual) = &state.snapshot.manual_source {
@@ -2152,7 +2139,7 @@ fn render_top_bar_medal(
                     } else {
                         UiIcon::Gamepad
                     };
-                    let src_icon_sz = if src_is_desktop { 15.0 } else { 18.0 };
+                    let src_icon_sz = if !replay_on || src_is_desktop { 15.0 } else { 18.0 };
                     let source_font = medal_semibold(13.0);
                     let source_tw = ui
                         .painter()
@@ -2163,35 +2150,77 @@ fn render_top_bar_medal(
                         )
                         .size()
                         .x;
+                    let rec_open = state.active_popup == ActivePopup::Recorder;
+                    let pill_pad_x = if !replay_on { 10.0 } else { 4.0 };
                     let (src_rect, _src_raw) = ui.allocate_exact_size(
-                        Vec2::new(src_icon_sz + 7.0 + source_tw + 2.0, 28.0),
+                        Vec2::new(src_icon_sz + 7.0 + source_tw + pill_pad_x * 2.0, 28.0),
                         Sense::hover(),
                     );
                     let src_resp =
                         ui.interact(src_rect, Id::new("medal_top_src"), Sense::click());
-                    let src_hot = src_resp.hovered()
-                        || state.active_popup == ActivePopup::CaptureSource;
+                    let src_hot = src_resp.hovered() || rec_open;
+                    if !replay_on {
+                        ui.painter().rect_filled(
+                            src_rect,
+                            Rounding::same(7.0),
+                            if src_hot {
+                                Color32::from_rgb(0x28, 0x28, 0x2A)
+                            } else {
+                                Color32::from_rgb(0x1F, 0x1F, 0x20)
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            src_rect,
+                            Rounding::same(7.0),
+                            Stroke::new(
+                                1.0_f32,
+                                if rec_open {
+                                    Color32::from_rgb(0x58, 0x58, 0x5B)
+                                } else {
+                                    Color32::from_rgb(0x32, 0x32, 0x35)
+                                },
+                            ),
+                        );
+                    }
                     let src_col = if src_hot {
                         MEDAL_PRIMARY
                     } else {
                         MEDAL_TOP_SECONDARY
                     };
-                    paint_icon_stroke(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(src_rect.left() + src_icon_sz * 0.5, src_rect.center().y),
-                            Vec2::splat(src_icon_sz),
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(
+                            src_rect.left() + pill_pad_x + src_icon_sz * 0.5,
+                            src_rect.center().y,
                         ),
-                        src_icon,
-                        if src_hot {
-                            MEDAL_PRIMARY
-                        } else {
-                            MEDAL_TOP_SECONDARY
-                        },
-                        1.6,
+                        Vec2::splat(src_icon_sz),
                     );
+                    if !replay_on {
+                        let amber = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+                        let top = Pos2::new(icon_rect.center().x, icon_rect.top() + 1.5);
+                        let bl = Pos2::new(icon_rect.left() + 1.0, icon_rect.bottom() - 1.5);
+                        let br = Pos2::new(icon_rect.right() - 1.0, icon_rect.bottom() - 1.5);
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![top, br, bl],
+                            amber,
+                            Stroke::NONE,
+                        ));
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(icon_rect.center().x, icon_rect.top() + 5.5),
+                                Pos2::new(icon_rect.center().x, icon_rect.bottom() - 5.5),
+                            ],
+                            Stroke::new(1.5_f32, Color32::from_rgb(0x18, 0x18, 0x1A)),
+                        );
+                        ui.painter().circle_filled(
+                            Pos2::new(icon_rect.center().x, icon_rect.bottom() - 3.3),
+                            0.9,
+                            Color32::from_rgb(0x18, 0x18, 0x1A),
+                        );
+                    } else {
+                        paint_icon_stroke(ui.painter(), icon_rect, src_icon, src_col, 1.6);
+                    }
                     ui.painter().text(
-                        Pos2::new(src_rect.left() + src_icon_sz + 7.0, src_rect.center().y),
+                        Pos2::new(src_rect.left() + pill_pad_x + src_icon_sz + 7.0, src_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         &source_display,
                         source_font,
@@ -2202,10 +2231,11 @@ fn render_top_bar_medal(
                         .clicked()
                         && !modal_blocking
                     {
-                        state.toggle_popup(ActivePopup::CaptureSource);
+                        state.recorder_mic_dropdown_open = false;
+                        state.toggle_popup(ActivePopup::Recorder);
                         pop.toggled_this_frame = true;
                     }
-                    if state.active_popup == ActivePopup::CaptureSource {
+                    if rec_open {
                         pop.anchor = Some(src_rect);
                     }
 
@@ -2391,153 +2421,7 @@ fn render_top_bar_medal(
                     }
 
                     ui.add_space(2.0);
-                    let replay_on =
-                        state.restarting_from_pid.is_none() && state.snapshot.replay_on;
-                    let replay_text = tr_ui(if replay_on {
-                        "Replay On"
-                    } else {
-                        "Replay Off"
-                    });
-                    let replay_font = medal_semibold(12.0);
-                    let replay_tw = ui
-                        .painter()
-                        .layout_no_wrap(
-                            replay_text.to_owned(),
-                            replay_font.clone(),
-                            MEDAL_PRIMARY,
-                        )
-                        .size()
-                        .x;
-                    let (r_rect, r_resp) = ui.allocate_exact_size(
-                        Vec2::new((replay_tw + 40.0).max(88.0), 28.0),
-                        Sense::click(),
-                    );
-                    r_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, replay_text)
-                    });
-                    let (r_bg, r_border, r_dot, r_fg) = if replay_on {
-                        (
-                            Color32::from_rgb(0x16, 0x3A, 0x30),
-                            Color32::from_rgb(0x22, 0x5C, 0x49),
-                            Color32::from_rgb(0x34, 0xD3, 0x9B),
-                            Color32::from_rgb(0xC6, 0xF3, 0xE3),
-                        )
-                    } else {
-                        (
-                            if r_resp.hovered() {
-                                Color32::from_rgb(0x28, 0x28, 0x2A)
-                            } else {
-                                Color32::from_rgb(0x1F, 0x1F, 0x20)
-                            },
-                            Color32::from_rgb(0x3B, 0x3B, 0x3C),
-                            Color32::from_rgb(0x70, 0x74, 0x80),
-                            MEDAL_TOP_SECONDARY,
-                        )
-                    };
-                    ui.painter().rect_filled(r_rect, Rounding::same(7.0), r_bg);
-                    ui.painter().rect_stroke(
-                        r_rect,
-                        Rounding::same(7.0),
-                        Stroke::new(1.0_f32, r_border),
-                    );
-                    ui.painter().circle_filled(
-                        Pos2::new(r_rect.left() + 14.0, r_rect.center().y),
-                        3.5,
-                        r_dot,
-                    );
-                    ui.painter().text(
-                        Pos2::new(r_rect.left() + 25.0, r_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        replay_text,
-                        replay_font,
-                        r_fg,
-                    );
-                    if r_resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(tr_ui(if replay_on {
-                            "Replay buffer is on (click to turn off)"
-                        } else {
-                            "Replay buffer is off (click to turn on)"
-                        }))
-                        .clicked()
-                    {
-                        state.dispatch_ipc(IpcRequest::SetReplay(!replay_on), now_secs);
-                    }
-
-                    let mic_on = state.snapshot.config.mic_enabled;
-                    let mic_text = tr_ui(if mic_on { "Mic On" } else { "Mic Muted" });
-                    let mic_font = medal_semibold(12.0);
-                    let mic_tw = ui
-                        .painter()
-                        .layout_no_wrap(mic_text.to_owned(), mic_font.clone(), MEDAL_PRIMARY)
-                        .size()
-                        .x;
-                    let (mic_rect, mic_resp) = ui.allocate_exact_size(
-                        Vec2::new((mic_tw + 42.0).max(86.0), 28.0),
-                        Sense::click(),
-                    );
-                    mic_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, mic_text)
-                    });
-                    let (mic_bg, mic_border, mic_ic, mic_fg) = if mic_on {
-                        (
-                            if mic_resp.hovered() {
-                                Color32::from_rgb(0x28, 0x28, 0x2A)
-                            } else {
-                                Color32::from_rgb(0x1F, 0x1F, 0x20)
-                            },
-                            Color32::from_rgb(0x3B, 0x3B, 0x3C),
-                            Color32::from_rgb(0x34, 0xD3, 0x9B),
-                            MEDAL_PRIMARY,
-                        )
-                    } else {
-                        (
-                            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 26),
-                            Color32::from_rgb(0x6B, 0x2E, 0x33),
-                            Color32::from_rgb(0xF8, 0x71, 0x71),
-                            Color32::from_rgb(0xB3, 0xB1, 0xB6),
-                        )
-                    };
-                    ui.painter().rect_filled(mic_rect, Rounding::same(7.0), mic_bg);
-                    ui.painter().rect_stroke(
-                        mic_rect,
-                        Rounding::same(7.0),
-                        Stroke::new(1.0_f32, mic_border),
-                    );
-                    let mic_ic_rect = Rect::from_center_size(
-                        Pos2::new(mic_rect.left() + 16.0, mic_rect.center().y),
-                        Vec2::splat(13.0),
-                    );
-                    paint_icon(ui.painter(), mic_ic_rect, UiIcon::Mic, mic_ic);
-                    if !mic_on {
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(mic_ic_rect.left() + 1.5, mic_ic_rect.bottom() - 1.5),
-                                Pos2::new(mic_ic_rect.right() - 1.5, mic_ic_rect.top() + 1.5),
-                            ],
-                            Stroke::new(1.4_f32, mic_ic),
-                        );
-                    }
-                    ui.painter().text(
-                        Pos2::new(mic_rect.left() + 28.0, mic_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        mic_text,
-                        mic_font,
-                        mic_fg,
-                    );
-                    let mic_tip = tr_ui(if mic_on {
-                        "Microphone recording enabled globally (click to mute)"
-                    } else {
-                        "Microphone recording muted globally (click to unmute)"
-                    });
-                    if mic_resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(mic_tip)
-                        .clicked()
-                    {
-                        state.snapshot.config.mic_enabled = !mic_on;
-                        state.dispatch_ipc(IpcRequest::SetMicEnabled(!mic_on), now_secs);
-                    }
+                    render_top_bar_auto_clip_pill(ui, state, now_secs, accent.color(), true);
 
                     let search_open = state.search_open;
                     let right_w = if search_open { 404.0 } else { 224.0 };
@@ -2786,7 +2670,7 @@ fn medal_storage_entries(state: &RewindUiState) -> (String, String, f32) {
 fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
     let lang = state.snapshot.config.language;
     egui::SidePanel::left("nav_sidebar")
-        .exact_width(56.0)
+        .exact_width(52.0)
         .resizable(false)
         .frame(
             egui::Frame::none()
@@ -2842,7 +2726,7 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                 Layout::top_down(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    ui.add_space(11.0);
+                    ui.add_space(10.0);
                     let items = [
                         (NavTab::Home, UiIcon::Home, rewind::i18n::tr(lang, "Home")),
                         (
@@ -2865,7 +2749,7 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                         .iter()
                         .position(|(tab, _, _)| *tab == state.active_tab);
                     let pill_y = if let Some(idx) = active_idx {
-                        let target = full.top() + 11.0 + idx as f32 * 46.0 + 18.0;
+                        let target = full.top() + 10.0 + idx as f32 * 46.0 + 18.0;
                         ui.ctx()
                             .animate_value_with_time(Id::new("medal_rail_pill_y"), target, 0.2)
                     } else {
@@ -2890,13 +2774,13 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                             );
                             ui.painter().rect_filled(
                                 pill,
-                                Rounding::same(10.0),
+                                Rounding::same(18.0),
                                 MEDAL_SEG_ACTIVE,
                             );
                         } else if hov_t > 0.01 {
                             ui.painter().rect_filled(
                                 rect,
-                                Rounding::same(10.0),
+                                Rounding::same(18.0),
                                 Color32::from_rgba_unmultiplied(
                                     255,
                                     255,
@@ -2912,12 +2796,11 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                         } else {
                             MEDAL_RAIL_INACTIVE
                         };
-                        paint_icon_stroke(
+                        paint_medal_icon(
                             ui.painter(),
                             rect.shrink(9.0),
                             icon,
                             col,
-                            if active { 2.0 } else { 1.7 },
                         );
                         if resp
                             .on_hover_text(tip)
@@ -3010,11 +2893,17 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                     if is_set {
                         ui.painter().rect_filled(
                             set_rect,
-                            Rounding::same(10.0),
+                            Rounding::same(18.0),
                             MEDAL_SEG_ACTIVE,
                         );
+                    } else if set_resp.hovered() {
+                        ui.painter().rect_filled(
+                            set_rect,
+                            Rounding::same(18.0),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                        );
                     }
-                    paint_icon_stroke(
+                    paint_medal_icon(
                         ui.painter(),
                         set_rect.shrink(9.0),
                         UiIcon::Gear,
@@ -3025,7 +2914,6 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                         } else {
                             MEDAL_RAIL_INACTIVE
                         },
-                        1.8,
                     );
                     if set_resp
                         .on_hover_text(tr_ui("Settings"))
@@ -3679,6 +3567,49 @@ fn render_medal_filter_strip(ui: &mut Ui, state: &mut RewindUiState) {
                 MEDAL_DIM,
             );
 
+            let auto_label = tr_ui("Auto Clips").to_owned();
+            let auto_tw = ui
+                .painter()
+                .layout_no_wrap(auto_label.clone(), tab_font_active.clone(), MEDAL_PRIMARY)
+                .size()
+                .x;
+            let (auto_rect, auto_resp) = ui.allocate_exact_size(
+                Vec2::new(auto_tw.max(54.0), 40.0),
+                Sense::click(),
+            );
+            auto_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &auto_label)
+            });
+            let auto_active = !fav_active && state.filter_pill == FilterPill::AutoClips;
+            let auto_col = if auto_active {
+                Color32::WHITE
+            } else if auto_resp.hovered() {
+                MEDAL_PRIMARY
+            } else {
+                MEDAL_MUTED
+            };
+            ui.painter().text(
+                Pos2::new(auto_rect.left(), auto_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                &auto_label,
+                if auto_active { tab_font_active.clone() } else { tab_font.clone() },
+                auto_col,
+            );
+            if auto_active {
+                active_tab_span = Some((auto_rect.left(), auto_rect.left() + auto_tw));
+            }
+            if auto_resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                medal_select_game_tab(state, FilterPill::AutoClips);
+            }
+            ui.painter().circle_filled(
+                Pos2::new(auto_rect.right() + 10.0, auto_rect.center().y),
+                1.5,
+                MEDAL_DIM,
+            );
+
             for game in games.iter().take(6) {
                 let label = truncate_text(&game.name, 16);
                 let tw = ui
@@ -4095,6 +4026,8 @@ fn render_medal_card(
         dur_font,
         Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * (1.0 - hover_t)) as u8),
     );
+    let badge_accent = ThemeAccent::from_config(&state.snapshot.config).color();
+    paint_auto_clip_badge(ui.painter(), thumb_rect, dur_r, clip, 1.0 - hover_t, badge_accent);
 
     let cb_center = Pos2::new(thumb_rect.left() + 20.0, thumb_rect.top() + 20.0);
     let cb_hit = Rect::from_center_size(cb_center, Vec2::splat(28.0));
@@ -5491,6 +5424,7 @@ fn render_filter_bar(ui: &mut Ui, state: &mut RewindUiState, pop: &mut PopoverLa
         let mut pills: Vec<(FilterPill, String, bool, bool)> = vec![
             (FilterPill::AllClips, tr_ui("All Clips").to_owned(), false, false),
             (FilterPill::Favorites, tr_ui("Favorites").to_owned(), true, false),
+            (FilterPill::AutoClips, tr_ui("Auto Clips").to_owned(), false, false),
         ];
         if state.active_tab != NavTab::Home || games.is_empty() {
             for g in games.iter().take(6) {
@@ -5655,9 +5589,10 @@ fn render_filter_bar(ui: &mut Ui, state: &mut RewindUiState, pop: &mut PopoverLa
 
 fn render_filter_bar_medal(ui: &mut Ui, state: &mut RewindUiState) {
     let games = state.dynamic_games();
-    let mut items: Vec<(FilterPill, String)> = Vec::with_capacity(8);
+    let mut items: Vec<(FilterPill, String)> = Vec::with_capacity(9);
     items.push((FilterPill::AllClips, tr_ui("All Clips").to_owned()));
     items.push((FilterPill::Favorites, tr_ui("Favorites").to_owned()));
+    items.push((FilterPill::AutoClips, tr_ui("Auto Clips").to_owned()));
     for g in games.iter().take(6) {
         items.push((FilterPill::Game(g.name.clone()), g.name.clone()));
     }
@@ -6230,6 +6165,7 @@ fn render_clips_collection(
                     ui_semibold(10.5),
                     text_primary(),
                 );
+                paint_auto_clip_badge(ui.painter(), thumb_rect, dur_r, clip, 1.0, accent.color());
 
                 let folder_box = Rect::from_min_size(
                     Pos2::new(thumb_rect.right() - 56.0, thumb_rect.top() + 8.0),
@@ -6826,6 +6762,7 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
     match cat {
         SettingsCategory::Capture => UiIcon::Monitor,
         SettingsCategory::Clipping => UiIcon::Clock,
+        SettingsCategory::AutoClipping => UiIcon::Scissors,
         SettingsCategory::Audio => UiIcon::Speaker,
         SettingsCategory::Hotkeys => UiIcon::Clock,
         SettingsCategory::Games => UiIcon::Grid,
@@ -6843,6 +6780,9 @@ fn settings_medal_description(cat: SettingsCategory) -> &'static str {
             "Choose how Rewind records your gameplay, from resolution and frame rate to encoder quality."
         }
         SettingsCategory::Clipping => "Choose how clips are captured, saved, and trimmed.",
+        SettingsCategory::AutoClipping => {
+            "Automatically clip kills, highlights, and wins across supported games."
+        }
         SettingsCategory::Audio => "Control which audio tracks are recorded and how loud they are.",
         SettingsCategory::Hotkeys => {
             "Customize hotkeys for clipping, recording, screenshots, bookmarks, and voice clipping."
@@ -6868,6 +6808,7 @@ const MEDAL_SETTINGS_GROUPS: &[(&str, &[SettingsCategory])] = &[
         &[
             SettingsCategory::Capture,
             SettingsCategory::Clipping,
+            SettingsCategory::AutoClipping,
             SettingsCategory::Audio,
             SettingsCategory::Hotkeys,
             SettingsCategory::Games,
@@ -7137,6 +7078,7 @@ fn render_settings(
                     let cat_icon = match cat {
                         SettingsCategory::Capture => UiIcon::Monitor,
                         SettingsCategory::Clipping => UiIcon::Clock,
+                        SettingsCategory::AutoClipping => UiIcon::Scissors,
                         SettingsCategory::Audio => UiIcon::Speaker,
                         SettingsCategory::Hotkeys => UiIcon::Clock,
                         SettingsCategory::Games => UiIcon::Grid,
@@ -7268,7 +7210,7 @@ fn render_settings(
 
                     if show_cat(
                     SettingsCategory::Clipping,
-                    "clip length post clip tail replay buffer duration editor edit split mute",
+                    "clip length post clip tail replay buffer duration editor edit split mute voice",
                 ) {
                     let lang = state.snapshot.config.language;
                     let buf_mb = state.snapshot.config.ring_buffer_budget_bytes() / (1024 * 1024);
@@ -7496,6 +7438,447 @@ fn render_settings(
                                 }
                             },
                         );
+                    });
+
+                    ui.add_space(18.0);
+                }
+
+                if show_cat(
+                    SettingsCategory::AutoClipping,
+                    "auto clipping clipper gsi cs2 dota2 lol league audio spike kills multikills wins highlights cooldown merge games loud moments",
+                ) {
+                    let auto_status_hint = if !state.snapshot.config.auto_clip.enabled {
+                        "Off".to_owned()
+                    } else if !state.snapshot.replay_on {
+                        "Paused (turn on Replay)".to_owned()
+                    } else {
+                        state
+                            .snapshot
+                            .auto_clip_status
+                            .clone()
+                            .unwrap_or_else(|| "Waiting for game".to_owned())
+                    };
+                    settings_section_header(
+                        ui,
+                        "Auto Clip",
+                        Some(&auto_status_hint),
+                    );
+                    settings_card(ui, |ui| {
+                        if medal_ui {
+                            ui.label(
+                                RichText::new(tr_ui("Auto Clip"))
+                                    .font(ui_semibold(15.0))
+                                    .color(text_primary()),
+                            );
+                            ui.add_space(10.0);
+                        }
+                        settings_row(
+                            ui,
+                            UiIcon::Scissors,
+                            accent.color(),
+                            "Enable Auto Clip",
+                            "Automatically save short clips when big moments happen in supported games",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let on = state.snapshot.config.auto_clip.enabled;
+                                    ui.label(
+                                        RichText::new(if on { "ON" } else { "OFF" })
+                                            .font(ui_semibold(11.0))
+                                            .color(if on { text_primary() } else { text_muted() }),
+                                    );
+                                    if toggle_switch(
+                                        ui,
+                                        "auto_clip_master_switch",
+                                        &mut state.snapshot.config.auto_clip.enabled,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                });
+                            },
+                        );
+
+                        let auto_enabled = state.snapshot.config.auto_clip.enabled;
+                        let hint_t = ui.ctx().animate_bool_with_time(
+                            Id::new("auto_clip_disabled_hint_t"),
+                            !auto_enabled,
+                            0.16,
+                        );
+                        if hint_t > 0.01 {
+                            ui.add_space(6.0 * hint_t);
+                            let banner_bg = Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (10.0 * hint_t) as u8,
+                            );
+                            let banner_fg = Color32::from_rgba_unmultiplied(
+                                text_muted().r(),
+                                text_muted().g(),
+                                text_muted().b(),
+                                (255.0 * hint_t) as u8,
+                            );
+                            egui::Frame::none()
+                                .fill(banner_bg)
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(Margin::symmetric(10.0, 6.0 * hint_t))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Auto Clip is off. Turn it on above to enable triggers and customize game rules.",
+                                        )
+                                        .size(11.5)
+                                        .color(banner_fg),
+                                    );
+                                });
+                        }
+
+                        ui.add_enabled_ui(auto_enabled, |ui| {
+                            settings_divider(ui);
+
+                            settings_row(
+                                ui,
+                                UiIcon::Speaker,
+                                text_muted(),
+                                "Loud Moment Detection (Any Game)",
+                                "Save a clip when game or mic volume suddenly spikes (off by default)",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "auto_clip_audio_spike_switch",
+                                        &mut state.snapshot.config.auto_clip.audio_spike_enabled,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            settings_divider(ui);
+
+                            settings_row(
+                                ui,
+                                UiIcon::Gamepad,
+                                text_muted(),
+                                "Counter-Strike 2 & Dota 2",
+                                "Uses Valve's official local game events for kills, headshots, aces, and round wins",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "auto_clip_cs2_gsi_switch",
+                                        &mut state.snapshot.config.auto_clip.cs2_gsi_enabled,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            settings_divider(ui);
+
+                            settings_row(
+                                ui,
+                                UiIcon::Gamepad,
+                                text_muted(),
+                                "League of Legends",
+                                "Uses Riot's official local game events for kills, multi-kills, aces, and victories",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "auto_clip_lol_live_switch",
+                                        &mut state.snapshot.config.auto_clip.lol_live_enabled,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            settings_divider(ui);
+
+                            settings_row(
+                                ui,
+                                UiIcon::Clock,
+                                text_muted(),
+                                "Combine Nearby Moments",
+                                "Group back-to-back kills or plays within this time into one clip (default: 12s)",
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let mut mw = state.snapshot.config.auto_clip.merge_window_secs as f32;
+                                        ui.allocate_ui(Vec2::new(130.0, 18.0), |ui| {
+                                            if custom_slider(
+                                                ui,
+                                                "auto_clip_merge_window_slider",
+                                                &mut mw,
+                                                3.0,
+                                                30.0,
+                                                accent.color(),
+                                            ) {
+                                                state.snapshot.config.auto_clip.merge_window_secs =
+                                                    (mw.round() as u32).clamp(3, 30);
+                                                cfg_changed = true;
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}s",
+                                                state.snapshot.config.auto_clip.merge_window_secs
+                                            ))
+                                            .size(12.0)
+                                            .color(text_primary()),
+                                        );
+                                    });
+                                },
+                            );
+
+                            settings_divider(ui);
+
+                            settings_row(
+                                ui,
+                                UiIcon::Clock,
+                                text_muted(),
+                                "Wait Between Clips",
+                                "Minimum pause after saving an Auto Clip before starting another (default: 15s)",
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let mut cd = state.snapshot.config.auto_clip.cooldown_secs as f32;
+                                        ui.allocate_ui(Vec2::new(130.0, 18.0), |ui| {
+                                            if custom_slider(
+                                                ui,
+                                                "auto_clip_cooldown_slider",
+                                                &mut cd,
+                                                5.0,
+                                                120.0,
+                                                accent.color(),
+                                            ) {
+                                                state.snapshot.config.auto_clip.cooldown_secs =
+                                                    (cd.round() as u32).clamp(5, 120);
+                                                cfg_changed = true;
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}s",
+                                                state.snapshot.config.auto_clip.cooldown_secs
+                                            ))
+                                            .size(12.0)
+                                            .color(text_primary()),
+                                        );
+                                    });
+                                },
+                            );
+                        });
+                    });
+
+                    ui.add_space(16.0);
+
+                    let games_hint = format!("{} games", AUTO_CLIP_GAMES.len());
+                    settings_section_header(
+                        ui,
+                        "Auto Clipping Games",
+                        Some(&games_hint),
+                    );
+                    settings_card(ui, |ui| {
+                        if medal_ui {
+                            ui.label(
+                                RichText::new(tr_ui("Auto Clipping Games"))
+                                    .font(ui_semibold(15.0))
+                                    .color(text_primary()),
+                            );
+                            ui.add_space(10.0);
+                        }
+
+                        let search_w = ui.available_width();
+                        let (search_box_r, _) =
+                            ui.allocate_exact_size(Vec2::new(search_w, 36.0), Sense::hover());
+                        let search_bg = if medal_ui {
+                            Color32::from_rgb(0x16, 0x16, 0x18)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                        };
+                        ui.painter().rect_filled(search_box_r, Rounding::same(6.0), search_bg);
+                        ui.painter().rect_stroke(
+                            search_box_r,
+                            Rounding::same(6.0),
+                            Stroke::new(
+                                1.0_f32,
+                                if medal_ui {
+                                    Color32::from_rgb(0x2E, 0x2E, 0x32)
+                                } else {
+                                    border_col()
+                                },
+                            ),
+                        );
+                        let ic_r = Rect::from_center_size(
+                            Pos2::new(search_box_r.left() + 18.0, search_box_r.center().y),
+                            Vec2::splat(14.0),
+                        );
+                        paint_icon(ui.painter(), ic_r, UiIcon::Search, text_muted());
+                        let edit_r = Rect::from_min_max(
+                            Pos2::new(search_box_r.left() + 36.0, search_box_r.top() + 7.0),
+                            Pos2::new(search_box_r.right() - 10.0, search_box_r.bottom() - 7.0),
+                        );
+                        let mut edit_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(edit_r)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        edit_ui.add(
+                            TextEdit::singleline(&mut state.auto_clip_game_search)
+                                .id_salt("auto_clip_game_search_input")
+                                .frame(false)
+                                .desired_width(edit_r.width())
+                                .hint_text(RichText::new(tr_ui("Search Games")).color(text_dim()))
+                                .text_color(text_primary())
+                                .font(FontId::proportional(13.0)),
+                        );
+
+                        let game_q = state.auto_clip_game_search.trim().to_ascii_lowercase();
+                        let auto_enabled = state.snapshot.config.auto_clip.enabled;
+                        let mut matched_count = 0usize;
+
+                        for spec in AUTO_CLIP_GAMES {
+                            if !game_q.is_empty()
+                                && !spec.name.to_ascii_lowercase().contains(&game_q)
+                                && !spec.id.to_ascii_lowercase().contains(&game_q)
+                                && !spec.source_kind.to_ascii_lowercase().contains(&game_q)
+                            {
+                                continue;
+                            }
+                            matched_count += 1;
+                            ui.add_space(6.0);
+                            settings_divider(ui);
+                            ui.add_space(12.0);
+
+                            let mut rule = state.snapshot.config.auto_clip.rule_for_game(spec.id);
+                            let mut rule_changed = false;
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 16.0;
+
+                                let (cover_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(62.0, 86.0),
+                                    Sense::hover(),
+                                );
+                                if let Some(tex) = state
+                                    .get_or_fetch_game_cover(ui.ctx(), spec.name)
+                                    .or_else(|| state.get_or_fetch_game_icon(ui.ctx(), spec.name))
+                                {
+                                    let [tw, th] = tex.size();
+                                    let uv = medal_cover_uv(
+                                        Vec2::new(tw.max(1) as f32, th.max(1) as f32),
+                                        cover_r.size(),
+                                    );
+                                    paint_rounded_image(
+                                        ui.painter(),
+                                        tex.id(),
+                                        cover_r,
+                                        Rounding::same(8.0),
+                                        uv,
+                                        Color32::WHITE,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        cover_r,
+                                        Rounding::same(8.0),
+                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                                    );
+                                } else {
+                                    paint_game_badge_initial(ui.painter(), cover_r, spec.name, accent.color());
+                                }
+
+                                let mid_w = (ui.available_width() - 96.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(mid_w, 86.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.label(
+                                                RichText::new(spec.name)
+                                                    .font(ui_semibold(14.5))
+                                                    .color(text_primary()),
+                                            );
+                                            let friendly_source = match spec.source_kind {
+                                                "GSI" | "Live API" => "Official Game Events",
+                                                "Log / Audio" => "Game Log & Audio",
+                                                _ => "Audio Highlights",
+                                            };
+                                            let tag_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+                                            egui::Frame::none()
+                                                .fill(tag_bg)
+                                                .rounding(Rounding::same(4.0))
+                                                .inner_margin(Margin::symmetric(6.0, 2.0))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(friendly_source)
+                                                            .size(10.5)
+                                                            .color(text_muted()),
+                                                    );
+                                                });
+                                        });
+
+                                        ui.add_enabled_ui(auto_enabled && rule.enabled, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                let flags = [
+                                                    &mut rule.clip_kills,
+                                                    &mut rule.clip_multikills,
+                                                    &mut rule.clip_wins,
+                                                    &mut rule.clip_highlights,
+                                                ];
+                                                for (idx, ev_label) in spec.events.iter().enumerate() {
+                                                    if auto_clip_event_checkbox(
+                                                        ui,
+                                                        spec.id,
+                                                        idx,
+                                                        ev_label,
+                                                        flags[idx],
+                                                        accent.color(),
+                                                    ) {
+                                                        rule_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    },
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let toggle_id = format!("auto_clip_game_toggle_{}", spec.id);
+                                    if toggle_switch(ui, &toggle_id, &mut rule.enabled, accent.color()) {
+                                        rule_changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(if rule.enabled { "ON" } else { "OFF" })
+                                            .font(ui_semibold(11.0))
+                                            .color(if rule.enabled { text_primary() } else { text_muted() }),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            if rule_changed {
+                                state.snapshot.config.auto_clip.set_rule_for_game(rule);
+                                cfg_changed = true;
+                            }
+                        }
+
+                        if matched_count == 0 {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(tr_ui("No matching games"))
+                                        .size(13.0)
+                                        .color(text_muted()),
+                                );
+                            });
+                            ui.add_space(8.0);
+                        }
                     });
 
                     ui.add_space(18.0);
@@ -9461,6 +9844,7 @@ fn render_active_popover(
         ActivePopup::CaptureSource => (256.0, false),
         ActivePopup::ClipLength => (216.0, false),
         ActivePopup::VideoQuality => (356.0, false),
+        ActivePopup::Recorder => (308.0, false),
         ActivePopup::Notifications => (296.0, true),
         ActivePopup::Profile => (236.0, true),
         ActivePopup::SortMenu => (132.0, true),
@@ -9520,6 +9904,617 @@ fn render_active_popover(
                 .show(ui, |ui| {
                     ui.set_width(width - 16.0);
                     match state.active_popup {
+                        ActivePopup::Recorder => {
+                            let go_settings = |state: &mut RewindUiState, cat: SettingsCategory| {
+                                state.settings_category = cat;
+                                state.settings_search.clear();
+                                state.recorder_mic_dropdown_open = false;
+                                state.active_popup = ActivePopup::None;
+                                state.navigate(NavTab::Settings);
+                            };
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(tr_ui("RECORD WITH REWIND"))
+                                        .font(medal_semibold(10.5))
+                                        .color(MEDAL_DIM),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(4.0);
+                                    let mut replay_on = state.restarting_from_pid.is_none()
+                                        && state.snapshot.replay_on;
+                                    if toggle_switch(
+                                        ui,
+                                        "medal_recorder_replay_sw",
+                                        &mut replay_on,
+                                        accent.color(),
+                                    ) {
+                                        state.dispatch_ipc(
+                                            IpcRequest::SetReplay(replay_on),
+                                            now_secs,
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(if replay_on {
+                                            tr_ui("ON")
+                                        } else {
+                                            tr_ui("OFF")
+                                        })
+                                        .font(medal_semibold(10.5))
+                                        .color(if replay_on {
+                                            Color32::from_rgb(0x34, 0xD3, 0x9B)
+                                        } else {
+                                            MEDAL_DIM
+                                        }),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+
+                            let active_game = state.snapshot.active_game.clone();
+                            let is_desktop = state
+                                .snapshot
+                                .manual_source
+                                .as_deref()
+                                .is_some_and(|m| m.eq_ignore_ascii_case("Desktop"));
+                            let replay_on = state.restarting_from_pid.is_none()
+                                && state.snapshot.replay_on;
+                            if is_desktop {
+                                state.ensure_recorder_monitors(ui.ctx(), now_secs);
+                                let mon_count = state.recorder_monitors.len();
+                                let cols = if mon_count >= 2 { 2 } else { 1 };
+                                let gap = 6.0;
+                                let card_w = if cols == 2 {
+                                    (ui.available_width() - gap) * 0.5
+                                } else {
+                                    ui.available_width()
+                                };
+                                let card_h = 72.0;
+                                let mut clicked_monitor: Option<usize> = None;
+
+                                for row_start in (0..mon_count).step_by(cols) {
+                                    if row_start > 0 {
+                                        ui.add_space(gap);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for idx in row_start..(row_start + cols).min(mon_count) {
+                                            let mon = &state.recorder_monitors[idx];
+                                            let (card_rect, card_resp) = ui.allocate_exact_size(
+                                                Vec2::new(card_w, card_h),
+                                                Sense::click(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                card_rect,
+                                                Rounding::same(6.0),
+                                                MEDAL_TILE_BG,
+                                            );
+                                            if let Some(Some(tex)) =
+                                                state.recorder_monitor_thumbs.get(idx)
+                                            {
+                                                egui::Image::from_texture((
+                                                    tex.id(),
+                                                    tex.size_vec2(),
+                                                ))
+                                                .rounding(Rounding::same(6.0))
+                                                .paint_at(ui, card_rect);
+                                            }
+                                            let mut scrim = egui::Mesh::default();
+                                            let scrim_top = card_rect.top() + card_h * 0.35;
+                                            let s_top =
+                                                Color32::from_rgba_unmultiplied(8, 9, 12, 0);
+                                            let s_bot =
+                                                Color32::from_rgba_unmultiplied(8, 9, 12, 215);
+                                            scrim.colored_vertex(
+                                                Pos2::new(card_rect.left(), scrim_top),
+                                                s_top,
+                                            );
+                                            scrim.colored_vertex(
+                                                Pos2::new(card_rect.right(), scrim_top),
+                                                s_top,
+                                            );
+                                            scrim.colored_vertex(card_rect.right_bottom(), s_bot);
+                                            scrim.colored_vertex(card_rect.left_bottom(), s_bot);
+                                            scrim.add_triangle(0, 1, 2);
+                                            scrim.add_triangle(0, 2, 3);
+                                            ui.painter()
+                                                .with_clip_rect(card_rect)
+                                                .add(Shape::mesh(scrim));
+
+                                            let max_chars = if cols == 2 { 17 } else { 34 };
+                                            ui.painter().text(
+                                                Pos2::new(
+                                                    card_rect.left() + 8.0,
+                                                    card_rect.bottom() - 8.0,
+                                                ),
+                                                egui::Align2::LEFT_BOTTOM,
+                                                truncate_text(&mon.label, max_chars),
+                                                medal_semibold(10.5),
+                                                Color32::WHITE,
+                                            );
+
+                                            let selected =
+                                                state.snapshot.config.desktop_monitor_index
+                                                    == mon.index;
+                                            let (stroke_w, stroke_col) = if selected {
+                                                (1.5_f32, Color32::from_rgb(0x34, 0xD3, 0x9B))
+                                            } else if card_resp.hovered() {
+                                                (1.0_f32, MEDAL_DIM)
+                                            } else {
+                                                (1.0_f32, MEDAL_DIVIDER)
+                                            };
+                                            ui.painter().rect_stroke(
+                                                card_rect,
+                                                Rounding::same(6.0),
+                                                Stroke::new(stroke_w, stroke_col),
+                                            );
+                                            if card_resp
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                clicked_monitor = Some(mon.index);
+                                            }
+                                        }
+                                    });
+                                }
+                                if let Some(mon_idx) = clicked_monitor {
+                                    state.snapshot.config.desktop_monitor_index = mon_idx;
+                                    state.push_config_update(now_secs);
+                                }
+
+                                ui.add_space(6.0);
+                                let (stop_rect, stop_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 32.0),
+                                    Sense::click(),
+                                );
+                                let stop_bg = if stop_resp.hovered() {
+                                    Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 28)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 12)
+                                };
+                                let stop_border = if stop_resp.hovered() {
+                                    Color32::from_rgb(0xEF, 0x44, 0x44)
+                                } else {
+                                    Color32::from_rgb(0x99, 0x1B, 0x1B)
+                                };
+                                ui.painter().rect_filled(
+                                    stop_rect,
+                                    Rounding::same(6.0),
+                                    stop_bg,
+                                );
+                                ui.painter().rect_stroke(
+                                    stop_rect,
+                                    Rounding::same(6.0),
+                                    Stroke::new(1.0_f32, stop_border),
+                                );
+                                let stop_fg = Color32::from_rgb(0xEF, 0x44, 0x44);
+                                let galley = ui.painter().layout_no_wrap(
+                                    tr_ui("Stop Desktop Capture").to_owned(),
+                                    medal_semibold(12.0),
+                                    stop_fg,
+                                );
+                                let total_w = 14.0 + galley.size().x;
+                                let start_x = stop_rect.center().x - total_w * 0.5;
+                                ui.painter().circle_filled(
+                                    Pos2::new(start_x + 3.5, stop_rect.center().y),
+                                    3.5,
+                                    stop_fg,
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(
+                                        start_x + 14.0,
+                                        stop_rect.center().y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    stop_fg,
+                                );
+                                if stop_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    state.dispatch_ipc(
+                                        IpcRequest::SetCaptureSource(None),
+                                        now_secs,
+                                    );
+                                }
+                            } else {
+                                let (status_rect, status_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 44.0),
+                                    if active_game.is_some() {
+                                        Sense::hover()
+                                    } else {
+                                        Sense::click()
+                                    },
+                                );
+                                let status_bg = if active_game.is_none() && status_resp.hovered() {
+                                    Color32::from_rgb(0x26, 0x26, 0x28)
+                                } else {
+                                    MEDAL_TILE_BG
+                                };
+                                ui.painter().rect_filled(
+                                    status_rect,
+                                    Rounding::same(8.0),
+                                    status_bg,
+                                );
+                                ui.painter().rect_stroke(
+                                    status_rect,
+                                    Rounding::same(8.0),
+                                    Stroke::new(1.0_f32, MEDAL_DIVIDER),
+                                );
+                                let dot_col = if active_game.is_some() && replay_on {
+                                    Color32::from_rgb(0x34, 0xD3, 0x9B)
+                                } else {
+                                    Color32::from_rgb(0x70, 0x74, 0x80)
+                                };
+                                ui.painter().circle_filled(
+                                    Pos2::new(status_rect.left() + 14.0, status_rect.top() + 15.0),
+                                    3.5,
+                                    dot_col,
+                                );
+                                if let Some(ref game) = active_game {
+                                    ui.painter().text(
+                                        Pos2::new(
+                                            status_rect.left() + 24.0,
+                                            status_rect.top() + 15.0,
+                                        ),
+                                        egui::Align2::LEFT_CENTER,
+                                        truncate_text(game, 28),
+                                        medal_semibold(12.5),
+                                        MEDAL_PRIMARY,
+                                    );
+                                    let sub = if replay_on {
+                                        tr_ui("Active · Game detected")
+                                    } else {
+                                        tr_ui("Game detected · Replay Off")
+                                    };
+                                    ui.painter().text(
+                                        Pos2::new(
+                                            status_rect.left() + 24.0,
+                                            status_rect.top() + 31.0,
+                                        ),
+                                        egui::Align2::LEFT_CENTER,
+                                        sub,
+                                        FontId::proportional(11.0),
+                                        MEDAL_MUTED,
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        Pos2::new(
+                                            status_rect.left() + 24.0,
+                                            status_rect.top() + 15.0,
+                                        ),
+                                        egui::Align2::LEFT_CENTER,
+                                        tr_ui("Waiting for game to be detected"),
+                                        medal_semibold(12.0),
+                                        MEDAL_PRIMARY,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(
+                                            status_rect.left() + 24.0,
+                                            status_rect.top() + 31.0,
+                                        ),
+                                        egui::Align2::LEFT_CENTER,
+                                        tr_ui("Click to switch to Screen Capture"),
+                                        FontId::proportional(11.0),
+                                        accent.color(),
+                                    );
+                                    if status_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        state.dispatch_ipc(
+                                            IpcRequest::SetCaptureSource(Some("Desktop".to_owned())),
+                                            now_secs,
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.add_space(6.0);
+                            settings_divider(ui);
+                            ui.add_space(4.0);
+
+                            let row_w = ui.available_width();
+                            let draw_row_shell =
+                                |ui: &mut Ui, id: &str, icon: UiIcon, title: &str, value: &str, trailing_icon: UiIcon| -> (Response, Rect) {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(row_w, 34.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            Rounding::same(6.0),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                                        );
+                                    }
+                                    paint_icon_stroke(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            Pos2::new(rect.left() + 14.0, rect.center().y),
+                                            Vec2::splat(14.0),
+                                        ),
+                                        icon,
+                                        Color32::WHITE,
+                                        1.5,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(rect.left() + 28.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        tr_ui(title),
+                                        medal_semibold(12.0),
+                                        Color32::WHITE,
+                                    );
+                                    let trail_r = Rect::from_center_size(
+                                        Pos2::new(rect.right() - 14.0, rect.center().y),
+                                        Vec2::splat(24.0),
+                                    );
+                                    if !value.is_empty() {
+                                        ui.painter().text(
+                                            Pos2::new(trail_r.left() - 4.0, rect.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            value,
+                                            FontId::proportional(11.5),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    paint_icon_stroke(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            trail_r.center(),
+                                            Vec2::splat(13.0),
+                                        ),
+                                        trailing_icon,
+                                        Color32::WHITE,
+                                        1.5,
+                                    );
+                                    let _ = id;
+                                    (resp.on_hover_cursor(CursorIcon::PointingHand), trail_r)
+                                };
+
+                            let src_mode = if is_desktop {
+                                tr_ui("Desktop Capture")
+                            } else {
+                                tr_ui("Game")
+                            };
+                            let (src_row_resp, src_gear_r) = draw_row_shell(
+                                ui,
+                                "rec_src_row",
+                                if is_desktop {
+                                    UiIcon::Monitor
+                                } else {
+                                    UiIcon::Gamepad
+                                },
+                                "Video Capture Source",
+                                src_mode,
+                                UiIcon::Gear,
+                            );
+                            if src_row_resp.clicked() {
+                                let pointer_in_gear = ui
+                                    .input(|i| i.pointer.interact_pos())
+                                    .is_some_and(|p| src_gear_r.contains(p));
+                                if pointer_in_gear {
+                                    go_settings(state, SettingsCategory::Capture);
+                                } else {
+                                    let next = if is_desktop {
+                                        None
+                                    } else {
+                                        Some("Desktop".to_owned())
+                                    };
+                                    state.dispatch_ipc(
+                                        IpcRequest::SetCaptureSource(next),
+                                        now_secs,
+                                    );
+                                }
+                            }
+
+                            let quality_val = format!(
+                                "{} {} FPS",
+                                state.snapshot.config.resolution.label(),
+                                state.snapshot.config.fps.as_u32()
+                            );
+                            let (qual_row_resp, _qual_gear_r) = draw_row_shell(
+                                ui,
+                                "rec_qual_row",
+                                UiIcon::Codec,
+                                "Quality",
+                                &quality_val,
+                                UiIcon::Gear,
+                            );
+                            if qual_row_resp.clicked() {
+                                go_settings(state, SettingsCategory::Capture);
+                            }
+
+                            let mic_on = state.snapshot.config.mic_enabled;
+                            let mic_dev = state.snapshot.config.mic_device.clone();
+                            let (mic_row_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::hover());
+                            paint_icon_stroke(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(mic_row_rect.left() + 14.0, mic_row_rect.center().y),
+                                    Vec2::splat(14.0),
+                                ),
+                                UiIcon::Mic,
+                                Color32::WHITE,
+                                1.5,
+                            );
+                            ui.painter().text(
+                                Pos2::new(mic_row_rect.left() + 28.0, mic_row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                tr_ui("Microphone Source"),
+                                medal_semibold(12.0),
+                                Color32::WHITE,
+                            );
+
+                            let wave_w = 24.0;
+                            let drop_w = 104.0;
+                            let tog_rect = Rect::from_center_size(
+                                Pos2::new(mic_row_rect.right() - 14.0, mic_row_rect.center().y),
+                                Vec2::splat(wave_w),
+                            );
+                            let sel_rect = Rect::from_min_max(
+                                Pos2::new(tog_rect.left() - 8.0 - drop_w, mic_row_rect.top() + 4.0),
+                                Pos2::new(tog_rect.left() - 8.0, mic_row_rect.bottom() - 4.0),
+                            );
+                            let sel_resp = ui.interact(
+                                sel_rect,
+                                Id::new("rec_mic_sel_btn"),
+                                Sense::click(),
+                            );
+                            let tog_resp = ui.interact(
+                                tog_rect,
+                                Id::new("rec_mic_tog_btn"),
+                                Sense::click(),
+                            );
+                            let sel_bg = if sel_resp.hovered() || state.recorder_mic_dropdown_open {
+                                Color32::from_rgb(0x1B, 0x1B, 0x1D)
+                            } else {
+                                Color32::from_rgb(0x12, 0x12, 0x14)
+                            };
+                            let sel_border = if state.recorder_mic_dropdown_open || sel_resp.hovered() {
+                                Color32::from_rgb(0x52, 0x52, 0x58)
+                            } else {
+                                Color32::from_rgb(0x32, 0x32, 0x36)
+                            };
+                            ui.painter().rect_filled(sel_rect, Rounding::same(6.0), sel_bg);
+                            ui.painter().rect_stroke(
+                                sel_rect,
+                                Rounding::same(6.0),
+                                Stroke::new(1.0_f32, sel_border),
+                            );
+                            ui.painter().text(
+                                Pos2::new(sel_rect.left() + 8.0, sel_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                truncate_text(&mic_dev, 11),
+                                FontId::proportional(11.5),
+                                Color32::WHITE,
+                            );
+                            paint_icon_stroke(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(sel_rect.right() - 10.0, sel_rect.center().y + 0.5),
+                                    Vec2::splat(10.0),
+                                ),
+                                UiIcon::ChevronDown,
+                                Color32::WHITE,
+                                1.4,
+                            );
+                            if sel_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.recorder_mic_dropdown_open =
+                                    !state.recorder_mic_dropdown_open;
+                            }
+
+                            if tog_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    tog_rect,
+                                    Rounding::same(5.0),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                );
+                            }
+                            let wave_col = if mic_on {
+                                Color32::WHITE
+                            } else {
+                                MEDAL_DIM
+                            };
+                            let heights = [4.0_f32, 8.0, 12.0, 8.0, 4.0];
+                            let cx = tog_rect.center().x;
+                            let cy = tog_rect.center().y;
+                            for (i, h) in heights.iter().enumerate() {
+                                let x = cx + (i as f32 - 2.0) * 3.5;
+                                ui.painter().line_segment(
+                                    [Pos2::new(x, cy - h * 0.5), Pos2::new(x, cy + h * 0.5)],
+                                    Stroke::new(1.6_f32, wave_col),
+                                );
+                            }
+                            if !mic_on {
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(tog_rect.left() + 4.0, tog_rect.bottom() - 4.0),
+                                        Pos2::new(tog_rect.right() - 4.0, tog_rect.top() + 4.0),
+                                    ],
+                                    Stroke::new(1.5_f32, Color32::from_rgb(0xEF, 0x44, 0x44)),
+                                );
+                            }
+                            if tog_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(tr_ui(if mic_on {
+                                    "Mute microphone"
+                                } else {
+                                    "Unmute microphone"
+                                }))
+                                .clicked()
+                            {
+                                state.snapshot.config.mic_enabled = !mic_on;
+                                state.dispatch_ipc(IpcRequest::SetMicEnabled(!mic_on), now_secs);
+                            }
+
+                            if state.recorder_mic_dropdown_open {
+                                ui.add_space(4.0);
+                                let devs = state.snapshot.audio_inputs.clone();
+                                if devs.is_empty() {
+                                    ui.label(
+                                        RichText::new(tr_ui("No microphones detected"))
+                                            .size(11.0)
+                                            .color(MEDAL_DIM),
+                                    );
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("rec_mic_dev_scroll")
+                                        .max_height(132.0)
+                                        .show(ui, |ui| {
+                                            for dev in devs {
+                                                let sel = state.snapshot.config.mic_device == dev;
+                                                if popover_check_item(
+                                                    ui,
+                                                    &truncate_text(&dev, 28),
+                                                    None,
+                                                    sel,
+                                                    accent,
+                                                ) {
+                                                    state.snapshot.config.mic_device = dev;
+                                                    state.push_config_update(now_secs);
+                                                    state.recorder_mic_dropdown_open = false;
+                                                }
+                                            }
+                                        });
+                                }
+                                ui.add_space(4.0);
+                            }
+
+                            let (audio_row_resp, _) = draw_row_shell(
+                                ui,
+                                "rec_audio_row",
+                                UiIcon::Speaker,
+                                "Audio Source",
+                                &truncate_text(&state.snapshot.config.game_audio_device, 14),
+                                UiIcon::ChevronRight,
+                            );
+                            if audio_row_resp.clicked() {
+                                go_settings(state, SettingsCategory::Audio);
+                            }
+
+                            ui.add_space(2.0);
+                            settings_divider(ui);
+                            ui.add_space(2.0);
+
+                            let (settings_row_resp, _) = draw_row_shell(
+                                ui,
+                                "rec_settings_row",
+                                UiIcon::Gear,
+                                "Recorder Settings",
+                                "",
+                                UiIcon::ChevronRight,
+                            );
+                            if settings_row_resp.clicked() {
+                                go_settings(state, SettingsCategory::Capture);
+                            }
+                        }
                         ActivePopup::CaptureSource => {
                             popover_section_title(ui, "CAPTURE SOURCE");
                             let auto_sel = state.snapshot.manual_source.is_none();
@@ -11979,6 +12974,10 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         FontId::proportional(12.5),
                         text_primary(),
                     );
+                    if clip.auto_clip {
+                        ui.add_space(4.0);
+                        paint_auto_clip_modal_pill(ui, &clip, ac);
+                    }
 
                     ui.add_space(18.0);
                     ui.label(RichText::new("FILE LOCATION").font(ui_semibold(10.5)).color(Color32::from_rgb(142, 142, 147)));
@@ -12019,14 +13018,14 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 let mut foot_ui = side_col_ui.new_child(egui::UiBuilder::new().max_rect(foot_inner));
                 foot_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let del_col = Color32::from_rgb(244, 63, 94);
+                    let del_col = Color32::from_rgb(0xEF, 0x44, 0x44);
                     if hold_confirm_pill(
                         ui,
                         Id::new(("modal_del_hold", clip.id)),
                         Some(UiIcon::Trash),
                         rewind::i18n::tr(state.snapshot.config.language, "Delete"),
                         del_col,
-                        Color32::from_rgba_unmultiplied(239, 68, 68, 22),
+                        Color32::TRANSPARENT,
                         Some(side_w),
                     ) {
                         deleted_in_modal = true;
@@ -12359,6 +13358,10 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 .size(12.0)
                                 .color(text_dim()),
                             );
+                            if clip.auto_clip {
+                                let ac = ThemeAccent::from_config(&state.snapshot.config).color();
+                                paint_auto_clip_modal_pill(ui, &clip, ac);
+                            }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let (cr, cresp) =
@@ -13746,11 +14749,15 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                         if ed_on {
                                             ac
                                         } else if medal_btn {
-                                            pill_bg()
+                                            Color32::from_rgb(0x18, 0x18, 0x1B)
                                         } else {
                                             Color32::TRANSPARENT
                                         },
-                                        Color32::TRANSPARENT,
+                                        if medal_btn && !ed_on {
+                                            Color32::from_rgb(0x2E, 0x2E, 0x32)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        },
                                         if ed_on {
                                             contrasting_fg(ac)
                                         } else if medal_btn {
@@ -13795,8 +14802,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     UiIcon::Library,
                                     if medal_btn { "Copy" } else { rewind::i18n::tr(lang, "Copy Video") },
                                     text_primary(),
-                                    if medal_btn { pill_bg() } else { Color32::TRANSPARENT },
-                                    Color32::TRANSPARENT,
+                                    if medal_btn { Color32::from_rgb(0x18, 0x18, 0x1B) } else { Color32::TRANSPARENT },
+                                    if medal_btn { Color32::from_rgb(0x2E, 0x2E, 0x32) } else { Color32::TRANSPARENT },
                                     if medal_btn { text_primary() } else { text_muted() },
                                 ) {
                                     let track_cnt = audio_tracks.len();
@@ -13941,18 +14948,18 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let del_col = Color32::from_rgb(244, 63, 94);
+                                    let del_col = if medal_btn {
+                                        Color32::from_rgb(0xEF, 0x44, 0x44)
+                                    } else {
+                                        Color32::from_rgb(244, 63, 94)
+                                    };
                                     if hold_confirm_pill(
                                         ui,
                                         Id::new(("modal_del_hold", clip.id)),
                                         Some(UiIcon::Trash),
                                         rewind::i18n::tr(lang, "Delete"),
                                         del_col,
-                                        if medal_btn {
-                                            Color32::from_rgba_unmultiplied(239, 68, 68, 26)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        },
+                                        Color32::TRANSPARENT,
                                         Some(108.0),
                                     ) {
                                         deleted_in_modal = true;
@@ -14632,12 +15639,14 @@ fn hold_confirm_pill(
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, (hold_t, fired)));
 
+    let medal = is_medal_theme();
+    let pill_r = if medal { 6.0 } else { 8.0 };
     let bg = if resp.hovered() && hold_t <= 0.01 {
-        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 32)
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), if medal { 22 } else { 32 })
     } else {
         base_bg
     };
-    ui.painter().rect_filled(rect, Rounding::same(8.0), bg);
+    ui.painter().rect_filled(rect, Rounding::same(pill_r), bg);
     if hold_t > 0.01 {
         let fill_r = Rect::from_min_max(
             rect.min,
@@ -14645,27 +15654,33 @@ fn hold_confirm_pill(
         );
         ui.painter()
             .with_clip_rect(fill_r)
-            .rect_filled(rect, Rounding::same(8.0), fg);
+            .rect_filled(rect, Rounding::same(pill_r), fg);
     }
-    ui.painter().rect_stroke(
-        rect,
-        Rounding::same(8.0),
-        Stroke::new(1.0_f32, fg.gamma_multiply(0.65)),
-    );
+    if !(medal && base_bg == Color32::TRANSPARENT) {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(pill_r),
+            Stroke::new(1.0_f32, fg.gamma_multiply(0.65)),
+        );
+    }
     let content_fg = if hold_t > 0.55 { Color32::WHITE } else { fg };
     let start_x = rect.center().x - (icon_w + text_w) * 0.5;
     if let Some(ic) = icon {
         let ic_rect = Rect::from_center_size(
             Pos2::new(start_x + 6.5, rect.center().y),
-            Vec2::splat(13.0),
+            Vec2::splat(if medal { 14.0 } else { 13.0 }),
         );
-        paint_icon(ui.painter(), ic_rect, ic, content_fg);
+        if medal {
+            paint_medal_icon(ui.painter(), ic_rect, ic, content_fg);
+        } else {
+            paint_icon(ui.painter(), ic_rect, ic, content_fg);
+        }
     }
     ui.painter().text(
         Pos2::new(start_x + icon_w, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.0),
+        if medal { medal_semibold(12.5) } else { FontId::proportional(12.0) },
         content_fg,
     );
     let _ = resp
@@ -14705,7 +15720,7 @@ fn export_split_pill(
     let fg = if enabled { text_primary() } else { Color32::WHITE };
     let fill = if enabled {
         if medal {
-            Color32::from_rgb(28, 28, 32)
+            Color32::from_rgb(0x18, 0x18, 0x1B)
         } else {
             Color32::TRANSPARENT
         }
@@ -14713,7 +15728,7 @@ fn export_split_pill(
         Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 36)
     };
     let icon_col = if enabled {
-        if medal { text_primary() } else { ac }
+        if medal { Color32::WHITE } else { ac }
     } else {
         Color32::WHITE
     };
@@ -14723,7 +15738,7 @@ fn export_split_pill(
         .size()
         .x;
     let main_w = (13.0 + 7.0 + text_w + 22.0).max(96.0);
-    let arrow_w = 24.0;
+    let arrow_w = if medal { 28.0 } else { 24.0 };
     let morph_t = ui.ctx().animate_bool_with_time(
         Id::new(("export_btn_morph", clip.id)),
         !enabled,
@@ -14781,11 +15796,12 @@ fn export_split_pill(
         } else {
             fill
         };
+        let split_r = if medal { 6.0 } else { 8.0 };
         ui.painter().rect_filled(
             main_rect,
             Rounding {
-                nw: 8.0,
-                sw: 8.0,
+                nw: split_r,
+                sw: split_r,
                 ne: 0.0,
                 se: 0.0,
             },
@@ -14796,42 +15812,46 @@ fn export_split_pill(
             Rounding {
                 nw: 0.0,
                 sw: 0.0,
-                ne: 8.0,
-                se: 8.0,
+                ne: split_r,
+                se: split_r,
             },
             arrow_fill,
         );
         ui.painter().line_segment(
             [
-                Pos2::new(arrow_rect.left(), arrow_rect.top() + 7.0),
-                Pos2::new(arrow_rect.left(), arrow_rect.bottom() - 7.0),
+                Pos2::new(arrow_rect.left(), arrow_rect.top() + if medal { 0.0 } else { 7.0 }),
+                Pos2::new(arrow_rect.left(), arrow_rect.bottom() - if medal { 0.0 } else { 7.0 }),
             ],
-            Stroke::new(1.0_f32, if medal { Color32::from_rgb(46, 46, 52) } else { border_col() }),
+            Stroke::new(1.0_f32, if medal { Color32::from_rgb(0x32, 0x32, 0x36) } else { border_col() }),
         );
         if medal {
             ui.painter().rect_stroke(
                 rect,
-                Rounding::same(8.0),
-                Stroke::new(1.0_f32, Color32::from_rgb(46, 46, 52)),
+                Rounding::same(6.0),
+                Stroke::new(1.0_f32, Color32::from_rgb(0x32, 0x32, 0x36)),
             );
         }
         let ic_rect = Rect::from_center_size(
             Pos2::new(main_rect.left() + 16.5, rect.center().y),
-            Vec2::splat(13.0),
+            Vec2::splat(if medal { 14.0 } else { 13.0 }),
         );
-        paint_icon(ui.painter(), ic_rect, UiIcon::Codec, icon_col);
+        if medal {
+            paint_medal_icon(ui.painter(), ic_rect, UiIcon::Codec, icon_col);
+        } else {
+            paint_icon(ui.painter(), ic_rect, UiIcon::Codec, icon_col);
+        }
         ui.painter().text(
             Pos2::new(ic_rect.right() + 7.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             &label,
-            FontId::proportional(12.0),
+            if medal { medal_semibold(12.5) } else { FontId::proportional(12.0) },
             fg,
         );
         paint_icon(
             ui.painter(),
-            Rect::from_center_size(arrow_rect.center(), Vec2::splat(12.0)),
+            Rect::from_center_size(arrow_rect.center(), Vec2::splat(11.0)),
             UiIcon::ChevronDown,
-            if enabled { text_muted() } else { contrasting_fg(ac) },
+            if enabled { if medal { Color32::WHITE } else { text_muted() } } else { contrasting_fg(ac) },
         );
     }
 
@@ -14889,10 +15909,16 @@ fn export_split_pill(
                     for kind in rewind::transcoder::ExportPresetKind::ALL {
                         let preset =
                             rewind::transcoder::preset_for_kind(kind, custom_cap_mb);
-                        let mut preview = export_preview_text(preset, clip, seg_dur);
-                        let row_enabled = kind
-                            != rewind::transcoder::ExportPresetKind::OriginalQuality
-                            || is_lossless_ok;
+                        let too_long_to_encode = preset.requires_encode()
+                            && seg_dur > rewind::transcoder::MAX_ENCODE_DURATION_SECS;
+                        let mut preview = if too_long_to_encode {
+                            tr_ui("Too long to encode (trim to <= 10m)").to_owned()
+                        } else {
+                            export_preview_text(preset, clip, seg_dur)
+                        };
+                        let row_enabled = !too_long_to_encode
+                            && (kind != rewind::transcoder::ExportPresetKind::OriginalQuality
+                                || is_lossless_ok);
                         if kind == rewind::transcoder::ExportPresetKind::OriginalQuality
                             && !is_lossless_ok
                         {
@@ -15203,8 +16229,8 @@ fn modal_action_pill_sized(
     let draw_fill = if enabled && resp.hovered() {
         if fill == Color32::TRANSPARENT {
             Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 20)
-        } else if fill == pill_bg() {
-            card_hover()
+        } else if fill == pill_bg() || fill == Color32::from_rgb(0x18, 0x18, 0x1B) {
+            Color32::from_rgb(0x24, 0x24, 0x28)
         } else {
             fill
         }
@@ -15216,18 +16242,24 @@ fn modal_action_pill_sized(
         Pos2::new(content_left + 6.5, rect.center().y),
         Vec2::splat(13.0),
     );
+    let medal = is_medal_theme();
+    let pill_r = if medal { 6.0 } else { 8.0 };
     let draw_pill = |painter: &egui::Painter, p_fill: Color32, p_stroke: Color32, p_fg: Color32, p_ic: Color32| {
         let p_rect = rect;
-        painter.rect_filled(p_rect, Rounding::same(8.0), p_fill);
+        painter.rect_filled(p_rect, Rounding::same(pill_r), p_fill);
         if p_stroke.a() > 0 {
-            painter.rect_stroke(p_rect, Rounding::same(8.0), Stroke::new(1.0_f32, p_stroke));
+            painter.rect_stroke(p_rect, Rounding::same(pill_r), Stroke::new(1.0_f32, p_stroke));
         }
-        paint_icon(painter, ic_rect, icon, p_ic);
+        if medal {
+            paint_medal_icon(painter, ic_rect, icon, p_ic);
+        } else {
+            paint_icon(painter, ic_rect, icon, p_ic);
+        }
         painter.text(
             Pos2::new(ic_rect.right() + 7.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
-            FontId::proportional(12.0),
+            if medal { medal_semibold(12.5) } else { FontId::proportional(12.0) },
             p_fg,
         );
     };
@@ -15829,10 +16861,26 @@ fn dropdown_pill(
     let dot_w = if dot_color.is_some() { 14.0 } else { 0.0 };
     let w = (text_w + keycap_w + dot_w + 34.0).max(min_w);
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let medal = is_medal_theme();
+    let h = if medal { 36.0 } else { 28.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    let pill_r = if is_medal_theme() { 7.0 } else { 8.0 };
-    paint_swept_pill_box(ui.painter(), rect, pill_r, active || resp.hovered(), active || (!is_medal_theme() && resp.hovered()));
+    if medal {
+        let fill = if active || resp.hovered() {
+            Color32::from_rgb(0x1C, 0x1C, 0x1F)
+        } else {
+            Color32::from_rgb(0x14, 0x14, 0x16)
+        };
+        let border = if active || resp.hovered() {
+            Color32::from_rgb(0x46, 0x46, 0x4C)
+        } else {
+            Color32::from_rgb(0x2E, 0x2E, 0x32)
+        };
+        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+        ui.painter().rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
+    } else {
+        paint_swept_pill_box(ui.painter(), rect, 8.0, active || resp.hovered(), active || resp.hovered());
+    }
 
     let mut x = rect.left() + 10.0;
     if let Some(dot) = dot_color {
@@ -15845,13 +16893,13 @@ fn dropdown_pill(
         Pos2::new(x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        if is_medal_theme() { FontId::proportional(12.0) } else { ui_semibold(12.0) },
-        text_primary(),
+        if medal { medal_semibold(12.5) } else { ui_semibold(12.0) },
+        if medal { Color32::WHITE } else { text_primary() },
     );
 
     let chev_r =
         Rect::from_center_size(Pos2::new(rect.right() - 12.0, rect.center().y), Vec2::splat(10.0));
-    paint_icon(ui.painter(), chev_r, UiIcon::ChevronDown, text_muted());
+    paint_icon_stroke(ui.painter(), chev_r, UiIcon::ChevronDown, if medal { Color32::from_rgb(0x9A, 0x9A, 0xA0) } else { text_muted() }, 1.4);
 
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -15891,17 +16939,21 @@ fn icon_button(
 }
 
 fn window_ctrl_button(ui: &mut Ui, icon: UiIcon, is_close: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
+    let medal = is_medal_theme();
+    let sz = if medal { Vec2::new(44.0, 48.0) } else { Vec2::new(30.0, 28.0) };
+    let (rect, resp) = ui.allocate_exact_size(sz, Sense::click());
     if resp.hovered() {
-        let hover_bg = if is_close && !is_medal_theme() {
-            Color32::from_rgb(196, 43, 28)
+        let hover_bg = if is_close {
+            Color32::from_rgb(232, 17, 35)
+        } else if medal {
+            Color32::from_rgb(0x26, 0x26, 0x28)
         } else {
             card_hover()
         };
-        ui.painter().rect_filled(rect, Rounding::same(5.0), hover_bg);
+        ui.painter().rect_filled(rect, Rounding::same(if medal { 0.0 } else { 5.0 }), hover_bg);
     }
-    let fg = if resp.hovered() { text_primary() } else { text_muted() };
-    paint_icon(ui.painter(), rect.shrink(7.0), icon, fg);
+    let fg = if resp.hovered() { Color32::WHITE } else { text_muted() };
+    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(if medal { 11.0 } else { 14.0 })), icon, fg);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -16229,6 +17281,78 @@ fn hotkey_row(
     });
 }
 
+fn auto_clip_event_checkbox(
+    ui: &mut Ui,
+    game_id: &str,
+    idx: usize,
+    label: &str,
+    checked: &mut bool,
+    accent: Color32,
+) -> bool {
+    ui.push_id(("auto_clip_ev_cb", game_id, idx), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (box_r, box_resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+            let check_t = ui.ctx().animate_bool_with_time(
+                Id::new(("ac_cb_anim", game_id, idx)),
+                *checked,
+                0.12,
+            );
+            let medal = is_medal_theme();
+            let active_fill = if medal { Color32::WHITE } else { accent };
+            let fill = lerp_color(Color32::TRANSPARENT, active_fill, check_t);
+            ui.painter().rect_filled(box_r, Rounding::same(3.5), fill);
+            if check_t < 0.99 {
+                let base_border = if medal {
+                    Color32::from_rgb(0x52, 0x52, 0x5B)
+                } else {
+                    border_col()
+                };
+                let stroke_col = Color32::from_rgba_unmultiplied(
+                    base_border.r(),
+                    base_border.g(),
+                    base_border.b(),
+                    ((1.0 - check_t) * base_border.a() as f32) as u8,
+                );
+                ui.painter().rect_stroke(
+                    box_r,
+                    Rounding::same(3.5),
+                    Stroke::new(1.5_f32, stroke_col),
+                );
+            }
+            if check_t > 0.05 {
+                let fg_base = if medal {
+                    Color32::from_rgb(0x11, 0x11, 0x13)
+                } else {
+                    contrasting_fg(accent)
+                };
+                let fg = Color32::from_rgba_unmultiplied(
+                    fg_base.r(),
+                    fg_base.g(),
+                    fg_base.b(),
+                    (255.0 * check_t) as u8,
+                );
+                paint_icon(ui.painter(), box_r.shrink(2.5), UiIcon::Check, fg);
+            }
+            let lbl_col = lerp_color(text_muted(), text_primary(), check_t);
+            let lbl_resp = ui.add(
+                egui::Label::new(RichText::new(label).size(12.0).color(lbl_col))
+                    .sense(Sense::click()),
+            );
+            if box_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                || lbl_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+            {
+                *checked = !*checked;
+                true
+            } else {
+                false
+            }
+        })
+        .inner
+    })
+    .inner
+}
+
 fn toggle_switch(ui: &mut Ui, id_salt: &str, on: &mut bool, accent: Color32) -> bool {
     ui.push_id(id_salt, |ui| {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
@@ -16268,6 +17392,282 @@ fn toggle_switch(ui: &mut Ui, id_salt: &str, on: &mut bool, accent: Color32) -> 
         false
     })
     .inner
+}
+
+fn auto_clip_badge_text(clip: &ClipRecord) -> String {
+    match clip
+        .event_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(lbl) => format!("AUTO · {}", truncate_text(lbl, 14)),
+        None => "AUTO".to_owned(),
+    }
+}
+
+fn paint_auto_clip_modal_pill(ui: &mut Ui, clip: &ClipRecord, accent: Color32) {
+    let label = auto_clip_badge_text(clip);
+    let font = ui_semibold(10.5);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.clone(), font.clone(), text_primary())
+        .size()
+        .x;
+    let (r, _) = ui.allocate_exact_size(Vec2::new(tw + 22.0, 20.0), Sense::hover());
+    ui.painter().rect_filled(r, Rounding::same(6.0), pill_bg());
+    ui.painter()
+        .rect_stroke(r, Rounding::same(6.0), Stroke::new(1.0_f32, border_col()));
+    ui.painter()
+        .circle_filled(Pos2::new(r.left() + 8.0, r.center().y), 2.5, accent);
+    ui.painter().text(
+        Pos2::new(r.left() + 14.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        text_primary(),
+    );
+}
+
+fn paint_auto_clip_badge(
+    painter: &egui::Painter,
+    thumb_rect: Rect,
+    dur_r: Rect,
+    clip: &ClipRecord,
+    alpha_mul: f32,
+    accent: Color32,
+) {
+    if !clip.auto_clip || alpha_mul <= 0.01 {
+        return;
+    }
+    let max_right = dur_r.left() - 5.0;
+    let min_left = thumb_rect.left() + 6.0;
+    let max_w = (max_right - min_left).max(0.0);
+    if max_w < 24.0 {
+        return;
+    }
+    let font = ui_semibold(10.0);
+    let dot_space = 10.0;
+    let pad_x = 12.0;
+    let mut label = auto_clip_badge_text(clip);
+    let mut tw = painter
+        .layout_no_wrap(label.clone(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let mut w = (tw + pad_x + dot_space).max(40.0);
+    if w > max_w {
+        let mut chars = label.chars().count();
+        while chars > 4 {
+            chars -= 1;
+            let candidate = truncate_text(&label, chars);
+            let ctw = painter
+                .layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            if ctw + pad_x + dot_space <= max_w {
+                label = candidate;
+                tw = ctw;
+                break;
+            }
+        }
+        w = (tw + pad_x + dot_space).min(max_w);
+    }
+    let r = Rect::from_min_size(
+        Pos2::new((max_right - w).max(min_left), dur_r.top()),
+        Vec2::new(w, dur_r.height()),
+    );
+    let bg = Color32::from_rgba_unmultiplied(9, 9, 11, (220.0 * alpha_mul) as u8);
+    let stroke = Color32::from_rgba_unmultiplied(255, 255, 255, (32.0 * alpha_mul) as u8);
+    let dot_col = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        (255.0 * alpha_mul) as u8,
+    );
+    let fg = Color32::from_rgba_unmultiplied(244, 244, 245, (255.0 * alpha_mul) as u8);
+    painter.rect_filled(r, Rounding::same(5.0), bg);
+    painter.rect_stroke(r, Rounding::same(5.0), Stroke::new(1.0_f32, stroke));
+    painter.circle_filled(Pos2::new(r.left() + 8.0, r.center().y), 2.5, dot_col);
+    painter.text(
+        Pos2::new(r.left() + 14.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+}
+
+fn render_top_bar_auto_clip_pill(
+    ui: &mut Ui,
+    state: &mut RewindUiState,
+    now_secs: f64,
+    accent: Color32,
+    medal: bool,
+) {
+    let auto_on = state.snapshot.config.auto_clip.enabled;
+    let replay_on = state.snapshot.replay_on;
+    let status_text = state.snapshot.auto_clip_status.as_deref();
+    let is_triggered = status_text.is_some_and(|s| s.starts_with("Triggered"));
+    let is_waiting = status_text.is_some_and(|s| s.starts_with("Waiting"));
+    let is_paused = auto_on && !replay_on;
+    let tip = if let Some(st) = status_text {
+        format!(
+            "{}: {} ({})",
+            tr_ui("Auto Clip"),
+            tr_ui(st),
+            tr_ui("click to toggle")
+        )
+    } else if is_paused {
+        tr_ui("Auto Clip is paused while Replay is off (click to turn off)").to_owned()
+    } else {
+        tr_ui("Auto Clip is off (click to turn on)").to_owned()
+    };
+
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(Id::new("top_bar_autoclip_on_t"), auto_on && replay_on, 0.14);
+    let trigger_t = ui
+        .ctx()
+        .animate_bool_with_time(Id::new("top_bar_autoclip_trig_t"), is_triggered, 0.16);
+
+    if medal {
+        let lbl = tr_ui("Auto Clip");
+        let state_lbl = if !auto_on {
+            "OFF"
+        } else if is_paused {
+            "PAUSED"
+        } else if is_triggered {
+            "CLIPPED"
+        } else if is_waiting {
+            "READY"
+        } else {
+            "ON"
+        };
+        let lbl_font = FontId::proportional(13.0);
+        let state_font = medal_semibold(13.0);
+        let lbl_w = ui
+            .painter()
+            .layout_no_wrap(lbl.to_owned(), lbl_font.clone(), MEDAL_TOP_SECONDARY)
+            .size()
+            .x;
+        let state_w = ui
+            .painter()
+            .layout_no_wrap(state_lbl.to_owned(), state_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let total_w = lbl_w + 5.0 + state_w + 12.0;
+        let (auto_rect, auto_resp) =
+            ui.allocate_exact_size(Vec2::new(total_w, 28.0), Sense::click());
+        auto_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
+        let hover_t = ui.ctx().animate_bool_with_time(
+            Id::new("top_bar_autoclip_hover_medal"),
+            auto_resp.hovered(),
+            0.12,
+        );
+        if hover_t > 0.01 {
+            ui.painter().rect_filled(
+                auto_rect,
+                Rounding::same(6.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (12.0 * hover_t) as u8),
+            );
+        }
+        let lbl_col = lerp_color(MEDAL_TOP_SECONDARY, MEDAL_PRIMARY, hover_t);
+        let target_state_col = if is_triggered {
+            accent
+        } else {
+            Color32::WHITE
+        };
+        let state_col = lerp_color(Color32::from_rgb(0x71, 0x71, 0x7A), target_state_col, active_t);
+        ui.painter().text(
+            Pos2::new(auto_rect.left() + 6.0, auto_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            lbl,
+            lbl_font,
+            lbl_col,
+        );
+        ui.painter().text(
+            Pos2::new(auto_rect.left() + 6.0 + lbl_w + 5.0, auto_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            state_lbl,
+            state_font,
+            state_col,
+        );
+        if auto_resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            state.dispatch_ipc(IpcRequest::SetAutoClipEnabled(!auto_on), now_secs);
+        }
+        return;
+    }
+
+    let auto_text = if !auto_on {
+        tr_ui("Auto")
+    } else if is_paused {
+        tr_ui("Auto Paused")
+    } else if is_triggered {
+        tr_ui("Clipped!")
+    } else if is_waiting {
+        tr_ui("Auto Ready")
+    } else {
+        tr_ui("Auto On")
+    };
+    let auto_font = ui_semibold(12.0);
+    let auto_tw = ui
+        .painter()
+        .layout_no_wrap(auto_text.to_owned(), auto_font.clone(), text_primary())
+        .size()
+        .x;
+    let (auto_rect, auto_resp) =
+        ui.allocate_exact_size(Vec2::new((auto_tw + 28.0).max(60.0), 28.0), Sense::click());
+    auto_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
+    let hover_t = ui.ctx().animate_bool_with_time(
+        Id::new("top_bar_autoclip_hover_std"),
+        auto_resp.hovered(),
+        0.12,
+    );
+    let off_bg = lerp_color(pill_bg(), card_hover(), hover_t);
+    let on_bg = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        (26.0 + 16.0 * hover_t + 28.0 * trigger_t) as u8,
+    );
+    let bg = lerp_color(off_bg, on_bg, active_t);
+    let off_border = lerp_color(border_col(), border_bright(), hover_t);
+    let on_border = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        (110.0 + 90.0 * trigger_t) as u8,
+    );
+    let border = lerp_color(off_border, on_border, active_t);
+    let dot_col = lerp_color(text_dim(), accent, active_t.max(trigger_t));
+    let fg = lerp_color(text_muted(), text_primary(), active_t);
+
+    ui.painter().rect_filled(auto_rect, Rounding::same(8.0), bg);
+    ui.painter()
+        .rect_stroke(auto_rect, Rounding::same(8.0), Stroke::new(1.0_f32, border));
+    ui.painter().circle_filled(
+        Pos2::new(auto_rect.left() + 12.0, auto_rect.center().y),
+        3.2,
+        dot_col,
+    );
+    ui.painter().text(
+        Pos2::new(auto_rect.left() + 21.0, auto_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        auto_text,
+        auto_font,
+        fg,
+    );
+    if auto_resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+    {
+        state.dispatch_ipc(IpcRequest::SetAutoClipEnabled(!auto_on), now_secs);
+    }
 }
 
 fn custom_slider(
@@ -16581,59 +17981,107 @@ fn render_exe_list_block(
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(44.0);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let row_h = 28.0_f32;
-            let mut enter_pressed = false;
-            let frame_resp = egui::Frame::none()
-                .fill(pill_bg())
-                .stroke(Stroke::new(1.0_f32, border_col()))
-                .rounding(Rounding::same(7.0))
-                .inner_margin(Margin::symmetric(10.0, 5.0))
-                .show(ui, |ui| {
-                    ui.set_min_height(row_h - 10.0);
-                    ui.set_max_height(row_h - 10.0);
-                    let txt_resp = ui.add(
-                        TextEdit::singleline(input)
-                            .desired_width(188.0)
-                            .frame(false)
-                            .font(FontId::proportional(12.0))
-                            .hint_text(hint),
-                    );
-                    enter_pressed =
-                        txt_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                });
+            let medal = is_medal_theme();
+            let row_h = if medal { 36.0_f32 } else { 28.0_f32 };
+            let r_rad = if medal { 6.0_f32 } else { 7.0_f32 };
+            let gap = 8.0_f32;
+            ui.spacing_mut().item_spacing.x = gap;
 
-            let btn_h = frame_resp.response.rect.height().max(row_h);
+            let btn_font = if medal {
+                medal_semibold(12.5)
+            } else {
+                FontId::proportional(12.0)
+            };
             let add_fg = contrasting_fg(accent.color());
             let label_w = ui
                 .painter()
-                .layout_no_wrap(add_label.to_owned(), FontId::proportional(12.0), add_fg)
+                .layout_no_wrap(add_label.to_owned(), btn_font.clone(), add_fg)
                 .size()
                 .x;
-            let btn_w = (label_w + 42.0).max(78.0);
+            let btn_w = (label_w + 42.0).max(82.0);
+
+            let drop_lbl = tr_ui("Running apps");
+            let drop_tw = ui
+                .painter()
+                .layout_no_wrap(drop_lbl.to_owned(), FontId::proportional(12.0), text_primary())
+                .size()
+                .x;
+            let drop_w = (drop_tw + 34.0).max(136.0);
+
+            let browse_lbl = tr_ui("Browse .exe...");
+            let browse_text_w = ui
+                .painter()
+                .layout_no_wrap(browse_lbl.to_owned(), btn_font.clone(), text_primary())
+                .size()
+                .x;
+            let browse_w = (browse_text_w + 40.0).max(114.0);
+
+            let input_w = (ui.available_width() - btn_w - drop_w - browse_w - gap * 3.0)
+                .max(160.0);
+
+            let (in_rect, _) =
+                ui.allocate_exact_size(Vec2::new(input_w, row_h), Sense::hover());
+            let in_fill = if medal {
+                Color32::from_rgb(0x14, 0x14, 0x16)
+            } else {
+                pill_bg()
+            };
+            let in_border = if medal {
+                Color32::from_rgb(0x2E, 0x2E, 0x32)
+            } else {
+                border_col()
+            };
+            ui.painter()
+                .rect_filled(in_rect, Rounding::same(r_rad), in_fill);
+            ui.painter().rect_stroke(
+                in_rect,
+                Rounding::same(r_rad),
+                Stroke::new(1.0_f32, in_border),
+            );
+            let inner_r = Rect::from_min_max(
+                Pos2::new(in_rect.left() + 10.0, in_rect.top() + 4.0),
+                Pos2::new(in_rect.right() - 10.0, in_rect.bottom() - 4.0),
+            );
+            let mut txt_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner_r)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let txt_resp = txt_ui.add(
+                TextEdit::singleline(input)
+                    .desired_width(inner_r.width())
+                    .frame(false)
+                    .font(FontId::proportional(if medal { 12.5 } else { 12.0 }))
+                    .text_color(if medal { Color32::WHITE } else { text_primary() })
+                    .hint_text(RichText::new(hint).color(text_dim())),
+            );
+            let enter_pressed =
+                txt_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
             let (btn_rect, btn_resp) =
-                ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
+                ui.allocate_exact_size(Vec2::new(btn_w, row_h), Sense::click());
             let btn_bg = if btn_resp.hovered() {
                 accent.color().lerp_to_gamma(Color32::WHITE, 0.12)
             } else {
                 accent.color()
             };
             ui.painter()
-                .rect_filled(btn_rect, Rounding::same(7.0), btn_bg);
+                .rect_filled(btn_rect, Rounding::same(r_rad), btn_bg);
+            let add_content_x = btn_rect.center().x - (13.0 + 6.0 + label_w) * 0.5;
             paint_icon(
                 ui.painter(),
                 Rect::from_center_size(
-                    Pos2::new(btn_rect.left() + 16.0, btn_rect.center().y),
-                    Vec2::splat(12.0),
+                    Pos2::new(add_content_x + 6.5, btn_rect.center().y),
+                    Vec2::splat(13.0),
                 ),
                 UiIcon::Check,
                 add_fg,
             );
             ui.painter().text(
-                Pos2::new(btn_rect.left() + 28.0, btn_rect.center().y),
+                Pos2::new(add_content_x + 19.0, btn_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 add_label,
-                FontId::proportional(12.0),
+                btn_font.clone(),
                 add_fg,
             );
             let clicked = btn_resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
@@ -16649,7 +18097,7 @@ fn render_exe_list_block(
                 None,
                 None,
                 *active_popup == popup_kind,
-                132.0,
+                drop_w,
             );
             if resp.clicked() {
                 *running_apps_cache = rewind::game_detector::enumerate_running_window_apps();
@@ -16664,41 +18112,51 @@ fn render_exe_list_block(
                 *popup_anchor = Some(resp.rect);
             }
 
-            let browse_lbl = tr_ui("Browse .exe...");
-            let browse_text_w = ui
-                .painter()
-                .layout_no_wrap(
-                    browse_lbl.to_owned(),
-                    FontId::proportional(12.0),
-                    text_primary(),
-                )
-                .size()
-                .x;
-            let browse_w = (browse_text_w + 40.0).max(108.0);
             let (browse_rect, browse_resp) =
                 ui.allocate_exact_size(Vec2::new(browse_w, row_h), Sense::click());
-            paint_swept_pill_box(
-                ui.painter(),
-                browse_rect,
-                7.0,
-                browse_resp.hovered(),
-                false,
+            if medal {
+                let b_fill = if browse_resp.hovered() {
+                    Color32::from_rgb(0x24, 0x24, 0x28)
+                } else {
+                    Color32::from_rgb(0x18, 0x18, 0x1B)
+                };
+                let b_border = if browse_resp.hovered() {
+                    Color32::from_rgb(0x46, 0x46, 0x4C)
+                } else {
+                    Color32::from_rgb(0x2E, 0x2E, 0x32)
+                };
+                ui.painter()
+                    .rect_filled(browse_rect, Rounding::same(r_rad), b_fill);
+                ui.painter().rect_stroke(
+                    browse_rect,
+                    Rounding::same(r_rad),
+                    Stroke::new(1.0_f32, b_border),
+                );
+            } else {
+                paint_swept_pill_box(
+                    ui.painter(),
+                    browse_rect,
+                    r_rad,
+                    browse_resp.hovered(),
+                    false,
+                );
+            }
+            let b_content_x = browse_rect.center().x - (13.0 + 7.0 + browse_text_w) * 0.5;
+            let b_ic_rect = Rect::from_center_size(
+                Pos2::new(b_content_x + 6.5, browse_rect.center().y),
+                Vec2::splat(13.0),
             );
-            paint_icon(
-                ui.painter(),
-                Rect::from_center_size(
-                    Pos2::new(browse_rect.left() + 15.0, browse_rect.center().y),
-                    Vec2::splat(13.0),
-                ),
-                UiIcon::Folder,
-                text_muted(),
-            );
+            if medal {
+                paint_medal_icon(ui.painter(), b_ic_rect, UiIcon::Folder, Color32::WHITE);
+            } else {
+                paint_icon(ui.painter(), b_ic_rect, UiIcon::Folder, text_muted());
+            }
             ui.painter().text(
-                Pos2::new(browse_rect.left() + 27.0, browse_rect.center().y),
+                Pos2::new(b_content_x + 20.0, browse_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 browse_lbl,
-                FontId::proportional(12.0),
-                text_primary(),
+                btn_font,
+                if medal { Color32::WHITE } else { text_primary() },
             );
             if browse_resp
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -20380,6 +21838,8 @@ mod medal_ui_tests {
             created_at_unix: 100,
             favorite,
             collection: None,
+            auto_clip: false,
+            event_label: None,
         }
     }
 

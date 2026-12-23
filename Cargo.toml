@@ -1,6 +1,6 @@
 [package]
 name = "rewind"
-version = "1.7.1"
+version = "1.7.2"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Lightweight Windows 11 native instant-replay capture daemon and ephemeral UI host"
@@ -12,19 +12,32 @@ path = "src/lib.rs"
 [[bin]]
 name = "rewind"
 path = "src/main.rs"
+required-features = ["ui", "db", "media"]
 
 [[bin]]
 name = "rewind-daemon"
 path = "src/bin/rewind_daemon.rs"
+required-features = ["db", "media"]
+
+[[bin]]
+name = "rewind-snip"
+path = "src/bin/rewind_snip.rs"
 
 [[bin]]
 name = "Rewind-Setup"
 path = "src/bin/rewind_installer.rs"
+required-features = ["ui", "db", "media"]
+
+[features]
+default = ["ui", "db", "media"]
+ui = ["dep:eframe", "dep:egui"]
+db = ["dep:rusqlite"]
+media = []
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
-rusqlite = { version = "0.32", features = ["bundled"] }
+eframe = { version = "0.29", optional = true }
+egui = { version = "0.29", optional = true }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.2"

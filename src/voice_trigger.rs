@@ -257,7 +257,9 @@ impl VoiceTriggerManager {
         }
         self.enabled = false;
         self.phrase.clear();
+        self.phrase.shrink_to_fit();
         self.mic_device.clear();
+        self.mic_device.shrink_to_fit();
         if let Ok(mut g) = self.status.lock() {
             *g = None;
         }

@@ -1,24 +1,18 @@
-# Rewind v1.7.1
+# Rewind v1.7.2
 
-A bug-fix release addressing the issues reported after `v1.7.0`, alongside the first **Auto Clip (Alpha)** preview and **Medal** theme polish.
+Rewind v1.7.2 fixes H.264/Discord export frame drops, the built-in player green edge line, AMD RX 7900 XTX capture issues, phantom clip triggers, and F8 hotkey latency. It also adds a hook-free toast overlay, an on-demand lossless snipping tool, custom keybind sounds, and major RAM reductions across all binaries.
 
 ## Bug Fixes
-- **AV1 Hardware Encoder Detection**: Fixed AV1 showing as unavailable on systems that already supported AV1 hardware encoding by probing the hardware encoder MFT directly without requiring the AV1 Video Extension decoder.
-- **H.264 Encoding & Green Top Line**: Fixed odd-sized window captures rebuilding the D3D11 VideoProcessor every frame, tuned CQP/rate-control caps and GOP settings to eliminate heavy macroblocking, and wired `MF_MT_MINIMUM_DISPLAY_APERTURE` `crop_y` + NV12 UV bounds checks to remove the green top line during playback.
-- **Full-Duration Replay Clips (Rocket League & High-Res)**: Updated the daemon ring-buffer byte budget once actual capture dimensions are known so high-resolution or 120 fps sessions no longer truncate replays down to ~1 second.
-- **Game Icons vs. Easy Anti-Cheat**: Expanded UE4/UE5 `Binaries/Win64` executable scanning and parent-directory checks so games launching via `start_protected_game.exe` resolve their real game icon instead of the EAC icon, with zero-key public fallbacks for popular titles.
-- **FiveM Fullscreen Exclusive Detection**: Fixed FiveM window matching so Fullscreen Exclusive and borderless sessions are detected and clipped reliably.
-- **10-Minute Encode Cap + Unlimited Lossless Trim**: Disabled re-encoding presets (`Discord < 20 MB`, `Custom Cap`, `H.264 Compatible`) on segments over 10 minutes without leaving the progress bar stuck at `0%`, while keeping lossless **Original Quality** trimming working at any video length.
-- **Settings → Games Alignment**: Matched control heights, `6px` rounding, and proportional row widths across `Recognized Game Executables` and `Ignored Executables & Apps`.
+- **Discord / H.264 Export Frame Drops**: Removed `IMFSample` buffer reuse (`reused_out_sample`) and `MF_SINK_WRITER_DISABLE_THROTTLING` during offline transcoding so async hardware encoders (such as RTX 40-series NVENC) pace cleanly without dropping or smearing frames between keyframes.
+- **Built-in Player Green Line**: Applied `MF_MT_MINIMUM_DISPLAY_APERTURE` `(crop_x, crop_y)` offsets and `GL_LINEAR` half-texel UV clamping in the OpenGL NV12 shader (`paint_nv12_frame`) and CPU/D3D11 decoders so padded clips (such as `1440x1080` in `1088`) play cleanly without a green edge line.
+- **AMD Radeon RX 7900 XTX + Ryzen Capture Fix**: Updated multi-GPU `MFTEnumEx` candidate negotiation so discrete Radeon AMF MFTs are tried when an iGPU MFT fails, synced `full_range` on fallback media types, and gated `temp_pipe` fallback on IDR keyframe presence (`has_video_idr`).
+- **Phantom Clipping & Instant F8 Latency**: Filtered `VK__none_` (`255`) raw-input packets, added `ClipTriggerSource` live config gating with a 1.75s non-manual cooldown, fired validated clip feedback before background muxing, and fixed `Local\RewindClipUpdated` so new clips appear immediately in the library.
 
-## New: Auto Clip (Alpha)
-- **Event-Driven Highlights**: Automatically saves clips from universal audio excitement peaks, **CS2 / Dota 2** local GSI, **League of Legends** Live Client API, and **Rocket League / Minecraft** log watchers with configurable merge windows and cooldowns.
-- **Dedicated Settings & Top-Bar Status**: Added **Settings → Auto Clipping** with per-game event toggles and a live top-bar status indicator (`Off`, `Paused`, `Listening`, `Triggered`).
-- **Low-Overhead & Anticheat-Safe**: Polls only the active game's sanctioned local endpoint/log (zero memory reading, zero DLL/hook injection, enforced by automated regression checks).
-
-## Medal Theme Polish
-- **Recorder Popover**: Unified top-left source status (`Recorder Disabled` / `Waiting For Game` / `Desktop` / active game) with a Medal-style Recorder popover featuring live multi-monitor preview cards, instant Display 2 switching, `Stop Desktop Capture`, and a inline Microphone Source selector + waveform mute toggle.
-- **Icons, Chrome & Controls**: Updated Medal top bar (`48px`), left sidebar (`52px`), solid/geometric Medal icons, bordered action/split buttons, borderless red Trash button, and `36px` dropdown inputs.
+## New Features
+- **Hook-Free Animated Overlay (Anticheat-Safe)**: External `UpdateLayeredWindow` SDF toast with 0% idle CPU, 0 MB VRAM, `WDA_EXCLUDEFROMCAPTURE`, a dedicated **Overlay** Settings tab, a live countdown bar on the Rewind corner card, a top-down slide pill in Medal theme, and a Windows Notifications fallback.
+- **On-Demand Lossless Snipping Tool (`rewind-snip.exe`)**: Uses 0 MB RAM when idle and ~5 MB when open, with VSync dirty-rect `DwmFlush` selection, Region/Window/Display modes, instant lossless `PNG` + `CF_DIB` clipboard copy and `Pictures\Rewind` auto-save on release, `Ctrl+Shift+S` bind, and optional `Win+Shift+S` replacement.
+- **Custom Keybind Sounds**: Opt-in per-hotkey audio files and independent volume sliders plus master volume in Settings -> Audio.
+- **RAM Optimization & UI Polish**: Lazy audio mix buffers, reused encoder packet vectors, lean `--no-default-features` `rewind-snip`, startup working-set trimming (`rewind-daemon` idle RAM reduced from ~189 MB to ~48 MB), and a scrollable Settings sidebar.
 
 ## Installation & Verification
 - Download and run **`Rewind-Setup-x64.exe`** to install or update (or `Rewind-Setup-x64.exe --silent` for unattended install).

@@ -36,6 +36,8 @@ pub enum UiIcon {
     Play,
     Pause,
     Scissors,
+    CropFrame,
+    Keycap,
     Link,
     Edit,
     Gamepad,
@@ -686,6 +688,31 @@ pub fn paint_icon_stroke(
             );
             painter.line_segment(
                 [Pos2::new(c.x - s * 0.2, c.y + s * 0.25), Pos2::new(c.x + s * 0.62, c.y - s * 0.36)],
+                stroke,
+            );
+        }
+        UiIcon::CropFrame => {
+            let m = s * 0.64;
+            let k = s * 0.30;
+            // Top-left
+            painter.line_segment([Pos2::new(c.x - m, c.y - m + k), Pos2::new(c.x - m, c.y - m)], stroke);
+            painter.line_segment([Pos2::new(c.x - m, c.y - m), Pos2::new(c.x - m + k, c.y - m)], stroke);
+            // Top-right
+            painter.line_segment([Pos2::new(c.x + m - k, c.y - m), Pos2::new(c.x + m, c.y - m)], stroke);
+            painter.line_segment([Pos2::new(c.x + m, c.y - m), Pos2::new(c.x + m, c.y - m + k)], stroke);
+            // Bottom-right
+            painter.line_segment([Pos2::new(c.x + m, c.y + m - k), Pos2::new(c.x + m, c.y + m)], stroke);
+            painter.line_segment([Pos2::new(c.x + m, c.y + m), Pos2::new(c.x + m - k, c.y + m)], stroke);
+            // Bottom-left
+            painter.line_segment([Pos2::new(c.x - m + k, c.y + m), Pos2::new(c.x - m, c.y + m)], stroke);
+            painter.line_segment([Pos2::new(c.x - m, c.y + m), Pos2::new(c.x - m, c.y + m - k)], stroke);
+            painter.circle_filled(c, (s * 0.14).max(1.5), color);
+        }
+        UiIcon::Keycap => {
+            let r = Rect::from_center_size(c, Vec2::splat(s * 1.32));
+            painter.rect_stroke(r, Rounding::same((s * 0.28).max(2.0)), stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.26, c.y + s * 0.18), Pos2::new(c.x + s * 0.26, c.y + s * 0.18)],
                 stroke,
             );
         }

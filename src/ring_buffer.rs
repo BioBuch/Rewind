@@ -58,7 +58,7 @@ impl CompressedRingBuffer {
             return;
         }
         let secs = (self.max_duration_100ns / 10_000_000).max(1) as usize;
-        let want = secs.saturating_mul(320).clamp(1_024, 98_304);
+        let want = secs.saturating_mul(160).clamp(512, 49_152);
         if self.packets.capacity() < want {
             self.packets.reserve(want.saturating_sub(self.packets.len()));
         }
@@ -102,8 +102,13 @@ impl CompressedRingBuffer {
 
     pub fn clear(&mut self) {
         self.packets.clear();
+        self.packets.shrink_to_fit();
         self.used_bytes = 0;
         self.latest_pts_100ns = i64::MIN;
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.packets.capacity()
     }
 
     pub fn len(&self) -> usize {
@@ -116,6 +121,12 @@ impl CompressedRingBuffer {
 
     pub fn total_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    pub fn has_video_idr(&self) -> bool {
+        self.packets
+            .iter()
+            .any(|p| p.track == PacketTrack::Video && p.is_idr_keyframe)
     }
 
     pub fn snapshot_from_nearest_idr(&self, window_secs: u32) -> Vec<EncodedPacket> {
@@ -197,5 +208,64 @@ mod tests {
         let last_vid = snap.iter().rfind(|p| p.track == PacketTrack::Video).unwrap();
         assert_eq!(first_vid.pts_100ns, 0);
         assert_eq!(last_vid.pts_100ns, 29 * 10_000_000);
+    }
+
+    #[test]
+    fn snapshot_on_empty_buffer_is_empty() {
+        let rb = CompressedRingBuffer::new(30, 1024 * 1024);
+        assert!(rb.snapshot_from_nearest_idr(30).is_empty());
+    }
+
+    #[test]
+    fn snapshot_without_idr_returns_packets_without_panicking() {
+        let mut rb = CompressedRingBuffer::new(30, 1024 * 1024);
+        for i in 0..5_i64 {
+            rb.push(EncodedPacket {
+                track: PacketTrack::Video,
+                pts_100ns: i * 10_000_000,
+                dts_100ns: i * 10_000_000,
+                duration_100ns: 10_000_000,
+                is_idr_keyframe: false,
+                data: vec![1_u8; 32].into(),
+            });
+        }
+        let snap = rb.snapshot_from_nearest_idr(30);
+        assert_eq!(snap.len(), 5);
+        assert!(!snap.iter().any(|p| p.is_idr_keyframe));
+    }
+
+    #[test]
+    fn clear_releases_packet_capacity() {
+        let mut rb = CompressedRingBuffer::new(300, 64 * 1024 * 1024);
+        rb.preallocate();
+        assert!(rb.capacity() >= 512);
+        rb.clear();
+        assert_eq!(rb.len(), 0);
+        assert_eq!(rb.total_bytes(), 0);
+        assert!(rb.capacity() <= 64);
+    }
+
+    #[test]
+    fn has_video_idr_reflects_ring_buffer_state() {
+        let mut rb = CompressedRingBuffer::new(30, 1024 * 1024);
+        assert!(!rb.has_video_idr());
+        rb.push(EncodedPacket {
+            track: PacketTrack::Video,
+            pts_100ns: 0,
+            dts_100ns: 0,
+            duration_100ns: 100_000,
+            is_idr_keyframe: false,
+            data: vec![1_u8; 16].into(),
+        });
+        assert!(!rb.has_video_idr());
+        rb.push(EncodedPacket {
+            track: PacketTrack::Video,
+            pts_100ns: 100_000,
+            dts_100ns: 100_000,
+            duration_100ns: 100_000,
+            is_idr_keyframe: true,
+            data: vec![1_u8; 32].into(),
+        });
+        assert!(rb.has_video_idr());
     }
 }

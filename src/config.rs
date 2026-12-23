@@ -1,3 +1,4 @@
+#[cfg(feature = "ui")]
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -351,16 +352,23 @@ impl AccentColor {
         AccentColor::Amber,
     ];
 
-    pub fn color(self) -> Color32 {
+    pub fn rgb(self) -> [u8; 3] {
         match self {
-            AccentColor::Blue => Color32::from_rgb(76, 141, 255),
-            AccentColor::Purple => Color32::from_rgb(139, 92, 246),
-            AccentColor::Emerald => Color32::from_rgb(16, 185, 129),
-            AccentColor::Coral => Color32::from_rgb(244, 63, 94),
-            AccentColor::Amber => Color32::from_rgb(245, 158, 11),
+            AccentColor::Blue => [76, 141, 255],
+            AccentColor::Purple => [139, 92, 246],
+            AccentColor::Emerald => [16, 185, 129],
+            AccentColor::Coral => [244, 63, 94],
+            AccentColor::Amber => [245, 158, 11],
         }
     }
 
+    #[cfg(feature = "ui")]
+    pub fn color(self) -> Color32 {
+        let [r, g, b] = self.rgb();
+        Color32::from_rgb(r, g, b)
+    }
+
+    #[cfg(feature = "ui")]
     pub fn soft_bg(self) -> Color32 {
         let c = self.color();
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 34)
@@ -559,6 +567,104 @@ pub struct AppConfig {
     pub auto_clip: AutoClipConfig,
     #[serde(default)]
     pub desktop_monitor_index: usize,
+    #[serde(default)]
+    pub custom_keybind_sounds_enabled: bool,
+    #[serde(default = "default_custom_sound_master_volume")]
+    pub custom_sound_master_volume: u32,
+    #[serde(default)]
+    pub custom_sound_clip: String,
+    #[serde(default = "default_custom_sound_volume")]
+    pub custom_sound_clip_volume: u32,
+    #[serde(default)]
+    pub custom_sound_record_start: String,
+    #[serde(default = "default_custom_sound_volume")]
+    pub custom_sound_record_start_volume: u32,
+    #[serde(default)]
+    pub custom_sound_record_stop: String,
+    #[serde(default = "default_custom_sound_volume")]
+    pub custom_sound_record_stop_volume: u32,
+    #[serde(default)]
+    pub custom_sound_mic_unmute: String,
+    #[serde(default = "default_custom_sound_volume")]
+    pub custom_sound_mic_unmute_volume: u32,
+    #[serde(default)]
+    pub custom_sound_mic_mute: String,
+    #[serde(default = "default_custom_sound_volume")]
+    pub custom_sound_mic_mute_volume: u32,
+    #[serde(default)]
+    pub custom_sound_bookmark: String,
+    #[serde(default = "default_custom_sound_volume")]
+    pub custom_sound_bookmark_volume: u32,
+    #[serde(default)]
+    pub custom_sound_replay: String,
+    #[serde(default = "default_custom_sound_volume")]
+    pub custom_sound_replay_volume: u32,
+    #[serde(default)]
+    pub snip_enabled: bool,
+    #[serde(default)]
+    pub snip_replace_win_shift_s: bool,
+    #[serde(default = "default_snip_hotkey")]
+    pub snip_hotkey: String,
+    #[serde(default = "default_snip_auto_copy")]
+    pub snip_auto_copy: bool,
+    #[serde(default = "default_snip_auto_save")]
+    pub snip_auto_save: bool,
+    #[serde(default)]
+    pub snip_folder: String,
+    #[serde(default)]
+    pub overlay: OverlayConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayMode {
+    #[default]
+    CustomOverlay,
+    NativeToast,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayPosition {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    pub mode: OverlayMode,
+    pub position: OverlayPosition,
+    pub duration_ms: u32,
+    pub opacity: u8,
+    pub exclude_from_capture: bool,
+    pub animate_fade: bool,
+    #[serde(skip)]
+    pub medal_style: bool,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            mode: OverlayMode::CustomOverlay,
+            position: OverlayPosition::TopRight,
+            duration_ms: 2000,
+            opacity: 235,
+            exclude_from_capture: true,
+            animate_fade: true,
+            medal_style: false,
+        }
+    }
+}
+
+impl OverlayConfig {
+    pub fn normalized(mut self) -> Self {
+        self.duration_ms = self.duration_ms.clamp(500, 10_000);
+        self.opacity = self.opacity.clamp(100, 255);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,8 +996,39 @@ impl Default for AppConfig {
             ui_theme: UiTheme::Rewind,
             auto_clip: AutoClipConfig::default(),
             desktop_monitor_index: 0,
+            custom_keybind_sounds_enabled: false,
+            custom_sound_master_volume: default_custom_sound_master_volume(),
+            custom_sound_clip: String::new(),
+            custom_sound_clip_volume: default_custom_sound_volume(),
+            custom_sound_record_start: String::new(),
+            custom_sound_record_start_volume: default_custom_sound_volume(),
+            custom_sound_record_stop: String::new(),
+            custom_sound_record_stop_volume: default_custom_sound_volume(),
+            custom_sound_mic_unmute: String::new(),
+            custom_sound_mic_unmute_volume: default_custom_sound_volume(),
+            custom_sound_mic_mute: String::new(),
+            custom_sound_mic_mute_volume: default_custom_sound_volume(),
+            custom_sound_bookmark: String::new(),
+            custom_sound_bookmark_volume: default_custom_sound_volume(),
+            custom_sound_replay: String::new(),
+            custom_sound_replay_volume: default_custom_sound_volume(),
+            snip_enabled: false,
+            snip_replace_win_shift_s: false,
+            snip_hotkey: default_snip_hotkey(),
+            snip_auto_copy: default_snip_auto_copy(),
+            snip_auto_save: default_snip_auto_save(),
+            snip_folder: String::new(),
+            overlay: OverlayConfig::default(),
         }
     }
+}
+
+fn default_custom_sound_volume() -> u32 {
+    80
+}
+
+fn default_custom_sound_master_volume() -> u32 {
+    100
 }
 
 pub const DEFAULT_CUSTOM_EXPORT_CAP_MB: u32 = 25;
@@ -912,6 +1049,18 @@ fn default_hotkey_toggle_recording() -> String {
 
 fn default_hotkey_toggle_replay() -> String {
     "None".to_owned()
+}
+
+fn default_snip_hotkey() -> String {
+    "Ctrl+Shift+S".to_owned()
+}
+
+fn default_snip_auto_copy() -> bool {
+    true
+}
+
+fn default_snip_auto_save() -> bool {
+    true
 }
 
 fn default_voice_comms_app() -> String {
@@ -1005,10 +1154,45 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     } else {
         "discord".to_owned()
     };
+    cfg.custom_sound_master_volume = cfg.custom_sound_master_volume.min(100);
+    cfg.custom_sound_clip = cfg.custom_sound_clip.trim().to_owned();
+    cfg.custom_sound_clip_volume = cfg.custom_sound_clip_volume.min(100);
+    cfg.custom_sound_record_start = cfg.custom_sound_record_start.trim().to_owned();
+    cfg.custom_sound_record_start_volume = cfg.custom_sound_record_start_volume.min(100);
+    cfg.custom_sound_record_stop = cfg.custom_sound_record_stop.trim().to_owned();
+    cfg.custom_sound_record_stop_volume = cfg.custom_sound_record_stop_volume.min(100);
+    cfg.custom_sound_mic_unmute = cfg.custom_sound_mic_unmute.trim().to_owned();
+    cfg.custom_sound_mic_unmute_volume = cfg.custom_sound_mic_unmute_volume.min(100);
+    cfg.custom_sound_mic_mute = cfg.custom_sound_mic_mute.trim().to_owned();
+    cfg.custom_sound_mic_mute_volume = cfg.custom_sound_mic_mute_volume.min(100);
+    cfg.custom_sound_bookmark = cfg.custom_sound_bookmark.trim().to_owned();
+    cfg.custom_sound_bookmark_volume = cfg.custom_sound_bookmark_volume.min(100);
+    cfg.custom_sound_replay = cfg.custom_sound_replay.trim().to_owned();
+    cfg.custom_sound_replay_volume = cfg.custom_sound_replay_volume.min(100);
+    cfg.snip_hotkey = if cfg.snip_hotkey.trim().is_empty() {
+        "None".to_owned()
+    } else {
+        cfg.snip_hotkey.trim().to_owned()
+    };
+    cfg.snip_folder = cfg.snip_folder.trim().to_owned();
+    cfg.overlay = cfg.overlay.normalized();
     cfg
 }
 
 impl AppConfig {
+    pub fn effective_overlay_config(&self) -> OverlayConfig {
+        let mut ov = self.overlay.clone().normalized();
+        ov.medal_style = self.ui_theme == UiTheme::Medal;
+        ov
+    }
+
+    pub fn effective_snip_folder(&self) -> PathBuf {
+        if self.snip_folder.trim().is_empty() {
+            default_snip_folder()
+        } else {
+            PathBuf::from(self.snip_folder.trim())
+        }
+    }
     pub fn app_data_dir() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -1241,17 +1425,23 @@ impl AppConfig {
         changed
     }
 
-    pub fn effective_accent_color(&self) -> Color32 {
+    pub fn effective_accent_rgb(&self) -> [u8; 3] {
         if self.ui_theme == UiTheme::Medal {
-            if let Some([r, g, b]) = self.medal_accent_rgb {
-                return Color32::from_rgb(r, g, b);
+            if let Some(rgb) = self.medal_accent_rgb {
+                return rgb;
             }
-            return Color32::from_rgb(0xFF, 0xFF, 0xFF);
+            return [0xFF, 0xFF, 0xFF];
         }
-        if let Some([r, g, b]) = self.custom_accent_rgb {
-            return Color32::from_rgb(r, g, b);
+        if let Some(rgb) = self.custom_accent_rgb {
+            return rgb;
         }
-        self.accent_color.color()
+        self.accent_color.rgb()
+    }
+
+    #[cfg(feature = "ui")]
+    pub fn effective_accent_color(&self) -> Color32 {
+        let [r, g, b] = self.effective_accent_rgb();
+        Color32::from_rgb(r, g, b)
     }
 
     pub fn theme_accent_rgb(&self) -> Option<[u8; 3]> {
@@ -1313,6 +1503,14 @@ pub fn default_clips_folder() -> PathBuf {
         PathBuf::from(profile).join("Videos").join("Rewind")
     } else {
         PathBuf::from(".").join("RewindClips")
+    }
+}
+
+pub fn default_snip_folder() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        PathBuf::from(profile).join("Pictures").join("Rewind")
+    } else {
+        default_clips_folder().join("Screenshots")
     }
 }
 
@@ -1514,5 +1712,96 @@ mod tests {
         assert!(!cfg.rule_for_game("cs2").enabled);
         assert!(!cfg.rule_for_game("cs2").clip_kills);
         assert_eq!(cfg.game_rules.len(), 1);
+    }
+
+    #[test]
+    fn custom_sound_volume_clamped_and_paths_roundtrip_toml() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.custom_sound_clip_volume, 80);
+        assert!(!cfg.custom_keybind_sounds_enabled);
+        assert_eq!(cfg.custom_sound_master_volume, 100);
+        assert_eq!(cfg.custom_sound_mic_mute_volume, 80);
+        cfg.custom_keybind_sounds_enabled = true;
+        cfg.custom_sound_master_volume = 150;
+        cfg.custom_sound_clip = "  C:\\Sounds\\clip.wav  ".to_owned();
+        cfg.custom_sound_clip_volume = 250;
+        cfg.custom_sound_record_start = "C:\\Sounds\\rec_start.mp3".to_owned();
+        cfg.custom_sound_record_start_volume = 45;
+        cfg.custom_sound_mic_mute = "C:\\Sounds\\mute.ogg".to_owned();
+        cfg.custom_sound_mic_mute_volume = 120;
+        cfg.custom_sound_bookmark = "C:\\Sounds\\bm.wav".to_owned();
+        cfg.custom_sound_bookmark_volume = 65;
+
+        let raw = toml::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = toml::from_str(&raw).expect("deserialize");
+        let norm = normalize_loaded_config(parsed);
+        assert_eq!(norm.custom_sound_clip, "C:\\Sounds\\clip.wav");
+        assert!(norm.custom_keybind_sounds_enabled);
+        assert_eq!(norm.custom_sound_master_volume, 100);
+        assert_eq!(norm.custom_sound_clip_volume, 100);
+        assert_eq!(norm.custom_sound_record_start, "C:\\Sounds\\rec_start.mp3");
+        assert_eq!(norm.custom_sound_record_start_volume, 45);
+        assert_eq!(norm.custom_sound_mic_mute, "C:\\Sounds\\mute.ogg");
+        assert_eq!(norm.custom_sound_mic_mute_volume, 100);
+        assert_eq!(norm.custom_sound_bookmark, "C:\\Sounds\\bm.wav");
+        assert_eq!(norm.custom_sound_bookmark_volume, 65);
+    }
+
+    #[test]
+    fn snip_config_defaults_and_roundtrip_toml() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.snip_enabled);
+        assert!(!cfg.snip_replace_win_shift_s);
+        assert_eq!(cfg.snip_hotkey, "Ctrl+Shift+S");
+        assert!(cfg.snip_auto_copy);
+        assert!(cfg.snip_auto_save);
+        assert!(cfg.snip_folder.is_empty());
+        assert_eq!(cfg.effective_snip_folder(), default_snip_folder());
+
+        cfg.snip_enabled = true;
+        cfg.snip_replace_win_shift_s = true;
+        cfg.snip_hotkey = "  PrintScreen ".to_owned();
+        cfg.snip_auto_copy = false;
+        cfg.snip_auto_save = false;
+        cfg.snip_folder = "  C:\\Shots  ".to_owned();
+
+        let raw = toml::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = toml::from_str(&raw).expect("deserialize");
+        let norm = normalize_loaded_config(parsed);
+        assert!(norm.snip_enabled);
+        assert!(norm.snip_replace_win_shift_s);
+        assert_eq!(norm.snip_hotkey, "PrintScreen");
+        assert!(!norm.snip_auto_copy);
+        assert!(!norm.snip_auto_save);
+        assert_eq!(norm.snip_folder, "C:\\Shots");
+        assert_eq!(norm.effective_snip_folder(), PathBuf::from("C:\\Shots"));
+    }
+
+    #[test]
+    fn overlay_config_defaults_clamping_and_roundtrip_toml() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.overlay.mode, OverlayMode::CustomOverlay);
+        assert_eq!(cfg.overlay.position, OverlayPosition::TopRight);
+        assert_eq!(cfg.overlay.duration_ms, 2000);
+        assert_eq!(cfg.overlay.opacity, 235);
+        assert!(cfg.overlay.exclude_from_capture);
+        assert!(cfg.overlay.animate_fade);
+
+        cfg.overlay.mode = OverlayMode::NativeToast;
+        cfg.overlay.position = OverlayPosition::BottomLeft;
+        cfg.overlay.duration_ms = 50;
+        cfg.overlay.opacity = 10;
+        cfg.overlay.exclude_from_capture = false;
+        cfg.overlay.animate_fade = false;
+
+        let raw = toml::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = toml::from_str(&raw).expect("deserialize");
+        let norm = normalize_loaded_config(parsed);
+        assert_eq!(norm.overlay.mode, OverlayMode::NativeToast);
+        assert_eq!(norm.overlay.position, OverlayPosition::BottomLeft);
+        assert_eq!(norm.overlay.duration_ms, 500);
+        assert_eq!(norm.overlay.opacity, 100);
+        assert!(!norm.overlay.exclude_from_capture);
+        assert!(!norm.overlay.animate_fade);
     }
 }

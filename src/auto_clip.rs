@@ -741,6 +741,13 @@ impl LogTailState {
         Self::default()
     }
 
+    pub fn clear(&mut self) {
+        self.offsets.clear();
+        self.offsets.shrink_to_fit();
+        self.line_buf.clear();
+        self.line_buf.shrink_to_fit();
+    }
+
     pub fn read_new_lines(&mut self, path: &Path) -> Vec<String> {
         let mut lines = Vec::new();
         self.for_each_new_line(path, |line| lines.push(line.to_string()));
@@ -803,6 +810,10 @@ impl LogTailState {
             self.offsets.insert(path.to_path_buf(), pos);
         } else {
             self.offsets.insert(path.to_path_buf(), file_len);
+        }
+        self.line_buf.clear();
+        if self.line_buf.capacity() > 16_384 {
+            self.line_buf.shrink_to(4_096);
         }
     }
 }
@@ -1441,5 +1452,16 @@ mod tests {
             let _ = std::fs::write("target/bench_result.txt", &report);
         }
         eprintln!("BENCHMARK: {report}");
+    }
+
+    #[test]
+    fn log_tail_state_clear_releases_buffers() {
+        let mut state = LogTailState::new();
+        state.offsets.insert(PathBuf::from("dummy.log"), 123);
+        state.line_buf.push_str(&"x".repeat(20_000));
+        state.clear();
+        assert!(state.offsets.is_empty());
+        assert_eq!(state.offsets.capacity(), 0);
+        assert_eq!(state.line_buf.capacity(), 0);
     }
 }

@@ -487,6 +487,19 @@ pub fn paint_dx11_frame(
     }
 }
 
+pub fn release_nv12(gl: &glow::Context) {
+    if let Ok(mut guard) = nv12_mutex().lock() {
+        if let Some(st) = guard.take() {
+            unsafe {
+                gl.delete_texture(st.y_tex);
+                gl.delete_texture(st.uv_tex);
+                gl.delete_program(st.program);
+                gl.delete_vertex_array(st.vao);
+            }
+        }
+    }
+}
+
 pub fn cleanup(gl: &glow::Context) {
     if let Ok(mut guard) = state_mutex().lock() {
         if let Some(st) = guard.as_mut() {
@@ -529,6 +542,9 @@ struct Nv12GlState {
     u_radius: Option<glow::UniformLocation>,
     u_matrix: Option<glow::UniformLocation>,
     u_range: Option<glow::UniformLocation>,
+    u_y_bounds: Option<glow::UniformLocation>,
+    u_uv_bounds: Option<glow::UniformLocation>,
+    u_uv_scale: Option<glow::UniformLocation>,
 }
 
 static NV12_GL: OnceLock<Mutex<Option<Nv12GlState>>> = OnceLock::new();
@@ -553,11 +569,16 @@ uniform vec2 u_size;
 uniform float u_radius;
 uniform int u_matrix;
 uniform int u_range;
+uniform vec4 u_y_bounds;
+uniform vec4 u_uv_bounds;
+uniform vec2 u_uv_scale;
 in vec2 v_uv;
 out vec4 o_col;
 void main() {
-    float y = texture(u_y, v_uv).r;
-    vec2 uv = texture(u_uv, v_uv).rg - vec2(0.5);
+    vec2 y_uv = clamp(v_uv, u_y_bounds.xy, u_y_bounds.zw);
+    vec2 c_uv = clamp(v_uv * u_uv_scale, u_uv_bounds.xy, u_uv_bounds.zw);
+    float y = texture(u_y, y_uv).r;
+    vec2 uv = texture(u_uv, c_uv).rg - vec2(0.5);
     if (u_range != 0) {
         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
         uv *= (255.0 / 224.0);
@@ -614,6 +635,78 @@ void main() {
     Some((prog, vao))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv12PlaneLayout {
+    pub w: u32,
+    pub h: u32,
+    pub stride: u32,
+    pub coded_h: u32,
+    pub uv_w: u32,
+    pub uv_h: u32,
+    pub y_off: usize,
+    pub y_bytes: usize,
+    pub uv_off: usize,
+    pub uv_bytes: usize,
+}
+
+pub fn compute_nv12_plane_layout(frame: &Nv12Frame) -> Option<Nv12PlaneLayout> {
+    let w = frame.width;
+    let h = frame.height;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = frame.stride.max(w.saturating_add(frame.crop_x));
+    let vis_h = h.saturating_add(frame.crop_y);
+    let inferred_h = ((frame.data.len() * 2) / (3 * (stride as usize).max(1))) as u32;
+    let coded_h = if frame.coded_height > vis_h {
+        frame.coded_height
+    } else {
+        frame.coded_height.max(inferred_h).max(vis_h)
+    };
+    let cx = (frame.crop_x as usize).min((stride as usize).saturating_sub(w as usize));
+    let cy = (frame.crop_y as usize).min((coded_h as usize).saturating_sub(h as usize));
+    let uv_w = w.div_ceil(2);
+    let uv_h = h.div_ceil(2);
+    let y_bytes = (stride as usize).checked_mul(coded_h as usize)?;
+    let uv_bytes = (stride as usize).checked_mul((cy / 2).saturating_add(uv_h as usize))?;
+    let total_need = y_bytes.checked_add(uv_bytes)?;
+    let y_off = cy.saturating_mul(stride as usize).saturating_add(cx);
+    let uv_off = (cy / 2)
+        .saturating_mul(stride as usize)
+        .saturating_add(cx & !1);
+    if frame.data.len() < total_need || y_off >= y_bytes || uv_off >= uv_bytes {
+        return None;
+    }
+    Some(Nv12PlaneLayout {
+        w,
+        h,
+        stride,
+        coded_h,
+        uv_w,
+        uv_h,
+        y_off,
+        y_bytes,
+        uv_off,
+        uv_bytes,
+    })
+}
+
+pub fn nv12_uv_clamp_bounds(w: u32, h: u32) -> ([f32; 4], [f32; 4], [f32; 2]) {
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+    let uv_w = w.max(1).div_ceil(2) as f32;
+    let uv_h = h.max(1).div_ceil(2) as f32;
+    let y_bounds = [0.5 / wf, 0.5 / hf, (wf - 0.5) / wf, (hf - 0.5) / hf];
+    let uv_bounds = [
+        0.5 / uv_w,
+        0.5 / uv_h,
+        (wf * 0.5 - 0.5).max(0.5) / uv_w,
+        (hf * 0.5 - 0.5).max(0.5) / uv_h,
+    ];
+    let uv_scale = [(wf * 0.5) / uv_w, (hf * 0.5) / uv_h];
+    (y_bounds, uv_bounds, uv_scale)
+}
+
 pub fn paint_nv12_frame(
     gl: &glow::Context,
     info: &eframe::egui::PaintCallbackInfo,
@@ -621,26 +714,18 @@ pub fn paint_nv12_frame(
     nearest: bool,
     radius_px: f32,
 ) {
-    let w = frame.width;
-    let h = frame.height;
-    let stride = frame.stride.max(w);
-    let coded_h = frame.coded_height.max(h.saturating_add(frame.crop_y));
-    let cx = (frame.crop_x as usize).min(stride as usize);
-    let cy = (frame.crop_y as usize).min(coded_h as usize);
-    let uv_w = w.div_ceil(2);
-    let uv_h = h.div_ceil(2);
-    let y_bytes = (stride as usize).saturating_mul(coded_h as usize);
-    let uv_bytes = (stride as usize).saturating_mul((cy / 2).saturating_add(uv_h as usize));
-    let y_off = cy.saturating_mul(stride as usize).saturating_add(cx);
-    let uv_off = (cy / 2).saturating_mul(stride as usize).saturating_add(cx & !1);
-    if w == 0
-        || h == 0
-        || frame.data.len() < y_bytes.saturating_add(uv_bytes)
-        || y_off >= y_bytes
-        || uv_off >= uv_bytes
-    {
+    let Some(layout) = compute_nv12_plane_layout(frame) else {
         return;
-    }
+    };
+    let w = layout.w;
+    let h = layout.h;
+    let stride = layout.stride;
+    let uv_w = layout.uv_w;
+    let uv_h = layout.uv_h;
+    let y_off = layout.y_off;
+    let y_bytes = layout.y_bytes;
+    let uv_off = layout.uv_off;
+    let uv_bytes = layout.uv_bytes;
     let Ok(mut guard) = nv12_mutex().lock() else {
         return;
     };
@@ -666,6 +751,9 @@ pub fn paint_nv12_frame(
             let u_radius = gl.get_uniform_location(program, "u_radius");
             let u_matrix = gl.get_uniform_location(program, "u_matrix");
             let u_range = gl.get_uniform_location(program, "u_range");
+            let u_y_bounds = gl.get_uniform_location(program, "u_y_bounds");
+            let u_uv_bounds = gl.get_uniform_location(program, "u_uv_bounds");
+            let u_uv_scale = gl.get_uniform_location(program, "u_uv_scale");
             *guard = Some(Nv12GlState {
                 program,
                 vao,
@@ -681,6 +769,9 @@ pub fn paint_nv12_frame(
                 u_radius,
                 u_matrix,
                 u_range,
+                u_y_bounds,
+                u_uv_bounds,
+                u_uv_scale,
             });
         }
         let Some(st) = guard.as_mut() else {
@@ -801,6 +892,16 @@ pub fn paint_nv12_frame(
         if let Some(loc) = &st.u_range {
             gl.uniform_1_i32(Some(loc), frame.nominal_range as i32);
         }
+        let (y_bounds, uv_bounds, uv_scale) = nv12_uv_clamp_bounds(w, h);
+        if let Some(loc) = &st.u_y_bounds {
+            gl.uniform_4_f32(Some(loc), y_bounds[0], y_bounds[1], y_bounds[2], y_bounds[3]);
+        }
+        if let Some(loc) = &st.u_uv_bounds {
+            gl.uniform_4_f32(Some(loc), uv_bounds[0], uv_bounds[1], uv_bounds[2], uv_bounds[3]);
+        }
+        if let Some(loc) = &st.u_uv_scale {
+            gl.uniform_2_f32(Some(loc), uv_scale[0], uv_scale[1]);
+        }
         gl.bind_vertex_array(Some(st.vao));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.bind_vertex_array(None);
@@ -815,7 +916,13 @@ pub fn paint_nv12_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_vendor_allowlisted, DXGI_VENDOR_AMD};
+    use std::sync::Arc;
+
+    use rewind::player::Nv12Frame;
+
+    use super::{
+        compute_nv12_plane_layout, is_vendor_allowlisted, nv12_uv_clamp_bounds, DXGI_VENDOR_AMD,
+    };
 
     #[test]
     fn vendor_allowlist_blocks_nvidia_intel_and_software() {
@@ -874,5 +981,91 @@ mod tests {
             "AMD Radeon RX 580 Series",
             Some(0)
         ));
+    }
+
+    #[test]
+    fn nv12_layout_skips_1088_padding_and_infers_coded_height() {
+        let w = 1440_u32;
+        let h = 1080_u32;
+        let coded_h = 1088_u32;
+        let stride = 1440_usize;
+        let total = stride * coded_h as usize * 3 / 2;
+        let mut data = vec![0_u8; total];
+        data[..stride * h as usize].fill(200);
+        data[stride * coded_h as usize..].fill(128);
+
+        let frame = Nv12Frame {
+            width: w,
+            height: h,
+            stride: stride as u32,
+            coded_height: h,
+            crop_x: 0,
+            crop_y: 0,
+            yuv_matrix_bit: 1,
+            nominal_range: 1,
+            data: Arc::new(data),
+            seq: 1,
+        };
+        let layout = compute_nv12_plane_layout(&frame).expect("valid layout");
+        assert_eq!(layout.coded_h, coded_h);
+        assert_eq!(layout.y_off, 0);
+        assert_eq!(layout.y_bytes, stride * coded_h as usize);
+        assert_eq!(layout.uv_off, 0);
+        assert_eq!(frame.data[layout.y_bytes + layout.uv_off], 128);
+    }
+
+    #[test]
+    fn nv12_layout_respects_aperture_crop_offsets() {
+        let w = 16_u32;
+        let h = 12_u32;
+        let stride = 24_usize;
+        let coded_h = 20_usize;
+        let crop_x = 4_u32;
+        let crop_y = 4_u32;
+        let mut data = vec![0_u8; stride * coded_h * 3 / 2];
+        for row in crop_y as usize..(crop_y + h) as usize {
+            data[row * stride + crop_x as usize..row * stride + crop_x as usize + w as usize]
+                .fill(210);
+        }
+        let uv_base = stride * coded_h;
+        for uv_row in (crop_y as usize / 2)..(crop_y as usize / 2 + h as usize / 2) {
+            data[uv_base + uv_row * stride + (crop_x as usize & !1)
+                ..uv_base + uv_row * stride + (crop_x as usize & !1) + w as usize]
+                .fill(128);
+        }
+        let frame = Nv12Frame {
+            width: w,
+            height: h,
+            stride: stride as u32,
+            coded_height: coded_h as u32,
+            crop_x,
+            crop_y,
+            yuv_matrix_bit: 1,
+            nominal_range: 1,
+            data: Arc::new(data),
+            seq: 2,
+        };
+        let layout = compute_nv12_plane_layout(&frame).expect("valid cropped layout");
+        assert_eq!(layout.y_off, 4 * stride + 4);
+        assert_eq!(layout.uv_off, 2 * stride + 4);
+        assert_eq!(frame.data[layout.y_off], 210);
+        assert_eq!(frame.data[layout.y_bytes + layout.uv_off], 128);
+    }
+
+    #[test]
+    fn nv12_uv_clamp_bounds_stay_inside_half_texel() {
+        let (yb, uvb, scale) = nv12_uv_clamp_bounds(1440, 1080);
+        assert!((yb[0] - 0.5 / 1440.0).abs() < 1e-6);
+        assert!((yb[2] - (1.0 - 0.5 / 1440.0)).abs() < 1e-6);
+        assert!((uvb[0] - 0.5 / 720.0).abs() < 1e-6);
+        assert!((uvb[3] - (1.0 - 0.5 / 540.0)).abs() < 1e-6);
+        assert!((scale[0] - 1.0).abs() < 1e-6);
+        assert!((scale[1] - 1.0).abs() < 1e-6);
+
+        let (_, odd_uvb, odd_scale) = nv12_uv_clamp_bounds(1439, 1079);
+        assert!(odd_uvb[2] < 1.0 - 0.5 / 720.0);
+        assert!(odd_uvb[3] < 1.0 - 0.5 / 540.0);
+        assert!(odd_scale[0] < 1.0);
+        assert!(odd_scale[1] < 1.0);
     }
 }

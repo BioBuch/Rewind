@@ -16,6 +16,8 @@ use rewind::win_ffi::{apply_win11_rounded_corners_to_active_window, pick_install
 const PAYLOAD_REWIND_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rewind.exe.lzms"));
 const PAYLOAD_REWIND_DAEMON: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rewind-daemon.exe.lzms"));
+const PAYLOAD_REWIND_SNIP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rewind-snip.exe.lzms"));
 
 const BG_BASE: Color32 = Color32::from_rgb(9, 9, 11);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(250, 250, 250);
@@ -203,7 +205,7 @@ fn graceful_stop_rewind() {
 fn force_stop_rewind_fallback() {
     let taskkill = rewind::win_ffi::system_exe("taskkill.exe");
     let ok = Command::new(&taskkill)
-        .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-daemon.exe"])
+        .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-daemon.exe", "/IM", "rewind-snip.exe"])
         .creation_flags(0x0800_0000)
         .output()
         .map(|o| o.status.success())
@@ -211,7 +213,9 @@ fn force_stop_rewind_fallback() {
     if !ok {
         let mut msg_w = rewind::win_ffi::to_wide_null("runas");
         let exe_w = rewind::win_ffi::to_wide_null(&taskkill.to_string_lossy());
-        let args_w = rewind::win_ffi::to_wide_null("/F /IM rewind.exe /IM rewind-daemon.exe");
+        let args_w = rewind::win_ffi::to_wide_null(
+            "/F /IM rewind.exe /IM rewind-daemon.exe /IM rewind-snip.exe",
+        );
         unsafe {
             let _ = windows::Win32::UI::Shell::ShellExecuteW(
                 None,
@@ -280,6 +284,7 @@ fn perform_install(
     }
     let ui_bytes = decompress_lzms(PAYLOAD_REWIND_UI, "rewind.exe")?;
     let daemon_bytes = decompress_lzms(PAYLOAD_REWIND_DAEMON, "rewind-daemon.exe")?;
+    let snip_bytes = decompress_lzms(PAYLOAD_REWIND_SNIP, "rewind-snip.exe").ok();
     let trimmed = install_dir.trim().trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return Err("Please choose an install folder".to_owned());
@@ -309,6 +314,14 @@ fn perform_install(
         force_stop_rewind_fallback();
         write_with_retry(&daemon_exe, &daemon_bytes)
             .map_err(|e| format!("Failed to write rewind-daemon.exe: {e}"))?;
+    }
+    if let Some(snip_data) = snip_bytes {
+        let snip_exe = target.join("rewind-snip.exe");
+        if write_with_retry(&snip_exe, &snip_data).is_err() {
+            force_stop_rewind_fallback();
+            write_with_retry(&snip_exe, &snip_data)
+                .map_err(|e| format!("Failed to write rewind-snip.exe: {e}"))?;
+        }
     }
     progress.store(78, Ordering::Release);
 
@@ -1261,10 +1274,11 @@ fn run_uninstall() {
                 .filter(|d| d.join("rewind.exe").exists())
         });
     remove_shortcuts_and_registry();
+    let _ = rewind::win_ffi::set_win_shift_s_disabled(false);
     if let Some(dir) = target_dir {
         let escaped_dir = dir.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "$d='{escaped_dir}';Start-Sleep -Seconds 2;foreach($f in @('rewind.exe','rewind-daemon.exe','rewind.ico','portable.flag','Rewind-Uninstall.exe')){{Remove-Item -LiteralPath (Join-Path $d $f) -Force -ErrorAction SilentlyContinue}};Remove-Item -LiteralPath (Join-Path $d 'data') -Recurse -Force -ErrorAction SilentlyContinue;if((Test-Path -LiteralPath $d) -and ((Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)){{Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue}}"
+            "$d='{escaped_dir}';Start-Sleep -Seconds 2;foreach($f in @('rewind.exe','rewind-daemon.exe','rewind-snip.exe','rewind.ico','portable.flag','Rewind-Uninstall.exe')){{Remove-Item -LiteralPath (Join-Path $d $f) -Force -ErrorAction SilentlyContinue}};Remove-Item -LiteralPath (Join-Path $d 'data') -Recurse -Force -ErrorAction SilentlyContinue;if((Test-Path -LiteralPath $d) -and ((Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)){{Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue}}"
         );
         let _ = Command::new(rewind::win_ffi::system_exe("WindowsPowerShell\\v1.0\\powershell.exe"))
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])

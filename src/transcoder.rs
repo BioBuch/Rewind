@@ -21,8 +21,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
     MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_MEDIASOURCE,
     MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
 };
@@ -675,7 +675,9 @@ fn probe_source_video(
                 .GetUINT64(&MF_MT_FRAME_SIZE)
                 .unwrap_or(pack_u32_pair(1920, 1080));
             let (coded_w, coded_h) = unpack_u32_pair(packed_sz);
-            let (w, h) = read_display_dims(&mt).unwrap_or((coded_w, coded_h));
+            let (w, h) = read_display_aperture(&mt)
+                .map(|(w, h, _, _)| (w, h))
+                .unwrap_or((coded_w, coded_h));
             let fps_packed = mt
                 .GetUINT64(&MF_MT_FRAME_RATE)
                 .unwrap_or(pack_u32_pair(60, 1));
@@ -711,7 +713,7 @@ unsafe fn find_stream_indices(reader: &IMFSourceReader) -> (Option<u32>, Vec<u32
     (vid, aud)
 }
 
-unsafe fn read_display_dims(mt: &IMFMediaType) -> Option<(u32, u32)> {
+unsafe fn read_display_aperture(mt: &IMFMediaType) -> Option<(u32, u32, u32, u32)> {
     let mut area = MFVideoArea::default();
     let bytes = std::slice::from_raw_parts_mut(
         (&mut area as *mut MFVideoArea) as *mut u8,
@@ -721,7 +723,9 @@ unsafe fn read_display_dims(mt: &IMFMediaType) -> Option<(u32, u32)> {
         && area.Area.cx > 0
         && area.Area.cy > 0
     {
-        return Some((area.Area.cx as u32, area.Area.cy as u32));
+        let cx = area.OffsetX.value.max(0) as u32 & !1;
+        let cy = area.OffsetY.value.max(0) as u32 & !1;
+        return Some((area.Area.cx as u32, area.Area.cy as u32, cx, cy));
     }
     None
 }
@@ -1107,10 +1111,12 @@ fn transcode_pass(
                     .GetUINT64(&MF_MT_FRAME_SIZE)
                     .unwrap_or(pack_u32_pair(plan.out_w, plan.out_h)),
             );
-            let (mut src_vis_w, mut src_vis_h) =
-                read_display_dims(&cur_vid_mt).unwrap_or((plan.src_w, plan.src_h));
-            src_vis_w = (src_vis_w.min(plan.src_w).min(src_coded_w) & !1).max(2);
-            src_vis_h = (src_vis_h.min(plan.src_h).min(src_coded_h) & !1).max(2);
+            let (mut src_vis_w, mut src_vis_h, mut src_crop_x, mut src_crop_y) =
+                read_display_aperture(&cur_vid_mt).unwrap_or((plan.src_w, plan.src_h, 0, 0));
+            src_crop_x = src_crop_x.min(src_coded_w.saturating_sub(2)) & !1;
+            src_crop_y = src_crop_y.min(src_coded_h.saturating_sub(2)) & !1;
+            src_vis_w = (src_vis_w.min(plan.src_w).min(src_coded_w - src_crop_x) & !1).max(2);
+            src_vis_h = (src_vis_h.min(plan.src_h).min(src_coded_h - src_crop_y) & !1).max(2);
             let mut src_stride = (cur_vid_mt
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .unwrap_or(src_coded_w) as i32)
@@ -1124,12 +1130,11 @@ fn transcode_pass(
             };
 
             let mut w_attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut w_attrs, 3).map_err(|e| format!("writer attrs: {e}"))?;
+            MFCreateAttributes(&mut w_attrs, 2).map_err(|e| format!("writer attrs: {e}"))?;
             let w_attrs = w_attrs.ok_or_else(|| "missing writer attrs".to_owned())?;
             if use_hardware_encoder {
                 let _ = w_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
             }
-            let _ = w_attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
             let _ = w_attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
 
             let out_wide = to_wide_null(&out_path.to_string_lossy());
@@ -1301,10 +1306,6 @@ fn transcode_pass(
             let out_nv12_bytes = (plan.out_w as usize) * (plan.out_h as usize) * 3 / 2;
             let out_buf_u32 = u32::try_from(out_nv12_bytes)
                 .map_err(|_| "output frame buffer size overflow".to_owned())?;
-            let reused_out_sample = MFCreateSample().map_err(|e| e.to_string())?;
-            let reused_out_buf =
-                MFCreateMemoryBuffer(out_buf_u32).map_err(|e| e.to_string())?;
-            let _ = reused_out_sample.AddBuffer(&reused_out_buf);
 
             let mut base_100ns: Option<i64> = None;
             let mut next_vid_pts: i64 = 0;
@@ -1344,9 +1345,12 @@ fn transcode_pass(
                         );
                         src_coded_w = cw.max(2);
                         src_coded_h = ch.max(2);
-                        let (vw, vh) = read_display_dims(&mt).unwrap_or((plan.src_w, plan.src_h));
-                        src_vis_w = (vw.min(plan.src_w).min(src_coded_w) & !1).max(2);
-                        src_vis_h = (vh.min(plan.src_h).min(src_coded_h) & !1).max(2);
+                        let (vw, vh, cx, cy) =
+                            read_display_aperture(&mt).unwrap_or((plan.src_w, plan.src_h, 0, 0));
+                        src_crop_x = cx.min(src_coded_w.saturating_sub(2)) & !1;
+                        src_crop_y = cy.min(src_coded_h.saturating_sub(2)) & !1;
+                        src_vis_w = (vw.min(plan.src_w).min(src_coded_w - src_crop_x) & !1).max(2);
+                        src_vis_h = (vh.min(plan.src_h).min(src_coded_h - src_crop_y) & !1).max(2);
                         src_stride = (mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(src_coded_w) as i32)
                             .unsigned_abs()
                             .max(src_coded_w);
@@ -1405,6 +1409,8 @@ fn transcode_pass(
                     let write_res = if !ptr.is_null() && cur_len > 0 {
                         let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
                         let exact_match = active_subtype == MFVideoFormat_NV12
+                            && src_crop_x == 0
+                            && src_crop_y == 0
                             && src_vis_w == plan.out_w
                             && src_vis_h == plan.out_h
                             && src_stride == plan.out_w
@@ -1417,9 +1423,13 @@ fn transcode_pass(
                             let _ = sample.SetSampleDuration(frame_dur_100ns);
                             writer.WriteSample(sink_vid_idx, &sample)
                         } else {
-                            let max_len = reused_out_buf.GetMaxLength().unwrap_or(0) as usize;
+                            let out_sample = MFCreateSample().map_err(|e| e.to_string())?;
+                            let out_buf =
+                                MFCreateMemoryBuffer(out_buf_u32).map_err(|e| e.to_string())?;
+                            let _ = out_sample.AddBuffer(&out_buf);
+                            let max_len = out_buf.GetMaxLength().unwrap_or(0) as usize;
                             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-                            reused_out_buf
+                            out_buf
                                 .Lock(&mut dst_ptr, None, None)
                                 .map_err(|e| e.to_string())?;
                             if !dst_ptr.is_null() && max_len >= out_nv12_bytes {
@@ -1430,6 +1440,8 @@ fn transcode_pass(
                                         src_stride as usize,
                                         src_coded_w as usize,
                                         src_coded_h as usize,
+                                        src_crop_x as usize,
+                                        src_crop_y as usize,
                                         src_vis_w as usize,
                                         src_vis_h as usize,
                                         &mut scratch_nv12,
@@ -1449,6 +1461,8 @@ fn transcode_pass(
                                         raw,
                                         src_stride as usize,
                                         src_coded_w as usize,
+                                        src_crop_x as usize,
+                                        src_crop_y as usize,
                                         src_vis_w as usize,
                                         src_vis_h as usize,
                                         &mut scratch_nv12,
@@ -1464,10 +1478,12 @@ fn transcode_pass(
                                         dst,
                                     );
                                 } else {
-                                    scale_nv12_frame(
+                                    scale_nv12_frame_cropped(
                                         raw,
                                         src_stride as usize,
                                         src_coded_h as usize,
+                                        src_crop_x as usize,
+                                        src_crop_y as usize,
                                         src_vis_w as usize,
                                         src_vis_h as usize,
                                         plan.out_w as usize,
@@ -1476,13 +1492,13 @@ fn transcode_pass(
                                     );
                                 }
                             }
-                            let _ = reused_out_buf.Unlock();
-                            let _ = reused_out_buf.SetCurrentLength(out_nv12_bytes as u32);
+                            let _ = out_buf.Unlock();
+                            let _ = out_buf.SetCurrentLength(out_nv12_bytes as u32);
                             unlock_guard.1 = false;
                             let _ = buf.Unlock();
-                            let _ = reused_out_sample.SetSampleTime(out_ts);
-                            let _ = reused_out_sample.SetSampleDuration(frame_dur_100ns);
-                            writer.WriteSample(sink_vid_idx, &reused_out_sample)
+                            let _ = out_sample.SetSampleTime(out_ts);
+                            let _ = out_sample.SetSampleDuration(frame_dur_100ns);
+                            writer.WriteSample(sink_vid_idx, &out_sample)
                         }
                     } else {
                         unlock_guard.1 = false;
@@ -1548,12 +1564,31 @@ fn scale_nv12_frame(
     dst_h: usize,
     dst: &mut [u8],
 ) {
-    let stride = src_stride.max(src_w).max(1);
+    scale_nv12_frame_cropped(src, src_stride, src_coded_h, 0, 0, src_w, src_h, dst_w, dst_h, dst);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scale_nv12_frame_cropped(
+    src: &[u8],
+    src_stride: usize,
+    src_coded_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst: &mut [u8],
+) {
+    let cx = crop_x & !1;
+    let cy = crop_y & !1;
+    let stride = src_stride.max(cx + src_w).max(1);
     let buf_h = ((src.len() * 2) / (3 * stride)) & !1;
-    let plane_h = if src_coded_h > src_h && stride * src_coded_h * 3 / 2 <= src.len() {
+    let min_h = cy + src_h;
+    let plane_h = if src_coded_h > min_h && stride * src_coded_h * 3 / 2 <= src.len() {
         src_coded_h
     } else {
-        buf_h.max(src_coded_h).max(src_h)
+        buf_h.max(src_coded_h).max(min_h)
     };
     let src_uv_base = stride * plane_h;
     let dst_uv_base = dst_w * dst_h;
@@ -1561,15 +1596,16 @@ fn scale_nv12_frame(
 
     if src_w == dst_w && src_h == dst_h {
         for y in 0..dst_h {
-            let s_off = y * stride;
+            let s_off = (cy + y) * stride + cx;
             let d_off = y * dst_w;
             if s_off + dst_w <= src_len {
                 dst[d_off..d_off + dst_w].copy_from_slice(&src[s_off..s_off + dst_w]);
             }
         }
         let uv_h = dst_h / 2;
+        let uv_cy = cy / 2;
         for y in 0..uv_h {
-            let s_off = src_uv_base + y * stride;
+            let s_off = src_uv_base + (uv_cy + y) * stride + cx;
             let d_off = dst_uv_base + y * dst_w;
             if s_off + dst_w <= src_len {
                 dst[d_off..d_off + dst_w].copy_from_slice(&src[s_off..s_off + dst_w]);
@@ -1580,17 +1616,17 @@ fn scale_nv12_frame(
 
     let y_x_ranges: Vec<(usize, usize)> = (0..dst_w)
         .map(|dx| {
-            let sx0 = (dx * src_w) / dst_w;
-            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let sx0 = cx + (dx * src_w) / dst_w;
+            let sx1 = cx + (((dx + 1) * src_w) / dst_w).max((dx * src_w) / dst_w + 1).min(src_w);
             (sx0, sx1)
         })
         .collect();
 
     for dy in 0..dst_h {
-        let sy0 = (dy * src_h) / dst_h;
-        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        let sy0 = cy + (dy * src_h) / dst_h;
+        let sy1 = cy + (((dy + 1) * src_h) / dst_h).max((dy * src_h) / dst_h + 1).min(src_h);
         let d_row = dy * dst_w;
-        if (sy1 - 1) * stride + src_w > src_len {
+        if (sy1 - 1) * stride + cx + src_w > src_len {
             dst[d_row..d_row + dst_w].fill(16);
             continue;
         }
@@ -1612,22 +1648,28 @@ fn scale_nv12_frame(
     let src_uv_h = (src_h / 2).max(1);
     let dst_uv_pairs = dst_w / 2;
     let src_uv_pairs = (src_w / 2).max(1);
+    let uv_cx_pairs = cx / 2;
+    let uv_cy = cy / 2;
     let uv_x_ranges: Vec<(usize, usize)> = (0..dst_uv_pairs)
         .map(|px| {
-            let sx0 = (px * src_uv_pairs) / dst_uv_pairs;
-            let sx1 = (((px + 1) * src_uv_pairs) / dst_uv_pairs)
-                .max(sx0 + 1)
-                .min(src_uv_pairs);
+            let base = (px * src_uv_pairs) / dst_uv_pairs;
+            let sx0 = uv_cx_pairs + base;
+            let sx1 = uv_cx_pairs
+                + (((px + 1) * src_uv_pairs) / dst_uv_pairs)
+                    .max(base + 1)
+                    .min(src_uv_pairs);
             (sx0, sx1)
         })
         .collect();
     for dy in 0..dst_uv_h {
-        let sy0 = (dy * src_uv_h) / dst_uv_h;
-        let sy1 = (((dy + 1) * src_uv_h) / dst_uv_h)
-            .max(sy0 + 1)
-            .min(src_uv_h);
+        let base_y = (dy * src_uv_h) / dst_uv_h;
+        let sy0 = uv_cy + base_y;
+        let sy1 = uv_cy
+            + (((dy + 1) * src_uv_h) / dst_uv_h)
+                .max(base_y + 1)
+                .min(src_uv_h);
         let d_row = dst_uv_base + dy * dst_w;
-        if src_uv_base + (sy1 - 1) * stride + src_uv_pairs * 2 > src_len {
+        if src_uv_base + (sy1 - 1) * stride + cx + src_uv_pairs * 2 > src_len {
             dst[d_row..d_row + dst_w].fill(128);
             continue;
         }
@@ -1662,15 +1704,20 @@ fn fourcc_str(code: u32) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn p010_to_nv12(
     src: &[u8],
     src_stride: usize,
     coded_w: usize,
     coded_h: usize,
+    crop_x: usize,
+    crop_y: usize,
     vis_w: usize,
     vis_h: usize,
     dst: &mut Vec<u8>,
 ) {
+    let cx = crop_x & !1;
+    let cy = crop_y & !1;
     let dst_len = vis_w * vis_h * 3 / 2;
     dst.resize(dst_len, 0);
     let stride = if src_stride >= coded_w * 2 {
@@ -1679,16 +1726,17 @@ fn p010_to_nv12(
         src_stride.max(coded_w) * 2
     };
     let buf_h = ((src.len() * 2) / (3 * stride.max(1))) & !1;
-    let plane_h = if coded_h > 0 && stride * coded_h * 3 / 2 <= src.len() {
-        coded_h.max(vis_h)
+    let min_h = cy + vis_h;
+    let plane_h = if coded_h > min_h && stride * coded_h * 3 / 2 <= src.len() {
+        coded_h
     } else {
-        buf_h.max(coded_h).max(vis_h)
+        buf_h.max(coded_h).max(min_h)
     };
     let src_uv_base = stride * plane_h;
     let src_len = src.len();
 
     for y in 0..vis_h {
-        let s_row = y * stride;
+        let s_row = (cy + y) * stride + cx * 2;
         let d_row = y * vis_w;
         if s_row + vis_w * 2 > src_len {
             dst[d_row..d_row + vis_w].fill(16);
@@ -1701,9 +1749,10 @@ fn p010_to_nv12(
     }
 
     let uv_h = vis_h / 2;
+    let uv_cy = cy / 2;
     let dst_uv_base = vis_w * vis_h;
     for y in 0..uv_h {
-        let s_row = src_uv_base + y * stride;
+        let s_row = src_uv_base + (uv_cy + y) * stride + cx * 2;
         let d_row = dst_uv_base + y * vis_w;
         if s_row + vis_w * 2 > src_len {
             dst[d_row..d_row + vis_w].fill(128);
@@ -1716,14 +1765,19 @@ fn p010_to_nv12(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bgra_to_nv12(
     src: &[u8],
     src_stride: usize,
     coded_w: usize,
+    crop_x: usize,
+    crop_y: usize,
     vis_w: usize,
     vis_h: usize,
     dst: &mut Vec<u8>,
 ) {
+    let cx = crop_x & !1;
+    let cy = crop_y & !1;
     let dst_len = vis_w * vis_h * 3 / 2;
     dst.resize(dst_len, 0);
     let stride = if src_stride >= coded_w * 4 {
@@ -1734,7 +1788,7 @@ fn bgra_to_nv12(
     let src_len = src.len();
 
     for y in 0..vis_h {
-        let s_row = y * stride;
+        let s_row = (cy + y) * stride + cx * 4;
         let d_row = y * vis_w;
         if s_row + vis_w * 4 > src_len {
             dst[d_row..d_row + vis_w].fill(16);
@@ -1753,8 +1807,8 @@ fn bgra_to_nv12(
     let uv_pairs = vis_w / 2;
     let dst_uv_base = vis_w * vis_h;
     for py in 0..uv_h {
-        let r0 = (py * 2) * stride;
-        let r1 = (py * 2 + 1) * stride;
+        let r0 = (cy + py * 2) * stride + cx * 4;
+        let r1 = (cy + py * 2 + 1) * stride + cx * 4;
         let d_row = dst_uv_base + py * vis_w;
         if r1 + vis_w * 4 > src_len {
             dst[d_row..d_row + vis_w].fill(128);
@@ -1961,6 +2015,25 @@ mod tests {
         src[w * coded_h..].fill(128);
         let mut dst = vec![0_u8; w * h * 3 / 2];
         scale_nv12_frame(&src, w, h, w, h, w, h, &mut dst);
+        assert_eq!(dst[0], 200);
+        assert_eq!(dst[w * h], 128);
+        assert_eq!(dst[w * h + 1], 128);
+    }
+
+    #[test]
+    fn nv12_nonzero_crop_offset_skips_green_top_padding() {
+        let w = 64_usize;
+        let h = 48_usize;
+        let crop_y = 8_usize;
+        let coded_h = h + crop_y;
+        let mut src = vec![0_u8; w * coded_h * 3 / 2];
+        // Active Y rows below crop_y = 200; top padding rows stay 0 (green if read)
+        src[w * crop_y..w * coded_h].fill(200);
+        // Active UV rows below crop_y/2 = 128; top padding UV rows stay 0
+        let uv_base = w * coded_h;
+        src[uv_base + w * (crop_y / 2)..].fill(128);
+        let mut dst = vec![0_u8; w * h * 3 / 2];
+        scale_nv12_frame_cropped(&src, w, coded_h, 0, crop_y, w, h, w, h, &mut dst);
         assert_eq!(dst[0], 200);
         assert_eq!(dst[w * h], 128);
         assert_eq!(dst[w * h + 1], 128);

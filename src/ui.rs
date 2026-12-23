@@ -21,7 +21,7 @@ use rewind::ipc::IpcRequest;
 use rewind::library::ClipRecord;
 use rewind::updater::{open_url, CURRENT_VERSION, RELEASES_PAGE_URL};
 use rewind::win_ffi::{
-    copy_file_to_clipboard, pick_exe_file_dialog, pick_image_file_dialog,
+    copy_file_to_clipboard, pick_audio_file_dialog, pick_exe_file_dialog, pick_image_file_dialog,
     set_active_window_borderless_fullscreen,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -852,6 +852,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
             callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
                 move |_info, painter| {
                     crate::gl_interop::release_ring_keep_device(painter.gl());
+                    crate::gl_interop::release_nv12(painter.gl());
                 },
             )),
         });
@@ -6762,7 +6763,9 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
     match cat {
         SettingsCategory::Capture => UiIcon::Monitor,
         SettingsCategory::Clipping => UiIcon::Clock,
+        SettingsCategory::Snipping => UiIcon::CropFrame,
         SettingsCategory::AutoClipping => UiIcon::Scissors,
+        SettingsCategory::Overlay => UiIcon::Bell,
         SettingsCategory::Audio => UiIcon::Speaker,
         SettingsCategory::Hotkeys => UiIcon::Clock,
         SettingsCategory::Games => UiIcon::Grid,
@@ -6780,8 +6783,14 @@ fn settings_medal_description(cat: SettingsCategory) -> &'static str {
             "Choose how Rewind records your gameplay, from resolution and frame rate to encoder quality."
         }
         SettingsCategory::Clipping => "Choose how clips are captured, saved, and trimmed.",
+        SettingsCategory::Snipping => {
+            "On-demand lossless screenshot capture with zero background usage."
+        }
         SettingsCategory::AutoClipping => {
             "Automatically clip kills, highlights, and wins across supported games."
+        }
+        SettingsCategory::Overlay => {
+            "Show a quick on-screen popup when clips are saved or actions happen."
         }
         SettingsCategory::Audio => "Control which audio tracks are recorded and how loud they are.",
         SettingsCategory::Hotkeys => {
@@ -6808,7 +6817,9 @@ const MEDAL_SETTINGS_GROUPS: &[(&str, &[SettingsCategory])] = &[
         &[
             SettingsCategory::Capture,
             SettingsCategory::Clipping,
+            SettingsCategory::Snipping,
             SettingsCategory::AutoClipping,
+            SettingsCategory::Overlay,
             SettingsCategory::Audio,
             SettingsCategory::Hotkeys,
             SettingsCategory::Games,
@@ -6863,65 +6874,71 @@ fn render_settings_sidebar_medal(ui: &mut Ui, state: &mut RewindUiState) {
         );
     });
     ui.add_space(22.0);
-    for (gi, &(group_label, cats)) in MEDAL_SETTINGS_GROUPS.iter().enumerate() {
-        if gi > 0 {
-            ui.add_space(18.0);
-        }
-        ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            ui.label(
-                RichText::new(rewind::i18n::tr(lang, group_label))
-                    .size(10.5)
-                    .strong()
-                    .color(MEDAL_DIM),
-            );
+    egui::ScrollArea::vertical()
+        .id_salt("medal_settings_sidebar_scroll")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            for (gi, &(group_label, cats)) in MEDAL_SETTINGS_GROUPS.iter().enumerate() {
+                if gi > 0 {
+                    ui.add_space(18.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.label(
+                        RichText::new(rewind::i18n::tr(lang, group_label))
+                            .size(10.5)
+                            .strong()
+                            .color(MEDAL_DIM),
+                    );
+                });
+                ui.add_space(4.0);
+                for cat in cats.iter().copied() {
+                    let active =
+                        state.settings_search.trim().is_empty() && state.settings_category == cat;
+                    let (row_r, resp) =
+                        ui.allocate_exact_size(Vec2::new(264.0, 38.0), Sense::click());
+                    let pill_r = Rect::from_min_max(
+                        Pos2::new(row_r.left() + 12.0, row_r.top() + 2.0),
+                        Pos2::new(row_r.right() - 12.0, row_r.bottom() - 2.0),
+                    );
+                    if active {
+                        ui.painter().rect_filled(
+                            pill_r,
+                            Rounding::same(6.0),
+                            Color32::from_rgb(0x43, 0x43, 0x44),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(
+                            pill_r,
+                            Rounding::same(6.0),
+                            Color32::from_rgb(0x28, 0x28, 0x29),
+                        );
+                    }
+                    let fg_col = if active || resp.hovered() {
+                        MEDAL_PRIMARY
+                    } else {
+                        MEDAL_TOP_SECONDARY
+                    };
+                    let ic_r = Rect::from_center_size(
+                        Pos2::new(row_r.left() + 31.0, row_r.center().y),
+                        Vec2::splat(14.5),
+                    );
+                    paint_icon(ui.painter(), ic_r, settings_medal_icon(cat), fg_col);
+                    ui.painter().text(
+                        Pos2::new(row_r.left() + 47.0, row_r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        tr_cat(lang, cat),
+                        FontId::proportional(14.0),
+                        fg_col,
+                    );
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        state.settings_category = cat;
+                        state.settings_search.clear();
+                    }
+                }
+            }
+            ui.add_space(12.0);
         });
-        ui.add_space(4.0);
-        for cat in cats.iter().copied() {
-            let active =
-                state.settings_search.trim().is_empty() && state.settings_category == cat;
-            let (row_r, resp) =
-                ui.allocate_exact_size(Vec2::new(264.0, 38.0), Sense::click());
-            let pill_r = Rect::from_min_max(
-                Pos2::new(row_r.left() + 12.0, row_r.top() + 2.0),
-                Pos2::new(row_r.right() - 12.0, row_r.bottom() - 2.0),
-            );
-            if active {
-                ui.painter().rect_filled(
-                    pill_r,
-                    Rounding::same(6.0),
-                    Color32::from_rgb(0x43, 0x43, 0x44),
-                );
-            } else if resp.hovered() {
-                ui.painter().rect_filled(
-                    pill_r,
-                    Rounding::same(6.0),
-                    Color32::from_rgb(0x28, 0x28, 0x29),
-                );
-            }
-            let fg_col = if active || resp.hovered() {
-                MEDAL_PRIMARY
-            } else {
-                MEDAL_TOP_SECONDARY
-            };
-            let ic_r = Rect::from_center_size(
-                Pos2::new(row_r.left() + 31.0, row_r.center().y),
-                Vec2::splat(14.5),
-            );
-            paint_icon(ui.painter(), ic_r, settings_medal_icon(cat), fg_col);
-            ui.painter().text(
-                Pos2::new(row_r.left() + 47.0, row_r.center().y),
-                egui::Align2::LEFT_CENTER,
-                tr_cat(lang, cat),
-                FontId::proportional(14.0),
-                fg_col,
-            );
-            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                state.settings_category = cat;
-                state.settings_search.clear();
-            }
-        }
-    }
 }
 
 fn render_settings(
@@ -7078,7 +7095,9 @@ fn render_settings(
                     let cat_icon = match cat {
                         SettingsCategory::Capture => UiIcon::Monitor,
                         SettingsCategory::Clipping => UiIcon::Clock,
+                        SettingsCategory::Snipping => UiIcon::CropFrame,
                         SettingsCategory::AutoClipping => UiIcon::Scissors,
+                        SettingsCategory::Overlay => UiIcon::Bell,
                         SettingsCategory::Audio => UiIcon::Speaker,
                         SettingsCategory::Hotkeys => UiIcon::Clock,
                         SettingsCategory::Games => UiIcon::Grid,
@@ -7438,6 +7457,504 @@ fn render_settings(
                                 }
                             },
                         );
+                    });
+
+                    ui.add_space(18.0);
+                }
+
+                if show_cat(
+                    SettingsCategory::Overlay,
+                    "overlay notification popup corner opacity duration capture animation windows notifications",
+                ) {
+                    settings_section_header(
+                        ui,
+                        "Overlay",
+                        Some("Quick on-screen notifications without affecting game performance"),
+                    );
+                    settings_card(ui, |ui| {
+                        let mode_label = match state.snapshot.config.overlay.mode {
+                            rewind::config::OverlayMode::CustomOverlay => "Overlay",
+                            rewind::config::OverlayMode::NativeToast => "Windows Notifications",
+                            rewind::config::OverlayMode::Disabled => "Off",
+                        };
+                        settings_row(
+                            ui,
+                            UiIcon::Bell,
+                            accent.color(),
+                            "Overlay Mode",
+                            "Choose how Rewind confirms saved clips and actions",
+                            |ui| {
+                                let resp = dropdown_pill(
+                                    ui,
+                                    mode_label,
+                                    None,
+                                    None,
+                                    state.active_popup == ActivePopup::SettingsOverlayMode,
+                                    184.0,
+                                );
+                                if resp.clicked() {
+                                    state.toggle_popup(ActivePopup::SettingsOverlayMode);
+                                    pop.toggled_this_frame = true;
+                                }
+                                if state.active_popup == ActivePopup::SettingsOverlayMode {
+                                    pop.anchor = Some(resp.rect);
+                                }
+                            },
+                        );
+
+                        settings_divider(ui);
+                        settings_row(
+                            ui,
+                            UiIcon::Play,
+                            accent.color(),
+                            "Preview Notification",
+                            "Send a test popup right now to check its position and style",
+                            |ui| {
+                                let (test_r, test_resp) =
+                                    ui.allocate_exact_size(Vec2::new(108.0, 28.0), Sense::click());
+                                ui.painter().rect_filled(
+                                    test_r,
+                                    Rounding::same(6.0),
+                                    if test_resp.hovered() { card_hover() } else { pill_bg() },
+                                );
+                                ui.painter().rect_stroke(
+                                    test_r,
+                                    Rounding::same(6.0),
+                                    Stroke::new(1.0_f32, border_col()),
+                                );
+                                ui.painter().text(
+                                    test_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    tr_ui("Test Overlay"),
+                                    FontId::proportional(12.0),
+                                    text_primary(),
+                                );
+                                if test_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    state.dispatch_ipc(IpcRequest::TestOverlayToast, now_secs);
+                                }
+                            },
+                        );
+
+                        let is_custom = state.snapshot.config.overlay.mode
+                            == rewind::config::OverlayMode::CustomOverlay;
+                        let ov_anim = ui.ctx().animate_bool_with_time(
+                            Id::new("overlay_custom_subrows_anim"),
+                            is_custom,
+                            0.22,
+                        );
+                        let ov_ease = 1.0 - (1.0 - ov_anim).powi(3);
+                        if ov_ease > 0.01 {
+                            let h_id = Id::new("overlay_custom_subrows_h");
+                            let full_h = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<f32>(h_id))
+                                .unwrap_or(280.0)
+                                .max(180.0);
+                            let clip_h = (full_h * ov_ease).max(1.0);
+                            let avail_w = ui.available_width();
+                            let outer = ui.allocate_rect(
+                                egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    Vec2::new(avail_w, clip_h),
+                                ),
+                                Sense::hover(),
+                            );
+                            let mut sub_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(egui::Rect::from_min_size(
+                                        outer.rect.min,
+                                        Vec2::new(avail_w, full_h + 120.0),
+                                    ))
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            sub_ui.set_clip_rect(outer.rect.intersect(ui.clip_rect()));
+                            sub_ui.multiply_opacity(ov_ease);
+                            let start_y = sub_ui.cursor().min.y;
+
+                            settings_divider(&mut sub_ui);
+                            let pos_label = match state.snapshot.config.overlay.position {
+                                rewind::config::OverlayPosition::TopLeft => "Top Left",
+                                rewind::config::OverlayPosition::TopRight => "Top Right",
+                                rewind::config::OverlayPosition::BottomLeft => "Bottom Left",
+                                rewind::config::OverlayPosition::BottomRight => "Bottom Right",
+                            };
+                            settings_row(
+                                &mut sub_ui,
+                                UiIcon::Monitor,
+                                accent.color(),
+                                "Screen Corner",
+                                "Choose which corner of your screen shows the popup",
+                                |ui| {
+                                    let resp = dropdown_pill(
+                                        ui,
+                                        pos_label,
+                                        None,
+                                        None,
+                                        state.active_popup == ActivePopup::SettingsOverlayPosition,
+                                        144.0,
+                                    );
+                                    if resp.clicked() {
+                                        state.toggle_popup(ActivePopup::SettingsOverlayPosition);
+                                        pop.toggled_this_frame = true;
+                                    }
+                                    if state.active_popup == ActivePopup::SettingsOverlayPosition {
+                                        pop.anchor = Some(resp.rect);
+                                    }
+                                },
+                            );
+
+                            settings_divider(&mut sub_ui);
+                            sub_ui.horizontal(|ui| {
+                                ui.add_space(44.0);
+                                ui.label(
+                                    RichText::new(tr_ui("Display Duration"))
+                                        .size(11.5)
+                                        .color(text_muted()),
+                                );
+                                ui.add_space(8.0);
+                                let slider_w = (ui.available_width() - 52.0).max(120.0);
+                                ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
+                                    let mut dur_ms = state.snapshot.config.overlay.duration_ms as f32;
+                                    if custom_slider(ui, "ov_dur_slider", &mut dur_ms, 500.0, 10000.0, accent.color()) {
+                                        state.snapshot.config.overlay.duration_ms =
+                                            ((dur_ms / 250.0).round() as u32 * 250).clamp(500, 10000);
+                                        cfg_changed = true;
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.1}s",
+                                            state.snapshot.config.overlay.duration_ms as f32 / 1000.0
+                                        ))
+                                        .size(12.0)
+                                        .color(text_primary()),
+                                    );
+                                });
+                            });
+
+                            settings_divider(&mut sub_ui);
+                            let op_pct_val = ((state.snapshot.config.overlay.opacity as f32 / 255.0) * 100.0).round() as u32;
+                            sub_ui.horizontal(|ui| {
+                                ui.add_space(44.0);
+                                ui.label(
+                                    RichText::new(tr_ui("Opacity"))
+                                        .size(11.5)
+                                        .color(text_muted()),
+                                );
+                                ui.add_space(8.0);
+                                let slider_w = (ui.available_width() - 52.0).max(120.0);
+                                ui.allocate_ui(Vec2::new(slider_w, 18.0), |ui| {
+                                    let mut op_pct = op_pct_val as f32;
+                                    if custom_slider(ui, "ov_opacity_slider", &mut op_pct, 40.0, 100.0, accent.color()) {
+                                        state.snapshot.config.overlay.opacity =
+                                            ((op_pct / 100.0) * 255.0).round().clamp(100.0, 255.0) as u8;
+                                        cfg_changed = true;
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{op_pct_val}%"))
+                                            .size(12.0)
+                                            .color(text_primary()),
+                                    );
+                                });
+                            });
+
+                            settings_divider(&mut sub_ui);
+                            settings_row(
+                                &mut sub_ui,
+                                UiIcon::Play,
+                                accent.color(),
+                                "Smooth Animation",
+                                "Smoothly animate the popup in and out",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "ov_animate_fade_switch",
+                                        &mut state.snapshot.config.overlay.animate_fade,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            settings_divider(&mut sub_ui);
+                            settings_row(
+                                &mut sub_ui,
+                                UiIcon::Check,
+                                accent.color(),
+                                "Hide from Recordings",
+                                "Keep the popup invisible in your recorded clips and streams",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "ov_exclude_capture_switch",
+                                        &mut state.snapshot.config.overlay.exclude_from_capture,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            let measured_h = (sub_ui.cursor().min.y - start_y).max(180.0);
+                            if (measured_h - full_h).abs() > 0.5 || ov_anim >= 0.999 {
+                                ui.ctx().data_mut(|d| d.insert_temp(h_id, measured_h));
+                            }
+                        }
+                    });
+
+                    ui.add_space(18.0);
+                }
+
+                if show_cat(
+                    SettingsCategory::Snipping,
+                    "snipping tool screenshot capture lossless png clipboard win+shift+s",
+                ) {
+                    settings_section_header(
+                        ui,
+                        "Snipping Tool",
+                        Some("On-demand lossless screenshot capture with zero background usage"),
+                    );
+                    settings_card(ui, |ui| {
+                        settings_row(
+                            ui,
+                            UiIcon::CropFrame,
+                            accent.color(),
+                            "Enable Snipping Tool",
+                            "Only runs when triggered by its hotkey or button; exits immediately after",
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if toggle_switch(
+                                    ui,
+                                    "snip_enabled_switch",
+                                    &mut state.snapshot.config.snip_enabled,
+                                    accent.color(),
+                                ) {
+                                    cfg_changed = true;
+                                }
+                                let on = state.snapshot.config.snip_enabled;
+                                ui.label(
+                                    RichText::new(if on { "ON" } else { "OFF" })
+                                        .font(ui_semibold(11.0))
+                                        .color(if on { text_primary() } else { text_muted() }),
+                                );
+                                if state.snapshot.config.snip_enabled {
+                                    let (btn_r, btn_resp) = ui.allocate_exact_size(
+                                        Vec2::new(82.0, 28.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        btn_r,
+                                        Rounding::same(6.0),
+                                        if btn_resp.hovered() { card_hover() } else { pill_bg() },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        btn_r,
+                                        Rounding::same(6.0),
+                                        Stroke::new(1.0_f32, border_col()),
+                                    );
+                                    ui.painter().text(
+                                        btn_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        tr_ui("Take Snip"),
+                                        FontId::proportional(12.0),
+                                        text_primary(),
+                                    );
+                                    if btn_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        state.dispatch_ipc(IpcRequest::LaunchSnip, now_secs);
+                                    }
+                                }
+                            },
+                        );
+
+                        let snip_anim = ui.ctx().animate_bool_with_time(
+                            Id::new("snip_subrows_anim"),
+                            state.snapshot.config.snip_enabled,
+                            0.22,
+                        );
+                        let snip_ease = 1.0 - (1.0 - snip_anim).powi(3);
+                        if snip_ease > 0.01 {
+                            let h_id = Id::new("snip_subrows_h");
+                            let full_h = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<f32>(h_id))
+                                .unwrap_or(210.0)
+                                .max(120.0);
+                            let clip_h = (full_h * snip_ease).max(1.0);
+                            let avail_w = ui.available_width();
+                            let outer = ui.allocate_rect(
+                                egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    Vec2::new(avail_w, clip_h),
+                                ),
+                                Sense::hover(),
+                            );
+                            let mut sub_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(egui::Rect::from_min_size(
+                                        outer.rect.min,
+                                        Vec2::new(avail_w, full_h + 120.0),
+                                    ))
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            sub_ui.set_clip_rect(outer.rect.intersect(ui.clip_rect()));
+                            sub_ui.multiply_opacity(snip_ease);
+
+                            let start_y = sub_ui.cursor().min.y;
+                            settings_divider(&mut sub_ui);
+                            settings_row(
+                                &mut sub_ui,
+                                UiIcon::Monitor,
+                                accent.color(),
+                                "Replace Windows Snip (Win+Shift+S)",
+                                "Disables Windows' built-in Win+Shift+S shortcut (sign out or restart Explorer once to apply)",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "snip_replace_win_shift_s_switch",
+                                        &mut state.snapshot.config.snip_replace_win_shift_s,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            let hk_anim = sub_ui.ctx().animate_bool_with_time(
+                                Id::new("snip_custom_hotkey_anim"),
+                                !state.snapshot.config.snip_replace_win_shift_s,
+                                0.22,
+                            );
+                            let hk_ease = 1.0 - (1.0 - hk_anim).powi(3);
+                            if hk_ease > 0.01 {
+                                let hk_h_id = Id::new("snip_custom_hotkey_h");
+                                let hk_full_h = sub_ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<f32>(hk_h_id))
+                                    .unwrap_or(62.0)
+                                    .max(44.0);
+                                let hk_clip_h = (hk_full_h * hk_ease).max(1.0);
+                                let hk_avail_w = sub_ui.available_width();
+                                let hk_outer = sub_ui.allocate_rect(
+                                    egui::Rect::from_min_size(
+                                        sub_ui.cursor().min,
+                                        Vec2::new(hk_avail_w, hk_clip_h),
+                                    ),
+                                    Sense::hover(),
+                                );
+                                let mut hk_ui = sub_ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(egui::Rect::from_min_size(
+                                            hk_outer.rect.min,
+                                            Vec2::new(hk_avail_w, hk_full_h + 30.0),
+                                        ))
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                hk_ui.set_clip_rect(hk_outer.rect.intersect(sub_ui.clip_rect()));
+                                hk_ui.multiply_opacity(hk_ease);
+                                let hk_start_y = hk_ui.cursor().min.y;
+                                settings_divider(&mut hk_ui);
+                                settings_row(
+                                    &mut hk_ui,
+                                    UiIcon::Keycap,
+                                    accent.color(),
+                                    "Snipping Hotkey",
+                                    "Custom shortcut to open the snipping overlay",
+                                    |ui| {
+                                        hotkey_pill_button(
+                                            ui,
+                                            &state.snapshot.config.snip_hotkey,
+                                            state.rebind_target == RebindTarget::Snip,
+                                            accent.color(),
+                                            || state.rebind_target = RebindTarget::Snip,
+                                        );
+                                    },
+                                );
+                                let measured_hk_h = (hk_ui.cursor().min.y - hk_start_y).max(44.0);
+                                if (measured_hk_h - hk_full_h).abs() > 0.5 || hk_anim >= 0.999 {
+                                    sub_ui
+                                        .ctx()
+                                        .data_mut(|d| d.insert_temp(hk_h_id, measured_hk_h));
+                                }
+                            }
+
+                            settings_divider(&mut sub_ui);
+                            settings_row(
+                                &mut sub_ui,
+                                UiIcon::Check,
+                                accent.color(),
+                                "Auto-Copy Lossless Image",
+                                "Copy pixel-exact PNG + DIB to clipboard when snipping",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "snip_auto_copy_switch",
+                                        &mut state.snapshot.config.snip_auto_copy,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            settings_divider(&mut sub_ui);
+                            settings_row(
+                                &mut sub_ui,
+                                UiIcon::Folder,
+                                accent.color(),
+                                "Auto-Save Lossless PNG",
+                                &format!(
+                                    "Save PNG to {}",
+                                    state.snapshot.config.effective_snip_folder().display()
+                                ),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if toggle_switch(
+                                        ui,
+                                        "snip_auto_save_switch",
+                                        &mut state.snapshot.config.snip_auto_save,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                    let (b_r, b_resp) = ui.allocate_exact_size(
+                                        Vec2::new(68.0, 28.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        b_r,
+                                        Rounding::same(6.0),
+                                        if b_resp.hovered() { card_hover() } else { pill_bg() },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        b_r,
+                                        Rounding::same(6.0),
+                                        Stroke::new(1.0_f32, border_col()),
+                                    );
+                                    ui.painter().text(
+                                        b_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        tr_ui("Browse"),
+                                        FontId::proportional(12.0),
+                                        text_primary(),
+                                    );
+                                    if b_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        if let Some(dir) = rewind::win_ffi::pick_folder_dialog(&state.snapshot.config.clips_folder) {
+                                            state.snapshot.config.snip_folder = dir;
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                },
+                            );
+
+                            let measured_h = (sub_ui.cursor().min.y - start_y).max(120.0);
+                            if (measured_h - full_h).abs() > 0.5 || snip_anim >= 0.999 {
+                                ui.ctx().data_mut(|d| d.insert_temp(h_id, measured_h));
+                            }
+                        }
                     });
 
                     ui.add_space(18.0);
@@ -8553,7 +9070,7 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Audio,
-                    "audio speaker microphone mic volume tracks device",
+                    "audio speaker microphone mic volume tracks device sound chime keybind bookmark replay mute",
                 ) {
                     let lang = state.snapshot.config.language;
                     settings_section_header(ui, rewind::i18n::tr(lang, "Audio"), None);
@@ -8850,6 +9367,182 @@ fn render_settings(
                         );
                     });
 
+                    ui.add_space(14.0);
+
+                    settings_section_header(
+                        ui,
+                        tr_ui("Keybind Sounds"),
+                        Some(tr_ui("Custom audio cues and independent volume per hotkey")),
+                    );
+                    settings_card(ui, |ui| {
+                        let ac = accent.color();
+                        settings_row(
+                            ui,
+                            UiIcon::Speaker,
+                            ac,
+                            "Custom Keybind Sounds",
+                            "Use custom audio files and per-hotkey volumes instead of default chimes",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let on = state.snapshot.config.custom_keybind_sounds_enabled;
+                                    ui.label(
+                                        RichText::new(if on { "ON" } else { "OFF" })
+                                            .font(ui_semibold(11.0))
+                                            .color(if on { text_primary() } else { text_muted() }),
+                                    );
+                                    if toggle_switch(
+                                        ui,
+                                        "custom_keybind_sounds_enabled_switch",
+                                        &mut state.snapshot.config.custom_keybind_sounds_enabled,
+                                        ac,
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                });
+                            },
+                        );
+                        ui.add_space(6.0);
+                        let custom_on = state.snapshot.config.custom_keybind_sounds_enabled;
+                        let master_vol = state.snapshot.config.custom_sound_master_volume;
+                        if volume_row(
+                            ui,
+                            "custom_sound_master_vol",
+                            &mut state.snapshot.config.custom_sound_master_volume,
+                            ac,
+                        ) {
+                            cfg_changed = true;
+                        }
+
+                        let custom_anim = ui.ctx().animate_bool_with_time(
+                            egui::Id::new("custom_keybind_sounds_anim"),
+                            custom_on,
+                            0.22,
+                        );
+                        if custom_anim > 0.005 {
+                            let ease = 1.0 - (1.0 - custom_anim).powi(3);
+                            let h_id = egui::Id::new("custom_keybind_sounds_subrows_h");
+                            let mut render_custom_rows = |ui: &mut egui::Ui| {
+                                settings_divider(ui);
+                                if custom_sound_row(
+                                    ui,
+                                    "custom_sound_clip",
+                                    "Save Clip",
+                                    &mut state.snapshot.config.custom_sound_clip,
+                                    &mut state.snapshot.config.custom_sound_clip_volume,
+                                    master_vol,
+                                    rewind::audio::SoundCueKind::Clip,
+                                    ac,
+                                ) {
+                                    cfg_changed = true;
+                                }
+                                settings_divider(ui);
+                                if custom_sound_row(
+                                    ui,
+                                    "custom_sound_record_start",
+                                    "Record Start",
+                                    &mut state.snapshot.config.custom_sound_record_start,
+                                    &mut state.snapshot.config.custom_sound_record_start_volume,
+                                    master_vol,
+                                    rewind::audio::SoundCueKind::RecordStart,
+                                    ac,
+                                ) {
+                                    cfg_changed = true;
+                                }
+                                settings_divider(ui);
+                                if custom_sound_row(
+                                    ui,
+                                    "custom_sound_record_stop",
+                                    "Record Stop",
+                                    &mut state.snapshot.config.custom_sound_record_stop,
+                                    &mut state.snapshot.config.custom_sound_record_stop_volume,
+                                    master_vol,
+                                    rewind::audio::SoundCueKind::RecordStop,
+                                    ac,
+                                ) {
+                                    cfg_changed = true;
+                                }
+                                settings_divider(ui);
+                                if custom_sound_row(
+                                    ui,
+                                    "custom_sound_mic_unmute",
+                                    "Microphone Unmute",
+                                    &mut state.snapshot.config.custom_sound_mic_unmute,
+                                    &mut state.snapshot.config.custom_sound_mic_unmute_volume,
+                                    master_vol,
+                                    rewind::audio::SoundCueKind::MicUnmute,
+                                    ac,
+                                ) {
+                                    cfg_changed = true;
+                                }
+                                settings_divider(ui);
+                                if custom_sound_row(
+                                    ui,
+                                    "custom_sound_mic_mute",
+                                    "Microphone Mute",
+                                    &mut state.snapshot.config.custom_sound_mic_mute,
+                                    &mut state.snapshot.config.custom_sound_mic_mute_volume,
+                                    master_vol,
+                                    rewind::audio::SoundCueKind::MicMute,
+                                    ac,
+                                ) {
+                                    cfg_changed = true;
+                                }
+                                settings_divider(ui);
+                                if custom_sound_row(
+                                    ui,
+                                    "custom_sound_bookmark",
+                                    "Add Bookmark",
+                                    &mut state.snapshot.config.custom_sound_bookmark,
+                                    &mut state.snapshot.config.custom_sound_bookmark_volume,
+                                    master_vol,
+                                    rewind::audio::SoundCueKind::Bookmark,
+                                    ac,
+                                ) {
+                                    cfg_changed = true;
+                                }
+                                settings_divider(ui);
+                                if custom_sound_row(
+                                    ui,
+                                    "custom_sound_replay",
+                                    "Toggle Instant Replay",
+                                    &mut state.snapshot.config.custom_sound_replay,
+                                    &mut state.snapshot.config.custom_sound_replay_volume,
+                                    master_vol,
+                                    rewind::audio::SoundCueKind::ToggleReplay,
+                                    ac,
+                                ) {
+                                    cfg_changed = true;
+                                }
+                            };
+
+                            if custom_anim >= 0.999 {
+                                let ir = ui.vertical(|ui| {
+                                    render_custom_rows(ui);
+                                });
+                                ui.ctx()
+                                    .data_mut(|d| d.insert_temp(h_id, ir.response.rect.height()));
+                            } else {
+                                let full_h =
+                                    ui.ctx().data(|d| d.get_temp::<f32>(h_id)).unwrap_or(580.0);
+                                let cur_h = (full_h * ease).max(1.0);
+                                let avail_w = ui.available_width();
+                                let (anim_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(avail_w, cur_h), Sense::hover());
+                                ui.allocate_new_ui(
+                                    egui::UiBuilder::new().max_rect(anim_rect),
+                                    |ui| {
+                                        ui.set_clip_rect(anim_rect);
+                                        ui.set_opacity(ease);
+                                        ui.vertical(|ui| {
+                                            render_custom_rows(ui);
+                                        });
+                                    },
+                                );
+                            }
+                        }
+                    });
+
                     ui.add_space(18.0);
                 }
 
@@ -8911,6 +9604,16 @@ fn render_settings(
                             state.rebind_target == RebindTarget::ToggleReplay,
                             accent.color(),
                             || state.rebind_target = RebindTarget::ToggleReplay,
+                        );
+                        settings_divider(ui);
+                        hotkey_row(
+                            ui,
+                            "Snipping Tool",
+                            "Launch lossless on-demand screenshot overlay",
+                            &state.snapshot.config.snip_hotkey,
+                            state.rebind_target == RebindTarget::Snip,
+                            accent.color(),
+                            || state.rebind_target = RebindTarget::Snip,
                         );
                     });
 
@@ -9862,6 +10565,8 @@ fn render_active_popover(
         | ActivePopup::SettingsMusicApp => (240.0, true),
         ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
         ActivePopup::SettingsLanguage => (184.0, true),
+        ActivePopup::SettingsOverlayMode => (196.0, true),
+        ActivePopup::SettingsOverlayPosition => (154.0, true),
         ActivePopup::None => return None,
     };
 
@@ -10786,6 +11491,45 @@ fn render_active_popover(
                                 }
                             }
                         }
+                        ActivePopup::SettingsOverlayMode => {
+                            for (mode, lbl) in [
+                                (rewind::config::OverlayMode::CustomOverlay, "Overlay"),
+                                (rewind::config::OverlayMode::NativeToast, "Windows Notifications"),
+                                (rewind::config::OverlayMode::Disabled, "Off"),
+                            ] {
+                                if popover_check_item(
+                                    ui,
+                                    lbl,
+                                    None,
+                                    state.snapshot.config.overlay.mode == mode,
+                                    accent,
+                                ) {
+                                    state.snapshot.config.overlay.mode = mode;
+                                    state.push_config_update(now_secs);
+                                    state.active_popup = ActivePopup::None;
+                                }
+                            }
+                        }
+                        ActivePopup::SettingsOverlayPosition => {
+                            for (pos, lbl) in [
+                                (rewind::config::OverlayPosition::TopLeft, "Top Left"),
+                                (rewind::config::OverlayPosition::TopRight, "Top Right"),
+                                (rewind::config::OverlayPosition::BottomLeft, "Bottom Left"),
+                                (rewind::config::OverlayPosition::BottomRight, "Bottom Right"),
+                            ] {
+                                if popover_check_item(
+                                    ui,
+                                    lbl,
+                                    None,
+                                    state.snapshot.config.overlay.position == pos,
+                                    accent,
+                                ) {
+                                    state.snapshot.config.overlay.position = pos;
+                                    state.push_config_update(now_secs);
+                                    state.active_popup = ActivePopup::None;
+                                }
+                            }
+                        }
                         ActivePopup::SettingsClipLength => {
                             for len in ClipLength::ALL {
                                 if popover_check_item(
@@ -11361,7 +12105,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 TextureOptions::LINEAR,
             );
             state.hover_preview_cache.retain(|(b, _)| *b != bucket);
-            if state.hover_preview_cache.len() >= 64 {
+            if state.hover_preview_cache.len() >= 16 {
                 state.hover_preview_cache.pop_front();
             }
             state.hover_preview_cache.push_back((bucket, tex));
@@ -17188,6 +17932,134 @@ fn settings_row(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn custom_sound_row(
+    ui: &mut Ui,
+    id_salt: &str,
+    title: &str,
+    path: &mut String,
+    volume_pct: &mut u32,
+    master_volume_pct: u32,
+    kind: rewind::audio::SoundCueKind,
+    accent: Color32,
+) -> bool {
+    let mut changed = false;
+    let trimmed = path.trim();
+    let has_custom = !trimmed.is_empty();
+    let sub = if !has_custom {
+        tr_ui("Default chime").to_owned()
+    } else {
+        let name = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(trimmed);
+        truncate_text(name, 36)
+    };
+    let medal = is_medal_theme();
+    let btn_h = if medal { 32.0 } else { 28.0 };
+    let r_rad = if medal { 6.0 } else { 7.0 };
+    let gap = 6.0_f32;
+    let total_ctrl_w = 198.0_f32;
+    let browse_w = if has_custom {
+        total_ctrl_w - btn_h * 2.0 - gap * 2.0
+    } else {
+        total_ctrl_w - btn_h - gap
+    };
+
+    settings_row(ui, UiIcon::Speaker, text_muted(), title, &sub, |ui| {
+        ui.push_id(id_salt, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let paint_ctrl = |ui: &mut Ui, w: f32| -> (Rect, Response) {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::click());
+                    if medal {
+                        let fill = if resp.hovered() {
+                            Color32::from_rgb(0x24, 0x24, 0x28)
+                        } else {
+                            Color32::from_rgb(0x18, 0x18, 0x1B)
+                        };
+                        let border = if resp.hovered() {
+                            Color32::from_rgb(0x46, 0x46, 0x4C)
+                        } else {
+                            Color32::from_rgb(0x2E, 0x2E, 0x32)
+                        };
+                        ui.painter().rect_filled(rect, Rounding::same(r_rad), fill);
+                        ui.painter().rect_stroke(
+                            rect,
+                            Rounding::same(r_rad),
+                            Stroke::new(1.0_f32, border),
+                        );
+                    } else {
+                        paint_swept_pill_box(ui.painter(), rect, r_rad, resp.hovered(), false);
+                    }
+                    (rect, resp)
+                };
+
+                let (prev_r, prev_resp) = paint_ctrl(ui, btn_h);
+                paint_icon(
+                    ui.painter(),
+                    prev_r.shrink(9.0),
+                    UiIcon::Play,
+                    if medal { Color32::WHITE } else { text_primary() },
+                );
+                if prev_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tr_ui("Preview sound"))
+                    .clicked()
+                {
+                    let eff = ((*volume_pct).min(100) * master_volume_pct.min(100) + 50) / 100;
+                    rewind::audio::play_sound_cue(kind, path, eff);
+                }
+
+                let browse_lbl = tr_ui("Browse...");
+                let (br_r, br_resp) = paint_ctrl(ui, browse_w);
+                ui.painter().text(
+                    br_r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    browse_lbl,
+                    if medal { medal_semibold(12.0) } else { FontId::proportional(12.0) },
+                    if medal { Color32::WHITE } else { text_primary() },
+                );
+                if br_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if let Some(chosen) = pick_audio_file_dialog() {
+                        *path = chosen;
+                        changed = true;
+                        let eff = ((*volume_pct).min(100) * master_volume_pct.min(100) + 50) / 100;
+                        rewind::audio::play_sound_cue(kind, path, eff);
+                    }
+                }
+
+                if has_custom {
+                    let (rst_r, rst_resp) = paint_ctrl(ui, btn_h);
+                    paint_icon(
+                        ui.painter(),
+                        rst_r.shrink(9.0),
+                        UiIcon::Close,
+                        text_muted(),
+                    );
+                    if rst_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(tr_ui("Reset to default chime"))
+                        .clicked()
+                    {
+                        path.clear();
+                        changed = true;
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(6.0);
+    let vol_id = format!("{id_salt}_vol");
+    if volume_row(ui, &vol_id, volume_pct, accent) {
+        changed = true;
+    }
+    changed
+}
+
 fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -17209,6 +18081,62 @@ fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> boo
     changed
 }
 
+fn hotkey_pill_button(
+    ui: &mut Ui,
+    keycap: &str,
+    rebinding: bool,
+    accent: Color32,
+    on_click: impl FnOnce(),
+) {
+    let is_disabled = keycap.trim().is_empty() || keycap.eq_ignore_ascii_case("None");
+    let display_owned = if rebinding || is_disabled {
+        String::new()
+    } else {
+        rewind::win_ffi::hotkey_display_label(keycap)
+    };
+    let label = if rebinding {
+        tr_ui("Press key...")
+    } else if is_disabled {
+        tr_ui("None")
+    } else {
+        &display_owned
+    };
+    let key_tw = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_semibold(12.0), text_primary())
+        .size()
+        .x;
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new((key_tw + 24.0).max(98.0), 30.0), Sense::click());
+    let bg = if rebinding {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 35)
+    } else if resp.hovered() {
+        card_hover()
+    } else {
+        pill_bg()
+    };
+    let border = if rebinding { accent } else { border_bright() };
+    ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0_f32, border));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        ui_semibold(12.0),
+        if rebinding {
+            accent
+        } else if is_disabled {
+            text_muted()
+        } else {
+            text_primary()
+        },
+    );
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        on_click();
+    }
+}
+
 fn hotkey_row(
     ui: &mut Ui,
     title: &str,
@@ -17227,56 +18155,7 @@ fn hotkey_row(
             ui.label(RichText::new(subtitle).size(12.0).color(text_muted()));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let is_disabled = keycap.trim().is_empty() || keycap.eq_ignore_ascii_case("None");
-            let display_owned = if rebinding || is_disabled {
-                String::new()
-            } else {
-                rewind::win_ffi::hotkey_display_label(keycap)
-            };
-            let label = if rebinding {
-                tr_ui("Press key...")
-            } else if is_disabled {
-                tr_ui("None")
-            } else {
-                &display_owned
-            };
-            let key_tw = ui
-                .painter()
-                .layout_no_wrap(label.to_owned(), ui_semibold(12.0), text_primary())
-                .size()
-                .x;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new((key_tw + 24.0).max(98.0), 30.0), Sense::click());
-            let bg = if rebinding {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 35)
-            } else if resp.hovered() {
-                card_hover()
-            } else {
-                pill_bg()
-            };
-            let border = if rebinding {
-                accent
-            } else {
-                border_bright()
-            };
-            ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
-            ui.painter()
-                .rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0_f32, border));
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                ui_semibold(12.0),
-                if rebinding {
-                    accent
-                } else if is_disabled {
-                    text_muted()
-                } else {
-                    text_primary()
-                },
-            );
-            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                on_click();
-            }
+            hotkey_pill_button(ui, keycap, rebinding, accent, on_click);
         });
     });
 }
@@ -17806,7 +18685,12 @@ fn custom_slider_ex(
 
         let _ = resp.clone().on_hover_cursor(CursorIcon::PointingHand);
 
-        if thumb_base_r > 0.5 && id_salt != "player_scrub" && id_salt != "player_scrub_slider" {
+        if thumb_base_r > 0.5
+            && !matches!(
+                id_salt,
+                "player_scrub" | "player_scrub_slider" | "ov_dur_slider" | "ov_opacity_slider"
+            )
+        {
             let vel_id = Id::new(("slider_vel", id_salt));
             let (prev_x, prev_tilt) = ui
                 .ctx()
@@ -21064,6 +21948,16 @@ fn render_onboarding_step_body(
                                                 state.rebind_target == RebindTarget::ToggleReplay,
                                                 ac,
                                                 || state.rebind_target = RebindTarget::ToggleReplay,
+                                            );
+                                            settings_divider(ui);
+                                            hotkey_row(
+                                                ui,
+                                                "Snipping Tool",
+                                                "Launch lossless on-demand screenshot overlay",
+                                                &state.snapshot.config.snip_hotkey,
+                                                state.rebind_target == RebindTarget::Snip,
+                                                ac,
+                                                || state.rebind_target = RebindTarget::Snip,
                                             );
                                         });
                                     });

@@ -122,6 +122,8 @@ pub enum IpcRequest {
     ScanExternalClips,
     ReprobeEncoder,
     ImportExternalClips { folders: Vec<String>, move_files: bool },
+    LaunchSnip,
+    TestOverlayToast,
     ShutdownDaemon,
 }
 

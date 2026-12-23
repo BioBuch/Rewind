@@ -9,15 +9,19 @@ fn main() {
 
     let ui_src = dist_dir.join("rewind.exe");
     let daemon_src = dist_dir.join("rewind-daemon.exe");
+    let snip_src = dist_dir.join("rewind-snip.exe");
 
     let ui_dst = out_dir.join("rewind.exe.lzms");
     let daemon_dst = out_dir.join("rewind-daemon.exe.lzms");
+    let snip_dst = out_dir.join("rewind-snip.exe.lzms");
 
     compress_or_empty(&ui_src, &ui_dst);
     compress_or_empty(&daemon_src, &daemon_dst);
+    compress_or_empty(&snip_src, &snip_dst);
 
     println!("cargo:rerun-if-changed=dist/rewind.exe");
     println!("cargo:rerun-if-changed=dist/rewind-daemon.exe");
+    println!("cargo:rerun-if-changed=dist/rewind-snip.exe");
 
     embed_windows_metadata(&out_dir);
 }

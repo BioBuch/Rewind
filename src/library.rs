@@ -160,13 +160,80 @@ impl ClipLibrary {
         auto_clip: bool,
         event_label: Option<&str>,
     ) -> Result<ClipRecord, String> {
+        self.register_clip_with_meta_inner(
+            file_path,
+            clips_root,
+            title,
+            game,
+            duration_secs,
+            width,
+            height,
+            fps,
+            codec,
+            created_at_unix,
+            auto_clip,
+            event_label,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_clip_with_meta_fast(
+        &self,
+        file_path: &Path,
+        clips_root: &Path,
+        title: &str,
+        game: &str,
+        duration_secs: f32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: &str,
+        created_at_unix: i64,
+        auto_clip: bool,
+        event_label: Option<&str>,
+    ) -> Result<ClipRecord, String> {
+        self.register_clip_with_meta_inner(
+            file_path,
+            clips_root,
+            title,
+            game,
+            duration_secs,
+            width,
+            height,
+            fps,
+            codec,
+            created_at_unix,
+            auto_clip,
+            event_label,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_clip_with_meta_inner(
+        &self,
+        file_path: &Path,
+        clips_root: &Path,
+        title: &str,
+        game: &str,
+        duration_secs: f32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: &str,
+        created_at_unix: i64,
+        auto_clip: bool,
+        event_label: Option<&str>,
+        generate_thumb_sync: bool,
+    ) -> Result<ClipRecord, String> {
         let size_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
         let thumb_path = thumb_path_for(clips_root, file_path);
         if let Some(parent) = thumb_path.parent() {
             let _ = fs::create_dir_all(parent);
             crate::win_ffi::hide_path(parent);
         }
-        if !thumb_path.exists() {
+        if generate_thumb_sync && !thumb_path.exists() {
             let seek = (duration_secs * 0.15).min(0.5);
             let _ = extract_mp4_thumbnail_jpg(file_path, &thumb_path, seek);
         }
@@ -217,6 +284,16 @@ impl ClipLibrary {
 
         self.get_by_path(&fp_str)?
             .ok_or_else(|| "Failed to retrieve inserted clip".to_owned())
+    }
+
+    pub fn set_clip_thumb_path(&self, clip_id: i64, thumb_path: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE clips SET thumb_path = ?1 WHERE id = ?2",
+                params![thumb_path, clip_id],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("update clip thumb: {e}"))
     }
 
     pub fn prune_missing_clips(&self, clips_root: &Path) -> Result<usize, String> {

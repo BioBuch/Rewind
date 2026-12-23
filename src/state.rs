@@ -135,6 +135,8 @@ pub enum ActivePopup {
     SettingsCustomGameApp,
     SettingsIgnoredGameApp,
     SettingsLanguage,
+    SettingsOverlayMode,
+    SettingsOverlayPosition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +147,7 @@ pub enum RebindTarget {
     AddBookmark,
     ToggleRecording,
     ToggleReplay,
+    Snip,
 }
 
 #[derive(Debug, Clone)]
@@ -160,7 +163,9 @@ pub struct GameDeckSummary {
 pub enum SettingsCategory {
     Capture,
     Clipping,
+    Snipping,
     AutoClipping,
+    Overlay,
     Audio,
     Hotkeys,
     Games,
@@ -172,10 +177,12 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Capture,
         Self::Clipping,
+        Self::Snipping,
         Self::AutoClipping,
+        Self::Overlay,
         Self::Audio,
         Self::Hotkeys,
         Self::Games,
@@ -190,7 +197,9 @@ impl SettingsCategory {
         match self {
             Self::Capture => "Capture & Quality",
             Self::Clipping => "Clipping",
+            Self::Snipping => "Snipping Tool",
             Self::AutoClipping => "Auto Clipping",
+            Self::Overlay => "Overlay",
             Self::Audio => "Audio",
             Self::Hotkeys => "Hotkeys",
             Self::Games => "Game Detection",
@@ -259,8 +268,8 @@ fn decode_background_image(path: &Path, blur: u32) -> Option<(ColorImage, [u8; 3
                 .to_rgba8();
             let (accent_rgb, ambient) = extract_vibrant_accent_and_tint(&sample_rgba);
             let display_rgba = if blur == 0 {
-                if dyn_img.width() > 1600 || dyn_img.height() > 900 {
-                    dyn_img.resize(1600, 900, FilterType::Triangle).to_rgba8()
+                if dyn_img.width() > 1280 || dyn_img.height() > 720 {
+                    dyn_img.resize(1280, 720, FilterType::Triangle).to_rgba8()
                 } else {
                     dyn_img.to_rgba8()
                 }
@@ -307,7 +316,7 @@ fn enqueue_thumb_decode(path: String, tx: mpsc::Sender<(String, Option<ColorImag
                 let Some((path_owned, reply_tx)) = job else {
                     break;
                 };
-                let img = load_color_image_from_disk(Path::new(&path_owned));
+                let img = load_color_image_from_disk(Path::new(&path_owned), 640, 360);
                 let _ = reply_tx.send((path_owned, img));
             });
         }
@@ -353,7 +362,11 @@ fn enqueue_game_art_fetch(
                     GameArtKind::Icon => fetch_and_cache_game_icon(&name_owned, &key),
                     GameArtKind::Cover => fetch_and_cache_game_cover(&name_owned, &key),
                 };
-                let img_opt = path_opt.and_then(|p| load_color_image_from_disk(&p));
+                let (max_w, max_h) = match kind {
+                    GameArtKind::Icon => (128, 128),
+                    GameArtKind::Cover => (360, 540),
+                };
+                let img_opt = path_opt.and_then(|p| load_color_image_from_disk(&p, max_w, max_h));
                 let _ = reply_tx.send((name_owned, img_opt));
             });
         }
@@ -512,6 +525,8 @@ pub struct RewindUiState {
 
     pub last_seen_flash_counter: u64,
     pub clip_flash_start: Option<f64>,
+    pub clip_updated_signal: Arc<AtomicBool>,
+    clip_watcher_started: bool,
     pub status_banner: Option<(String, f64)>,
 
     pub update_status: UpdateStatus,
@@ -696,7 +711,7 @@ impl RewindUiState {
             last_player_frame: None,
             hover_preview: None,
             hover_preview_path: None,
-            hover_preview_cache: VecDeque::with_capacity(40),
+            hover_preview_cache: VecDeque::with_capacity(16),
             hover_preview_bucket: None,
             hover_preview_requested_at: 0.0,
             card_hover_id: None,
@@ -782,6 +797,8 @@ impl RewindUiState {
 
             last_seen_flash_counter,
             clip_flash_start: None,
+            clip_updated_signal: Arc::new(AtomicBool::new(false)),
+            clip_watcher_started: false,
             status_banner: None,
             update_status: UpdateStatus::Idle,
             manual_update_check: false,
@@ -848,7 +865,7 @@ impl RewindUiState {
         }
     }
 
-    pub fn dispatch_ipc(&mut self, req: IpcRequest, now_secs: f64) {
+    pub fn dispatch_ipc(&mut self, req: IpcRequest, _now_secs: f64) {
         match &req {
             IpcRequest::SetReplay(on) => {
                 self.snapshot.replay_on = *on;
@@ -884,9 +901,7 @@ impl RewindUiState {
                 self.snapshot.clips.retain(|c| c.id != *id);
                 self.snapshot.pending_undo_clip_id = Some(*id);
             }
-            IpcRequest::SaveClipNow => {
-                self.clip_flash_start = Some(now_secs);
-            }
+            IpcRequest::SaveClipNow => {}
             IpcRequest::ToggleRecording => {
                 self.snapshot.recording_active = !self.snapshot.recording_active;
                 if !self.snapshot.recording_active {
@@ -978,7 +993,7 @@ impl RewindUiState {
             let tex = img_opt.map(|img| {
                 ctx.load_texture(thumb_path.as_str(), img, TextureOptions::LINEAR)
             });
-            if self.thumb_cache.len() >= 96 && !self.thumb_cache.contains_key(&thumb_path) {
+            if self.thumb_cache.len() >= 48 && !self.thumb_cache.contains_key(&thumb_path) {
                 while let Some(oldest) = self.thumb_lru.pop_front() {
                     if self.thumb_cache.remove(&oldest).is_some() {
                         break;
@@ -1001,7 +1016,7 @@ impl RewindUiState {
             let tex = img_opt.map(|img| {
                 ctx.load_texture(format!("game_icon_{game_name}"), img, TextureOptions::LINEAR)
             });
-            if self.game_icon_cache.len() >= 64 && !self.game_icon_cache.contains_key(&game_name) {
+            if self.game_icon_cache.len() >= 32 && !self.game_icon_cache.contains_key(&game_name) {
                 if let Some(old_k) = self.game_icon_cache.keys().next().cloned() {
                     self.game_icon_cache.remove(&old_k);
                     self.game_icon_padded.remove(&old_k);
@@ -1019,7 +1034,7 @@ impl RewindUiState {
                     TextureOptions::LINEAR,
                 )
             });
-            if self.game_cover_cache.len() >= 64 && !self.game_cover_cache.contains_key(&game_name) {
+            if self.game_cover_cache.len() >= 24 && !self.game_cover_cache.contains_key(&game_name) {
                 if let Some(old_k) = self.game_cover_cache.keys().next().cloned() {
                     self.game_cover_cache.remove(&old_k);
                 }
@@ -1205,9 +1220,28 @@ impl RewindUiState {
         } else {
             1.0
         };
-        if now_secs - self.last_poll_secs >= poll_interval
+        if !self.clip_watcher_started {
+            self.clip_watcher_started = true;
+            let sig = Arc::clone(&self.clip_updated_signal);
+            let ctx_w = ctx.clone();
+            std::thread::Builder::new()
+                .name("rewind-clip-watcher".to_owned())
+                .spawn(move || {
+                    let evt = rewind::win_ffi::open_or_create_clip_updated_event().unwrap_or(0);
+                    loop {
+                        if rewind::win_ffi::wait_clip_updated_event(evt, 5_000) {
+                            sig.store(true, Ordering::Release);
+                            ctx_w.request_repaint();
+                        }
+                    }
+                })
+                .ok();
+        }
+        let want_clip_refresh = self.clip_updated_signal.load(Ordering::Acquire);
+        if (want_clip_refresh || now_secs - self.last_poll_secs >= poll_interval)
             && !self.snapshot_inflight.swap(true, Ordering::AcqRel)
         {
+            self.clip_updated_signal.store(false, Ordering::Release);
             self.last_poll_secs = now_secs;
             self.send_async(IpcRequest::GetSnapshot);
         }
@@ -1467,6 +1501,10 @@ impl RewindUiState {
         self.active_popup = ActivePopup::None;
         self.recorder_mic_dropdown_open = false;
         if self.active_tab != tab {
+            if !self.recorder_monitor_thumbs.is_empty() {
+                self.recorder_monitor_thumbs.clear();
+                self.recorder_monitor_thumbs.shrink_to_fit();
+            }
             self.history.truncate(self.history_idx + 1);
             self.history.push(tab);
             self.history_idx = self.history.len() - 1;
@@ -1733,8 +1771,16 @@ impl RewindUiState {
         self.player_warmup_zc = None;
         self.player_last_target_dims = (0, 0);
         self.hover_preview_cache.clear();
+        self.hover_preview_cache.shrink_to_fit();
         self.hover_preview_bucket = None;
         self.hover_preview_path = None;
+        self.filmstrip_clip = None;
+        self.filmstrip_path = None;
+        self.filmstrip_rx = None;
+        self.filmstrip_tex.clear();
+        self.filmstrip_tex.shrink_to_fit();
+        self.player_ambient_tex = None;
+        self.player_ambient_seq = 0;
         if let Some(old_hp) = self.hover_preview.take() {
             std::thread::spawn(move || drop(old_hp));
         }
@@ -2191,7 +2237,7 @@ impl RewindUiState {
             let tx = self.game_icon_tx.clone();
             let name = game_name.to_owned();
             std::thread::spawn(move || {
-                let img = load_color_image_from_disk(&disk_path);
+                let img = load_color_image_from_disk(&disk_path, 128, 128);
                 let _ = tx.send((name, img));
             });
             return None;
@@ -2231,7 +2277,7 @@ impl RewindUiState {
             let tx = self.game_cover_tx.clone();
             let name = game_name.to_owned();
             std::thread::spawn(move || {
-                let img = load_color_image_from_disk(&disk_path);
+                let img = load_color_image_from_disk(&disk_path, 360, 540);
                 let _ = tx.send((name, img));
             });
             return None;
@@ -2285,6 +2331,7 @@ impl RewindUiState {
             RebindTarget::AddBookmark => self.snapshot.config.hotkey_add_bookmark = combo,
             RebindTarget::ToggleRecording => self.snapshot.config.hotkey_toggle_recording = combo,
             RebindTarget::ToggleReplay => self.snapshot.config.hotkey_toggle_replay = combo,
+            RebindTarget::Snip => self.snapshot.config.snip_hotkey = combo,
             RebindTarget::None => return,
         }
         self.rebind_target = RebindTarget::None;
@@ -2309,13 +2356,13 @@ impl RewindUiState {
     }
 }
 
-fn load_color_image_from_disk(path: &Path) -> Option<ColorImage> {
+fn load_color_image_from_disk(path: &Path, max_w: u32, max_h: u32) -> Option<ColorImage> {
     if !path.exists() {
         return None;
     }
     let mut dyn_img = image::open(path).ok()?;
-    if dyn_img.width() > 2560 || dyn_img.height() > 1440 {
-        dyn_img = dyn_img.resize(2560, 1440, FilterType::Triangle);
+    if dyn_img.width() > max_w || dyn_img.height() > max_h {
+        dyn_img = dyn_img.resize(max_w, max_h, FilterType::Triangle);
     }
     let rgba = dyn_img.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -2505,5 +2552,20 @@ mod medal_state_tests {
             .status_banner
             .as_ref()
             .is_some_and(|(msg, _)| msg.contains("Too long to encode")));
+    }
+
+    #[test]
+    fn save_clip_now_does_not_trigger_flash_until_snapshot_counter_advances() {
+        let mut st = RewindUiState::from_initial_snapshot(false, empty_snapshot(), false);
+        assert!(st.clip_flash_start.is_none());
+        st.dispatch_ipc(IpcRequest::SaveClipNow, 12.5);
+        assert!(
+            st.clip_flash_start.is_none(),
+            "SaveClipNow must not flash before daemon confirms save"
+        );
+        let mut snap = empty_snapshot();
+        snap.clip_flash_counter = 1;
+        st.apply_snapshot(snap, 13.0);
+        assert_eq!(st.clip_flash_start, Some(13.0));
     }
 }

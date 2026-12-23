@@ -22,7 +22,7 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyNameTextW, MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL,
     VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F13,
     VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23,
     VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT,
@@ -135,7 +135,13 @@ pub fn trim_working_set() {
     }
 }
 
-pub fn current_process_ram_mb() -> f32 {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessMemoryStats {
+    pub working_set_mb: f32,
+    pub commit_mb: f32,
+}
+
+pub fn current_process_memory_stats() -> ProcessMemoryStats {
     let mut pmc = ProcessMemoryCounters {
         cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
         page_fault_count: 0,
@@ -148,20 +154,32 @@ pub fn current_process_ram_mb() -> f32 {
         pagefile_usage: 0,
         peak_pagefile_usage: 0,
     };
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb)
-    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
     if ok != 0 {
-        pmc.working_set_size as f32 / (1024.0 * 1024.0)
+        ProcessMemoryStats {
+            working_set_mb: pmc.working_set_size as f32 / (1024.0 * 1024.0),
+            commit_mb: pmc.pagefile_usage as f32 / (1024.0 * 1024.0),
+        }
     } else {
-        0.0
+        ProcessMemoryStats::default()
     }
+}
+
+pub fn current_process_ram_mb() -> f32 {
+    current_process_memory_stats().working_set_mb
+}
+
+#[derive(Clone, Copy)]
+enum DialogFilter {
+    None,
+    Exe,
+    Audio,
 }
 
 fn pick_path_dialog(
     pick_folder: bool,
     title_str: &str,
-    exe_filter: bool,
+    filter: DialogFilter,
 ) -> Option<String> {
     unsafe {
         let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -174,23 +192,30 @@ fn pick_path_dialog(
                 opts |= FOS_PICKFOLDERS;
             }
             dialog.SetOptions(opts)?;
-            if exe_filter && !pick_folder {
-                let n1 = to_wide_null("Executable Files (*.exe)");
-                let p1 = to_wide_null("*.exe");
-                let n2 = to_wide_null("All Files (*.*)");
-                let p2 = to_wide_null("*.*");
-                let specs = [
-                    COMDLG_FILTERSPEC {
-                        pszName: PCWSTR(n1.as_ptr()),
-                        pszSpec: PCWSTR(p1.as_ptr()),
-                    },
-                    COMDLG_FILTERSPEC {
-                        pszName: PCWSTR(n2.as_ptr()),
-                        pszSpec: PCWSTR(p2.as_ptr()),
-                    },
-                ];
-                let _ = dialog.SetFileTypes(&specs);
-                let _ = dialog.SetFileTypeIndex(1);
+            if !pick_folder {
+                let pair = match filter {
+                    DialogFilter::Exe => Some(("Executable Files (*.exe)", "*.exe")),
+                    DialogFilter::Audio => Some(("Audio Files (*.wav;*.mp3;*.ogg;*.flac)", "*.wav;*.mp3;*.ogg;*.flac")),
+                    DialogFilter::None => None,
+                };
+                if let Some((label, pat)) = pair {
+                    let n1 = to_wide_null(label);
+                    let p1 = to_wide_null(pat);
+                    let n2 = to_wide_null("All Files (*.*)");
+                    let p2 = to_wide_null("*.*");
+                    let specs = [
+                        COMDLG_FILTERSPEC {
+                            pszName: PCWSTR(n1.as_ptr()),
+                            pszSpec: PCWSTR(p1.as_ptr()),
+                        },
+                        COMDLG_FILTERSPEC {
+                            pszName: PCWSTR(n2.as_ptr()),
+                            pszSpec: PCWSTR(p2.as_ptr()),
+                        },
+                    ];
+                    let _ = dialog.SetFileTypes(&specs);
+                    let _ = dialog.SetFileTypeIndex(1);
+                }
             }
             let title = to_wide_null(title_str);
             dialog.SetTitle(PCWSTR(title.as_ptr()))?;
@@ -425,23 +450,27 @@ pub fn set_active_window_icons_rgba(
 }
 
 pub fn pick_folder_dialog(_initial_dir: &str) -> Option<String> {
-    pick_path_dialog(true, "Select Rewind Clips Folder", false)
+    pick_path_dialog(true, "Select Rewind Clips Folder", DialogFilter::None)
 }
 
 pub fn pick_export_folder_dialog() -> Option<String> {
-    pick_path_dialog(true, "Export Selected Clips To Folder", false)
+    pick_path_dialog(true, "Export Selected Clips To Folder", DialogFilter::None)
 }
 
 pub fn pick_install_folder_dialog() -> Option<String> {
-    pick_path_dialog(true, "Select Rewind Install Folder", false)
+    pick_path_dialog(true, "Select Rewind Install Folder", DialogFilter::None)
 }
 
 pub fn pick_image_file_dialog() -> Option<String> {
-    pick_path_dialog(false, "Select Background Image (PNG / JPG)", false)
+    pick_path_dialog(false, "Select Background Image (PNG / JPG)", DialogFilter::None)
 }
 
 pub fn pick_exe_file_dialog() -> Option<String> {
-    pick_path_dialog(false, "Select Game Executable (.exe)", true)
+    pick_path_dialog(false, "Select Game Executable (.exe)", DialogFilter::Exe)
+}
+
+pub fn pick_audio_file_dialog() -> Option<String> {
+    pick_path_dialog(false, "Select Custom Keybind Sound", DialogFilter::Audio)
 }
 
 pub fn reveal_in_explorer(file_path: &str) -> bool {
@@ -510,6 +539,7 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<(u32, u32)> {
             "CTRL" | "CONTROL" => mods |= MOD_CONTROL.0,
             "ALT" => mods |= MOD_ALT.0,
             "SHIFT" => mods |= MOD_SHIFT.0,
+            "WIN" | "SUPER" | "LWIN" | "RWIN" => mods |= MOD_WIN.0,
             other => main_vk = Some(parse_vk(other)?),
         }
     }
@@ -770,6 +800,128 @@ pub fn copy_file_to_clipboard(file_path: &str) -> bool {
         }
         let _ = CloseClipboard();
         ok
+    }
+}
+
+unsafe fn alloc_hglobal_bytes(data: &[u8]) -> Option<windows::Win32::Foundation::HGLOBAL> {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len()).ok()?;
+    let ptr = GlobalLock(hmem) as *mut u8;
+    if ptr.is_null() {
+        let _ = windows::Win32::Foundation::GlobalFree(hmem);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    let _ = GlobalUnlock(hmem);
+    Some(hmem)
+}
+
+/// Copies a lossless image to the Windows clipboard using both the registered
+/// `PNG` format (for alpha-preserving apps like Discord/browsers) and `CF_DIB`
+/// (32-bit bottom-up BI_RGB fallback for legacy apps).
+pub fn copy_lossless_image_to_clipboard(dib_bytes: &[u8], png_bytes: &[u8]) -> bool {
+    if dib_bytes.is_empty() && png_bytes.is_empty() {
+        return false;
+    }
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let mut any_ok = false;
+
+        if !png_bytes.is_empty() {
+            let png_name = to_wide_null("PNG");
+            let png_fmt = RegisterClipboardFormatW(PCWSTR(png_name.as_ptr()));
+            if png_fmt != 0 {
+                if let Some(hmem) = alloc_hglobal_bytes(png_bytes) {
+                    if SetClipboardData(png_fmt, HANDLE(hmem.0)).is_ok() {
+                        any_ok = true;
+                    } else {
+                        let _ = windows::Win32::Foundation::GlobalFree(hmem);
+                    }
+                }
+            }
+        }
+
+        if !dib_bytes.is_empty() {
+            if let Some(hmem) = alloc_hglobal_bytes(dib_bytes) {
+                // CF_DIB = 8
+                if SetClipboardData(8, HANDLE(hmem.0)).is_ok() {
+                    any_ok = true;
+                } else {
+                    let _ = windows::Win32::Foundation::GlobalFree(hmem);
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+        any_ok
+    }
+}
+
+const EXPLORER_ADVANCED_REG_KEY: &str = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+const DISABLED_HOTKEYS_REG_VAL: &str = "DisabledHotkeys";
+
+/// Enables or disables Windows Explorer's built-in `Win+Shift+S` hotkey via
+/// `HKCU\...\Explorer\Advanced\DisabledHotkeys`, preserving any other letters.
+pub fn set_win_shift_s_disabled(disabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let current = Command::new("reg.exe")
+        .args(["query", EXPLORER_ADVANCED_REG_KEY, "/v", DISABLED_HOTKEYS_REG_VAL])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.lines()
+                .find(|l| l.contains(DISABLED_HOTKEYS_REG_VAL))
+                .and_then(|l| l.split_whitespace().last())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
+    let mut chars: String = current
+        .chars()
+        .filter(|c| !c.eq_ignore_ascii_case(&'S'))
+        .collect();
+    if disabled {
+        chars.push('S');
+    }
+
+    if chars.is_empty() {
+        let _ = run_hidden(
+            "reg.exe",
+            &[
+                "delete",
+                EXPLORER_ADVANCED_REG_KEY,
+                "/v",
+                DISABLED_HOTKEYS_REG_VAL,
+                "/f",
+            ],
+        );
+        return Ok(());
+    }
+
+    if run_hidden(
+        "reg.exe",
+        &[
+            "add",
+            EXPLORER_ADVANCED_REG_KEY,
+            "/v",
+            DISABLED_HOTKEYS_REG_VAL,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &chars,
+            "/f",
+        ],
+    ) {
+        Ok(())
+    } else {
+        Err("Failed to update Explorer DisabledHotkeys registry value".to_owned())
     }
 }
 
@@ -1600,4 +1752,37 @@ pub fn logical_cpu_count() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
+}
+
+pub fn open_or_create_clip_updated_event() -> Option<isize> {
+    use windows::Win32::System::Threading::CreateEventW;
+    let name = to_wide_null("Local\\RewindClipUpdated");
+    unsafe {
+        CreateEventW(None, false, false, PCWSTR(name.as_ptr()))
+            .ok()
+            .map(|h| h.0 as isize)
+    }
+}
+
+pub fn signal_clip_updated_event() {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::SetEvent;
+    static EVT: OnceLock<isize> = OnceLock::new();
+    let raw = *EVT.get_or_init(|| open_or_create_clip_updated_event().unwrap_or(0));
+    if raw != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(raw as *mut _));
+        }
+    }
+}
+
+pub fn wait_clip_updated_event(handle_raw: isize, timeout_ms: u32) -> bool {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    if handle_raw == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        return false;
+    }
+    unsafe { WaitForSingleObject(HANDLE(handle_raw as *mut _), timeout_ms) == WAIT_OBJECT_0 }
 }

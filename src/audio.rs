@@ -18,7 +18,8 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     CALLBACK_NULL, HWAVEOUT, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, SND_ASYNC, SND_MEMORY, SND_NODEFAULT,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW, WAVEOUTCAPSW,
+    SND_SYNC, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEHDR, WAVEINCAPSW,
+    WAVEOUTCAPSW,
     WAVE_FORMAT_PCM, WHDR_DONE,
 };
 use windows::Win32::Media::{MMTIME, TIME_BYTES};
@@ -1422,8 +1423,8 @@ impl AudioCaptureManager {
             voice_qpc: 0,
             music_qpc: 0,
             mic_qpc: 0,
-            mix_accum: vec![0_i32; 32_768],
-            mix_out: vec![0_u8; 65_536],
+            mix_accum: Vec::new(),
+            mix_out: Vec::new(),
             last_rebind: std::time::Instant::now() - std::time::Duration::from_secs(5),
             last_session_scan: std::time::Instant::now() - std::time::Duration::from_secs(5),
             last_cfg_sig: 0,
@@ -1440,18 +1441,30 @@ impl AudioCaptureManager {
 
     pub fn clear(&mut self) {
         self.game_streams.clear();
+        self.game_streams.shrink_to_fit();
         self.voice_streams.clear();
+        self.voice_streams.shrink_to_fit();
         self.music_streams.clear();
+        self.music_streams.shrink_to_fit();
         self.mic_stream = None;
         self.active_plan = None;
         self.active_game_device.clear();
+        self.active_game_device.shrink_to_fit();
         self.active_mic_device.clear();
+        self.active_mic_device.shrink_to_fit();
+        self.cached_apps.clear();
+        self.cached_apps.shrink_to_fit();
+        self.mix_accum.clear();
+        self.mix_accum.shrink_to_fit();
+        self.mix_out.clear();
+        self.mix_out.shrink_to_fit();
         self.game_qpc = 0;
         self.voice_qpc = 0;
         self.music_qpc = 0;
         self.mic_qpc = 0;
         self.last_cfg_sig = 0;
         self.event_handles.clear();
+        self.event_handles.shrink_to_fit();
         self.handles_dirty = true;
     }
 
@@ -1460,6 +1473,7 @@ impl AudioCaptureManager {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         cfg.game_audio_device.hash(&mut h);
         cfg.mic_device.hash(&mut h);
+        cfg.mic_enabled.hash(&mut h);
         cfg.separate_audio_tracks.hash(&mut h);
         cfg.voice_track_enabled.hash(&mut h);
         cfg.voice_comms_app.hash(&mut h);
@@ -1605,11 +1619,19 @@ impl AudioCaptureManager {
             self.last_rebind = std::time::Instant::now();
         }
 
-        let mic_changed = self.active_mic_device != cfg.mic_device;
-        if mic_changed || mic_lost || (self.mic_stream.is_none() && retry_due) {
-            self.mic_stream = WasapiTrackStream::open_microphone(&cfg.mic_device);
-            self.active_mic_device = cfg.mic_device.clone();
-            self.last_rebind = std::time::Instant::now();
+        if !cfg.mic_enabled {
+            if self.mic_stream.is_some() {
+                self.mic_stream = None;
+                self.active_mic_device.clear();
+                self.handles_dirty = true;
+            }
+        } else {
+            let mic_changed = self.active_mic_device != cfg.mic_device;
+            if mic_changed || mic_lost || (self.mic_stream.is_none() && retry_due) {
+                self.mic_stream = WasapiTrackStream::open_microphone(&cfg.mic_device);
+                self.active_mic_device = cfg.mic_device.clone();
+                self.last_rebind = std::time::Instant::now();
+            }
         }
 
         self.active_plan = Some(plan);
@@ -1844,6 +1866,170 @@ impl AudioCaptureManager {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCueKind {
+    Clip,
+    RecordStart,
+    RecordStop,
+    MicUnmute,
+    MicMute,
+    Bookmark,
+    ToggleReplay,
+}
+
+pub fn play_sound_cue(kind: SoundCueKind, custom_path: &str, volume_pct: u32) {
+    let vol = volume_pct.min(100);
+    if vol == 0 {
+        return;
+    }
+    let path = custom_path.trim().to_owned();
+    std::thread::spawn(move || {
+        let wav = if !path.is_empty() && std::path::Path::new(&path).is_file() {
+            decode_custom_sound_wav(&path, vol)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let mut raw = match kind {
+                SoundCueKind::Clip => build_clip_chime_wav(),
+                SoundCueKind::RecordStart => build_two_tone_wav(523.25, 783.99),
+                SoundCueKind::RecordStop => build_two_tone_wav(783.99, 523.25),
+                SoundCueKind::MicUnmute => build_two_tone_wav(440.0, 659.25),
+                SoundCueKind::MicMute => build_two_tone_wav(659.25, 440.0),
+                SoundCueKind::Bookmark => build_two_tone_wav(698.46, 987.77),
+                SoundCueKind::ToggleReplay => build_two_tone_wav(523.25, 659.25),
+            };
+            if raw.len() > 44 && vol < 100 {
+                scale_pcm16_in_place(&mut raw[44..], vol);
+            }
+            raw
+        });
+        unsafe {
+            let _ = PlaySoundW(
+                PCWSTR(wav.as_ptr().cast()),
+                None,
+                SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+            );
+        }
+    });
+}
+
+fn scale_pcm16_in_place(pcm: &mut [u8], volume_pct: u32) {
+    let gain = volume_pct.min(100) as f32 / 100.0;
+    for chunk in pcm.as_chunks_mut::<2>().0 {
+        let s = i16::from_le_bytes(*chunk) as f32;
+        let scaled = (s * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        *chunk = scaled.to_le_bytes();
+    }
+}
+
+fn build_pcm_wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 44] {
+    let mut hdr = [0_u8; 44];
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * block_align as u32;
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16_u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1_u16.to_le_bytes());
+    hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&16_u16.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    hdr
+}
+
+fn decode_custom_sound_wav(path: &str, volume_pct: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaType, IMFSample, IMFSourceReader, MFAudioFormat_PCM, MFCreateMediaType,
+        MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MF_MT_AUDIO_BITS_PER_SAMPLE,
+        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_VERSION, MFSTARTUP_LITE,
+    };
+
+    const MF_MEDIATYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
+    const MAX_PCM_BYTES: usize = 48_000 * 4 * 5;
+    unsafe {
+        let hr_com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let did_com = hr_com.is_ok();
+        let did_mf = MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok();
+        let res = (|| -> Option<Vec<u8>> {
+            if !did_mf {
+                return None;
+            }
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let reader: IMFSourceReader =
+                MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
+            let out_mt: IMFMediaType = MFCreateMediaType().ok()?;
+            out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_AUDIO).ok()?;
+            out_mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
+            out_mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000).ok()?;
+            out_mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).ok()?;
+            out_mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).ok()?;
+            reader
+                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &out_mt)
+                .ok()?;
+
+            let mut wav = vec![0_u8; 44];
+            let stream_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+            loop {
+                let mut flags = 0_u32;
+                let mut sample_opt: Option<IMFSample> = None;
+                if reader
+                    .ReadSample(stream_idx, 0, None, Some(&mut flags), None, Some(&mut sample_opt))
+                    .is_err()
+                {
+                    break;
+                }
+                if (flags & 0x02) != 0 {
+                    break;
+                }
+                let Some(sample) = sample_opt else {
+                    continue;
+                };
+                if let Ok(buf) = sample.ConvertToContiguousBuffer() {
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    let mut len = 0_u32;
+                    if buf.Lock(&mut ptr, None, Some(&mut len)).is_ok() && !ptr.is_null() && len > 0
+                    {
+                        let room = MAX_PCM_BYTES.saturating_sub(wav.len() - 44);
+                        let take = (len as usize).min(room) & !1;
+                        if take > 0 {
+                            let slice = std::slice::from_raw_parts(ptr, take);
+                            wav.extend_from_slice(slice);
+                        }
+                        let _ = buf.Unlock();
+                    }
+                }
+                if wav.len() - 44 >= MAX_PCM_BYTES {
+                    break;
+                }
+            }
+            let data_bytes = (wav.len() - 44) as u32;
+            if data_bytes == 0 {
+                return None;
+            }
+            if volume_pct < 100 {
+                scale_pcm16_in_place(&mut wav[44..], volume_pct);
+            }
+            let hdr = build_pcm_wav_header(48_000, 2, data_bytes);
+            wav[..44].copy_from_slice(&hdr);
+            Some(wav)
+        })();
+        if did_mf {
+            let _ = MFShutdown();
+        }
+        if did_com {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
 pub fn play_clip_chime() {
     static CHIME_WAV: OnceLock<Vec<u8>> = OnceLock::new();
     play_cached_wav(&CHIME_WAV, build_clip_chime_wav);
@@ -2035,5 +2221,45 @@ impl Drop for PcmWaveOutPlayer {
         unsafe {
             let _ = waveOutClose(self.hwo);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_pcm16_in_place_scales_and_clamps_cleanly() {
+        let mut pcm = [
+            1000_i16.to_le_bytes(),
+            (-2000_i16).to_le_bytes(),
+        ]
+        .concat();
+        scale_pcm16_in_place(&mut pcm, 50);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 500);
+        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), -1000);
+
+        scale_pcm16_in_place(&mut pcm, 0);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 0);
+        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), 0);
+    }
+
+    #[test]
+    fn decode_custom_sound_wav_returns_none_for_missing_file() {
+        assert!(decode_custom_sound_wav("C:\\__missing_rewind_sound__.wav", 80).is_none());
+    }
+
+    #[test]
+    fn audio_capture_manager_clear_releases_mix_buffers() {
+        let mut mgr = AudioCaptureManager::new();
+        assert_eq!(mgr.mix_accum.capacity(), 0);
+        assert_eq!(mgr.mix_out.capacity(), 0);
+        mgr.mix_accum.resize(32_768, 1);
+        mgr.mix_out.resize(65_536, 2);
+        assert!(mgr.mix_accum.capacity() >= 32_768);
+        assert!(mgr.mix_out.capacity() >= 65_536);
+        mgr.clear();
+        assert_eq!(mgr.mix_accum.capacity(), 0);
+        assert_eq!(mgr.mix_out.capacity(), 0);
     }
 }

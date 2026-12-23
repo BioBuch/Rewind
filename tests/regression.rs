@@ -578,3 +578,45 @@ fn anticheat_safety_no_banned_win32_apis_or_unsafe_process_flags() {
         }
     }
 }
+
+#[test]
+fn mux_rejects_empty_and_audio_only_snapshots_without_creating_file() {
+    let dir = make_temp_dir("empty_mux");
+    let out_empty = dir.join("empty.mp4");
+    let res_empty = mux_packets_to_file(
+        &out_empty,
+        &[],
+        1920,
+        1080,
+        60,
+        VideoCodec::Hevc,
+        ContainerFormat::Mp4,
+        false,
+    );
+    assert!(res_empty.is_err());
+    assert!(!out_empty.exists());
+    assert!(!out_empty.with_extension("mp4.tmp").exists());
+
+    let audio_only = vec![EncodedPacket {
+        track: PacketTrack::GameAudio,
+        pts_100ns: 0,
+        dts_100ns: 0,
+        duration_100ns: 100_000,
+        is_idr_keyframe: false,
+        data: Arc::from(vec![0_u8; 64]),
+    }];
+    let out_audio = dir.join("audio_only.mp4");
+    let res_audio = mux_packets_to_file(
+        &out_audio,
+        &audio_only,
+        1920,
+        1080,
+        60,
+        VideoCodec::Av1,
+        ContainerFormat::Mp4,
+        false,
+    );
+    assert!(res_audio.is_err());
+    assert!(!out_audio.exists());
+    let _ = fs::remove_dir_all(&dir);
+}

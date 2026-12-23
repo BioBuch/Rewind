@@ -11,13 +11,10 @@ use rewind::discord_rpc::{build_activity_strings, DiscordRpcClient};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
-};
-use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    CloseHandle, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
     RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
@@ -28,14 +25,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR,
-    NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK, SW_SHOWNORMAL,
+    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT,
     WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
@@ -2161,7 +2158,12 @@ fn handle_ipc_request(
             if !enabled {
                 return IpcResponse::err("Snipping Tool is disabled in Settings");
             }
-            launch_snip_process();
+            if let Err(err_msg) = launch_snip_process() {
+                if let Ok(mut g) = core.lock() {
+                    g.push_event(&err_msg);
+                }
+                return IpcResponse::err(err_msg);
+            }
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
             };
@@ -3180,17 +3182,47 @@ static LAST_HOTKEY_MS: [AtomicU64; 6] = [
     AtomicU64::new(0),
 ];
 
-fn launch_snip_process() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
+fn launch_snip_in_dir(dir: &std::path::Path) -> Result<u32, String> {
     let snip_exe = dir.join("rewind-snip.exe");
-    if snip_exe.exists() {
-        let _ = std::process::Command::new(&snip_exe).spawn();
+    if !snip_exe.exists() {
+        let msg = format!(
+            "Snipping Tool executable not found at {}",
+            snip_exe.display()
+        );
+        rewind::log::error("daemon", &msg);
+        return Err(
+            "Snipping Tool (rewind-snip.exe) is missing from the installation folder. Re-run the installer to repair."
+                .to_owned(),
+        );
     }
+    match std::process::Command::new(&snip_exe).spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+            }
+            Ok(pid)
+        }
+        Err(e) => {
+            let msg = format!("Failed to launch {}: {e}", snip_exe.display());
+            rewind::log::error("daemon", &msg);
+            Err(format!("Failed to launch Snipping Tool: {e}"))
+        }
+    }
+}
+
+fn launch_snip_process() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| {
+        let msg = format!("Failed to resolve daemon executable path: {e}");
+        rewind::log::error("daemon", &msg);
+        msg
+    })?;
+    let dir = exe.parent().ok_or_else(|| {
+        let msg = "Failed to resolve daemon installation folder".to_owned();
+        rewind::log::error("daemon", &msg);
+        msg
+    })?;
+    launch_snip_in_dir(dir).map(|_| ())
 }
 
 struct RawKeyState {
@@ -3481,7 +3513,14 @@ fn dispatch_hotkey_action(id: i32) {
             }
         }
         HK_ID_SNIP | HK_ID_SNIP_WIN => {
-            launch_snip_process();
+            if let Err(err_msg) = launch_snip_process() {
+                if let Some(core) = TRAY_CORE.get() {
+                    if let Ok(mut g) = core.lock() {
+                        g.push_event(&err_msg);
+                    }
+                }
+                show_tray_error_balloon("Snipping Tool Error", &err_msg);
+            }
         }
         _ => {}
     }
@@ -3831,103 +3870,15 @@ unsafe extern "system" fn tray_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn daemon_singleton_exists() -> bool {
-    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
-    let name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
-    unsafe {
-        match OpenMutexW(
-            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
-            false,
-            PCWSTR(name.as_ptr()),
-        ) {
-            Ok(h) => {
-                let _ = CloseHandle(h);
-                true
-            }
-            Err(_) => false,
-        }
-    }
-}
-
-fn is_process_elevated() -> bool {
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut returned = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        )
-        .is_ok();
-        let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
-    }
-}
-
-fn relaunch_elevated() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let exe_w = to_wide_null(&exe.to_string_lossy());
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args_w = if args.is_empty() {
-        None
-    } else {
-        let quoted = args
-            .iter()
-            .map(|a| {
-                if a.contains(' ') {
-                    format!("\"{a}\"")
-                } else {
-                    a.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        Some(to_wide_null(&quoted))
-    };
-    let verb_w = to_wide_null("runas");
-    unsafe {
-        let result = ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb_w.as_ptr()),
-            PCWSTR(exe_w.as_ptr()),
-            args_w
-                .as_ref()
-                .map(|a| PCWSTR(a.as_ptr()))
-                .unwrap_or(PCWSTR::null()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        result.0 as isize > 32
-    }
-}
-
 fn main() {
     rewind::win_ffi::harden_dll_search_order();
     rewind::win_ffi::enable_per_monitor_dpi_awareness();
     let is_restart = std::env::args().any(|a| a == "--restart");
 
-    // Windows UIPI drops keyboard input for a medium-integrity process while an
-    // elevated window (VALORANT, most anti-cheat protected games) has focus, which
-    // makes RegisterHotKey and the raw-input fallback silently never fire. The
-    // daemon has to run at the game's integrity level for clip hotkeys to work.
-    //
-    // Only prompt when nothing is serving the singleton yet: a redundant launch
-    // must not pop UAC for the instance that is already running (and elevated).
-    let mut elevation_declined = false;
-    if !is_process_elevated() && !daemon_singleton_exists() {
-        if relaunch_elevated() {
-            return;
-        }
-        elevation_declined = true;
-    }
+    // Always run at the user's normal integrity level: never self-elevate or
+    // prompt for UAC. Windows UIPI still blocks hotkeys while an elevated
+    // window has focus, which is the accepted tradeoff for running without
+    // administrator rights.
 
     let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
     let mutex_handle = unsafe {
@@ -3955,12 +3906,6 @@ fn main() {
 
     rewind::log::install_panic_hook("rewind-daemon");
     rewind::log::info("daemon", "rewind-daemon starting");
-    if elevation_declined {
-        rewind::log::warn(
-            "daemon",
-            "running unelevated: hotkeys will not fire while an elevated game has focus",
-        );
-    }
 
     let core = Arc::new(Mutex::new(DaemonCore::new()));
     if let Ok(g) = core.lock() {
@@ -3991,8 +3936,8 @@ fn main() {
 
     let _fg_hook = install_foreground_hook();
 
-    // Migrate any legacy HKCU Run entry to the highest-privilege logon task, and
-    // make sure the task matches the persisted setting on every start.
+    // Migrate any legacy elevated startup task to the per-user Run key, and
+    // make sure the startup entry matches the persisted setting on every start.
     if let Ok(exe) = std::env::current_exe() {
         let (start_win, snip_win_override) = core
             .lock()
@@ -4532,5 +4477,19 @@ mod tests {
         assert!(!check_key_rising_edge(&mut down, 0x77, true)); // F8 held -> no repeat
         assert!(!check_key_rising_edge(&mut down, 0x77, false)); // F8 up -> resets
         assert!(check_key_rising_edge(&mut down, 0x77, true)); // F8 down again -> triggers
+    }
+
+    #[test]
+    fn launch_snip_in_dir_reports_missing_executable() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_snip_missing_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let res = launch_snip_in_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = res.expect_err("missing rewind-snip.exe must return an error");
+        assert!(err.contains("rewind-snip.exe"), "unexpected error: {err}");
     }
 }

@@ -831,6 +831,13 @@ struct HwVideoReader {
     zero_copy: bool,
 }
 
+enum ReadFrameResult {
+    Frame(f32, BlitResult),
+    Eof,
+    TimedOut,
+    Error,
+}
+
 impl HwVideoReader {
     fn open(path: &Path, initial_zero_copy: bool) -> Result<Self, String> {
         if !path.exists() {
@@ -1271,7 +1278,7 @@ impl HwVideoReader {
         min_pts: f32,
         max_wall: Duration,
         cancel: &AtomicBool,
-    ) -> Result<Option<(f32, BlitResult)>, ()> {
+    ) -> ReadFrameResult {
         let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let deadline = Instant::now() + max_wall;
         let mut last_skipped: Option<(f32, IMFSample)> = None;
@@ -1279,10 +1286,15 @@ impl HwVideoReader {
         unsafe {
             for step in 0..240 {
                 if cancel.load(Ordering::Acquire) {
-                    return Ok(None);
+                    return ReadFrameResult::Eof;
                 }
-                if step > 0 && last_skipped.is_some() && Instant::now() >= deadline {
-                    break;
+                if step > 0 && Instant::now() >= deadline {
+                    if let Some((pts, s)) = last_skipped.take() {
+                        if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                            return ReadFrameResult::Frame(out_pts, res);
+                        }
+                    }
+                    return ReadFrameResult::TimedOut;
                 }
                 let mut flags = 0_u32;
                 let mut ts_100ns = 0_i64;
@@ -1300,33 +1312,38 @@ impl HwVideoReader {
                     .is_err()
                 {
                     if let Some((pts, s)) = last_skipped.take() {
-                        if let Some(res) = self.decode_sample(&s, pts, pool, false) {
-                            return Ok(Some(res));
+                        if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, false) {
+                            return ReadFrameResult::Frame(out_pts, res);
                         }
                     }
-                    return Err(());
+                    return ReadFrameResult::Error;
                 }
                 if (flags & 0x10) != 0 {
                     self.refresh_media_type();
                 }
                 if (flags & 0x02) != 0 {
                     if let Some((pts, s)) = last_skipped.take() {
-                        if let Some(res) = self.decode_sample(&s, pts, pool, true) {
-                            return Ok(Some(res));
+                        if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                            return ReadFrameResult::Frame(out_pts, res);
                         }
                     }
                     let (ow, oh) = self.effective_out_dims();
                     if let Some(blitter) = &mut self.blitter {
-                        if let Some(res) = blitter.flush_staging(ow, oh, pool) {
-                            return Ok(Some(res));
+                        if let Some((out_pts, res)) = blitter.flush_staging(ow, oh, pool) {
+                            return ReadFrameResult::Frame(out_pts, res);
                         }
                     }
-                    return Ok(None);
+                    return ReadFrameResult::Eof;
                 }
                 let Some(s) = sample else {
                     null_samples += 1;
                     if null_samples >= 12 {
-                        break;
+                        if let Some((pts, s)) = last_skipped.take() {
+                            if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                                return ReadFrameResult::Frame(out_pts, res);
+                            }
+                        }
+                        return ReadFrameResult::TimedOut;
                     }
                     continue;
                 };
@@ -1336,17 +1353,17 @@ impl HwVideoReader {
                     last_skipped = Some((pts, s));
                     continue;
                 }
-                if let Some(res) = self.decode_sample(&s, pts, pool, false) {
-                    return Ok(Some(res));
+                if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, false) {
+                    return ReadFrameResult::Frame(out_pts, res);
                 }
             }
             if let Some((pts, s)) = last_skipped.take() {
-                if let Some(res) = self.decode_sample(&s, pts, pool, true) {
-                    return Ok(Some(res));
+                if let Some((out_pts, res)) = self.decode_sample(&s, pts, pool, true) {
+                    return ReadFrameResult::Frame(out_pts, res);
                 }
             }
         }
-        Err(())
+        ReadFrameResult::TimedOut
     }
 
     fn seek_fast(
@@ -2794,9 +2811,40 @@ impl Drop for VideoDecoder {
 }
 
 fn buffer_capacity_for_dims(w: u32, h: u32) -> usize {
-    const FRAME_POOL_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-    let bytes_per_frame = (w.max(1) as usize).saturating_mul(h.max(1) as usize).saturating_mul(4);
-    (FRAME_POOL_BUDGET_BYTES / bytes_per_frame.max(1)).clamp(2, 6)
+    buffer_capacity_for_mode(w, h, false)
+}
+
+fn buffer_capacity_for_mode(w: u32, h: u32, is_nv12: bool) -> usize {
+    let budget_bytes: usize = if is_nv12 {
+        48 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    let px = (w.max(1) as usize).saturating_mul(h.max(1) as usize);
+    let bytes_per_frame = if is_nv12 {
+        (px.saturating_mul(3) / 2).max(1)
+    } else {
+        px.saturating_mul(4).max(1)
+    };
+    (budget_bytes / bytes_per_frame).clamp(4, 8)
+}
+
+#[inline]
+fn monotonic_playback_pos(
+    raw_target: f32,
+    last_presented_pts: f32,
+    last_reported_pos: f32,
+    total_dur: f32,
+) -> f32 {
+    raw_target
+        .max(last_presented_pts)
+        .max(last_reported_pos)
+        .clamp(0.0, total_dur.max(0.0))
+}
+
+#[inline]
+fn should_catchup_seek(behind_secs: f32, since_last_catchup: Duration) -> bool {
+    behind_secs > 0.75 && since_last_catchup >= Duration::from_millis(1000)
 }
 
 fn push_frame_to_shared(
@@ -2999,9 +3047,9 @@ fn run_player_worker(
     let mut buffer_cap = if video.zero_copy {
         6
     } else {
-        buffer_capacity_for_dims(video.width, video.height)
+        buffer_capacity_for_mode(video.width, video.height, video.emit_nv12)
     };
-    if !video.zero_copy {
+    if !video.zero_copy && !video.emit_nv12 {
         let frame_pixels = (video.width as usize).saturating_mul(video.height as usize);
         pool.preallocate(frame_pixels, buffer_cap);
     }
@@ -3014,7 +3062,7 @@ fn run_player_worker(
     let mut min_blit_interval = 1.0 / ((display_hz.max(30) as f32) * 1.15);
     let mut last_hz_check = Instant::now();
 
-    let initial_preload = if video.zero_copy { 6 } else { buffer_cap.min(4) };
+    let initial_preload = if video.zero_copy { 6 } else { buffer_cap.min(6) };
     for i in 0..initial_preload {
         if cancel.load(Ordering::Acquire) {
             abort_early = true;
@@ -3057,7 +3105,7 @@ fn run_player_worker(
             Duration::from_millis(28),
             &cancel,
         ) {
-            Ok(Some((pts, frame))) => {
+            ReadFrameResult::Frame(pts, frame) => {
                 max_seen_pts = max_seen_pts.max(pts);
                 queue.push_back(DecodedFrame { pts, frame });
                 let prog = (((i + 1) as f32 / initial_preload.max(1) as f32) * 0.75).clamp(0.0, 0.75);
@@ -3065,7 +3113,8 @@ fn run_player_worker(
                     g.preload_progress = prog;
                 }
             }
-            Ok(None) | Err(()) => {
+            ReadFrameResult::TimedOut => continue,
+            ReadFrameResult::Eof | ReadFrameResult::Error => {
                 eof = true;
                 break;
             }
@@ -3233,6 +3282,7 @@ fn run_player_worker(
     let mut last_seek_at: Option<Instant> = None;
     let mut last_av_sync_at = Instant::now();
     let mut last_presented_pts: f32 = start_pos;
+    let mut last_reported_pos: f32 = start_pos;
     let mut last_video_pts: f32 = queue.back().map(|f| f.pts).unwrap_or(start_pos);
     let mut last_catchup_seek_at = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -3480,14 +3530,16 @@ fn run_player_worker(
                         Duration::from_millis(40),
                         &cancel,
                     ) {
-                        Ok(Some((pts, frame))) => {
+                        ReadFrameResult::Frame(pts, frame) => {
                             decode_errors = 0;
                             total_dur = total_dur.max(pts);
-                            last_video_pts = pts;
-                            queue.push_back(DecodedFrame { pts, frame });
+                            let ordered_pts = pts.max(last_video_pts);
+                            last_video_pts = ordered_pts;
+                            queue.push_back(DecodedFrame { pts: ordered_pts, frame });
                         }
-                        Ok(None) => eof = true,
-                        Err(()) => {
+                        ReadFrameResult::TimedOut => {}
+                        ReadFrameResult::Eof => eof = true,
+                        ReadFrameResult::Error => {
                             decode_errors = decode_errors.saturating_add(1);
                             if decode_errors == 1 {
                                 crate::log::warn("player", "transient video frame decode error; retrying");
@@ -3574,25 +3626,27 @@ fn run_player_worker(
             audio_cursor = (((synced_t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             audio_anchor_bytes = audio_cursor;
             last_presented_pts = synced_t;
+            last_reported_pos = synced_t;
             last_video_pts = vid_pts;
             last_catchup_kf = None;
             last_av_sync_at = Instant::now();
             if playing && !scrubbing {
-                for _ in 0..2 {
+                for _ in 0..3 {
                     if cancel.load(Ordering::Acquire) || seek_seq.load(Ordering::Acquire) != my_seq {
                         break;
                     }
                     match video.read_next_frame_paced(&pool, 0.0, Duration::from_millis(12), &cancel) {
-                        Ok(Some((pts, frame))) => {
+                        ReadFrameResult::Frame(pts, frame) => {
                             total_dur = total_dur.max(pts);
-                            last_video_pts = pts;
-                            queue.push_back(DecodedFrame { pts, frame });
+                            let ordered_pts = pts.max(last_video_pts);
+                            last_video_pts = ordered_pts;
+                            queue.push_back(DecodedFrame { pts: ordered_pts, frame });
                         }
-                        Ok(None) => {
+                        ReadFrameResult::Eof => {
                             eof = true;
                             break;
                         }
-                        Err(()) => break,
+                        ReadFrameResult::TimedOut | ReadFrameResult::Error => break,
                     }
                 }
             }
@@ -3613,6 +3667,7 @@ fn run_player_worker(
             audio_anchor_bytes = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             audio_cursor = audio_anchor_bytes;
             last_presented_pts = cur;
+            last_reported_pos = cur;
             last_av_sync_at = Instant::now();
             play_anchor = Some((Instant::now(), cur));
         }
@@ -3620,7 +3675,12 @@ fn run_player_worker(
         let Some((origin_inst, mut origin_pts)) = play_anchor else {
             continue;
         };
-        let mut target_pts = (origin_pts + origin_inst.elapsed().as_secs_f32()).max(last_presented_pts);
+        let mut target_pts = monotonic_playback_pos(
+            origin_pts + origin_inst.elapsed().as_secs_f32(),
+            last_presented_pts,
+            last_reported_pos,
+            total_dur,
+        );
         if audio_gain > 0.001
             && max_audio_bytes > 0
             && audio_cursor < max_audio_bytes
@@ -3633,12 +3693,16 @@ fn run_player_worker(
                     if played > 0 {
                         let audio_pts =
                             ((audio_anchor_bytes as u64 + played) as f32) / (48_000.0 * 4.0);
-                        let drift = audio_pts - target_pts;
+                        let drift = audio_pts - (origin_pts + origin_inst.elapsed().as_secs_f32());
                         if drift.abs() > 0.025 && drift.abs() < 0.75 {
                             origin_pts += (drift * 0.25).clamp(-0.010, 0.010);
                             play_anchor = Some((origin_inst, origin_pts));
-                            target_pts = (origin_pts + origin_inst.elapsed().as_secs_f32())
-                                .max(last_presented_pts);
+                            target_pts = monotonic_playback_pos(
+                                origin_pts + origin_inst.elapsed().as_secs_f32(),
+                                last_presented_pts,
+                                last_reported_pos,
+                                total_dur,
+                            );
                         }
                     }
                 }
@@ -3663,6 +3727,7 @@ fn run_player_worker(
                 g.pos_secs = t;
             }
             last_presented_pts = t;
+            last_reported_pos = t;
             last_video_pts = t;
             last_catchup_kf = None;
             last_av_sync_at = Instant::now();
@@ -3694,6 +3759,7 @@ fn run_player_worker(
                 }
             }
             last_presented_pts = 0.0;
+            last_reported_pos = 0.0;
             last_video_pts = 0.0;
             last_catchup_kf = None;
             last_av_sync_at = Instant::now();
@@ -3719,8 +3785,10 @@ fn run_player_worker(
         }
         if let Some(frame) = presented {
             last_presented_pts = target_pts;
+            last_reported_pos = target_pts;
             push_frame_to_shared(&shared, frame.frame, Some(target_pts), &pool, ctx.as_ref(), &repaint_pending);
         } else if let Ok(mut g) = shared.lock() {
+            last_reported_pos = target_pts;
             g.pos_secs = target_pts;
         }
 
@@ -3782,15 +3850,12 @@ fn run_player_worker(
             let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
             let tail_pts = queue.back().map(|f| f.pts).unwrap_or(last_video_pts);
             let behind = now_pts - tail_pts;
-            if behind > 0.22
-                && !keyframe_pts.is_empty()
-                && last_catchup_seek_at.elapsed() >= Duration::from_millis(250)
-            {
+            if should_catchup_seek(behind, last_catchup_seek_at.elapsed()) && !keyframe_pts.is_empty() {
                 let kf_opt = keyframe_pts
                     .iter()
                     .copied()
                     .rev()
-                    .find(|&kf| kf > tail_pts + 0.08 && kf <= now_pts + 0.06);
+                    .find(|&kf| kf > tail_pts + 0.35 && kf <= now_pts + 0.06);
                 if let Some(kf) = kf_opt {
                     if last_catchup_kf.is_none_or(|prev| (prev - kf).abs() > 0.01) {
                         drain_queue_to_pool(&mut queue, &pool);
@@ -3801,15 +3866,15 @@ fn run_player_worker(
                     }
                 }
             }
-            let burst = if queue.is_empty() {
-                1
-            } else if queue.len() < 6 {
-                3
+            let low_water = (buffer_cap / 2).max(2);
+            let burst = if queue.len() < low_water {
+                (buffer_cap - queue.len()).min(4)
             } else {
                 1
             };
-            for _ in 0..burst {
-                if cancel.load(Ordering::Acquire) {
+            let refill_deadline = Instant::now() + Duration::from_millis(12);
+            for step in 0..burst {
+                if cancel.load(Ordering::Acquire) || (step > 0 && Instant::now() >= refill_deadline) {
                     break;
                 }
                 let prev_pts = queue.back().map(|f| f.pts).unwrap_or(last_video_pts);
@@ -3821,21 +3886,23 @@ fn run_player_worker(
                 match video.read_next_frame_paced(
                     &pool,
                     min_pts,
-                    Duration::from_millis(8),
+                    Duration::from_millis(10),
                     &cancel,
                 ) {
-                    Ok(Some((pts, frame))) => {
+                    ReadFrameResult::Frame(pts, frame) => {
                         decode_errors = 0;
                         empty_loops = 0;
                         total_dur = total_dur.max(pts);
-                        last_video_pts = pts;
-                        queue.push_back(DecodedFrame { pts, frame });
+                        let ordered_pts = pts.max(last_video_pts);
+                        last_video_pts = ordered_pts;
+                        queue.push_back(DecodedFrame { pts: ordered_pts, frame });
                     }
-                    Ok(None) => {
+                    ReadFrameResult::TimedOut => break,
+                    ReadFrameResult::Eof => {
                         eof = true;
                         break;
                     }
-                    Err(()) => {
+                    ReadFrameResult::Error => {
                         decode_errors = decode_errors.saturating_add(1);
                         if decode_errors == 1 {
                             crate::log::warn("player", "transient video frame decode error; retrying");
@@ -3852,7 +3919,12 @@ fn run_player_worker(
         }
 
         if let Some(front) = queue.front() {
-            let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
+            let now_pts = monotonic_playback_pos(
+                origin_pts + origin_inst.elapsed().as_secs_f32(),
+                last_presented_pts,
+                last_reported_pos,
+                total_dur,
+            );
             if front.pts <= now_pts + 0.004 {
                 let mut popped: Option<DecodedFrame> = None;
                 while let Some(f) = queue.front() {
@@ -3871,6 +3943,7 @@ fn run_player_worker(
                 }
                 if let Some(frame) = popped {
                     last_presented_pts = now_pts;
+                    last_reported_pos = now_pts;
                     push_frame_to_shared(&shared, frame.frame, Some(now_pts), &pool, ctx.as_ref(), &repaint_pending);
                 }
                 continue;
@@ -4880,5 +4953,37 @@ mod tests {
         for px in &img.pixels {
             assert_eq!((px.r(), px.g(), px.b()), (90, 90, 90));
         }
+    }
+
+    #[test]
+    fn monotonic_playback_pos_never_jitters_backward() {
+        let mut last_reported = 1.0_f32;
+        let last_presented = 0.98_f32;
+        let p1 = monotonic_playback_pos(0.992, last_presented, last_reported, 30.0);
+        assert!(p1 >= last_reported, "p1={p1} < last_reported={last_reported}");
+        last_reported = p1;
+
+        let p2 = monotonic_playback_pos(1.033, last_presented, last_reported, 30.0);
+        assert!(p2 > last_reported);
+        last_reported = p2;
+
+        let p3 = monotonic_playback_pos(1.020, last_presented, last_reported, 30.0);
+        assert_eq!(p3, last_reported);
+
+        let p_end = monotonic_playback_pos(31.5, 29.9, last_reported, 30.0);
+        assert_eq!(p_end, 30.0);
+    }
+
+    #[test]
+    fn frame_queue_headroom_and_catchup_hysteresis() {
+        for &(w, h) in &[(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let cap_nv12 = buffer_capacity_for_mode(w, h, true);
+            let cap_rgba = buffer_capacity_for_mode(w, h, false);
+            assert!((4..=8).contains(&cap_nv12), "{w}x{h} nv12 cap={cap_nv12}");
+            assert!((4..=8).contains(&cap_rgba), "{w}x{h} rgba cap={cap_rgba}");
+        }
+        assert!(!should_catchup_seek(0.25, Duration::from_secs(5)));
+        assert!(!should_catchup_seek(0.90, Duration::from_millis(500)));
+        assert!(should_catchup_seek(0.90, Duration::from_millis(1000)));
     }
 }

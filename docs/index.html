@@ -32,7 +32,7 @@
       "license": "https://www.gnu.org/licenses/gpl-3.0.html",
       "url": "https://biobuch.github.io/Rewind/",
       "downloadUrl": "https://github.com/BioBuch/Rewind/releases/latest/download/Rewind-Setup-x64.exe",
-      "softwareVersion": "1.7.2",
+      "softwareVersion": "1.7.3",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     }
   ]
@@ -113,7 +113,7 @@
     <section class="pt-16 pb-10 text-center">
       <div class="badge badge-outline border-zinc-800 bg-zinc-900/70 text-zinc-300 gap-2 py-3 px-3.5 text-xs font-medium">
         <span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]"></span>
-        <span id="version-badge">v1.4.5 • Windows 11 x64 • GPL-3.0</span>
+        <span id="version-badge">Latest v1.7.3 • Windows 11 x64 • GPL-3.0</span>
       </div>
 
       <h1 class="mt-6 text-4xl sm:text-5xl md:text-6xl font-bold tracking-tight leading-[1.07] max-w-3xl mx-auto text-zinc-50">
@@ -134,7 +134,7 @@
       </div>
 
       <p class="mt-4 text-xs text-zinc-400">
-        ~12 MB installer • Windows 11 (x64) • NVIDIA, AMD, or Intel GPU • No account needed.
+        ~13.2 MB installer • Windows 11 (x64) • NVIDIA, AMD, or Intel GPU • No account or admin rights needed.
       </p>
       <p class="mt-1.5 max-w-lg mx-auto text-xs text-zinc-400 leading-relaxed">
         Browser or Windows SmartScreen popup? Click <strong class="text-zinc-200">Keep anyway</strong> in your browser, then <strong class="text-zinc-200">More info → Run anyway</strong> (open-source &amp; unsigned until SignPath signing is active — <a href="https://github.com/BioBuch/Rewind/releases/latest" target="_blank" rel="noopener" class="underline hover:text-zinc-200">verify SHA-256</a>).
@@ -260,12 +260,38 @@
           <div class="card-body p-5 gap-2.5">
             <div class="flex items-center justify-between">
               <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
               </span>
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Split Architecture</span>
             </div>
             <h3 class="font-semibold text-zinc-100">Ephemeral UI + Tiny Daemon</h3>
             <p class="text-sm text-zinc-400 leading-relaxed">Close the window and the desktop window exits completely (0 MB UI RAM) while the lightweight tray daemon keeps capturing.</p>
+          </div>
+        </div>
+
+        <div class="card bg-zinc-900/60 border border-zinc-800/90 hover:border-zinc-700 transition">
+          <div class="card-body p-5 gap-2.5">
+            <div class="flex items-center justify-between">
+              <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/></svg>
+              </span>
+              <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Ctrl+Shift+S</span>
+            </div>
+            <h3 class="font-semibold text-zinc-100">On-Demand Snipping Tool</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed">A separate <code class="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 text-xs">rewind-snip.exe</code> sleeps at 0 MB RAM when idle and opens VSync Region, Window, or Display capture with instant lossless PNG + clipboard copy and optional Win+Shift+S replacement.</p>
+          </div>
+        </div>
+
+        <div class="card bg-zinc-900/60 border border-zinc-800/90 hover:border-zinc-700 transition">
+          <div class="card-body p-5 gap-2.5">
+            <div class="flex items-center justify-between">
+              <span class="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-zinc-200">
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 8h10v2H7z"/></svg>
+              </span>
+              <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">No Injection</span>
+            </div>
+            <h3 class="font-semibold text-zinc-100">Hook-Free Toast Overlay</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed">External layered-window notifications with a corner countdown card, slide pill in Medal theme, a dedicated Overlay settings tab, and Windows notification fallback - no DLL injection or game hooks.</p>
           </div>
         </div>
       </div>
@@ -346,7 +372,7 @@
               <span class="badge badge-sm bg-zinc-800 border-zinc-700 text-zinc-300">Quality of Life</span>
             </div>
             <h3 class="font-semibold text-zinc-100">Installer, Hotkeys &amp; Languages</h3>
-            <p class="text-sm text-zinc-400 leading-relaxed">Native Windows installer (Standard, Portable &amp; Clean Install), layout-independent hotkeys, Discord RPC, 1-click updates, and English, Deutsch, and Greek UI.</p>
+            <p class="text-sm text-zinc-400 leading-relaxed">Native Windows installer (Standard, Portable &amp; Clean Install) with no admin rights or UAC prompt, layout-independent hotkeys, custom keybind sounds, Discord RPC, 1-click updates, and English, Deutsch, and Greek UI.</p>
           </div>
         </div>
       </div>

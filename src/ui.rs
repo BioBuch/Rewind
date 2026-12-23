@@ -11983,6 +11983,30 @@ fn snap_secs_to_playhead(t: f32, playhead: f32, px_per_sec: f32) -> f32 {
     }
 }
 
+fn advance_ui_playhead(
+    prev_pos: f32,
+    cur_decoder_pos: f32,
+    dt: f32,
+    t_min: f32,
+    t_max: f32,
+) -> f32 {
+    let clamped_prev = prev_pos.clamp(t_min, t_max);
+    let cur = cur_decoder_pos.clamp(t_min, t_max);
+    let is_loop_wrap =
+        cur < t_min + 0.25 && clamped_prev > (t_max - 0.5).max(t_min + 0.5);
+    if is_loop_wrap {
+        return cur;
+    }
+    let next_pos = (clamped_prev + dt.max(0.0)).clamp(t_min, t_max);
+    if cur > next_pos + 0.08 {
+        cur
+    } else if cur < next_pos - 0.08 {
+        clamped_prev.max(cur)
+    } else {
+        next_pos.max(clamped_prev)
+    }
+}
+
 fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
     let Some(clip_id) = state.selected_clip_id else {
         return;
@@ -12255,12 +12279,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             let loop_seek_pending_id = Id::new(("trim_loop_seek_t_min", clip_id));
             if cur >= t_min - 0.08 && cur < t_max {
                 ctx.data_mut(|d| d.remove_temp::<f32>(loop_seek_pending_id));
-                let next_pos = (state.player_pos_secs + dt).clamp(t_min, t_max);
-                if (cur - next_pos).abs() > 0.08 {
-                    state.player_pos_secs = cur;
-                } else {
-                    state.player_pos_secs = next_pos;
-                }
+                state.player_pos_secs =
+                    advance_ui_playhead(state.player_pos_secs, cur, dt, t_min, t_max);
             } else {
                 let already_sought_t_min = cur < t_min - 0.08
                     && ctx
@@ -12281,7 +12301,9 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             ctx.request_repaint();
         } else {
             state.player_last_tick = now_secs;
-            if state.player_texture.is_none() && state.player_zero_copy.is_none() {
+            if state.player_playing && !scrubbing {
+                ctx.request_repaint();
+            } else if state.player_texture.is_none() && state.player_zero_copy.is_none() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
         }
@@ -22814,5 +22836,20 @@ mod medal_ui_tests {
         assert_eq!(MedalFilterSegment::Largest.label(), "Largest");
         assert_eq!(hotkey_keycaps("ALT+F7"), vec!["ALT".to_owned(), "F7".to_owned()]);
         assert!(hotkey_keycaps("None").is_empty());
+    }
+
+    #[test]
+    fn ui_playhead_is_monotonic_under_decoder_lag_and_wraps_at_eof() {
+        let p1 = advance_ui_playhead(5.00, 5.01, 0.016, 0.0, 30.0);
+        assert!((p1 - 5.016).abs() < 1e-4);
+
+        let p2 = advance_ui_playhead(5.016, 4.88, 0.016, 0.0, 30.0);
+        assert!(p2 >= 5.016, "playhead jumped backward: {p2}");
+
+        let p3 = advance_ui_playhead(5.016, 8.50, 0.016, 0.0, 30.0);
+        assert!((p3 - 8.50).abs() < 1e-4);
+
+        let p_wrap = advance_ui_playhead(29.90, 0.01, 0.016, 0.0, 30.0);
+        assert!((p_wrap - 0.01).abs() < 1e-4);
     }
 }

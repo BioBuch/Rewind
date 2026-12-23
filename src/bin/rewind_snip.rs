@@ -17,21 +17,22 @@ use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     EnumDisplayMonitors, GetDC, InvalidateRect, LineTo, MoveToEx, ReleaseDC, RoundRect,
     SelectObject, SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
-    HGDIOBJ, MONITORINFO, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBITMAP,
+    HDC, HFONT, HGDIOBJ, MONITORINFO, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    ShowWindow, TranslateMessage, WaitMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE,
-    IDC_ARROW, IDC_CROSS, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WaitMessage,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, MSG,
+    PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_SHOWWINDOW, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 #[link(name = "dwmapi")]
@@ -112,10 +113,22 @@ impl SnipApp {
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
         let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
 
-        let (orig_dc, orig_bmp) = capture_virtual_screen_ddb(vx, vy, vw, vh)?;
-        let (tint_dc, tint_bmp) = create_1x1_black_dib()?;
-        let (dim_dc, dim_bmp) = create_dimmed_ddb(orig_dc, tint_dc, vw, vh)?;
-        let (back_dc, back_bmp) = create_screen_ddb(vw, vh)?;
+        let (orig_dc, orig_bmp) = capture_virtual_screen_ddb(vx, vy, vw, vh).or_else(|| {
+            rewind::log::error("snip", &format!("capture_virtual_screen_ddb failed ({vw}x{vh} at {vx},{vy})"));
+            None
+        })?;
+        let (tint_dc, tint_bmp) = create_1x1_black_dib().or_else(|| {
+            rewind::log::error("snip", "create_1x1_black_dib failed");
+            None
+        })?;
+        let (dim_dc, dim_bmp) = create_dimmed_ddb(orig_dc, tint_dc, vw, vh).or_else(|| {
+            rewind::log::error("snip", &format!("create_dimmed_ddb failed ({vw}x{vh})"));
+            None
+        })?;
+        let (back_dc, back_bmp) = create_screen_ddb(vw, vh).or_else(|| {
+            rewind::log::error("snip", &format!("create_screen_ddb failed ({vw}x{vh})"));
+            None
+        })?;
 
         let monitors = enumerate_monitors(vx, vy);
         let windows = enumerate_visible_windows(vx, vy, vw as i32, vh as i32);
@@ -606,18 +619,54 @@ fn contrasting_bgr(bgr: u32) -> u32 {
     }
 }
 
+fn create_32bpp_dib(dc: HDC, vw: u32, vh: u32) -> Option<HBITMAP> {
+    unsafe {
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = vw as i32;
+        bi.bmiHeader.biHeight = -(vh as i32);
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .ok()
+            .filter(|b| !b.0.is_null())
+    }
+}
+
 fn capture_virtual_screen_ddb(vx: i32, vy: i32, vw: u32, vh: u32) -> Option<(HDC, HGDIOBJ)> {
     unsafe {
         let screen_dc = GetDC(HWND::default());
+        if screen_dc.0.is_null() {
+            rewind::log::error("snip", "GetDC(NULL) returned null");
+            return None;
+        }
         let mem_dc = CreateCompatibleDC(screen_dc);
-        let bmp = CreateCompatibleBitmap(screen_dc, vw as i32, vh as i32);
+        if mem_dc.0.is_null() {
+            let err = windows::Win32::Foundation::GetLastError().0;
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            rewind::log::error("snip", &format!("CreateCompatibleDC failed: err={err}"));
+            return None;
+        }
+        let mut bmp = CreateCompatibleBitmap(screen_dc, vw as i32, vh as i32);
         if bmp.0.is_null() {
+            let err = windows::Win32::Foundation::GetLastError().0;
+            rewind::log::warn(
+                "snip",
+                &format!("CreateCompatibleBitmap({vw}x{vh}) failed (err={err}); falling back to DIBSection"),
+            );
+            bmp = create_32bpp_dib(screen_dc, vw, vh).unwrap_or_default();
+        }
+        if bmp.0.is_null() {
+            let err = windows::Win32::Foundation::GetLastError().0;
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(HWND::default(), screen_dc);
+            rewind::log::error("snip", &format!("capture bitmap allocation failed: err={err}"));
             return None;
         }
         let _ = SelectObject(mem_dc, HGDIOBJ(bmp.0));
-        let _ = BitBlt(
+        if BitBlt(
             mem_dc,
             0,
             0,
@@ -627,7 +676,12 @@ fn capture_virtual_screen_ddb(vx: i32, vy: i32, vw: u32, vh: u32) -> Option<(HDC
             vx,
             vy,
             SRCCOPY | CAPTUREBLT,
-        );
+        )
+        .is_err()
+        {
+            let err = windows::Win32::Foundation::GetLastError().0;
+            rewind::log::warn("snip", &format!("BitBlt virtual screen failed: err={err}"));
+        }
         let _ = ReleaseDC(HWND::default(), screen_dc);
         Some((mem_dc, HGDIOBJ(bmp.0)))
     }
@@ -663,11 +717,26 @@ fn create_dimmed_ddb(orig_dc: HDC, tint_dc: HDC, vw: u32, vh: u32) -> Option<(HD
 fn create_screen_ddb(vw: u32, vh: u32) -> Option<(HDC, HGDIOBJ)> {
     unsafe {
         let screen_dc = GetDC(HWND::default());
+        if screen_dc.0.is_null() {
+            rewind::log::error("snip", "create_screen_ddb: GetDC(NULL) returned null");
+            return None;
+        }
         let mem_dc = CreateCompatibleDC(screen_dc);
-        let bmp = CreateCompatibleBitmap(screen_dc, vw as i32, vh as i32);
+        if mem_dc.0.is_null() {
+            let err = windows::Win32::Foundation::GetLastError().0;
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            rewind::log::error("snip", &format!("create_screen_ddb: CreateCompatibleDC failed: err={err}"));
+            return None;
+        }
+        let mut bmp = CreateCompatibleBitmap(screen_dc, vw as i32, vh as i32);
+        if bmp.0.is_null() {
+            bmp = create_32bpp_dib(screen_dc, vw, vh).unwrap_or_default();
+        }
         let _ = ReleaseDC(HWND::default(), screen_dc);
         if bmp.0.is_null() {
+            let err = windows::Win32::Foundation::GetLastError().0;
             let _ = DeleteDC(mem_dc);
+            rewind::log::error("snip", &format!("create_screen_ddb({vw}x{vh}) failed: err={err}"));
             return None;
         }
         let _ = SelectObject(mem_dc, HGDIOBJ(bmp.0));
@@ -1055,18 +1124,25 @@ fn main() {
 
     let mutex_name = to_wide_null("Local\\RewindSnipOverlayActive");
     let mutex_h = unsafe {
-        let h = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok();
-        if windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Some(handle) = h {
-                let _ = CloseHandle(handle);
+        match CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) {
+            Ok(h) => {
+                if windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS {
+                    rewind::log::info("snip", "snip overlay already active; exiting");
+                    let _ = CloseHandle(h);
+                    return;
+                }
+                Some(h)
             }
-            return;
+            Err(e) => {
+                rewind::log::warn("snip", &format!("CreateMutexW failed: {e}; continuing"));
+                None
+            }
         }
-        h
     };
 
     let cfg = AppConfig::load_from_dir(&AppConfig::app_data_dir());
     let Some(app) = SnipApp::new(cfg) else {
+        rewind::log::error("snip", "SnipApp::new failed; aborting overlay startup");
         if let Some(h) = mutex_h {
             unsafe {
                 let _ = CloseHandle(h);
@@ -1095,10 +1171,13 @@ fn main() {
             lpszClassName: PCWSTR(cls_name.as_ptr()),
             ..Default::default()
         };
-        RegisterClassExW(&wc);
+        if RegisterClassExW(&wc) == 0 {
+            let err = windows::Win32::Foundation::GetLastError().0;
+            rewind::log::warn("snip", &format!("RegisterClassExW returned 0 (err={err})"));
+        }
 
         let title = to_wide_null("Rewind Snip");
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             PCWSTR(cls_name.as_ptr()),
             PCWSTR(title.as_ptr()),
@@ -1111,11 +1190,31 @@ fn main() {
             None,
             hinst,
             None,
-        ) else {
-            return;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                rewind::log::error("snip", &format!("CreateWindowExW failed: {e}"));
+                APP_CELL.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                if let Some(h) = mutex_h {
+                    let _ = CloseHandle(h);
+                }
+                return;
+            }
         };
 
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            vx,
+            vy,
+            vw,
+            vh,
+            SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetTimer(hwnd, TIMER_INTRO, 8, None);
         rewind::win_ffi::trim_working_set();

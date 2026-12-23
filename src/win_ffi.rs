@@ -653,8 +653,8 @@ pub fn is_ui_instance_alive() -> bool {
     }
 }
 
-const LEGACY_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const LEGACY_RUN_REG_VAL: &str = "RewindCaptureDaemon";
+const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_REG_VAL: &str = "RewindCaptureDaemon";
 pub const STARTUP_TASK_NAME: &str = "RewindCaptureDaemon";
 
 pub fn system_exe(name: &str) -> std::path::PathBuf {
@@ -693,57 +693,57 @@ fn run_hidden(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn delete_legacy_run_value() {
-    let _ = run_hidden(
-        "reg.exe",
-        &["delete", LEGACY_RUN_REG_KEY, "/v", LEGACY_RUN_REG_VAL, "/f"],
-    );
+fn delete_run_value() {
+    let _ = run_hidden("reg.exe", &["delete", RUN_REG_KEY, "/v", RUN_REG_VAL, "/f"]);
+}
+
+fn run_entry_exists() -> bool {
+    run_hidden("reg.exe", &["query", RUN_REG_KEY, "/v", RUN_REG_VAL])
+}
+
+fn legacy_startup_task_exists() -> bool {
+    run_hidden("schtasks.exe", &["query", "/tn", STARTUP_TASK_NAME])
+}
+
+/// Deletes the pre-1.7.3 highest-privilege logon task. Returns true once the
+/// task is gone, including when it never existed. Never fails or prompts.
+pub fn remove_legacy_startup_task() -> bool {
+    if !legacy_startup_task_exists() {
+        return true;
+    }
+    run_hidden("schtasks.exe", &["delete", "/tn", STARTUP_TASK_NAME, "/f"])
+        || !legacy_startup_task_exists()
+}
+
+pub fn startup_command_line(daemon_exe: &Path) -> String {
+    format!("\"{}\"", daemon_exe.to_string_lossy())
 }
 
 pub fn is_start_with_windows_enabled() -> bool {
-    run_hidden("schtasks.exe", &["query", "/tn", STARTUP_TASK_NAME])
-        || run_hidden(
-            "reg.exe",
-            &["query", LEGACY_RUN_REG_KEY, "/v", LEGACY_RUN_REG_VAL],
-        )
+    run_entry_exists() || legacy_startup_task_exists()
 }
 
+/// Registers Rewind to start with Windows at the user's normal integrity level
+/// via the per-user Run key. No scheduled task or administrator rights needed.
 pub fn set_start_with_windows(enabled: bool, daemon_exe: &Path) -> Result<(), String> {
+    let legacy_removed = remove_legacy_startup_task();
     if !enabled {
-        let _ = run_hidden(
-            "schtasks.exe",
-            &["delete", "/tn", STARTUP_TASK_NAME, "/f"],
-        );
-        delete_legacy_run_value();
+        delete_run_value();
+        if !legacy_removed {
+            return Err(format!(
+                "Could not remove the old elevated startup task \"{STARTUP_TASK_NAME}\". Remove it in Task Scheduler."
+            ));
+        }
         return Ok(());
     }
-    let task_cmd = format!("\"{}\"", daemon_exe.to_string_lossy());
-    let created = run_hidden(
-        "schtasks.exe",
-        &[
-            "/create",
-            "/tn",
-            STARTUP_TASK_NAME,
-            "/tr",
-            &task_cmd,
-            "/sc",
-            "onlogon",
-            "/rl",
-            "highest",
-            "/f",
-        ],
-    );
-    if created {
-        delete_legacy_run_value();
-        return Ok(());
-    }
+    let task_cmd = startup_command_line(daemon_exe);
     if run_hidden(
         "reg.exe",
         &[
             "add",
-            LEGACY_RUN_REG_KEY,
+            RUN_REG_KEY,
             "/v",
-            LEGACY_RUN_REG_VAL,
+            RUN_REG_VAL,
             "/t",
             "REG_SZ",
             "/d",
@@ -751,9 +751,15 @@ pub fn set_start_with_windows(enabled: bool, daemon_exe: &Path) -> Result<(), St
             "/f",
         ],
     ) {
+        if !legacy_removed {
+            crate::log::warn(
+                "startup",
+                "could not remove legacy elevated startup task; delete \\RewindCaptureDaemon in Task Scheduler",
+            );
+        }
         return Ok(());
     }
-    Err("Failed to register startup task or Run entry".to_owned())
+    Err("Failed to register Rewind startup entry".to_owned())
 }
 
 pub fn copy_file_to_clipboard(file_path: &str) -> bool {
@@ -1785,4 +1791,18 @@ pub fn wait_clip_updated_event(handle_raw: isize, timeout_ms: u32) -> bool {
         return false;
     }
     unsafe { WaitForSingleObject(HANDLE(handle_raw as *mut _), timeout_ms) == WAIT_OBJECT_0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_command_line_quotes_daemon_path() {
+        let path = Path::new(r"C:\Users\Test User\AppData\Local\Programs\Rewind\rewind-daemon.exe");
+        assert_eq!(
+            startup_command_line(path),
+            "\"C:\\Users\\Test User\\AppData\\Local\\Programs\\Rewind\\rewind-daemon.exe\""
+        );
+    }
 }

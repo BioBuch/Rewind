@@ -332,10 +332,9 @@ impl PipeSecurity {
             let sid_str = sid_w.to_string().ok();
             let _ = LocalFree(HLOCAL(sid_w.0.cast()));
             let sid_str = sid_str?;
-            // The elevated daemon would label the pipe High, which makes every
-            // request from the medium-integrity UI fail with access denied. An
-            // explicit Medium no-write-up label keeps the UI (medium) able to use
-            // it while still blocking lower-integrity processes from writing.
+            // The pipe is kept at Medium integrity (no-write-up) so the
+            // medium-integrity UI can talk to the normal-level daemon while
+            // lower-integrity processes still cannot write to it.
             let sddl = to_wide_null(&format!(
                 "D:(A;;GA;;;SY)(A;;GA;;;{sid_str})S:(ML;;NW;;;ME)"
             ));

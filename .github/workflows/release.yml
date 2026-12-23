@@ -34,9 +34,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          cargo build --release --locked --bin rewind --bin rewind-daemon
+          cargo build --release --locked --bin rewind --bin rewind-daemon --bin rewind-snip
           Copy-Item target/release/rewind.exe dist/rewind.exe -Force
           Copy-Item target/release/rewind-daemon.exe dist/rewind-daemon.exe -Force
+          Copy-Item target/release/rewind-snip.exe dist/rewind-snip.exe -Force
           cargo build --release --locked --bin Rewind-Setup
           Copy-Item target/release/Rewind-Setup.exe dist/Rewind-Setup-x64.exe -Force
           $hash = (Get-FileHash -Algorithm SHA256 dist/Rewind-Setup-x64.exe).Hash.ToLower()
@@ -53,7 +54,7 @@ jobs:
           if ([string]::IsNullOrEmpty($env:CERT_B64)) { Write-Host "No signing cert configured, skipping."; exit 0 }
           [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:CERT_B64))
           $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
-          foreach ($f in "dist/rewind.exe", "dist/rewind-daemon.exe", "dist/Rewind-Setup-x64.exe") {
+          foreach ($f in "dist/rewind.exe", "dist/rewind-daemon.exe", "dist/rewind-snip.exe", "dist/Rewind-Setup-x64.exe") {
             & $signtool sign /f cert.pfx /p $env:CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $f
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }

@@ -1,3 +1,4 @@
+use std::ffi::CString;
 use std::mem::size_of;
 
 use windows::core::PCSTR;
@@ -13,6 +14,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
+
+use crate::config::ColorAdjust;
 
 const CAS_HLSL: &str = r#"
 Texture2D<float4> SrcTex : register(t0);
@@ -252,6 +255,156 @@ impl GpuSharpener {
             let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
             let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
             context.CSSetShaderResources(0, Some(&null_srv));
+            context.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            &self.out_tex
+        }
+    }
+}
+
+const COLOR_HLSL: &str = r#"
+Texture2D<float4> SrcTex : register(t0);
+RWTexture2D<unorm float4> DstTex : register(u0);
+
+cbuffer Params : register(b0)
+{
+    float4 Rows[3];
+};
+
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    float4 c = float4(SrcTex.Load(int3(id.xy, 0)).rgb, 1.0f);
+    DstTex[id.xy] = float4(saturate(float3(dot(Rows[0], c), dot(Rows[1], c), dot(Rows[2], c))), 1.0f);
+}
+"#;
+
+pub(crate) fn compile_hlsl(hlsl: &str, entry: &str, target: &str) -> Option<Vec<u8>> {
+    let (entry, target) = (CString::new(entry).ok()?, CString::new(target).ok()?);
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        D3DCompile(
+            hlsl.as_ptr() as *const _,
+            hlsl.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr().cast()),
+            PCSTR(target.as_ptr().cast()),
+            1 << 15,
+            0,
+            &mut blob,
+            None,
+        )
+        .ok()?;
+        let blob = blob?;
+        let code = blob.GetBufferPointer() as *const u8;
+        Some(std::slice::from_raw_parts(code, blob.GetBufferSize()).to_vec())
+    }
+}
+
+pub(crate) fn compile_shader(device: &ID3D11Device, hlsl: &str) -> Option<ID3D11ComputeShader> {
+    let bytecode = compile_hlsl(hlsl, "main", "cs_5_0")?;
+    let mut cs = None;
+    unsafe { device.CreateComputeShader(&bytecode, None, Some(&mut cs)) }.ok()?;
+    cs
+}
+
+pub struct GpuColorAdjuster {
+    width: u32,
+    height: u32,
+    current: ColorAdjust,
+    cs: ID3D11ComputeShader,
+    out_tex: ID3D11Texture2D,
+    out_uav: ID3D11UnorderedAccessView,
+    cb: ID3D11Buffer,
+}
+
+impl GpuColorAdjuster {
+    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Option<Self> {
+        unsafe {
+            let out_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut out_tex = None;
+            device.CreateTexture2D(&out_desc, None, Some(&mut out_tex)).ok()?;
+            let out_tex = out_tex?;
+            let mut out_uav = None;
+            device
+                .CreateUnorderedAccessView(&out_tex, None, Some(&mut out_uav))
+                .ok()?;
+
+            let current = ColorAdjust::default();
+            let rows = current.matrix();
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<[[f32; 4]; 3]>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: rows.as_ptr() as *const _,
+                SysMemPitch: 0,
+                SysMemSlicePitch: 0,
+            };
+            let mut cb = None;
+            device
+                .CreateBuffer(&cb_desc, Some(&init), Some(&mut cb))
+                .ok()?;
+
+            Some(Self {
+                width,
+                height,
+                current,
+                cs: compile_shader(device, COLOR_HLSL)?,
+                out_tex,
+                out_uav: out_uav?,
+                cb: cb?,
+            })
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn apply<'a>(
+        &'a mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &'a ID3D11Texture2D,
+        colors: ColorAdjust,
+    ) -> &'a ID3D11Texture2D {
+        unsafe {
+            let mut view: Option<ID3D11ShaderResourceView> = None;
+            let _ = device.CreateShaderResourceView(src, None, Some(&mut view));
+            if view.is_none() {
+                return src;
+            }
+            if self.current != colors {
+                self.current = colors;
+                let rows = colors.matrix();
+                context.UpdateSubresource(&self.cb, 0, None, rows.as_ptr() as *const _, 0, 0);
+            }
+            context.CSSetShader(&self.cs, None);
+            context.CSSetShaderResources(0, Some(&[view]));
+            let uavs = [Some(self.out_uav.clone())];
+            context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            context.CSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.Dispatch(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+
+            let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            context.CSSetShaderResources(0, Some(&[None]));
             context.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
             &self.out_tex
         }

@@ -47,7 +47,7 @@ impl ClipRecord {
     }
 
     pub fn duration_str(&self) -> String {
-        let total = self.duration_secs.round().max(0.0) as u32;
+        let total = self.duration_secs.max(0.0) as u32;
         format!("{}:{:02}", total / 60, total % 60)
     }
 
@@ -1069,6 +1069,38 @@ pub fn thumb_path_for(clips_root: &Path, video_path: &Path) -> PathBuf {
         .join(format!("{stem}_{hash:08x}_v2.jpg"))
 }
 
+pub fn copy_files_into(files: &[PathBuf], dest_dir: &Path) -> (usize, usize) {
+    let copied = files
+        .iter()
+        .filter(|src| {
+            let (Some(name), Some(stem)) = (src.file_name(), src.file_stem()) else {
+                return false;
+            };
+            let ext = src.extension().unwrap_or_default().to_string_lossy();
+            let mut dest = dest_dir.join(name);
+            let mut n = 2_u32;
+            while dest.exists() {
+                dest = dest_dir.join(format!("{} ({n}).{ext}", stem.to_string_lossy()));
+                n += 1;
+            }
+            fs::copy(src, &dest).is_ok()
+        })
+        .count();
+    (copied, files.len() - copied)
+}
+
+pub fn set_database_aside(db_path: &Path, now_unix: i64) -> PathBuf {
+    let aside = PathBuf::from(format!("{}.corrupt.{now_unix}", db_path.display()));
+    let _ = fs::rename(db_path, &aside);
+    for end in ["-wal", "-shm"] {
+        let _ = fs::rename(
+            format!("{}{end}", db_path.display()),
+            format!("{}{end}", aside.display()),
+        );
+    }
+    aside
+}
+
 pub fn sanitize_filename(name: &str) -> String {
     let out: String = name
         .chars()
@@ -1649,6 +1681,42 @@ mod tests {
         assert!(found.auto_clip);
         assert_eq!(found.event_label.as_deref(), Some("Triple Kill"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copies_into_a_folder_never_replace_a_file() {
+        let base = std::env::temp_dir().join(format!("rewind_copy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (a, b, out) = (base.join("a"), base.join("b"), base.join("out"));
+        for dir in [&a, &b, &out] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(a.join("Clip.mp4"), b"first").unwrap();
+        fs::write(b.join("Clip.mp4"), b"second").unwrap();
+        fs::write(out.join("Clip.mp4"), b"mine").unwrap();
+        let files = [a.join("Clip.mp4"), b.join("Clip.mp4"), base.join("gone.mp4")];
+        assert_eq!(copy_files_into(&files, &out), (2, 1));
+        assert_eq!(fs::read(out.join("Clip.mp4")).unwrap(), b"mine");
+        assert_eq!(fs::read(out.join("Clip (2).mp4")).unwrap(), b"first");
+        assert_eq!(fs::read(out.join("Clip (3).mp4")).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_broken_database_is_set_aside_with_its_log_and_older_copies_stay() {
+        let base = std::env::temp_dir().join(format!("rewind_aside_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let db = base.join("clips.db");
+        for (round, stamp) in [("one", 10), ("two", 20)] {
+            fs::write(&db, round).unwrap();
+            fs::write(base.join("clips.db-wal"), "log").unwrap();
+            let aside = set_database_aside(&db, stamp);
+            assert_eq!(fs::read_to_string(&aside).unwrap(), round);
+            assert!(!db.exists() && !base.join("clips.db-wal").exists());
+        }
+        assert_eq!(fs::read_to_string(base.join("clips.db.corrupt.10")).unwrap(), "one");
         let _ = fs::remove_dir_all(&base);
     }
 }

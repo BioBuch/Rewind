@@ -1,15 +1,17 @@
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use crate::ring_buffer::{EncodedPacket, PacketTrack};
+use crate::ring_buffer::{EncodedPacket, PacketData, PacketTrack};
+use crate::win_ffi::MappedFile;
 
 const SPOOL_CHANNEL_CAPACITY: usize = 1024;
+const SPOOL_HEADER_BYTES: usize = 30;
 const MAX_SPOOL_PACKET_BYTES: usize = 64 * 1024 * 1024;
 const PRE_IDR_AUDIO_CAP: usize = 256;
 const SPOOL_FLUSH_INTERVAL: u64 = 128;
@@ -125,17 +127,13 @@ impl RecordingSpooler {
         let packets = read_spool_packets(&self.spool_path);
         match packets {
             Ok(pkts) if pkts.iter().any(|p| p.track == PacketTrack::Video) => {
-                let _ = fs::remove_file(&self.spool_path);
                 Ok((self.spool_path.clone(), pkts))
             }
             Ok(_) => {
                 let _ = fs::remove_file(&self.spool_path);
                 Err(writer_err.unwrap_or_else(|| "No video packets captured during recording".to_owned()))
             }
-            Err(e) => {
-                let _ = fs::remove_file(&self.spool_path);
-                Err(writer_err.unwrap_or(e))
-            }
+            Err(e) => Err(writer_err.unwrap_or(e)),
         }
     }
 }
@@ -145,9 +143,10 @@ impl Drop for RecordingSpooler {
         if !self.finished {
             drop(self.tx.take());
             if let Some(h) = self.writer_handle.take() {
-                let _ = h.join();
+                if let Ok(Ok(0)) = h.join() {
+                    let _ = fs::remove_file(&self.spool_path);
+                }
             }
-            let _ = fs::remove_file(&self.spool_path);
         }
     }
 }
@@ -161,7 +160,7 @@ fn write_packet(w: &mut BufWriter<File>, pkt: &EncodedPacket) -> Result<(), Stri
         PacketTrack::MusicAudio => 4,
     };
     let len_u32 = u32::try_from(pkt.data.len()).map_err(|_| "Packet too large".to_owned())?;
-    let mut hdr = [0_u8; 30];
+    let mut hdr = [0_u8; SPOOL_HEADER_BYTES];
     hdr[0] = track_byte;
     hdr[1..9].copy_from_slice(&pkt.pts_100ns.to_le_bytes());
     hdr[9..17].copy_from_slice(&pkt.dts_100ns.to_le_bytes());
@@ -174,97 +173,186 @@ fn write_packet(w: &mut BufWriter<File>, pkt: &EncodedPacket) -> Result<(), Stri
 }
 
 pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
-    let file = File::open(path).map_err(|e| format!("open spool failed: {e}"))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| format!("stat spool failed: {e}"))?
-        .len();
-    let mut r = BufReader::with_capacity(256 * 1024, file);
+    let spool = Arc::new(MappedFile::open(path)?);
     let mut out = Vec::new();
-    let mut hdr = [0_u8; 30];
-    let mut pos = 0_u64;
-    loop {
-        match r.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("read spool header failed: {e}")),
-        }
-        pos += 30;
+    let mut pos = 0_usize;
+    while let Some(hdr) = spool.get(pos..pos + SPOOL_HEADER_BYTES) {
         let track = match hdr[0] {
             0 => PacketTrack::Video,
             1 => PacketTrack::GameAudio,
             2 => PacketTrack::MicAudio,
             3 => PacketTrack::VoiceAudio,
             4 => PacketTrack::MusicAudio,
-            _ => {
+            other => {
                 crate::log::warn(
                     "recorder",
                     &format!(
-                        "spool packet at offset {pos} has unknown track byte {}; keeping {} packet(s)",
-                        hdr[0],
+                        "spool packet at offset {pos} has unknown track byte {other}; keeping {} packet(s)",
                         out.len()
                     ),
                 );
                 break;
             }
         };
-        let pts_100ns = i64::from_le_bytes([
-            hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8],
-        ]);
-        let dts_100ns = i64::from_le_bytes([
-            hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], hdr[16],
-        ]);
-        let duration_100ns = i64::from_le_bytes([
-            hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23], hdr[24],
-        ]);
-        let is_idr_keyframe = hdr[25] != 0;
-        let len_u64 = u32::from_le_bytes([hdr[26], hdr[27], hdr[28], hdr[29]]) as u64;
-        let len = usize::try_from(len_u64)
-            .map_err(|_| format!("invalid spool packet length {len_u64} at offset {pos}"))?;
-        if len > MAX_SPOOL_PACKET_BYTES {
+        let i64_at = |at: usize| {
+            let mut b = [0_u8; 8];
+            b.copy_from_slice(&hdr[at..at + 8]);
+            i64::from_le_bytes(b)
+        };
+        let len = u32::from_le_bytes([hdr[26], hdr[27], hdr[28], hdr[29]]) as usize;
+        let start = pos + SPOOL_HEADER_BYTES;
+        if len > MAX_SPOOL_PACKET_BYTES || start + len > spool.len() {
             crate::log::warn(
                 "recorder",
                 &format!(
-                    "spool packet length {len_u64} at offset {pos} is invalid; keeping {} packet(s)",
+                    "spool packet of {len} bytes at offset {pos} is cut off or invalid; keeping {} packet(s)",
                     out.len()
                 ),
             );
             break;
         }
-        if pos.saturating_add(len_u64) > file_len {
-            crate::log::warn(
-                "recorder",
-                &format!(
-                    "spool tail is truncated at offset {pos}; keeping {} packet(s)",
-                    out.len()
-                ),
-            );
-            break;
-        }
-        let mut data = vec![0_u8; len];
-        match r.read_exact(&mut data) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                crate::log::warn(
-                    "recorder",
-                    &format!(
-                        "spool payload truncated at offset {pos}; keeping {} packet(s)",
-                        out.len()
-                    ),
-                );
-                break;
-            }
-            Err(e) => return Err(format!("read spool payload failed: {e}")),
-        }
-        pos += len_u64;
         out.push(EncodedPacket {
             track,
-            pts_100ns,
-            dts_100ns,
-            duration_100ns,
-            is_idr_keyframe,
-            data: data.into(),
+            pts_100ns: i64_at(1),
+            dts_100ns: i64_at(9),
+            duration_100ns: i64_at(17),
+            is_idr_keyframe: hdr[25] != 0,
+            data: PacketData::mapped(&spool, start, len),
         });
+        pos = start + len;
     }
     Ok(out)
+}
+
+pub struct LeftoverRecording {
+    pub path: PathBuf,
+    pub game: String,
+    pub started_unix: i64,
+}
+
+pub fn spool_file_name(started_unix: i64, seq: u64, safe_game: &str) -> String {
+    format!(".recording_{started_unix}_{seq}_{safe_game}.spool")
+}
+
+pub fn leftover_recordings(dir: &Path) -> Vec<LeftoverRecording> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            let mut parts = name
+                .strip_prefix(".recording_")?
+                .strip_suffix(".spool")?
+                .splitn(3, '_');
+            let started_unix = parts.next()?.parse().ok()?;
+            let game = parts.nth(1).unwrap_or("Desktop").to_owned();
+            Some(LeftoverRecording {
+                path,
+                game,
+                started_unix,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(track: PacketTrack, pts: i64, idr: bool, data: Vec<u8>) -> EncodedPacket {
+        EncodedPacket {
+            track,
+            pts_100ns: pts,
+            dts_100ns: pts,
+            duration_100ns: 100_000,
+            is_idr_keyframe: idr,
+            data: data.into(),
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rewind_rec_{label}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finished_recording_stays_on_disk_until_the_video_is_saved() {
+        let dir = temp_dir("keep");
+        let spool = dir.join(".recording_1_1.spool");
+        let rec = RecordingSpooler::start(spool.clone()).unwrap();
+        rec.push(packet(PacketTrack::Video, 0, true, vec![7; 100]));
+        rec.push(packet(PacketTrack::GameAudio, 0, false, vec![0; 1920]));
+        rec.push(packet(PacketTrack::Video, 100_000, false, vec![9; 50]));
+        let (path, packets) = rec.finish().unwrap();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(&packets[0].data[..], &[7_u8; 100][..]);
+        assert_eq!(&packets[1].data[..], &[0_u8; 1920][..]);
+        assert_eq!(&packets[2].data[..], &[9_u8; 50][..]);
+        assert!(path.exists(), "a failed save must not lose the recording");
+        drop(packets);
+        fs::remove_file(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_recording_keeps_what_was_written() {
+        let dir = temp_dir("drop");
+        let spool = dir.join(".recording_1_1.spool");
+        let rec = RecordingSpooler::start(spool.clone()).unwrap();
+        rec.push(packet(PacketTrack::Video, 0, true, vec![7; 100]));
+        drop(rec);
+        assert_eq!(read_spool_packets(&spool).unwrap().len(), 1);
+
+        let empty = dir.join(".recording_2_2.spool");
+        drop(RecordingSpooler::start(empty.clone()).unwrap());
+        assert!(!empty.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_recordings_are_found_with_their_game() {
+        let dir = temp_dir("left");
+        for name in [
+            spool_file_name(1_700_000_000, 3, "Counter_Strike 2"),
+            ".recording_5_1.spool".to_owned(),
+            "clip.mp4".to_owned(),
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut found: Vec<_> = leftover_recordings(&dir)
+            .into_iter()
+            .map(|r| (r.started_unix, r.game))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (5, "Desktop".to_owned()),
+                (1_700_000_000, "Counter_Strike 2".to_owned())
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_off_recording_keeps_its_whole_packets() {
+        let dir = temp_dir("cut");
+        let spool = dir.join(".recording_1_1.spool");
+        let rec = RecordingSpooler::start(spool.clone()).unwrap();
+        rec.push(packet(PacketTrack::Video, 0, true, vec![7; 100]));
+        rec.push(packet(PacketTrack::Video, 100_000, false, vec![9; 50]));
+        let (path, packets) = rec.finish().unwrap();
+        drop(packets);
+        let bytes = fs::read(&path).unwrap();
+        for cut in [1, 49, 50, 70, 80] {
+            fs::write(&path, &bytes[..bytes.len() - cut]).unwrap();
+            assert_eq!(read_spool_packets(&path).unwrap().len(), 1);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::config::{auto_clip_game_spec, AutoClipConfig, AutoClipSensitivity};
+
 const CS2_GSI_DEFAULT_PORT: u16 = 43821;
 const MAX_BURST_WINDOW_SECS: f64 = 45.0;
 const MIN_POST_BUFFER_SECS: u32 = 3;
@@ -24,6 +26,7 @@ pub enum AutoClipEventKind {
     ClutchOrAce,
     Victory,
     AudioExcitement,
+    AudioKillCue,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +85,14 @@ impl AutoClipBurstEngine {
         let confidence = ev.confidence.clamp(0.0, 1.0);
         let tail_extend = post_buffer_secs.max(MIN_POST_BUFFER_SECS) as f64;
 
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(|session| session.game != ev.game)
+        {
+            self.active_session = None;
+        }
+
         if let Some(session) = &mut self.active_session {
             if now_secs - session.last_event_at > merge_window_secs as f64 {
                 return None;
@@ -96,7 +107,9 @@ impl AutoClipBurstEngine {
                     session.max_confidence =
                         (session.max_confidence + AUDIO_CORROBORATION_BOOST).min(1.0);
                 }
-                AutoClipEventKind::Kill | AutoClipEventKind::HeadshotKill => {
+                AutoClipEventKind::Kill
+                | AutoClipEventKind::HeadshotKill
+                | AutoClipEventKind::AudioKillCue => {
                     session.kill_count += 1;
                     session.max_confidence = session.max_confidence.max(confidence);
                     if let Some(upgraded) = multikill_label(session.kill_count) {
@@ -139,7 +152,9 @@ impl AutoClipBurstEngine {
         }
 
         let kill_count = match ev.kind {
-            AutoClipEventKind::Kill | AutoClipEventKind::HeadshotKill => 1,
+            AutoClipEventKind::Kill
+            | AutoClipEventKind::HeadshotKill
+            | AutoClipEventKind::AudioKillCue => 1,
             AutoClipEventKind::MultiKill(n) => n.max(1),
             AutoClipEventKind::ClutchOrAce
             | AutoClipEventKind::Victory
@@ -167,22 +182,71 @@ impl AutoClipBurstEngine {
         Some(best_label)
     }
 
-    pub fn poll_ready(&mut self, now_secs: f64) -> Option<BurstResult> {
+    pub fn poll_ready(&mut self, _now_secs: f64) -> Option<BurstResult> {
         let ready = self
             .active_session
             .as_ref()
-            .is_some_and(|s| now_secs >= s.tail_deadline);
+            .is_some_and(|s| _now_secs >= s.tail_deadline);
         if !ready {
             return None;
         }
 
         let session = self.active_session.take()?;
-        self.last_saved_at = Some(now_secs);
         Some(BurstResult {
             game: session.game,
             label: session.best_label,
             kill_count: session.kill_count,
         })
+    }
+
+    pub fn mark_saved(&mut self, now_secs: f64) {
+        self.last_saved_at = Some(now_secs);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoClipDiagnostics {
+    pub events_seen: u64,
+    pub events_allowed: u64,
+    pub events_skipped: u64,
+    pub triggers: u64,
+    pub saves_ok: u64,
+    pub saves_failed: u64,
+    pub last_event_label: Option<String>,
+    pub last_event_unix: i64,
+    pub last_skip_reason: Option<String>,
+    pub last_save_error: Option<String>,
+}
+
+impl AutoClipDiagnostics {
+    pub fn summary(&self, now_unix: i64) -> String {
+        let mut parts = Vec::new();
+        if let Some(label) = &self.last_event_label {
+            let ago = now_unix.saturating_sub(self.last_event_unix).max(0);
+            let ago_text = if ago < 60 {
+                format!("{ago}s ago")
+            } else if ago < 3600 {
+                format!("{}m ago", ago / 60)
+            } else {
+                format!("{}h ago", ago / 3600)
+            };
+            parts.push(format!("Last event: {label} - {ago_text}"));
+        } else {
+            parts.push("No events yet".to_owned());
+        }
+        parts.push(format!(
+            "{} clips saved, {} failed",
+            self.saves_ok, self.saves_failed
+        ));
+        if let Some(err) = &self.last_save_error {
+            parts.push(format!("Last error: {err}"));
+        } else if self.events_skipped > 0 {
+            match &self.last_skip_reason {
+                Some(reason) => parts.push(format!("{} skipped: {reason}", self.events_skipped)),
+                None => parts.push(format!("{} skipped", self.events_skipped)),
+            }
+        }
+        parts.join(" | ")
     }
 }
 
@@ -204,11 +268,129 @@ fn default_label(kind: &AutoClipEventKind) -> &'static str {
         AutoClipEventKind::ClutchOrAce => "Clutch / Ace",
         AutoClipEventKind::Victory => "Victory",
         AutoClipEventKind::AudioExcitement => "Audio Spike",
+        AutoClipEventKind::AudioKillCue => "Kill Sound",
     }
+}
+
+pub fn auto_clip_cues_wanted(ac_cfg: &AutoClipConfig, active_game: Option<&str>) -> bool {
+    let Some(spec) = active_game
+        .and_then(AutoClipConfig::match_game_id)
+        .and_then(auto_clip_game_spec)
+    else {
+        return false;
+    };
+    if !spec.caps.kill_sounds {
+        return false;
+    }
+    let rule = ac_cfg.rule_for_game(spec.id);
+    rule.enabled && ac_cfg.clip_kills && rule.clip_kills
+}
+
+pub fn auto_clip_audio_wanted(ac_cfg: &AutoClipConfig, active_game: Option<&str>) -> bool {
+    let Some(spec) = active_game
+        .and_then(AutoClipConfig::match_game_id)
+        .and_then(auto_clip_game_spec)
+    else {
+        return ac_cfg.audio_spike_enabled;
+    };
+    let rule = ac_cfg.rule_for_game(spec.id);
+    if !rule.enabled {
+        return false;
+    }
+    if spec.caps.audio {
+        rule.clip_highlights
+    } else {
+        ac_cfg.audio_spike_enabled
+    }
+}
+
+pub fn auto_clip_event_allowed(ev: &AutoClipEvent, ac_cfg: &AutoClipConfig) -> bool {
+    let Some(spec) = AutoClipConfig::match_game_id(&ev.game).and_then(auto_clip_game_spec) else {
+        return match ev.kind {
+            AutoClipEventKind::Kill | AutoClipEventKind::HeadshotKill => ac_cfg.clip_kills,
+            AutoClipEventKind::MultiKill(_) | AutoClipEventKind::ClutchOrAce => {
+                ac_cfg.clip_multikills
+            }
+            AutoClipEventKind::Victory => ac_cfg.clip_wins,
+            AutoClipEventKind::AudioExcitement => ac_cfg.audio_spike_enabled,
+            AutoClipEventKind::AudioKillCue => false,
+        };
+    };
+    let rule = ac_cfg.rule_for_game(spec.id);
+    if !rule.enabled {
+        return false;
+    }
+    match ev.kind {
+        AutoClipEventKind::Kill | AutoClipEventKind::HeadshotKill => {
+            spec.caps.kills && ac_cfg.clip_kills && rule.clip_kills
+        }
+        AutoClipEventKind::MultiKill(_) | AutoClipEventKind::ClutchOrAce => {
+            spec.caps.multikills && ac_cfg.clip_multikills && rule.clip_multikills
+        }
+        AutoClipEventKind::Victory => spec.caps.wins && ac_cfg.clip_wins && rule.clip_wins,
+        AutoClipEventKind::AudioExcitement => {
+            if spec.caps.audio {
+                rule.clip_highlights
+            } else {
+                ac_cfg.audio_spike_enabled
+            }
+        }
+        AutoClipEventKind::AudioKillCue => {
+            spec.caps.kill_sounds && ac_cfg.clip_kills && rule.clip_kills
+        }
+    }
+}
+
+pub fn auto_clip_sources(ac_cfg: &AutoClipConfig, active_game: Option<&str>) -> Vec<&'static str> {
+    let Some(game_name) = active_game else {
+        return Vec::new();
+    };
+    let Some(spec) = AutoClipConfig::match_game_id(game_name).and_then(auto_clip_game_spec) else {
+        return if ac_cfg.audio_spike_enabled {
+            vec!["Audio"]
+        } else {
+            Vec::new()
+        };
+    };
+    let rule = ac_cfg.rule_for_game(spec.id);
+    if !rule.enabled {
+        return Vec::new();
+    }
+    let mut sources = Vec::new();
+    if ac_cfg.screen_kills_on(spec.id) {
+        sources.push("Screen");
+    }
+    let source_switch_on = match spec.id {
+        "cs2" | "dota2" => ac_cfg.cs2_gsi_enabled,
+        "lol" => ac_cfg.lol_live_enabled,
+        _ => spec.source_kind == "Logs",
+    };
+    let any_rule_event_on = (spec.caps.kills && ac_cfg.clip_kills && rule.clip_kills)
+        || (spec.caps.multikills && ac_cfg.clip_multikills && rule.clip_multikills)
+        || (spec.caps.wins && ac_cfg.clip_wins && rule.clip_wins);
+    if source_switch_on && any_rule_event_on {
+        sources.push(match spec.id {
+            "cs2" | "dota2" => "Game Events",
+            "lol" => "LoL Events",
+            _ => "Game Logs",
+        });
+    }
+    if spec.caps.audio {
+        if rule.clip_highlights {
+            sources.push("Audio");
+        }
+    } else if ac_cfg.audio_spike_enabled {
+        sources.push("Audio");
+    }
+    if spec.caps.kill_sounds && ac_cfg.clip_kills && rule.clip_kills {
+        sources.push("Kill Sounds");
+    }
+    sources
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Cs2GsiState {
+    pub initialized: bool,
     pub last_match_kills: Option<u32>,
     pub last_round_kills: u32,
     pub last_round_killhs: u32,
@@ -235,6 +417,37 @@ fn parse_cs2_gsi_value(
     let mut events = Vec::new();
 
     let round_phase = val.pointer("/round/phase").and_then(|v| v.as_str());
+
+    if !state.initialized {
+        state.initialized = true;
+        if let Some(rk) = val.pointer("/player/state/round_kills").and_then(|v| v.as_u64()) {
+            state.last_round_kills = rk as u32;
+        }
+        if let Some(hs) = val
+            .pointer("/player/state/round_killhs")
+            .and_then(|v| v.as_u64())
+        {
+            state.last_round_killhs = hs as u32;
+        }
+        if let Some(mk) = val
+            .pointer("/player/match_stats/kills")
+            .and_then(|v| v.as_u64())
+        {
+            state.last_match_kills = Some(mk as u32);
+        }
+        if let Some(phase) = round_phase {
+            state.last_round_phase = Some(phase.to_string());
+            if phase == "over" {
+                let win_team = val.pointer("/round/win_team").and_then(|v| v.as_str());
+                let player_team = val.pointer("/player/team").and_then(|v| v.as_str());
+                state.round_win_emitted = matches!(
+                    (win_team, player_team),
+                    (Some(wt), Some(pt)) if wt.eq_ignore_ascii_case(pt)
+                );
+            }
+        }
+        return events;
+    }
 
     if let Some(phase) = round_phase {
         let was_over = state.last_round_phase.as_deref() == Some("over");
@@ -371,6 +584,7 @@ pub fn start_cs2_gsi_listener(
 
 #[derive(Debug, Clone, Default)]
 pub struct Dota2GsiState {
+    pub initialized: bool,
     pub last_kills: Option<u32>,
     pub last_match_win: bool,
 }
@@ -410,6 +624,24 @@ fn parse_dota2_gsi_value(
     now_secs: f64,
 ) -> Vec<AutoClipEvent> {
     let mut events = Vec::new();
+
+    if !state.initialized {
+        state.initialized = true;
+        state.last_kills = val
+            .pointer("/player/kills")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let win_team = val.pointer("/map/win_team").and_then(|v| v.as_str());
+        let player_team = val.pointer("/player/team_name").and_then(|v| v.as_str());
+        state.last_match_win = matches!(
+            (win_team, player_team),
+            (Some(wt), Some(pt))
+                if !wt.is_empty()
+                    && !wt.eq_ignore_ascii_case("none")
+                    && wt.eq_ignore_ascii_case(pt)
+        );
+        return events;
+    }
 
     if let Some(kills) = val
         .pointer("/player/kills")
@@ -470,6 +702,7 @@ fn read_http_post_body(stream: &mut TcpStream) -> Option<String> {
     let mut chunk = [0u8; 2048];
     let mut header_end = None;
     let mut content_length: usize = 0;
+    let mut from_web_page = false;
 
     loop {
         let n = match stream.read(&mut chunk) {
@@ -490,6 +723,7 @@ fn read_http_post_body(stream: &mut TcpStream) -> Option<String> {
                         if name.trim().eq_ignore_ascii_case("content-length") {
                             content_length = val.trim().parse::<usize>().unwrap_or(0);
                         }
+                        from_web_page |= name.trim().eq_ignore_ascii_case("origin");
                     }
                 }
             }
@@ -510,7 +744,7 @@ fn read_http_post_body(stream: &mut TcpStream) -> Option<String> {
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
 
-    let end = header_end?;
+    let end = header_end.filter(|_| !from_web_page)?;
     let body_len = content_length.min(buf.len().saturating_sub(end));
     buf.drain(..end);
     buf.truncate(body_len);
@@ -523,45 +757,163 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-pub fn ensure_cs2_gsi_cfg() -> Result<PathBuf, String> {
-    let candidates = [
-        r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg",
-        r"C:\Program Files\Steam\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg",
-        r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg",
-        r"E:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg",
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GsiCfgStatus {
+    pub path: Option<PathBuf>,
+    pub ok: bool,
+    pub changed: bool,
+    pub error: Option<String>,
+}
+
+fn steam_library_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut base_candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Program Files (x86)\Steam"),
+        PathBuf::from(r"C:\Program Files\Steam"),
     ];
+    for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
+        base_candidates.push(PathBuf::from(format!(r"{drive}:\Steam")));
+        base_candidates.push(PathBuf::from(format!(r"{drive}:\SteamLibrary")));
+        base_candidates.push(PathBuf::from(format!(r"{drive}:\Games\Steam")));
+        base_candidates.push(PathBuf::from(format!(r"{drive}:\Games\SteamLibrary")));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
+        base_candidates.push(PathBuf::from(pf).join("Steam"));
+    }
+    let mut vdf_paths: Vec<PathBuf> = Vec::new();
+    for base in base_candidates {
+        if base.is_dir()
+            && !roots
+                .iter()
+                .any(|r| r.as_os_str().eq_ignore_ascii_case(base.as_os_str()))
+        {
+            roots.push(base.clone());
+        }
+        let vdf = base.join("steamapps").join("libraryfolders.vdf");
+        if vdf.is_file() && !vdf_paths.contains(&vdf) {
+            vdf_paths.push(vdf);
+        }
+    }
+    for vdf in vdf_paths {
+        let Ok(content) = std::fs::read_to_string(&vdf) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("\"path\"") {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed
+                .split('"')
+                .filter(|p| !p.trim().is_empty())
+                .collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let path = PathBuf::from(parts[1].replace("\\\\", "\\"));
+            if path.is_dir()
+                && !roots
+                    .iter()
+                    .any(|r| r.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+            {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
 
-    let cfg_dir = candidates
-        .iter()
-        .map(Path::new)
-        .find(|p| p.is_dir())
-        .ok_or_else(|| "CS2 csgo/cfg directory not found on disk".to_string())?;
+fn find_gsi_cfg_dir(roots: &[PathBuf], relative: &[&str]) -> Option<PathBuf> {
+    for root in roots {
+        let mut dir = root.clone();
+        for part in relative {
+            dir.push(part);
+        }
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
 
+fn gsi_cfg_contents(game_id: &str) -> String {
+    let data = match game_id {
+        "dota2" => {
+            "        \"provider\" \"1\"\n        \"map\" \"1\"\n        \"player\" \"1\"\n        \"hero\" \"1\"\n        \"round\" \"1\"\n"
+        }
+        _ => {
+            "        \"provider\" \"1\"\n        \"map\" \"1\"\n        \"round\" \"1\"\n        \"player_id\" \"1\"\n        \"player_state\" \"1\"\n        \"player_match_stats\" \"1\"\n"
+        }
+    };
+    format!(
+        "\"Rewind Auto Clip Integration\"\n{{\n    \"uri\" \"http://127.0.0.1:{CS2_GSI_DEFAULT_PORT}\"\n    \"timeout\" \"5.0\"\n    \"buffer\" \"0.1\"\n    \"throttle\" \"0.1\"\n    \"heartbeat\" \"30.0\"\n    \"data\"\n    {{\n{data}    }}\n}}\n"
+    )
+}
+
+fn write_gsi_cfg_for(game_id: &str, relative: &[&str]) -> GsiCfgStatus {
+    let label = match game_id {
+        "cs2" => "CS2",
+        "dota2" => "Dota 2",
+        other => other,
+    };
+    let roots = steam_library_roots();
+    let Some(cfg_dir) = find_gsi_cfg_dir(&roots, relative) else {
+        return GsiCfgStatus {
+            path: None,
+            ok: false,
+            changed: false,
+            error: Some(format!("{label} GSI cfg directory not found")),
+        };
+    };
     let cfg_path = cfg_dir.join("gamestate_integration_rewind.cfg");
-    let contents = format!(
-        r#""Rewind Auto Clip Integration"
-{{
-    "uri" "http://127.0.0.1:{CS2_GSI_DEFAULT_PORT}"
-    "timeout" "5.0"
-    "buffer" "0.1"
-    "throttle" "0.1"
-    "heartbeat" "30.0"
-    "data"
-    {{
-        "provider" "1"
-        "map" "1"
-        "round" "1"
-        "player_id" "1"
-        "player_state" "1"
-        "player_match_stats" "1"
-    }}
-}}
-"#
-    );
+    let contents = gsi_cfg_contents(game_id);
+    let existing = std::fs::read_to_string(&cfg_path).ok();
+    let changed = existing.as_deref() != Some(contents.as_str());
+    if changed {
+        if let Err(e) = std::fs::write(&cfg_path, contents) {
+            return GsiCfgStatus {
+                path: Some(cfg_path.clone()),
+                ok: false,
+                changed: false,
+                error: Some(format!("Failed to write {}: {e}", cfg_path.display())),
+            };
+        }
+    }
+    GsiCfgStatus {
+        path: Some(cfg_path),
+        ok: true,
+        changed,
+        error: None,
+    }
+}
 
-    std::fs::write(&cfg_path, contents)
-        .map_err(|e| format!("Failed to write {}: {e}", cfg_path.display()))?;
-    Ok(cfg_path)
+pub fn ensure_gsi_cfgs() -> (GsiCfgStatus, GsiCfgStatus) {
+    let cs2 = write_gsi_cfg_for(
+        "cs2",
+        &[
+            "steamapps",
+            "common",
+            "Counter-Strike Global Offensive",
+            "game",
+            "csgo",
+            "cfg",
+        ],
+    );
+    let dota2 = write_gsi_cfg_for(
+        "dota2",
+        &["steamapps", "common", "dota 2 beta", "game", "dota", "cfg"],
+    );
+    (cs2, dota2)
+}
+
+pub fn ensure_cs2_gsi_cfg() -> Result<PathBuf, String> {
+    let (cs2, _) = ensure_gsi_cfgs();
+    match (cs2.ok, cs2.path) {
+        (true, Some(path)) => Ok(path),
+        _ => Err(cs2
+            .error
+            .unwrap_or_else(|| "CS2 csgo/cfg directory not found on disk".to_string())),
+    }
 }
 
 pub fn parse_lol_eventdata_json(
@@ -630,10 +982,11 @@ pub fn parse_lol_eventdata_json(
             }
             "Ace" => {
                 let acer = item.get("Acer").and_then(|v| v.as_str());
-                if let (Some(me), Some(ac)) = (local_player, acer) {
-                    if !ac.eq_ignore_ascii_case(me) {
-                        continue;
-                    }
+                let Some(me) = local_player else {
+                    continue;
+                };
+                if !acer.is_some_and(|ac| ac.eq_ignore_ascii_case(me)) {
+                    continue;
                 }
                 out.push(AutoClipEvent {
                     game: "League of Legends".to_string(),
@@ -666,10 +1019,74 @@ pub fn parse_lol_eventdata_json(
 }
 
 fn matches_local_player(actor: Option<&str>, local_player: Option<&str>) -> bool {
-    match local_player {
-        None => true,
-        Some(me) => actor.is_some_and(|a| a.eq_ignore_ascii_case(me)),
+    match (actor, local_player) {
+        (Some(actor), Some(me)) => actor.eq_ignore_ascii_case(me),
+        _ => false,
     }
+}
+
+#[derive(Debug, Default)]
+pub struct LolPollTracker {
+    pub seen_ids: HashSet<i64>,
+    pub primed: bool,
+    pub max_event_id: i64,
+    pub match_ended: bool,
+}
+
+impl LolPollTracker {
+    pub fn reset(&mut self) {
+        self.seen_ids.clear();
+        self.primed = false;
+        self.max_event_id = 0;
+        self.match_ended = false;
+    }
+}
+
+pub fn parse_lol_events_tracked(
+    json: &str,
+    local_player: Option<&str>,
+    tracker: &mut LolPollTracker,
+) -> Vec<AutoClipEvent> {
+    let Ok(val) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(events_arr) = val.get("Events").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut payload_max = 0_i64;
+    let mut has_game_end = false;
+    for item in events_arr {
+        if let Some(id) = item.get("EventID").and_then(|v| v.as_i64()) {
+            payload_max = payload_max.max(id);
+        }
+        if item.get("EventName").and_then(|v| v.as_str()) == Some("GameEnd") {
+            has_game_end = true;
+        }
+    }
+    if tracker.primed && !events_arr.is_empty() && payload_max < tracker.max_event_id {
+        tracker.reset();
+    }
+    if !tracker.primed {
+        for item in events_arr {
+            if let Some(id) = item.get("EventID").and_then(|v| v.as_i64()) {
+                tracker.seen_ids.insert(id);
+            }
+        }
+        tracker.primed = true;
+        tracker.max_event_id = payload_max;
+        return Vec::new();
+    }
+    let out = parse_lol_eventdata_json(json, local_player, &mut tracker.seen_ids);
+    tracker.max_event_id = tracker.max_event_id.max(payload_max);
+    if tracker.seen_ids.len() > 4096 {
+        let cutoff = tracker.max_event_id.saturating_sub(1024);
+        tracker.seen_ids.retain(|id| *id > cutoff);
+    }
+    if has_game_end {
+        tracker.reset();
+        tracker.match_ended = true;
+    }
+    out
 }
 
 pub fn is_lol_live_api_reachable() -> bool {
@@ -677,10 +1094,7 @@ pub fn is_lol_live_api_reachable() -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok()
 }
 
-pub fn poll_lol_events_once(
-    local_player: Option<&str>,
-    seen_ids: &mut HashSet<i64>,
-) -> Result<Vec<AutoClipEvent>, String> {
+fn fetch_lol_api_text(path: &str) -> Result<String, String> {
     if !is_lol_live_api_reachable() {
         return Err("LoL Live Client API unavailable".to_string());
     }
@@ -688,13 +1102,9 @@ pub fn poll_lol_events_once(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let url = format!("https://127.0.0.1:2999{path}");
     let output = std::process::Command::new(crate::win_ffi::system_exe("curl.exe"))
-        .args([
-            "-sk",
-            "--max-time",
-            "2",
-            "https://127.0.0.1:2999/liveclientdata/eventdata",
-        ])
+        .args(["-sk", "--max-time", "2", &url])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Failed to run curl.exe: {e}"))?;
@@ -703,36 +1113,149 @@ pub fn poll_lol_events_once(
         return Err("LoL Live Client API unavailable".to_string());
     }
 
-    let body = String::from_utf8_lossy(&output.stdout);
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn fetch_lol_active_player_name() -> Option<String> {
+    let body = fetch_lol_api_text("/liveclientdata/activeplayername").ok()?;
+    let name = serde_json::from_str::<String>(body.trim()).ok()?;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+pub fn poll_lol_events_once(
+    local_player: Option<&str>,
+    seen_ids: &mut HashSet<i64>,
+) -> Result<Vec<AutoClipEvent>, String> {
+    let body = fetch_lol_api_text("/liveclientdata/eventdata")?;
     Ok(parse_lol_eventdata_json(&body, local_player, seen_ids))
 }
 
 pub fn start_lol_poller(
-    local_player: Option<String>,
     tx: Sender<AutoClipEvent>,
     cancel: Arc<AtomicBool>,
+    reachable: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut seen_ids = HashSet::new();
+        let mut tracker = LolPollTracker::default();
+        let mut local_player: Option<String> = None;
+        let mut api_up = false;
         while !cancel.load(Ordering::Relaxed) {
-            if let Ok(events) = poll_lol_events_once(local_player.as_deref(), &mut seen_ids) {
-                for ev in events {
-                    let _ = tx.send(ev);
+            let mut interval_ms = 1000_u64;
+            match fetch_lol_api_text("/liveclientdata/eventdata") {
+                Ok(body) => {
+                    if !api_up {
+                        api_up = true;
+                        crate::log::info("auto_clip", "LoL Live Client API reachable");
+                    }
+                    reachable.store(true, Ordering::Release);
+                    if local_player.is_none() {
+                        local_player = fetch_lol_active_player_name();
+                        if local_player.is_some() {
+                            crate::log::info("auto_clip", "LoL local player detected");
+                        }
+                    }
+                    for ev in parse_lol_events_tracked(
+                        &body,
+                        local_player.as_deref(),
+                        &mut tracker,
+                    ) {
+                        let _ = tx.send(ev);
+                    }
+                    if tracker.match_ended {
+                        tracker.match_ended = false;
+                        local_player = None;
+                    }
+                }
+                Err(_) => {
+                    if api_up {
+                        api_up = false;
+                        crate::log::info("auto_clip", "LoL Live Client API unreachable");
+                    }
+                    reachable.store(false, Ordering::Release);
+                    tracker.reset();
+                    local_player = None;
+                    interval_ms = 5000;
                 }
             }
-            for _ in 0..10 {
+            for _ in 0..(interval_ms / 100) {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
         }
+        reachable.store(false, Ordering::Release);
     })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogCursor {
+    pub offset: u64,
+    pub created: u64,
+}
+
+fn file_created_key(meta: &std::fs::Metadata) -> u64 {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    let ok = unsafe {
+        GetFileInformationByHandle(file.as_raw_handle() as *mut _, info.as_mut_ptr())
+    };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+    Some((info.volume_serial_number as u64).wrapping_mul(1_000_003) ^ index)
+}
+
+#[cfg(not(windows))]
+fn file_identity(_path: &Path) -> Option<u64> {
+    None
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LogTailState {
-    pub offsets: HashMap<PathBuf, u64>,
+    pub offsets: HashMap<PathBuf, LogCursor>,
     line_buf: String,
 }
 
@@ -762,8 +1285,20 @@ impl LogTailState {
             return;
         }
         let file_len = meta.len();
-        if let Some(&prev) = self.offsets.get(path) {
-            if file_len == prev {
+        let created = file_identity(path).unwrap_or_else(|| file_created_key(&meta));
+        let existing = self.offsets.get(path).copied();
+        if let Some(cursor) = existing {
+            if cursor.created != 0 && created != 0 && cursor.created != created {
+                self.offsets.insert(
+                    path.to_path_buf(),
+                    LogCursor {
+                        offset: file_len,
+                        created,
+                    },
+                );
+                return;
+            }
+            if cursor.offset == file_len {
                 return;
             }
         }
@@ -773,12 +1308,17 @@ impl LogTailState {
         };
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(file_len);
 
-        let offset = match self.offsets.get(path).copied() {
-            Some(prev) if prev <= file_len => prev,
+        let offset = match existing {
+            Some(cursor) if cursor.offset <= file_len => cursor.offset,
             Some(_) => 0,
             None => {
-                // Start tailing from EOF so historical log lines are not replayed.
-                self.offsets.insert(path.to_path_buf(), file_len);
+                self.offsets.insert(
+                    path.to_path_buf(),
+                    LogCursor {
+                        offset: file_len,
+                        created,
+                    },
+                );
                 return;
             }
         };
@@ -806,11 +1346,14 @@ impl LogTailState {
             }
         }
 
-        if let Ok(pos) = reader.stream_position() {
-            self.offsets.insert(path.to_path_buf(), pos);
-        } else {
-            self.offsets.insert(path.to_path_buf(), file_len);
-        }
+        let pos = reader.stream_position().unwrap_or(file_len);
+        self.offsets.insert(
+            path.to_path_buf(),
+            LogCursor {
+                offset: pos,
+                created,
+            },
+        );
         self.line_buf.clear();
         if self.line_buf.capacity() > 16_384 {
             self.line_buf.shrink_to(4_096);
@@ -919,12 +1462,14 @@ pub fn parse_rocket_league_log_line(line: &str, now_secs: f64) -> Option<AutoCli
         });
     }
 
-    if contains_ascii_ignore_case(line, "matchended")
-        || contains_ascii_ignore_case(line, "match_ended")
+    let says_win = contains_ascii_ignore_case(line, "match victory")
+        || contains_ascii_ignore_case(line, "victory")
         || (contains_ascii_ignore_case(line, "gameover")
-            && contains_ascii_ignore_case(line, "win"))
-        || contains_ascii_ignore_case(line, "match victory")
-    {
+            && contains_ascii_ignore_case(line, "win"));
+    let says_loss = contains_ascii_ignore_case(line, "defeat")
+        || contains_ascii_ignore_case(line, "lost")
+        || contains_ascii_ignore_case(line, "loser");
+    if says_win && !says_loss {
         return Some(AutoClipEvent {
             game: "Rocket League".to_string(),
             kind: AutoClipEventKind::Victory,
@@ -966,6 +1511,14 @@ fn rocket_league_log_path() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
+pub fn game_log_path_for(game_id: &str) -> Option<&'static PathBuf> {
+    match game_id {
+        "minecraft" => minecraft_log_path(),
+        "rocket_league" => rocket_league_log_path(),
+        _ => None,
+    }
+}
+
 pub fn poll_game_logs_for_game(
     state: &mut LogTailState,
     game_id: Option<&str>,
@@ -1000,6 +1553,372 @@ pub fn poll_game_logs(state: &mut LogTailState, now_secs: f64) -> Vec<AutoClipEv
     poll_game_logs_for_game(state, None, now_secs)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AudioSpikeTuning {
+    baseline_alpha: f32,
+    spike_multiplier: f32,
+    min_absolute_rms: f32,
+    min_consecutive_frames: u32,
+}
+
+impl AudioSpikeTuning {
+    const LOW: Self = Self {
+        baseline_alpha: 0.04,
+        spike_multiplier: 5.0,
+        min_absolute_rms: 0.18,
+        min_consecutive_frames: 4,
+    };
+    const MEDIUM: Self = Self {
+        baseline_alpha: 0.03,
+        spike_multiplier: 4.0,
+        min_absolute_rms: 0.12,
+        min_consecutive_frames: 3,
+    };
+    const HIGH: Self = Self {
+        baseline_alpha: 0.02,
+        spike_multiplier: 3.2,
+        min_absolute_rms: 0.08,
+        min_consecutive_frames: 2,
+    };
+}
+
+const CUE_FRAME_LEN: usize = 512;
+const CUE_HIGH_BIN_LO: usize = 16;
+const CUE_HIGH_BIN_HI: usize = 86;
+const CUE_TOTAL_BIN_HI: usize = 150;
+const CUE_MIN_GAP_SECS: f64 = 0.30;
+const CUE_MIN_FRAMES: u32 = 2;
+const CUE_MAX_FRAMES: u32 = 38;
+
+#[derive(Debug, Clone, Copy)]
+struct KillCueTuning {
+    high_mult: f32,
+    abs_high: f32,
+    tonal_min: f32,
+    high_fraction_min: f32,
+}
+
+impl KillCueTuning {
+    const LOW: Self = Self {
+        high_mult: 4.0,
+        abs_high: 0.018,
+        tonal_min: 0.26,
+        high_fraction_min: 0.60,
+    };
+    const MEDIUM: Self = Self {
+        high_mult: 2.8,
+        abs_high: 0.010,
+        tonal_min: 0.20,
+        high_fraction_min: 0.52,
+    };
+    const HIGH: Self = Self {
+        high_mult: 2.0,
+        abs_high: 0.006,
+        tonal_min: 0.16,
+        high_fraction_min: 0.45,
+    };
+}
+
+fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -2.0 * std::f32::consts::PI / len as f32;
+        let (sin_a, cos_a) = ang.sin_cos();
+        for start in (0..n).step_by(len) {
+            let mut w_re = 1.0_f32;
+            let mut w_im = 0.0_f32;
+            for k in 0..len / 2 {
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let t_re = re[start + k + len / 2];
+                let t_im = im[start + k + len / 2];
+                let v_re = t_re * w_re - t_im * w_im;
+                let v_im = t_re * w_im + t_im * w_re;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + len / 2] = u_re - v_re;
+                im[start + k + len / 2] = u_im - v_im;
+                let nw_re = w_re * cos_a - w_im * sin_a;
+                let nw_im = w_re * sin_a + w_im * cos_a;
+                w_re = nw_re;
+                w_im = nw_im;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KillCueDetector {
+    frame: Vec<f32>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    baseline_high: f32,
+    initialized: bool,
+    candidate_frames: u32,
+    suppressed: bool,
+    last_cue_secs: Option<f64>,
+    sensitivity: AutoClipSensitivity,
+}
+
+impl Default for KillCueDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KillCueDetector {
+    pub fn new() -> Self {
+        Self {
+            frame: Vec::with_capacity(CUE_FRAME_LEN),
+            re: vec![0.0; CUE_FRAME_LEN],
+            im: vec![0.0; CUE_FRAME_LEN],
+            baseline_high: 0.0,
+            initialized: false,
+            candidate_frames: 0,
+            suppressed: false,
+            last_cue_secs: None,
+            sensitivity: AutoClipSensitivity::Medium,
+        }
+    }
+
+    pub fn with_sensitivity(mut self, sensitivity: AutoClipSensitivity) -> Self {
+        self.sensitivity = sensitivity;
+        self
+    }
+
+    pub fn set_sensitivity(&mut self, sensitivity: AutoClipSensitivity) {
+        if self.sensitivity != sensitivity {
+            self.sensitivity = sensitivity;
+            self.candidate_frames = 0;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.frame.clear();
+        self.baseline_high = 0.0;
+        self.initialized = false;
+        self.candidate_frames = 0;
+        self.suppressed = false;
+        self.last_cue_secs = None;
+    }
+
+    fn tuning(&self) -> KillCueTuning {
+        match self.sensitivity {
+            AutoClipSensitivity::Low => KillCueTuning::LOW,
+            AutoClipSensitivity::Medium => KillCueTuning::MEDIUM,
+            AutoClipSensitivity::High => KillCueTuning::HIGH,
+        }
+    }
+
+    pub fn push_samples(&mut self, mono: &[f32], now_secs: f64) -> u32 {
+        let mut cues = 0;
+        for &sample in mono {
+            self.frame.push(sample);
+            if self.frame.len() == CUE_FRAME_LEN {
+                cues += self.process_frame(now_secs);
+                self.frame.clear();
+            }
+        }
+        cues
+    }
+
+    fn process_frame(&mut self, now_secs: f64) -> u32 {
+        let tuning = self.tuning();
+        let n = CUE_FRAME_LEN;
+        self.re.clear();
+        self.re.extend_from_slice(&self.frame);
+        self.im.clear();
+        self.im.resize(n, 0.0);
+        fft_in_place(&mut self.re, &mut self.im);
+        let mut total_energy = 0.0_f32;
+        let mut high_energy = 0.0_f32;
+        let mut peak = 0.0_f32;
+        for k in 1..=CUE_TOTAL_BIN_HI {
+            let energy = self.re[k] * self.re[k] + self.im[k] * self.im[k];
+            total_energy += energy;
+            if (CUE_HIGH_BIN_LO..=CUE_HIGH_BIN_HI).contains(&k) {
+                high_energy += energy;
+                if energy > peak {
+                    peak = energy;
+                }
+            }
+        }
+        let rms_high = (2.0 * high_energy / (n * n) as f32).sqrt();
+        let high_fraction = if total_energy > 0.0 {
+            high_energy / total_energy
+        } else {
+            0.0
+        };
+        let peak_ratio = if total_energy > 0.0 {
+            peak / total_energy
+        } else {
+            0.0
+        };
+        if !self.initialized {
+            self.baseline_high = rms_high;
+            self.initialized = true;
+        }
+        let qualifies = rms_high > self.baseline_high * tuning.high_mult
+            && rms_high > tuning.abs_high
+            && high_fraction >= tuning.high_fraction_min
+            && peak_ratio >= tuning.tonal_min;
+        let mut cue = 0;
+        if qualifies {
+            if !self.suppressed {
+                self.candidate_frames += 1;
+                if self.candidate_frames > CUE_MAX_FRAMES {
+                    self.suppressed = true;
+                    self.candidate_frames = 0;
+                }
+            }
+        } else {
+            if self.candidate_frames >= CUE_MIN_FRAMES {
+                let gap_ok = self
+                    .last_cue_secs
+                    .is_none_or(|t| now_secs - t >= CUE_MIN_GAP_SECS);
+                if gap_ok {
+                    self.last_cue_secs = Some(now_secs);
+                    cue = 1;
+                }
+            }
+            self.candidate_frames = 0;
+            self.suppressed = false;
+            let alpha = 0.005_f32;
+            self.baseline_high = self.baseline_high * (1.0 - alpha) + rms_high * alpha;
+        }
+        cue
+    }
+}
+
+#[derive(Debug, Default)]
+struct KillCueFeedInner {
+    detector: KillCueDetector,
+    emitted: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct KillCueFeed {
+    inner: std::sync::Mutex<KillCueFeedInner>,
+}
+
+impl KillCueFeed {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_sensitivity(&self, sensitivity: AutoClipSensitivity) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.detector.set_sensitivity(sensitivity);
+        }
+    }
+
+    pub fn push_samples(&self, mono: &[f32], now_secs: f64) -> u32 {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let cues = guard.detector.push_samples(mono, now_secs);
+        guard.emitted = guard.emitted.saturating_add(cues as u64);
+        cues
+    }
+
+    pub fn drain_since(&self, last_seq: u64) -> (u32, u64) {
+        let Ok(guard) = self.inner.lock() else {
+            return (0, last_seq);
+        };
+        if guard.emitted > last_seq {
+            (
+                (guard.emitted - last_seq).min(u64::from(u32::MAX)) as u32,
+                guard.emitted,
+            )
+        } else {
+            (0, last_seq)
+        }
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.inner.lock().map(|g| g.emitted).unwrap_or(0)
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.detector.reset();
+        }
+    }
+}
+
+pub const AUDIO_LEVEL_QUEUE_CAP: usize = 64;
+
+#[derive(Debug, Default)]
+struct AudioLevelFeedInner {
+    next_seq: u64,
+    levels: std::collections::VecDeque<(u64, f32)>,
+}
+
+#[derive(Debug, Default)]
+pub struct AudioLevelFeed {
+    inner: std::sync::Mutex<AudioLevelFeedInner>,
+}
+
+impl AudioLevelFeed {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_level(&self, rms: f32) -> u64 {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let seq = guard.next_seq;
+        guard.levels.push_back((seq, rms));
+        while guard.levels.len() > AUDIO_LEVEL_QUEUE_CAP {
+            guard.levels.pop_front();
+        }
+        seq
+    }
+
+    pub fn drain_since(&self, last_seq: u64) -> (Vec<f32>, u64) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return (Vec::new(), last_seq);
+        };
+        let mut newest = last_seq;
+        let mut out = Vec::new();
+        for &(seq, rms) in guard.levels.iter() {
+            if seq > last_seq {
+                out.push(rms);
+                newest = seq;
+            }
+        }
+        guard.levels.clear();
+        (out, newest)
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.inner.lock().map(|g| g.next_seq).unwrap_or(0)
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.levels.clear();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioSpikeDetector {
     pub baseline_rms: f32,
@@ -1007,6 +1926,7 @@ pub struct AudioSpikeDetector {
     pub consecutive_spike_frames: u32,
     pub last_trigger_secs: Option<f64>,
     pub cooldown_secs: f64,
+    pub sensitivity: AutoClipSensitivity,
     initialized: bool,
 }
 
@@ -1017,11 +1937,6 @@ impl Default for AudioSpikeDetector {
 }
 
 impl AudioSpikeDetector {
-    const BASELINE_ALPHA: f32 = 0.02;
-    const SPIKE_MULTIPLIER: f32 = 3.2;
-    const MIN_ABSOLUTE_RMS: f32 = 0.08;
-    const MIN_CONSECUTIVE_FRAMES: u32 = 2;
-
     pub fn new(cooldown_secs: f64) -> Self {
         Self {
             baseline_rms: 0.0,
@@ -1029,7 +1944,35 @@ impl AudioSpikeDetector {
             consecutive_spike_frames: 0,
             last_trigger_secs: None,
             cooldown_secs,
+            sensitivity: AutoClipSensitivity::default(),
             initialized: false,
+        }
+    }
+
+    pub fn with_sensitivity(mut self, sensitivity: AutoClipSensitivity) -> Self {
+        self.sensitivity = sensitivity;
+        self
+    }
+
+    pub fn set_sensitivity(&mut self, sensitivity: AutoClipSensitivity) {
+        if self.sensitivity != sensitivity {
+            self.sensitivity = sensitivity;
+            self.consecutive_spike_frames = 0;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.baseline_rms = 0.0;
+        self.fast_rms = 0.0;
+        self.consecutive_spike_frames = 0;
+        self.initialized = false;
+    }
+
+    fn tuning(&self) -> AudioSpikeTuning {
+        match self.sensitivity {
+            AutoClipSensitivity::Low => AudioSpikeTuning::LOW,
+            AutoClipSensitivity::Medium => AudioSpikeTuning::MEDIUM,
+            AutoClipSensitivity::High => AudioSpikeTuning::HIGH,
         }
     }
 
@@ -1055,8 +1998,9 @@ impl AudioSpikeDetector {
             return None;
         }
 
-        let is_spike = rms > self.baseline_rms * Self::SPIKE_MULTIPLIER
-            && rms > Self::MIN_ABSOLUTE_RMS;
+        let tuning = self.tuning();
+        let is_spike = rms > self.baseline_rms * tuning.spike_multiplier
+            && rms > tuning.min_absolute_rms;
         if is_spike {
             self.consecutive_spike_frames += 1;
         } else {
@@ -1064,9 +2008,9 @@ impl AudioSpikeDetector {
         }
 
         self.baseline_rms =
-            self.baseline_rms * (1.0 - Self::BASELINE_ALPHA) + rms * Self::BASELINE_ALPHA;
+            self.baseline_rms * (1.0 - tuning.baseline_alpha) + rms * tuning.baseline_alpha;
 
-        if self.consecutive_spike_frames >= Self::MIN_CONSECUTIVE_FRAMES {
+        if self.consecutive_spike_frames >= tuning.min_consecutive_frames {
             let in_cooldown = self
                 .last_trigger_secs
                 .is_some_and(|t| now_secs - t < self.cooldown_secs);
@@ -1139,6 +2083,7 @@ mod tests {
             .is_some());
         let res = engine.poll_ready(15.0).expect("burst should complete");
         assert_eq!(res.kill_count, 1);
+        engine.mark_saved(15.0);
 
         assert!(engine
             .push_event(kill_event("CS2", 30.0), 30.0, 8, 30, 5)
@@ -1206,8 +2151,7 @@ mod tests {
             "round": { "phase": "live" }
         }"#;
         let ev1 = parse_cs2_gsi_json(frame1, &mut state, 100.0);
-        assert_eq!(ev1.len(), 1);
-        assert_eq!(ev1[0].kind, AutoClipEventKind::HeadshotKill);
+        assert!(ev1.is_empty());
 
         assert!(parse_cs2_gsi_json(frame1, &mut state, 101.0).is_empty());
 
@@ -1313,9 +2257,34 @@ mod tests {
         assert!(parse_minecraft_log_line("[12:13:00] [Render thread/INFO]: Loaded 12 chunks", 80.0).is_none());
     }
 
+    fn audio_trigger_count(
+        sensitivity: AutoClipSensitivity,
+        spike_rms: f32,
+        spike_frames: usize,
+    ) -> usize {
+        let mut detector = AudioSpikeDetector::new(60.0).with_sensitivity(sensitivity);
+        let mut now_secs = 0.0;
+        for _ in 0..10 {
+            assert!(detector.push_rms(0.02, "Valorant", now_secs).is_none());
+            now_secs += 0.25;
+        }
+        let mut triggers = 0;
+        for _ in 0..spike_frames {
+            if detector
+                .push_rms(spike_rms, "Valorant", now_secs)
+                .is_some()
+            {
+                triggers += 1;
+            }
+            now_secs += 0.25;
+        }
+        triggers
+    }
+
     #[test]
     fn audio_spike_detector_triggers_and_cools_down() {
-        let mut detector = AudioSpikeDetector::new(10.0);
+        let mut detector =
+            AudioSpikeDetector::new(10.0).with_sensitivity(AutoClipSensitivity::High);
 
         for i in 0..10 {
             assert!(detector.push_rms(0.01, "Valorant", i as f64).is_none());
@@ -1338,6 +2307,40 @@ mod tests {
         // Cooldown blocks immediate re-trigger.
         assert!(detector.push_rms(0.25, "Valorant", 15.0).is_none());
         assert!(detector.push_rms(0.25, "Valorant", 16.0).is_none());
+    }
+
+    #[test]
+    fn audio_sensitivity_tiers_get_progressively_pickier() {
+        assert_eq!(audio_trigger_count(AutoClipSensitivity::High, 0.10, 8), 1);
+        assert_eq!(audio_trigger_count(AutoClipSensitivity::Medium, 0.10, 8), 0);
+        assert_eq!(audio_trigger_count(AutoClipSensitivity::Low, 0.10, 8), 0);
+
+        assert_eq!(audio_trigger_count(AutoClipSensitivity::High, 0.15, 8), 1);
+        assert_eq!(audio_trigger_count(AutoClipSensitivity::Medium, 0.15, 8), 1);
+        assert_eq!(audio_trigger_count(AutoClipSensitivity::Low, 0.15, 8), 0);
+
+        // Low still catches a huge sustained spike; it is not disabled.
+        assert_eq!(audio_trigger_count(AutoClipSensitivity::Low, 0.30, 8), 1);
+    }
+
+    #[test]
+    fn changing_audio_sensitivity_applies_immediately() {
+        let mut detector =
+            AudioSpikeDetector::new(60.0).with_sensitivity(AutoClipSensitivity::Low);
+        for i in 0..10 {
+            let _ = detector.push_rms(0.02, "Valorant", i as f64);
+        }
+        // Three frames of a big spike are not enough for Low.
+        for i in 0..3 {
+            assert!(detector
+                .push_rms(0.30, "Valorant", 20.0 + i as f64)
+                .is_none());
+        }
+
+        detector.set_sensitivity(AutoClipSensitivity::High);
+        // Switching resets partial streak progress; High then needs two fresh frames.
+        assert!(detector.push_rms(0.30, "Valorant", 23.0).is_none());
+        assert!(detector.push_rms(0.30, "Valorant", 24.0).is_some());
     }
 
     #[test]
@@ -1457,11 +2460,543 @@ mod tests {
     #[test]
     fn log_tail_state_clear_releases_buffers() {
         let mut state = LogTailState::new();
-        state.offsets.insert(PathBuf::from("dummy.log"), 123);
+        state.offsets.insert(
+            PathBuf::from("dummy.log"),
+            LogCursor {
+                offset: 123,
+                created: 0,
+            },
+        );
         state.line_buf.push_str(&"x".repeat(20_000));
         state.clear();
         assert!(state.offsets.is_empty());
         assert_eq!(state.offsets.capacity(), 0);
         assert_eq!(state.line_buf.capacity(), 0);
+    }
+
+    fn event(game: &str, kind: AutoClipEventKind) -> AutoClipEvent {
+        AutoClipEvent {
+            game: game.to_string(),
+            label: String::new(),
+            kind,
+            confidence: 0.9,
+            timestamp_secs: 0.0,
+        }
+    }
+
+    #[test]
+    fn audio_only_games_never_allow_kill_or_win_events() {
+        let cfg = AutoClipConfig::default();
+        assert!(!auto_clip_event_allowed(&event("Valorant", AutoClipEventKind::Kill), &cfg));
+        assert!(!auto_clip_event_allowed(
+            &event("Valorant", AutoClipEventKind::MultiKill(2)),
+            &cfg
+        ));
+        assert!(!auto_clip_event_allowed(&event("Valorant", AutoClipEventKind::Victory), &cfg));
+        assert!(auto_clip_event_allowed(
+            &event("Valorant", AutoClipEventKind::AudioExcitement),
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn audio_highlight_rule_controls_audio_only_games() {
+        let mut cfg = AutoClipConfig::default();
+        assert!(!cfg.audio_spike_enabled);
+        assert!(auto_clip_audio_wanted(&cfg, Some("Valorant")));
+        assert!(auto_clip_event_allowed(
+            &event("Valorant", AutoClipEventKind::AudioExcitement),
+            &cfg
+        ));
+
+        let mut rule = cfg.rule_for_game("valorant");
+        rule.clip_highlights = false;
+        cfg.set_rule_for_game(rule);
+        assert!(!auto_clip_audio_wanted(&cfg, Some("Valorant")));
+        assert!(!auto_clip_event_allowed(
+            &event("Valorant", AutoClipEventKind::AudioExcitement),
+            &cfg
+        ));
+
+        let mut rule = cfg.rule_for_game("valorant");
+        rule.clip_highlights = true;
+        rule.enabled = false;
+        cfg.set_rule_for_game(rule);
+        assert!(!auto_clip_audio_wanted(&cfg, Some("Valorant")));
+        assert!(!auto_clip_event_allowed(
+            &event("Valorant", AutoClipEventKind::AudioExcitement),
+            &cfg
+        ));
+        assert!(!cfg.audio_spike_enabled);
+    }
+
+    #[test]
+    fn loud_moment_switch_controls_extra_audio_for_event_games() {
+        let mut cfg = AutoClipConfig::default();
+        assert!(!cfg.audio_spike_enabled);
+        assert!(!auto_clip_audio_wanted(&cfg, Some("Counter-Strike 2")));
+        assert!(!auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::AudioExcitement),
+            &cfg
+        ));
+        assert!(auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::Kill),
+            &cfg
+        ));
+
+        cfg.audio_spike_enabled = true;
+        assert!(auto_clip_audio_wanted(&cfg, Some("Counter-Strike 2")));
+        assert!(auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::AudioExcitement),
+            &cfg
+        ));
+        let mut rule = cfg.rule_for_game("cs2");
+        rule.clip_highlights = false;
+        cfg.set_rule_for_game(rule);
+        assert!(auto_clip_audio_wanted(&cfg, Some("Counter-Strike 2")));
+        assert!(auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::AudioExcitement),
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn event_gates_respect_game_capabilities() {
+        let mut cfg = AutoClipConfig::default();
+        assert!(!auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::MultiKill(3)),
+            &cfg
+        ));
+        assert!(auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::Victory),
+            &cfg
+        ));
+        assert!(auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::HeadshotKill),
+            &cfg
+        ));
+
+        cfg.clip_kills = false;
+        assert!(!auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::Kill),
+            &cfg
+        ));
+        cfg.clip_kills = true;
+        let mut rule = cfg.rule_for_game("cs2");
+        rule.clip_kills = false;
+        cfg.set_rule_for_game(rule);
+        assert!(!auto_clip_event_allowed(
+            &event("Counter-Strike 2", AutoClipEventKind::Kill),
+            &cfg
+        ));
+        assert!(auto_clip_event_allowed(
+            &event("League of Legends", AutoClipEventKind::MultiKill(2)),
+            &cfg
+        ));
+        assert!(auto_clip_event_allowed(
+            &event("Rocket League", AutoClipEventKind::Kill),
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn screen_source_needs_every_switch_on() {
+        let mut cfg = AutoClipConfig {
+            enabled: true,
+            screen_detection_enabled: true,
+            ..AutoClipConfig::default()
+        };
+        for game_id in ["valorant", "fortnite"] {
+            cfg.set_rule_for_game(crate::config::AutoClipGameRule {
+                game_id: game_id.to_owned(),
+                screen_detection: true,
+                ..Default::default()
+            });
+        }
+        assert!(auto_clip_sources(&cfg, Some("Valorant")).contains(&"Screen"));
+        assert!(!auto_clip_sources(&cfg, Some("Fortnite")).contains(&"Screen"));
+        cfg.screen_detection_enabled = false;
+        assert!(!auto_clip_sources(&cfg, Some("Valorant")).contains(&"Screen"));
+    }
+
+    #[test]
+    fn status_sources_match_real_capabilities() {
+        let cfg = AutoClipConfig::default();
+        assert_eq!(
+            auto_clip_sources(&cfg, Some("Valorant")),
+            vec!["Audio", "Kill Sounds"]
+        );
+        assert!(auto_clip_sources(&cfg, Some("Valorant"))
+            .iter()
+            .all(|s| *s != "Game Events" && *s != "LoL Events"));
+        assert_eq!(
+            auto_clip_sources(&cfg, Some("Counter-Strike 2")),
+            vec!["Game Events"]
+        );
+        assert_eq!(
+            auto_clip_sources(&cfg, Some("League of Legends")),
+            vec!["LoL Events"]
+        );
+        assert_eq!(
+            auto_clip_sources(&cfg, Some("Rocket League")),
+            vec!["Game Logs"]
+        );
+        assert!(auto_clip_sources(&cfg, Some("Unknown Game")).is_empty());
+        assert!(auto_clip_sources(&cfg, None).is_empty());
+
+        let loud = AutoClipConfig {
+            audio_spike_enabled: true,
+            ..AutoClipConfig::default()
+        };
+        assert_eq!(
+            auto_clip_sources(&loud, Some("Counter-Strike 2")),
+            vec!["Game Events", "Audio"]
+        );
+        assert_eq!(
+            auto_clip_sources(&loud, Some("Unknown Game")),
+            vec!["Audio"]
+        );
+    }
+
+    #[test]
+    fn audio_level_feed_consumes_each_level_once() {
+        let feed = AudioLevelFeed::new();
+        let seq0 = feed.current_seq();
+        feed.push_level(0.01);
+        feed.push_level(0.15);
+        feed.push_level(0.02);
+        let (levels, seq) = feed.drain_since(seq0);
+        assert_eq!(levels, vec![0.01, 0.15, 0.02]);
+        assert_eq!(seq, seq0 + 3);
+        let (levels2, seq2) = feed.drain_since(seq);
+        assert!(levels2.is_empty());
+        assert_eq!(seq2, seq);
+        feed.push_level(0.20);
+        let (levels3, _) = feed.drain_since(seq2);
+        assert_eq!(levels3, vec![0.20]);
+        feed.clear();
+        assert!(feed.drain_since(0).0.is_empty());
+    }
+
+    #[test]
+    fn audio_feed_short_spike_triggers_high_sensitivity() {
+        let feed = AudioLevelFeed::new();
+        let mut detector =
+            AudioSpikeDetector::new(15.0).with_sensitivity(AutoClipSensitivity::High);
+        let seq = feed.current_seq();
+        let mut now = 0.0_f64;
+        for _ in 0..10 {
+            feed.push_level(0.02);
+        }
+        let (levels, _) = feed.drain_since(seq);
+        for level in levels {
+            assert!(detector.push_rms(level, "Valorant", now).is_none());
+            now += 0.03;
+        }
+        feed.push_level(0.20);
+        feed.push_level(0.20);
+        let (levels, _) = feed.drain_since(seq + 10);
+        let mut triggered = false;
+        for level in levels {
+            if detector.push_rms(level, "Valorant", now).is_some() {
+                triggered = true;
+            }
+            now += 0.03;
+        }
+        assert!(triggered);
+    }
+
+    #[test]
+    fn burst_does_not_merge_different_games() {
+        let mut engine = AutoClipBurstEngine::new();
+        assert_eq!(
+            engine.push_event(kill_event("CS2", 10.0), 10.0, 8, 30, 5),
+            Some("Kill".to_string())
+        );
+        assert_eq!(
+            engine.push_event(kill_event("Valorant", 12.0), 12.0, 8, 30, 5),
+            Some("Kill".to_string())
+        );
+        let session = engine.active_session.as_ref().expect("new session");
+        assert_eq!(session.game, "Valorant");
+        assert_eq!(session.kill_count, 1);
+    }
+
+    #[test]
+    fn cooldown_starts_only_after_mark_saved() {
+        let mut engine = AutoClipBurstEngine::new();
+        assert!(engine
+            .push_event(kill_event("CS2", 10.0), 10.0, 8, 30, 5)
+            .is_some());
+        assert!(engine.poll_ready(15.0).is_some());
+        assert!(engine.last_saved_at.is_none());
+        assert!(engine
+            .push_event(kill_event("CS2", 16.0), 16.0, 8, 30, 5)
+            .is_some());
+        assert!(engine.poll_ready(30.0).is_some());
+        engine.mark_saved(30.0);
+        assert_eq!(engine.last_saved_at, Some(30.0));
+        assert!(engine
+            .push_event(kill_event("CS2", 40.0), 40.0, 8, 30, 5)
+            .is_none());
+        assert!(engine
+            .push_event(kill_event("CS2", 60.0), 60.0, 8, 30, 5)
+            .is_some());
+    }
+
+    #[test]
+    fn cs2_first_snapshot_only_sets_baseline() {
+        let mut state = Cs2GsiState::default();
+        let mid_round = r#"{
+            "player": { "team": "CT", "match_stats": { "kills": 7 }, "state": { "round_kills": 3, "round_killhs": 1 } },
+            "round": { "phase": "live" }
+        }"#;
+        assert!(parse_cs2_gsi_json(mid_round, &mut state, 10.0).is_empty());
+        let next = r#"{
+            "player": { "team": "CT", "match_stats": { "kills": 8 }, "state": { "round_kills": 4, "round_killhs": 1 } },
+            "round": { "phase": "live" }
+        }"#;
+        let events = parse_cs2_gsi_json(next, &mut state, 11.0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, AutoClipEventKind::Kill);
+    }
+
+    #[test]
+    fn cs2_first_snapshot_after_round_over_does_not_emit_win() {
+        let mut state = Cs2GsiState::default();
+        let over = r#"{
+            "player": { "team": "CT", "state": { "round_kills": 1, "round_killhs": 0 } },
+            "round": { "phase": "over", "win_team": "CT" }
+        }"#;
+        assert!(parse_cs2_gsi_json(over, &mut state, 10.0).is_empty());
+        assert!(parse_cs2_gsi_json(over, &mut state, 11.0).is_empty());
+    }
+
+    #[test]
+    fn lol_ignores_other_players_and_unknown_player() {
+        let json = r#"{
+            "Events": [
+                { "EventID": 1, "EventName": "ChampionKill", "EventTime": 120.5, "KillerName": "OtherPlayer" },
+                { "EventID": 2, "EventName": "Ace", "EventTime": 121.0, "Acer": "OtherPlayer" }
+            ]
+        }"#;
+        let mut seen = HashSet::new();
+        assert!(parse_lol_eventdata_json(json, Some("Faker"), &mut seen).is_empty());
+        let mut seen_unknown = HashSet::new();
+        assert!(parse_lol_eventdata_json(json, None, &mut seen_unknown).is_empty());
+    }
+
+    #[test]
+    fn lol_tracker_primes_history_and_resets_on_new_match() {
+        let first = r#"{
+            "Events": [
+                { "EventID": 1, "EventName": "ChampionKill", "EventTime": 10.0, "KillerName": "Faker" },
+                { "EventID": 2, "EventName": "ChampionKill", "EventTime": 20.0, "KillerName": "Faker" }
+            ]
+        }"#;
+        let mut tracker = LolPollTracker::default();
+        assert!(parse_lol_events_tracked(first, Some("Faker"), &mut tracker).is_empty());
+        assert!(tracker.primed);
+
+        let next = r#"{
+            "Events": [
+                { "EventID": 1, "EventName": "ChampionKill", "EventTime": 10.0, "KillerName": "Faker" },
+                { "EventID": 2, "EventName": "ChampionKill", "EventTime": 20.0, "KillerName": "Faker" },
+                { "EventID": 3, "EventName": "ChampionKill", "EventTime": 30.0, "KillerName": "Faker" }
+            ]
+        }"#;
+        let events = parse_lol_events_tracked(next, Some("Faker"), &mut tracker);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, AutoClipEventKind::Kill);
+
+        let new_match = r#"{
+            "Events": [
+                { "EventID": 1, "EventName": "ChampionKill", "EventTime": 5.0, "KillerName": "Faker" }
+            ]
+        }"#;
+        assert!(parse_lol_events_tracked(new_match, Some("Faker"), &mut tracker).is_empty());
+        assert!(tracker.primed);
+    }
+
+    #[test]
+    fn lol_tracker_resets_after_game_end() {
+        let mut tracker = LolPollTracker::default();
+        let first = r#"{"Events":[{"EventID":1,"EventName":"ChampionKill","EventTime":1.0,"KillerName":"Faker"}]}"#;
+        assert!(parse_lol_events_tracked(first, Some("Faker"), &mut tracker).is_empty());
+        let end = r#"{"Events":[
+            {"EventID":1,"EventName":"ChampionKill","EventTime":1.0,"KillerName":"Faker"},
+            {"EventID":2,"EventName":"GameEnd","EventTime":100.0,"Result":"Win"}
+        ]}"#;
+        let events = parse_lol_events_tracked(end, Some("Faker"), &mut tracker);
+        assert!(events.iter().any(|e| e.kind == AutoClipEventKind::Victory));
+        assert!(tracker.match_ended);
+        assert!(!tracker.primed);
+    }
+
+    #[test]
+    fn rocket_league_only_clips_confirmed_wins() {
+        assert!(parse_rocket_league_log_line("[0100.00] GameEvent: MatchEnded", 1.0).is_none());
+        let win = parse_rocket_league_log_line("[0100.00] GameEvent: MatchEnded Victory", 2.0)
+            .expect("win should trigger");
+        assert_eq!(win.kind, AutoClipEventKind::Victory);
+        assert!(
+            parse_rocket_league_log_line("[0100.00] MatchEnded Defeat", 3.0).is_none()
+        );
+        let goal = parse_rocket_league_log_line("[0050.00] GameEvent: GoalScored", 4.0)
+            .expect("goal should trigger");
+        assert_eq!(goal.kind, AutoClipEventKind::Kill);
+    }
+
+    #[test]
+    fn log_tail_handles_truncated_and_replaced_files() {
+        let dir = std::env::temp_dir().join(format!("rewind_log_tail_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.log");
+        std::fs::write(&path, "old line 1\nold line 2\n").unwrap();
+        let mut state = LogTailState::new();
+        assert!(state.read_new_lines(&path).is_empty());
+        std::fs::write(&path, "old line 1\nold line 2\nnew line\n").unwrap();
+        let lines = state.read_new_lines(&path);
+        assert_eq!(lines, vec!["new line".to_string()]);
+
+        std::fs::write(&path, "tiny\n").unwrap();
+        let truncated = state.read_new_lines(&path);
+        assert_eq!(truncated, vec!["tiny".to_string()]);
+
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "hist 1\nhist 2\n").unwrap();
+        let replaced = state.read_new_lines(&path);
+        assert!(replaced.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tone_buffer(freq: f32, amp: f32, seconds: f32) -> Vec<f32> {
+        let n = (48_000.0 * seconds) as usize;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                (2.0 * std::f32::consts::PI * freq * t).sin() * amp
+            })
+            .collect()
+    }
+
+    fn noise_buffer(amp: f32, seconds: f32, seed: u32) -> Vec<f32> {
+        let n = (48_000.0 * seconds) as usize;
+        let mut state = seed.wrapping_mul(2654435761).wrapping_add(97);
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = ((state >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0;
+                v * amp
+            })
+            .collect()
+    }
+
+    #[test]
+    fn kill_cue_detects_short_bright_tones() {
+        let mut detector =
+            KillCueDetector::new().with_sensitivity(AutoClipSensitivity::Medium);
+        let mut cues = detector.push_samples(&noise_buffer(0.01, 1.0, 7), 0.0);
+        cues += detector.push_samples(&tone_buffer(3000.0, 0.15, 0.12), 1.0);
+        cues += detector.push_samples(&noise_buffer(0.01, 0.2, 9), 1.12);
+        assert_eq!(cues, 1);
+        cues += detector.push_samples(&tone_buffer(3200.0, 0.15, 0.10), 1.72);
+        cues += detector.push_samples(&noise_buffer(0.01, 0.2, 11), 1.82);
+        assert_eq!(cues, 2);
+    }
+
+    #[test]
+    fn kill_cue_ignores_broadband_and_sustained_sounds() {
+        let mut detector = KillCueDetector::new().with_sensitivity(AutoClipSensitivity::High);
+        let mut cues = detector.push_samples(&noise_buffer(0.01, 0.5, 1), 0.0);
+        cues += detector.push_samples(&noise_buffer(0.25, 0.5, 2), 0.5);
+        cues += detector.push_samples(&noise_buffer(0.01, 0.4, 3), 1.0);
+        assert_eq!(cues, 0);
+
+        let mut sustained = KillCueDetector::new().with_sensitivity(AutoClipSensitivity::High);
+        let mut cues2 = sustained.push_samples(&noise_buffer(0.01, 0.5, 4), 0.0);
+        cues2 += sustained.push_samples(&tone_buffer(3000.0, 0.15, 0.8), 0.5);
+        cues2 += sustained.push_samples(&noise_buffer(0.01, 0.4, 5), 1.3);
+        assert_eq!(cues2, 0);
+    }
+
+    #[test]
+    fn kill_cue_sensitivity_changes_threshold() {
+        let quiet_tone = tone_buffer(3000.0, 0.02, 0.10);
+        let mut high = KillCueDetector::new().with_sensitivity(AutoClipSensitivity::High);
+        let mut high_cues = high.push_samples(&noise_buffer(0.01, 0.4, 6), 0.0);
+        high_cues += high.push_samples(&quiet_tone, 0.4);
+        high_cues += high.push_samples(&noise_buffer(0.01, 0.15, 8), 0.5);
+        assert_eq!(high_cues, 1);
+
+        let mut low = KillCueDetector::new().with_sensitivity(AutoClipSensitivity::Low);
+        let mut low_cues = low.push_samples(&noise_buffer(0.01, 0.4, 12), 0.0);
+        low_cues += low.push_samples(&quiet_tone, 0.4);
+        low_cues += low.push_samples(&noise_buffer(0.01, 0.15, 13), 0.5);
+        assert_eq!(low_cues, 0);
+    }
+
+    #[test]
+    fn kill_cue_feed_counts_cues_once() {
+        let feed = KillCueFeed::new();
+        feed.set_sensitivity(AutoClipSensitivity::Medium);
+        let mut pushed = feed.push_samples(&noise_buffer(0.01, 0.6, 21), 0.0);
+        pushed += feed.push_samples(&tone_buffer(3000.0, 0.15, 0.12), 0.6);
+        pushed += feed.push_samples(&noise_buffer(0.01, 0.2, 22), 0.72);
+        assert_eq!(pushed, 1);
+        let (count, seq) = feed.drain_since(0);
+        assert_eq!(count, 1);
+        let (count2, seq2) = feed.drain_since(seq);
+        assert_eq!(count2, 0);
+        assert_eq!(seq2, seq);
+        feed.clear();
+        assert_eq!(feed.drain_since(seq).0, 0);
+        assert_eq!(feed.current_seq(), seq);
+    }
+
+    #[test]
+    fn kill_cue_events_gate_and_merge_into_multikills() {
+        let cfg = AutoClipConfig::default();
+        let cue = AutoClipEvent {
+            game: "Valorant".to_string(),
+            kind: AutoClipEventKind::AudioKillCue,
+            label: "Kill Sound".to_string(),
+            confidence: 0.78,
+            timestamp_secs: 10.0,
+        };
+        assert!(auto_clip_event_allowed(&cue, &cfg));
+        assert!(auto_clip_cues_wanted(&cfg, Some("Valorant")));
+        assert!(!auto_clip_cues_wanted(&cfg, Some("Counter-Strike 2")));
+
+        let mut no_kills = cfg.clone();
+        no_kills.clip_kills = false;
+        assert!(!auto_clip_event_allowed(&cue, &no_kills));
+        assert!(!auto_clip_cues_wanted(&no_kills, Some("Valorant")));
+
+        let mut engine = AutoClipBurstEngine::new();
+        assert_eq!(
+            engine.push_event(cue.clone(), 10.0, 8, 30, 5),
+            Some("Kill Sound".to_string())
+        );
+        assert_eq!(
+            engine.push_event(cue, 11.0, 8, 30, 5),
+            Some("Double Kill (2x)".to_string())
+        );
+    }
+
+    #[test]
+    fn game_event_listener_ignores_web_pages() {
+        let send = |extra: &str| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .write_all(format!("POST / HTTP/1.1\r\n{extra}Content-Length: 2\r\n\r\n{{}}").as_bytes())
+                .unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            read_http_post_body(&mut server)
+        };
+        assert_eq!(send("User-Agent: Valve/Steam HTTP Client\r\n").as_deref(), Some("{}"));
+        assert_eq!(send("Origin: https://example.com\r\n"), None);
     }
 }

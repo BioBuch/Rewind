@@ -94,30 +94,9 @@ pub fn detect_foreground_game(
         let mut pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let fg_exe = resolve_pid_exe_name(pid);
-        if let Some(exe) = &fg_exe {
-            if ignored_games
-                .iter()
-                .any(|e| entry_matches_window(e, exe, exe))
-            {
-                return None;
-            }
-            if let Some(entry) = custom_games
-                .iter()
-                .find(|e| entry_matches_window(e, exe, exe))
-            {
-                return Some(DetectedGame {
-                    hwnd: hwnd.0 as isize,
-                    exe_name: exe.clone(),
-                    display_name: if title.trim().is_empty() {
-                        clean_display_name(entry)
-                    } else {
-                        clean_display_name(exe)
-                    },
-                });
-            }
-        }
-        if let Some(dg) = classify_game_window(
+        if let Some(dg) = detect_window(
             hwnd.0 as isize,
+            fg_exe.as_deref(),
             &class_name,
             &title,
             is_fullscreen,
@@ -140,6 +119,58 @@ pub fn detect_foreground_game(
         }
         None
     }
+}
+
+fn is_own_exe(exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "rewind.exe" | "rewind-daemon.exe" | "rewind-snip.exe" | "rewind-uninstall.exe"
+    ) || exe.starts_with("rewind-setup")
+}
+
+fn detect_window(
+    hwnd: isize,
+    exe: Option<&str>,
+    class_name: &str,
+    title: &str,
+    is_fullscreen: bool,
+    custom_games: &[String],
+    ignored_games: &[String],
+) -> Option<DetectedGame> {
+    if exe.is_some_and(is_own_exe) {
+        return None;
+    }
+    if let Some(exe) = exe {
+        if ignored_games
+            .iter()
+            .any(|e| entry_matches_window(e, exe, exe))
+        {
+            return None;
+        }
+        if let Some(entry) = custom_games
+            .iter()
+            .find(|e| entry_matches_window(e, exe, exe))
+        {
+            return Some(DetectedGame {
+                hwnd,
+                exe_name: exe.to_owned(),
+                display_name: if title.trim().is_empty() {
+                    clean_display_name(entry)
+                } else {
+                    clean_display_name(exe)
+                },
+            });
+        }
+    }
+    classify_game_window(
+        hwnd,
+        class_name,
+        title,
+        is_fullscreen,
+        custom_games,
+        ignored_games,
+    )
 }
 
 pub fn is_window_alive(hwnd: isize) -> bool {
@@ -364,6 +395,7 @@ pub fn classify_game_window(
     if lower_title == "rewind"
         || lower_title == "rewind setup"
         || lower_title == "rewind capture daemon"
+        || lower_title == "rewind snip"
     {
         return None;
     }
@@ -736,5 +768,25 @@ mod tests {
         );
         assert!(dg.is_some());
         assert_eq!(dg.unwrap().display_name, "FiveM");
+    }
+
+    #[test]
+    fn rewinds_own_windows_are_never_a_game() {
+        for exe in [
+            "rewind.exe",
+            "Rewind-Daemon.exe",
+            "rewind-snip.exe",
+            "Rewind-Setup.exe",
+            "Rewind-Setup-x64 (1).exe",
+            "Rewind-Uninstall.exe",
+        ] {
+            let seen = detect_window(1, Some(exe), "AnyClass", "Any Title", true, &[], &[]);
+            assert_eq!(seen, None, "{exe}");
+        }
+        let snip = |exe| detect_window(1, exe, "RewindSnipOverlayClass", "Rewind Snip", true, &[], &[]);
+        assert_eq!(snip(Some("rewind-snip.exe")), None);
+        assert_eq!(snip(None), None);
+        let game = detect_window(1, Some("RewindTime.exe"), "UnityWndClass", "Rewind Time", true, &[], &[]);
+        assert_eq!(game.unwrap().display_name, "Rewind Time");
     }
 }

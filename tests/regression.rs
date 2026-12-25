@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rewind::config::{normalize_loaded_config, AppConfig, ClipLength, ContainerFormat, VideoCodec};
@@ -39,7 +38,7 @@ fn make_h264_packet(frame_idx: usize, is_idr: bool, pts_100ns: i64, dur_100ns: i
         dts_100ns: pts_100ns,
         duration_100ns: dur_100ns,
         is_idr_keyframe: is_idr,
-        data: Arc::from(data),
+        data: data.into(),
     }
 }
 
@@ -140,7 +139,7 @@ fn ring_buffer_nearest_idr_and_eviction() {
             ring.push(make_h264_packet((sec * 2 + sub) as usize, is_idr, pts, 5_000_000));
         }
     }
-    let snap = ring.snapshot_from_nearest_idr(3);
+    let snap = ring.snapshot_from_nearest_idr(3, 15);
     assert!(!snap.is_empty());
     assert!(snap[0].is_idr_keyframe, "snapshot must start on IDR");
     let span_100ns = snap.last().unwrap().pts_100ns - snap[0].pts_100ns;
@@ -149,11 +148,11 @@ fn ring_buffer_nearest_idr_and_eviction() {
     let mut tight = CompressedRingBuffer::new(30, 120);
     for i in 0..20_usize {
         let mut pkt = make_h264_packet(i, i % 2 == 0, (i as i64) * 1_000_000, 1_000_000);
-        pkt.data = Arc::from(vec![i as u8; 40]);
+        pkt.data = vec![i as u8; 40].into();
         tight.push(pkt);
     }
     assert!(tight.total_bytes() <= 120);
-    let kept = tight.snapshot_from_nearest_idr(30);
+    let kept = tight.snapshot_from_nearest_idr(30, 15);
     assert_eq!(kept.last().unwrap().data[0], 19, "newest packet must never be dropped");
 }
 
@@ -357,7 +356,7 @@ fn multitrack_mix_name_and_trim_keeps_stems_disabled() {
             dts_100ns: sec * 10_000_000,
             duration_100ns: 10_000_000,
             is_idr_keyframe: false,
-            data: Arc::from(pcm_1s.clone()),
+            data: pcm_1s.clone().into(),
         });
         packets.push(EncodedPacket {
             track: PacketTrack::MicAudio,
@@ -365,7 +364,7 @@ fn multitrack_mix_name_and_trim_keeps_stems_disabled() {
             dts_100ns: sec * 10_000_000,
             duration_100ns: 10_000_000,
             is_idr_keyframe: false,
-            data: Arc::from(pcm_1s.clone()),
+            data: pcm_1s.clone().into(),
         });
     }
 
@@ -416,6 +415,84 @@ fn multitrack_mix_name_and_trim_keeps_stems_disabled() {
 }
 
 #[test]
+fn a_clip_saved_at_another_speed_keeps_its_tracks_and_pitch() {
+    fn tone(hz: f64, sec: i64) -> Vec<u8> {
+        (0..48_000)
+            .flat_map(|i| {
+                let t = sec as f64 + i as f64 / 48_000.0;
+                let v = ((t * hz * std::f64::consts::TAU).sin() * 8_000.0) as i16;
+                [v.to_le_bytes(), v.to_le_bytes()].concat()
+            })
+            .collect()
+    }
+    fn left(pcm: &[u8]) -> Vec<f64> {
+        pcm.chunks(4).map(|f| i16::from_le_bytes([f[0], f[1]]) as f64).collect()
+    }
+    fn pitch(part: &[f64]) -> f64 {
+        part.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f64 * 48_000.0 / part.len() as f64
+    }
+
+    let dir = make_temp_dir("speed");
+    let fps = 60_u32;
+    let frame_dur = 10_000_000_i64 / fps as i64;
+    let mut packets = Vec::new();
+    for i in 0..240_usize {
+        packets.push(make_h264_packet(i, i % 60 == 0, (i as i64) * frame_dur, frame_dur));
+    }
+    for sec in 0..4_i64 {
+        for (track, hz) in [(PacketTrack::GameAudio, 440.0), (PacketTrack::MicAudio, 1000.0)] {
+            packets.push(EncodedPacket {
+                track,
+                pts_100ns: sec * 10_000_000,
+                dts_100ns: sec * 10_000_000,
+                duration_100ns: 10_000_000,
+                is_idr_keyframe: false,
+                data: tone(hz, sec).into(),
+            });
+        }
+    }
+    let src = dir.join("clip.mp4");
+    mux_packets_to_mp4(&src, &packets, 640, 360, fps, VideoCodec::H264, true).expect("mux");
+    let names = probe_mp4_audio_track_names(&src);
+    assert_eq!(names.len(), 3);
+
+    for (speed, out_fps) in [(0.5_f32, 30), (0.75, 45), (1.25, 75), (1.5, 90), (2.0, 120)] {
+        let out = dir.join(format!("speed_{speed}.mp4"));
+        let meta = edit_mp4_lossless(
+            &src,
+            &out,
+            &ClipEditSpec {
+                start_secs: 0.0,
+                end_secs: 4.0,
+                speed,
+                audio_mute_ranges: &[(1, 0.0, 2.0)],
+                ..Default::default()
+            },
+        )
+        .expect("save at another speed");
+        let wanted = 4.0 / speed;
+        assert!((meta.duration_secs - wanted).abs() < 0.02, "{speed}x lasts {}", meta.duration_secs);
+        assert_eq!(meta.fps, out_fps);
+        assert_eq!(probe_mp4_audio_track_names(&out), names);
+
+        let stems = rewind::player::decode_audio_tracks_for_export(&out, wanted + 1.0);
+        assert_eq!(stems.len(), 2);
+        for ((_, pcm), hz) in stems.iter().zip([440.0, 1000.0]) {
+            let samples = left(pcm);
+            let secs = samples.len() as f32 / 48_000.0;
+            assert!((secs - wanted).abs() < 0.08, "{speed}x: {hz} Hz track lasts {secs}");
+            let middle = samples.len() / 2;
+            let late = &samples[middle + 6_000..samples.len() - 6_000];
+            assert!((pitch(late) - hz).abs() < hz * 0.02, "{speed}x: {hz} Hz became {}", pitch(late));
+        }
+        let muted = left(&stems[1].1);
+        assert!(muted[4_800..muted.len() / 2 - 4_800].iter().all(|v| v.abs() < 100.0));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn mkv_remux_and_lossless_trim_roundtrip() {
     let dir = make_temp_dir("mkv_trim");
     let fps = 30_u32;
@@ -432,7 +509,7 @@ fn mkv_remux_and_lossless_trim_roundtrip() {
             dts_100ns: sec * 10_000_000,
             duration_100ns: 10_000_000,
             is_idr_keyframe: false,
-            data: Arc::from(pcm_1s.clone()),
+            data: pcm_1s.clone().into(),
         });
     }
 
@@ -603,7 +680,7 @@ fn mux_rejects_empty_and_audio_only_snapshots_without_creating_file() {
         dts_100ns: 0,
         duration_100ns: 100_000,
         is_idr_keyframe: false,
-        data: Arc::from(vec![0_u8; 64]),
+        data: vec![0_u8; 64].into(),
     }];
     let out_audio = dir.join("audio_only.mp4");
     let res_audio = mux_packets_to_file(

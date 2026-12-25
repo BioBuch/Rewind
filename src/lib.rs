@@ -8,7 +8,7 @@ pub mod capture;
 pub mod config;
 #[cfg(feature = "media")]
 pub mod discord_rpc;
-#[cfg(feature = "ui")]
+#[cfg(feature = "media")]
 pub mod enhance;
 pub mod game_detector;
 #[cfg(feature = "media")]
@@ -20,6 +20,9 @@ pub mod ipc;
 #[cfg(feature = "db")]
 pub mod library;
 pub mod log;
+
+#[cfg(feature = "media")]
+pub mod nv12;
 #[cfg(feature = "media")]
 pub mod overlay;
 #[cfg(all(feature = "ui", feature = "media"))]
@@ -29,7 +32,11 @@ pub mod recorder;
 #[cfg(feature = "media")]
 pub mod remuxer;
 pub mod ring_buffer;
+#[cfg(feature = "media")]
+pub mod screen_detect;
 pub mod snip;
+#[cfg(feature = "media")]
+pub mod stretch;
 #[cfg(feature = "media")]
 pub mod transcoder;
 #[cfg(feature = "media")]

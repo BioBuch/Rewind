@@ -48,25 +48,11 @@ pub fn audio_diag_log_path() -> std::path::PathBuf {
 }
 
 pub fn log_audio_diag(msg: &str) {
-    use std::io::Write;
-    let path = audio_diag_log_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 128 * 1024 {
-            let old = path.with_extension("log.old");
-            let _ = std::fs::remove_file(&old);
-            let _ = std::fs::rename(&path, &old);
-        }
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = writeln!(f, "[{}] {}", unix_now_secs(), msg);
-    }
+    crate::log::append_rotating(
+        &audio_diag_log_path(),
+        128 * 1024,
+        &format!("[{}] {}\n", unix_now_secs(), msg),
+    );
 }
 
 pub fn enumerate_output_devices() -> Vec<String> {
@@ -1775,7 +1761,7 @@ impl AudioCaptureManager {
             let frames = pcm.len() / 4;
             let dur_100ns = (((frames as i64) * 10_000_000 + 24_000) / 48_000).max(1);
             let ideal_start = (now_qpc - dur_100ns).max(0);
-            if *qpc_cursor == 0 || ideal_start > *qpc_cursor + 2_500_000 {
+            if *qpc_cursor == 0 || ideal_start > *qpc_cursor + 400_000 {
                 *qpc_cursor = ideal_start;
             } else if *qpc_cursor > now_qpc + 500_000 {
                 return;
@@ -1787,7 +1773,7 @@ impl AudioCaptureManager {
                 dts_100ns: pts,
                 duration_100ns: dur_100ns,
                 is_idr_keyframe: false,
-                data: std::sync::Arc::from(pcm),
+                data: pcm.into(),
             });
             *qpc_cursor += dur_100ns;
         } else if *qpc_cursor > 0 && now_qpc > *qpc_cursor + 1_200_000 {
@@ -2261,5 +2247,30 @@ mod tests {
         mgr.clear();
         assert_eq!(mgr.mix_accum.capacity(), 0);
         assert_eq!(mgr.mix_out.capacity(), 0);
+    }
+
+    #[test]
+    fn sound_after_a_quiet_spell_starts_when_it_was_heard() {
+        const MS: i64 = 10_000;
+        let start = 1_000_000 * MS;
+        for quiet_ms in [50_i64, 90, 130, 170, 1_000, 5_000] {
+            let mut cursor = 0;
+            let mut packets = Vec::new();
+            let pcm = [1_u8; 1920];
+            let mut now = start;
+            for _ in 0..50 {
+                now += 10 * MS;
+                AudioCaptureManager::push_paced_pcm(PacketTrack::GameAudio, &pcm, &mut cursor, now, &mut packets);
+            }
+            for _ in 0..quiet_ms / 10 {
+                now += 10 * MS;
+                AudioCaptureManager::push_paced_pcm(PacketTrack::GameAudio, &[], &mut cursor, now, &mut packets);
+            }
+            now += 10 * MS;
+            AudioCaptureManager::push_paced_pcm(PacketTrack::GameAudio, &pcm, &mut cursor, now, &mut packets);
+            let heard = now - 10 * MS;
+            let early_ms = (heard - packets.last().unwrap().pts_100ns) / MS;
+            assert!(early_ms.abs() <= 40, "{quiet_ms} ms quiet: {early_ms} ms early");
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 mod art;
 mod gl_interop;
+mod scene;
 mod state;
 mod ui;
 
@@ -140,19 +141,22 @@ fn setup_fonts(ctx: &egui::Context) {
         .get(&egui::FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    let mut semibold_chain = Vec::with_capacity(base_chain.len() + 1);
-    #[cfg(target_os = "windows")]
-    if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+    for (family, file) in [
+        ("segoe_semibold", r"C:\Windows\Fonts\seguisb.ttf"),
+        ("segoe_bold", r"C:\Windows\Fonts\segoeuib.ttf"),
+    ] {
+        let mut chain = base_chain.clone();
+        #[cfg(target_os = "windows")]
+        if let Ok(data) = std::fs::read(file) {
+            fonts
+                .font_data
+                .insert(family.to_owned(), egui::FontData::from_owned(data));
+            chain.insert(0, family.to_owned());
+        }
         fonts
-            .font_data
-            .insert("segoe_ui_semibold".to_owned(), egui::FontData::from_owned(data));
-        semibold_chain.push("segoe_ui_semibold".to_owned());
+            .families
+            .insert(egui::FontFamily::Name(family.into()), chain);
     }
-    semibold_chain.extend(base_chain.iter().cloned());
-    fonts.families.insert(
-        egui::FontFamily::Name("segoe_semibold".into()),
-        semibold_chain,
-    );
 
     ctx.set_fonts(fonts);
 }

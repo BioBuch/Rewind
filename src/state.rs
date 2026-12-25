@@ -10,7 +10,7 @@ use image::imageops::FilterType;
 
 use rewind::app_icon::{export_ico_to_install_dir, render_icon_rgba};
 use rewind::capture::HardwareInfo;
-use rewind::config::AppConfig;
+use rewind::config::{AppConfig, ColorAdjust, KeystrokeConfig};
 use rewind::game_icons::{
     cache_path_for_game, cover_cache_path_for_game, fetch_and_cache_game_cover,
     fetch_and_cache_game_icon, is_fetchable_game,
@@ -62,6 +62,7 @@ pub enum SortOrder {
     Newest,
     Oldest,
     Longest,
+    Shortest,
     Largest,
 }
 
@@ -73,6 +74,7 @@ impl SortOrder {
             SortOrder::Newest => "Newest",
             SortOrder::Oldest => "Oldest",
             SortOrder::Longest => "Longest",
+            SortOrder::Shortest => "Shortest",
             SortOrder::Largest => "Largest",
         }
     }
@@ -93,6 +95,11 @@ fn sort_clip_refs(out: &mut Vec<&ClipRecord>, order: SortOrder) {
         SortOrder::Longest => out.sort_by(|a, b| {
             b.duration_secs
                 .total_cmp(&a.duration_secs)
+                .then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
+        }),
+        SortOrder::Shortest => out.sort_by(|a, b| {
+            a.duration_secs
+                .total_cmp(&b.duration_secs)
                 .then_with(|| b.created_at_unix.cmp(&a.created_at_unix))
         }),
         SortOrder::Largest => out.sort_by(|a, b| {
@@ -137,6 +144,7 @@ pub enum ActivePopup {
     SettingsLanguage,
     SettingsOverlayMode,
     SettingsOverlayPosition,
+    SettingsKeystrokeCorner,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +167,26 @@ pub struct GameDeckSummary {
     pub latest_thumb_path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoClipGameFilter {
+    #[default]
+    All,
+    Available,
+    ComingSoon,
+}
+
+impl AutoClipGameFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Available, Self::ComingSoon];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All games",
+            Self::Available => "Available",
+            Self::ComingSoon => "Coming soon",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
     Capture,
@@ -174,10 +202,11 @@ pub enum SettingsCategory {
     Discord,
     System,
     Updates,
+    Info,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Capture,
         Self::Clipping,
         Self::Snipping,
@@ -191,6 +220,7 @@ impl SettingsCategory {
         Self::Discord,
         Self::System,
         Self::Updates,
+        Self::Info,
     ];
 
     pub fn label(self) -> &'static str {
@@ -208,6 +238,7 @@ impl SettingsCategory {
             Self::Discord => "Discord Rich Presence",
             Self::System => "System & Startup",
             Self::Updates => "Updates",
+            Self::Info => "Info",
         }
     }
 }
@@ -298,6 +329,29 @@ fn bg_video_path_from(cfg_path: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+struct ColorPreview {
+    drawn: Receiver<ColorImage>,
+    picture: Option<ColorImage>,
+    shown: Option<(ColorAdjust, TextureHandle)>,
+}
+
+fn scene_picture() -> ColorImage {
+    let pixels = crate::scene::draw().into_iter().map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    ColorImage { size: crate::scene::SIZE, pixels: pixels.collect() }
+}
+
+fn adjusted_picture(picture: &ColorImage, colors: ColorAdjust) -> ColorImage {
+    let mut picture = picture.clone();
+    if !colors.is_neutral() {
+        let matrix = colors.matrix();
+        for p in &mut picture.pixels {
+            let [r, g, b] = ColorAdjust::apply(&matrix, [p.r(), p.g(), p.b()]);
+            *p = Color32::from_rgb(r, g, b);
+        }
+    }
+    picture
 }
 
 fn enqueue_thumb_decode(path: String, tx: mpsc::Sender<(String, Option<ColorImage>)>) {
@@ -403,7 +457,9 @@ pub struct RewindUiState {
 
     pub thumb_cache: HashMap<String, Option<TextureHandle>>,
     thumb_lru: std::collections::VecDeque<String>,
-    thumb_inflight: HashSet<String>,
+    pub thumb_inflight: HashSet<String>,
+    color_preview: Option<ColorPreview>,
+    keystroke_preview: Option<(KeystrokeConfig, [usize; 2], TextureHandle)>,
     thumb_rx: Receiver<(String, Option<ColorImage>)>,
     thumb_tx: Sender<(String, Option<ColorImage>)>,
     reveal_rx: Receiver<bool>,
@@ -411,6 +467,7 @@ pub struct RewindUiState {
 
     pub selected_clip_id: Option<i64>,
     pub modal_opened_at: f64,
+    pub memory_trim_due: bool,
     pub modal_fullscreen: bool,
     pub app_fullscreen: bool,
     pub viewport_fullscreen_applied: bool,
@@ -508,6 +565,7 @@ pub struct RewindUiState {
     avatar_tx: Sender<(String, Option<ColorImage>)>,
     pub game_icon_cache: HashMap<String, Option<TextureHandle>>,
     pub game_icon_padded: HashSet<String>,
+    pub game_icon_colors: HashMap<String, Color32>,
     game_icon_inflight: HashSet<String>,
     game_icon_rx: Receiver<(String, Option<ColorImage>)>,
     game_icon_tx: Sender<(String, Option<ColorImage>)>,
@@ -545,6 +603,7 @@ pub struct RewindUiState {
     pub settings_category: SettingsCategory,
     pub settings_search: String,
     pub auto_clip_game_search: String,
+    pub auto_clip_game_filter: AutoClipGameFilter,
     pub external_sources: Vec<ExternalClipSource>,
     pub external_selected: Vec<bool>,
     pub external_move_files: bool,
@@ -572,6 +631,11 @@ impl RewindUiState {
         state.snapshot_loaded = snapshot_loaded;
         state.trigger_update_check(false);
         state
+    }
+
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self::from_initial_snapshot(true, empty_snapshot(), false)
     }
 
     fn from_initial_snapshot(
@@ -677,6 +741,8 @@ impl RewindUiState {
             thumb_cache: HashMap::new(),
             thumb_lru: std::collections::VecDeque::with_capacity(256),
             thumb_inflight: HashSet::new(),
+            color_preview: None,
+            keystroke_preview: None,
             thumb_rx,
             thumb_tx,
             reveal_rx,
@@ -684,6 +750,7 @@ impl RewindUiState {
 
             selected_clip_id: None,
             modal_opened_at: 0.0,
+            memory_trim_due: false,
             modal_fullscreen: false,
             app_fullscreen: false,
             viewport_fullscreen_applied: false,
@@ -779,6 +846,7 @@ impl RewindUiState {
             avatar_tx,
             game_icon_cache: HashMap::new(),
             game_icon_padded: HashSet::new(),
+            game_icon_colors: HashMap::new(),
             game_icon_inflight: HashSet::new(),
             game_icon_rx,
             game_icon_tx,
@@ -815,6 +883,7 @@ impl RewindUiState {
             settings_category: SettingsCategory::Capture,
             settings_search: String::new(),
             auto_clip_game_search: String::new(),
+            auto_clip_game_filter: AutoClipGameFilter::default(),
             external_sources: Vec::new(),
             external_selected: Vec::new(),
             external_move_files: false,
@@ -1008,6 +1077,9 @@ impl RewindUiState {
         while let Ok((game_name, img_opt)) = self.game_icon_rx.try_recv() {
             self.game_icon_inflight.remove(&game_name);
             let needs_padding = img_opt.as_ref().is_some_and(game_icon_needs_padding);
+            if let Some(color) = img_opt.as_ref().and_then(vivid_color) {
+                self.game_icon_colors.insert(game_name.clone(), color);
+            }
             if needs_padding {
                 self.game_icon_padded.insert(game_name.clone());
             } else {
@@ -1321,6 +1393,28 @@ impl RewindUiState {
         self.start_export(clip, preset, trim_range, now_secs);
     }
 
+    pub fn saved_speed(&self, clip_id: i64) -> f32 {
+        if self.modal_editor_open && self.selected_clip_id == Some(clip_id) {
+            self.player_speed
+        } else {
+            1.0
+        }
+    }
+
+    pub fn export_duration_secs(&self, clip: &ClipRecord, trim_range: Option<(f32, f32)>) -> f32 {
+        let cuts: &[(f32, f32)] = if self.selected_clip_id == Some(clip.id) {
+            &self.edit_cut_ranges
+        } else {
+            &[]
+        };
+        let (start, end) = trim_range.unwrap_or((0.0, clip.duration_secs));
+        rewind::remuxer::build_kept_intervals(start, end, cuts)
+            .iter()
+            .map(|(s, e)| e - s)
+            .sum::<f32>()
+            / self.saved_speed(clip.id)
+    }
+
     /// Single export entry point: size-capped re-encode, compatibility
     /// re-encode, or lossless remux, depending on the preset.
     pub fn start_export(
@@ -1355,14 +1449,23 @@ impl RewindUiState {
             .map(|d| d.audio_tracks().len())
             .unwrap_or(0);
         let stem_gains = if track_cnt > 1 {
-            let gains = self.active_stem_gains_vec(track_cnt);
-            if gains.is_empty() { None } else { Some(gains) }
+            self.active_stem_gains_vec(track_cnt)
         } else {
-            None
+            Vec::new()
         };
-        let seg_dur = trim_range
-            .map(|(start, end)| (end - start).max(0.0))
-            .unwrap_or(clip.duration_secs);
+        let editor_edits = self.selected_clip_id == Some(clip.id);
+        let cut_ranges = if editor_edits {
+            self.edit_cut_ranges.clone()
+        } else {
+            Vec::new()
+        };
+        let audio_mute_ranges = if editor_edits {
+            self.edit_audio_mute_ranges.clone()
+        } else {
+            Vec::new()
+        };
+        let speed = self.saved_speed(clip.id);
+        let seg_dur = self.export_duration_secs(clip, trim_range);
         if preset.requires_encode() && seg_dur > rewind::transcoder::MAX_ENCODE_DURATION_SECS {
             self.export_preset_menu_clip = None;
             self.status_banner = Some((
@@ -1388,7 +1491,7 @@ impl RewindUiState {
                 preset,
                 clip.width,
                 clip.height,
-                clip.fps,
+                (clip.fps as f32 * speed).round() as u32,
                 seg_dur.max(0.5),
                 true,
             );
@@ -1419,7 +1522,12 @@ impl RewindUiState {
                     dur_hint,
                     &prog_w,
                     &cancel_w,
-                    stem_gains.as_deref(),
+                    rewind::transcoder::ExportEdits {
+                        track_volumes: &stem_gains,
+                        cut_ranges: &cut_ranges,
+                        audio_mute_ranges: &audio_mute_ranges,
+                        speed,
+                    },
                 );
                 let _ = tx.send(res);
             });
@@ -1429,17 +1537,6 @@ impl RewindUiState {
         // Original quality: lossless remux with the editor's cuts/mutes, but
         // only when the editor is actually showing this clip - otherwise a
         // previous clip's edits would leak into the export.
-        let editor_edits = self.selected_clip_id == Some(clip.id);
-        let cut_ranges = if editor_edits {
-            self.edit_cut_ranges.clone()
-        } else {
-            Vec::new()
-        };
-        let audio_mute_ranges = if editor_edits {
-            self.edit_audio_mute_ranges.clone()
-        } else {
-            Vec::new()
-        };
         let muted_tracks = if editor_edits {
             self.effective_muted_tracks(track_cnt)
         } else {
@@ -1464,6 +1561,7 @@ impl RewindUiState {
                 muted_audio_tracks: &muted_tracks,
                 audio_mute_ranges: &audio_mute_ranges,
                 track_volumes: &track_volumes,
+                speed,
                 cancel: Some(&cancel_w),
             };
             let res = rewind::remuxer::edit_mp4_lossless(&src_path, &out_path, &spec).map(|_| {
@@ -1501,6 +1599,8 @@ impl RewindUiState {
         self.active_popup = ActivePopup::None;
         self.recorder_mic_dropdown_open = false;
         if self.active_tab != tab {
+            self.color_preview = None;
+            self.keystroke_preview = None;
             if !self.recorder_monitor_thumbs.is_empty() {
                 self.recorder_monitor_thumbs.clear();
                 self.recorder_monitor_thumbs.shrink_to_fit();
@@ -1551,9 +1651,7 @@ impl RewindUiState {
     }
 
     pub fn ensure_recorder_monitors(&mut self, ctx: &egui::Context, now_secs: f64) {
-        if self.active_popup != ActivePopup::Recorder
-            || self.snapshot.manual_source.as_deref() != Some("Desktop")
-        {
+        if self.snapshot.manual_source.as_deref() != Some("Desktop") {
             return;
         }
         if !self.recorder_monitors.is_empty()
@@ -1611,7 +1709,7 @@ impl RewindUiState {
     }
 
     pub fn filtered_clips(&self) -> Vec<&ClipRecord> {
-        let query = self.search_query.trim().to_ascii_lowercase();
+        let query = fold_case(self.search_query.trim());
         let mut out: Vec<&ClipRecord> = self
             .snapshot
             .clips
@@ -1638,19 +1736,56 @@ impl RewindUiState {
                         }
                     }
                 }
-                if !query.is_empty() {
-                    let in_title = clip.title.to_ascii_lowercase().contains(&query);
-                    let in_game = clip.game.to_ascii_lowercase().contains(&query);
-                    if !in_title && !in_game {
-                        return false;
-                    }
-                }
-                true
+                matches_search(&clip.title, &clip.game, &query)
             })
             .collect();
 
         sort_clip_refs(&mut out, self.sort_order);
         out
+    }
+
+    pub fn color_preview(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
+        let colors = self.snapshot.config.colors;
+        let preview = self.color_preview.get_or_insert_with(|| {
+            let (tx, drawn) = mpsc::channel();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = tx.send(scene_picture());
+                ctx.request_repaint();
+            });
+            ColorPreview { drawn, picture: None, shown: None }
+        });
+        if preview.picture.is_none() {
+            preview.picture = preview.drawn.try_recv().ok();
+        }
+        let picture = preview.picture.as_ref()?;
+        if preview.shown.as_ref().map(|(c, _)| *c) != Some(colors) {
+            let image = adjusted_picture(picture, colors);
+            match &mut preview.shown {
+                Some((c, texture)) => {
+                    *c = colors;
+                    texture.set(image, TextureOptions::LINEAR);
+                }
+                None => {
+                    let texture = ctx.load_texture("color_preview", image, TextureOptions::LINEAR);
+                    preview.shown = Some((colors, texture));
+                }
+            }
+        }
+        preview.shown.as_ref().map(|(_, t)| t.clone())
+    }
+
+    pub fn keystroke_preview(&mut self, ctx: &egui::Context, size: egui::Vec2) -> Option<TextureHandle> {
+        let config = self.snapshot.config.keystrokes;
+        let pixels = size * ctx.pixels_per_point();
+        let frame = [pixels.x.round() as usize, pixels.y.round() as usize];
+        if !matches!(&self.keystroke_preview, Some((c, f, _)) if *c == config && *f == frame) {
+            let picture = rewind::overlay::keystrokes::preview(config, (frame[0] as u32, frame[1] as u32))?;
+            let image = ColorImage::from_rgba_premultiplied(frame, &picture);
+            let texture = ctx.load_texture("keystroke_preview", image, TextureOptions::LINEAR);
+            self.keystroke_preview = Some((config, frame, texture));
+        }
+        self.keystroke_preview.as_ref().map(|(_, _, t)| t.clone())
     }
 
     pub fn get_or_load_thumbnail(
@@ -1798,7 +1933,7 @@ impl RewindUiState {
             set_active_window_borderless_fullscreen(false);
             self.viewport_fullscreen_applied = false;
         }
-        rewind::win_ffi::trim_working_set();
+        self.memory_trim_due = true;
     }
 
     pub fn is_eco_active(&self) -> bool {
@@ -2460,6 +2595,7 @@ fn empty_snapshot() -> DaemonSnapshot {
         active_audio_apps: Vec::new(),
         voice_trigger_status: None,
         auto_clip_status: None,
+        auto_clip_diag: None,
     }
 }
 
@@ -2481,6 +2617,32 @@ fn game_icon_needs_padding(img: &ColorImage) -> bool {
     probes
         .iter()
         .any(|&(x, y)| img.pixels[y * w + x].a() < 200)
+}
+
+fn vivid_color(img: &ColorImage) -> Option<Color32> {
+    let mut sum = [0.0_f32; 4];
+    for p in &img.pixels {
+        let (r, g, b) = (p.r() as f32, p.g() as f32, p.b() as f32);
+        let weight = (r.max(g).max(b) - r.min(g).min(b)).powi(2);
+        for (total, channel) in sum.iter_mut().zip([r, g, b, 1.0]) {
+            *total += channel * weight;
+        }
+    }
+    let average = |i: usize| (sum[i] / sum[3]) as u8;
+    (sum[3] > 1.0).then(|| Color32::from_rgb(average(0), average(1), average(2)))
+}
+
+fn fold_case(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
+fn matches_search(title: &str, game: &str, folded_query: &str) -> bool {
+    folded_query.is_empty()
+        || fold_case(title).contains(folded_query)
+        || fold_case(game).contains(folded_query)
 }
 
 #[cfg(test)]
@@ -2567,5 +2729,49 @@ mod medal_state_tests {
         snap.clip_flash_counter = 1;
         st.apply_snapshot(snap, 13.0);
         assert_eq!(st.clip_flash_start, Some(13.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_color_slider_clearly_changes_the_preview_scene() {
+        let scene = scene_picture();
+        let zero = ColorAdjust::default();
+        let mean_change = |colors: ColorAdjust| {
+            let now = adjusted_picture(&scene, colors);
+            let change = |(a, b): (&Color32, &Color32)| {
+                a.r().abs_diff(b.r()) as u64 + a.g().abs_diff(b.g()) as u64 + a.b().abs_diff(b.b()) as u64
+            };
+            scene.pixels.iter().zip(&now.pixels).map(change).sum::<u64>() / scene.pixels.len() as u64
+        };
+        assert_eq!(mean_change(zero), 0);
+        for v in [-25, 25] {
+            for (name, colors) in [
+                ("brightness", ColorAdjust { brightness: v, ..zero }),
+                ("contrast", ColorAdjust { contrast: v, ..zero }),
+                ("saturation", ColorAdjust { saturation: v, ..zero }),
+                ("hue", ColorAdjust { hue: v, ..zero }),
+            ] {
+                assert!(mean_change(colors) >= 15, "{name} {v}: {}", mean_change(colors));
+            }
+        }
+        let luma = |c: &Color32| (c.r() as u32 * 2 + c.g() as u32 * 7 + c.b() as u32) / 10;
+        assert!(scene.pixels.iter().any(|c| luma(c) < 25));
+        assert!(scene.pixels.iter().any(|c| luma(c) > 235));
+    }
+
+    #[test]
+    fn search_ignores_case_in_every_language() {
+        let found = |query| matches_search("ΝΙΚΗ im Übungsraum ΣΑΣΑ Αγώνας", "Valorant", &fold_case(query));
+        assert!(found(""));
+        assert!(found("VALO"));
+        assert!(found("νικη"));
+        assert!(found("übung"));
+        assert!(!found("ace"));
+        assert!(found("ΣΑΣ"));
+        assert!(found("ΑΓΏΝΑΣ"));
     }
 }

@@ -216,10 +216,11 @@ void main() {
     } else {
         c.a = 1.0;
     }
-    if (u_radius > 0.5) {
+    float r = u_radius;
+    if (r > 0.5) {
         vec2 p = (v_uv - 0.5) * u_size;
-        vec2 q = abs(p) - (u_size * 0.5 - vec2(u_radius));
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;
+        vec2 q = abs(p) - (u_size * 0.5 - vec2(r));
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
         c.a = 1.0 - smoothstep(-0.75, 0.75, d);
     }
     o_col = c;
@@ -598,10 +599,11 @@ void main() {
         );
     }
     vec4 c = vec4(clamp(rgb, 0.0, 1.0), 1.0);
-    if (u_radius > 0.5) {
+    float r = u_radius;
+    if (r > 0.5) {
         vec2 p = (v_uv - 0.5) * u_size;
-        vec2 q = abs(p) - (u_size * 0.5 - vec2(u_radius));
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;
+        vec2 q = abs(p) - (u_size * 0.5 - vec2(r));
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
         c.a = 1.0 - smoothstep(-0.75, 0.75, d);
     }
     o_col = c;
@@ -633,6 +635,55 @@ void main() {
     }
     let vao = gl.create_vertex_array().ok()?;
     Some((prog, vao))
+}
+
+unsafe fn new_nv12_state(gl: &glow::Context) -> Option<Nv12GlState> {
+    let (program, vao) = compile_nv12_program(gl)?;
+    let Ok(y_tex) = gl.create_texture() else {
+        gl.delete_program(program);
+        gl.delete_vertex_array(vao);
+        return None;
+    };
+    let Ok(uv_tex) = gl.create_texture() else {
+        gl.delete_texture(y_tex);
+        gl.delete_program(program);
+        gl.delete_vertex_array(vao);
+        return None;
+    };
+    Some(Nv12GlState {
+        program,
+        vao,
+        y_tex,
+        uv_tex,
+        tex_w: 0,
+        tex_h: 0,
+        uploaded_seq: 0,
+        uploaded_ptr: 0,
+        u_y: gl.get_uniform_location(program, "u_y"),
+        u_uv: gl.get_uniform_location(program, "u_uv"),
+        u_size: gl.get_uniform_location(program, "u_size"),
+        u_radius: gl.get_uniform_location(program, "u_radius"),
+        u_matrix: gl.get_uniform_location(program, "u_matrix"),
+        u_range: gl.get_uniform_location(program, "u_range"),
+        u_y_bounds: gl.get_uniform_location(program, "u_y_bounds"),
+        u_uv_bounds: gl.get_uniform_location(program, "u_uv_bounds"),
+        u_uv_scale: gl.get_uniform_location(program, "u_uv_scale"),
+    })
+}
+
+static NV12_PREPARED: AtomicBool = AtomicBool::new(false);
+
+pub fn nv12_prepared() -> bool {
+    NV12_PREPARED.load(Ordering::Acquire)
+}
+
+pub fn prepare_nv12(gl: &glow::Context) {
+    if let Ok(mut guard) = nv12_mutex().lock() {
+        if guard.is_none() {
+            *guard = unsafe { new_nv12_state(gl) };
+        }
+    }
+    NV12_PREPARED.store(true, Ordering::Release);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,48 +782,7 @@ pub fn paint_nv12_frame(
     };
     unsafe {
         if guard.is_none() {
-            let Some((program, vao)) = compile_nv12_program(gl) else {
-                return;
-            };
-            let Ok(y_tex) = gl.create_texture() else {
-                gl.delete_program(program);
-                gl.delete_vertex_array(vao);
-                return;
-            };
-            let Ok(uv_tex) = gl.create_texture() else {
-                gl.delete_texture(y_tex);
-                gl.delete_program(program);
-                gl.delete_vertex_array(vao);
-                return;
-            };
-            let u_y = gl.get_uniform_location(program, "u_y");
-            let u_uv = gl.get_uniform_location(program, "u_uv");
-            let u_size = gl.get_uniform_location(program, "u_size");
-            let u_radius = gl.get_uniform_location(program, "u_radius");
-            let u_matrix = gl.get_uniform_location(program, "u_matrix");
-            let u_range = gl.get_uniform_location(program, "u_range");
-            let u_y_bounds = gl.get_uniform_location(program, "u_y_bounds");
-            let u_uv_bounds = gl.get_uniform_location(program, "u_uv_bounds");
-            let u_uv_scale = gl.get_uniform_location(program, "u_uv_scale");
-            *guard = Some(Nv12GlState {
-                program,
-                vao,
-                y_tex,
-                uv_tex,
-                tex_w: 0,
-                tex_h: 0,
-                uploaded_seq: 0,
-                uploaded_ptr: 0,
-                u_y,
-                u_uv,
-                u_size,
-                u_radius,
-                u_matrix,
-                u_range,
-                u_y_bounds,
-                u_uv_bounds,
-                u_uv_scale,
-            });
+            *guard = new_nv12_state(gl);
         }
         let Some(st) = guard.as_mut() else {
             return;

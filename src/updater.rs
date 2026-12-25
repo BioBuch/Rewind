@@ -446,6 +446,24 @@ fn verify_authenticode_if_signed(path: &std::path::Path) -> AuthenticodeOutcome 
     }
 }
 
+pub fn updates_dir() -> PathBuf {
+    crate::config::AppConfig::app_data_dir().join("updates")
+}
+
+pub fn remove_old_installers(updates_dir: &std::path::Path, min_age: std::time::Duration) {
+    for entry in std::fs::read_dir(updates_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= min_age));
+        if old_enough && name.starts_with("Rewind-Setup-") && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, String> {
     let Some(url) = &info.installer_url else {
         open_url(&info.html_url);
@@ -466,8 +484,9 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
             }
         })
         .collect();
-    let updates_dir = crate::config::AppConfig::app_data_dir().join("updates");
+    let updates_dir = updates_dir();
     let _ = std::fs::create_dir_all(&updates_dir);
+    remove_old_installers(&updates_dir, std::time::Duration::ZERO);
     let dst = updates_dir.join(format!(
         "Rewind-Setup-{safe_ver}-{}.exe",
         std::process::id()
@@ -600,5 +619,29 @@ pub fn open_url(url: &str) {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn only_old_installers_are_removed() {
+        let dir = std::env::temp_dir().join(format!("rewind_updates_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let installer = dir.join("Rewind-Setup-1.4.5-2616.exe");
+        let other = dir.join("notes.txt");
+        std::fs::write(&installer, b"MZ").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        remove_old_installers(&dir, Duration::from_secs(3600));
+        assert!(installer.exists(), "a download in progress must stay");
+        std::thread::sleep(Duration::from_millis(20));
+        remove_old_installers(&dir, Duration::from_millis(1));
+        assert!(!installer.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

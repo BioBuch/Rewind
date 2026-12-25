@@ -3,7 +3,7 @@
 `.github/workflows/release.yml` builds and publishes the release when a `v*` tag is pushed (or when the workflow is run manually with a tag input).
 
 1. Bump `version` in `Cargo.toml` and the `rewind` package version in `Cargo.lock`.
-2. Update `RELEASE_NOTES.md`, `docs/index.html` (`#version-badge` fallback and JSON-LD `softwareVersion`), and `<lastmod>` in `docs/sitemap.xml`.
+2. Update `RELEASE_NOTES.md`, `docs/index.html` (version and installer size in the `.facts` line, and JSON-LD `softwareVersion`), and `<lastmod>` in `docs/sitemap.xml`.
 3. Re-run `tools/measure/env.ps1` and `tools/measure/sample.ps1` if the capture path changed; update both `README.md` and `docs/index.html` with identical measured values.
 4. Build and verify locally:
    - `cargo check --workspace --all-targets --locked` with `RUSTFLAGS=-Dwarnings`
@@ -15,8 +15,8 @@
 6. Tag and push the tag, which triggers the release workflow:
 
    ```powershell
-   git tag v1.7.3
-   git push origin v1.7.3
+   git tag v2.0.0
+   git push origin v2.0.0
    ```
 
 7. Watch **Actions → Build & Publish Release**. It rebuilds `rewind`, `rewind-daemon`, and `rewind-snip`, packages `dist/Rewind-Setup-x64.exe`, publishes the GitHub Release using `RELEASE_NOTES.md`, attaches the installer plus `.sha256` / `.md5`, and notifies Discord if the webhook secret is set.

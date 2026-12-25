@@ -49,8 +49,9 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
-    HWND_TOP, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_RESTORE,
+    GetClientRect, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    HWND_NOTOPMOST, HWND_TOP, SPI_GETCLIENTAREAANIMATION, SWP_FRAMECHANGED, SWP_NOOWNERZORDER,
+    SWP_SHOWWINDOW, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -1568,6 +1569,19 @@ pub fn is_on_battery_or_power_saver() -> bool {
     status.ac_line_status == 0 || (status.system_status_flag & 1) != 0
 }
 
+pub fn window_animations_on() -> bool {
+    let mut on = windows::Win32::Foundation::BOOL(1);
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::from_mut(&mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.is_err() || on.as_bool()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub index: usize,
@@ -1791,6 +1805,64 @@ pub fn wait_clip_updated_event(handle_raw: isize, timeout_ms: u32) -> bool {
         return false;
     }
     unsafe { WaitForSingleObject(HANDLE(handle_raw as *mut _), timeout_ms) == WAIT_OBJECT_0 }
+}
+
+pub struct MappedFile {
+    base: *const u8,
+    len: usize,
+}
+
+unsafe impl Send for MappedFile {}
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+        };
+
+        let file = std::fs::File::open(path).map_err(|e| format!("open for mapping failed: {e}"))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("stat for mapping failed: {e}"))?
+            .len() as usize;
+        if len == 0 {
+            return Ok(Self { base: std::ptr::NonNull::dangling().as_ptr(), len });
+        }
+        unsafe {
+            let mapping =
+                CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None)
+                    .map_err(|e| format!("CreateFileMappingW failed: {e}"))?;
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+            let err = windows::core::Error::from_win32();
+            let _ = CloseHandle(mapping);
+            if view.Value.is_null() {
+                return Err(format!("MapViewOfFile failed: {err}"));
+            }
+            Ok(Self { base: view.Value as *const u8, len })
+        }
+    }
+}
+
+impl std::ops::Deref for MappedFile {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base, self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        use windows::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
+
+        if self.len > 0 {
+            unsafe {
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.base as *mut _ });
+            }
+        }
+    }
 }
 
 #[cfg(test)]

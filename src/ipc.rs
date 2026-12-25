@@ -81,6 +81,8 @@ pub struct DaemonSnapshot {
     pub voice_trigger_status: Option<String>,
     #[serde(default)]
     pub auto_clip_status: Option<String>,
+    #[serde(default)]
+    pub auto_clip_diag: Option<String>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -116,6 +118,8 @@ pub enum IpcRequest {
         audio_mute_ranges: Vec<(usize, f32, f32)>,
         #[serde(default)]
         track_volumes: Vec<(usize, f32)>,
+        #[serde(default)]
+        speed: f32,
     },
     PickFolder,
     SyncLibrary,

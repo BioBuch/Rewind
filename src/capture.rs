@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
-use crate::enhance::{GpuHdrToneMapper, GpuSharpener};
+use crate::enhance::{GpuColorAdjuster, GpuHdrToneMapper, GpuSharpener};
 
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Graphics::Capture::{
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING, D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
@@ -51,13 +51,14 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFSample, IMFShutdown, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFStartup, MFTEnumEx, METransformHaveOutput, METransformNeedInput,
     MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
     MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFSTARTUP_NOSOCKET, MF_EVENT_FLAG_NO_WAIT, MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -84,9 +85,13 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::config::{
-    AppConfig, EncoderPreference, FrameRate, RateControl, Resolution, VideoCodec,
+    AppConfig, ColorAdjust, EncoderPreference, FrameRate, KeystrokeConfig, RateControl, Resolution,
+    VideoCodec,
 };
+use crate::nv12::{Area, VideoFramePainter};
+use crate::overlay::keystrokes::KeystrokePainter;
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
+use crate::screen_detect::tap::ScreenTap;
 use crate::win_ffi::{from_wide_slice, qpc_now_100ns, HighResTimer};
 
 const CODECAPI_AVENC_VIDEO_ENABLE_SPATIAL_AQ: GUID =
@@ -201,6 +206,11 @@ pub fn classify_vendor(vendor_id: u32) -> GpuVendor {
     }
 }
 
+fn append_encoder_diag(line: &str) {
+    let path = crate::config::AppConfig::app_data_dir().join("encoder_diag.log");
+    crate::log::append_rotating(&path, 128 * 1024, line);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn log_encoder_startup(
     vendor: GpuVendor,
@@ -213,43 +223,23 @@ fn log_encoder_startup(
     spatial_aq: bool,
     full_range: bool,
 ) {
-    let dir = crate::config::AppConfig::app_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("encoder_diag.log");
     let stamp = crate::win_ffi::unix_now_secs();
     let line = format!(
         "{stamp} vendor={} adapter_vendor_id=0x{adapter_vendor_id:04X} mft={} zero_copy={zero_copy} ring_surfaces={ring_len} low_latency={low_latency} b_frames={b_frames} spatial_aq={spatial_aq} full_range={full_range}\n",
         vendor.label(),
         if mft_name.is_empty() { "<unnamed>" } else { mft_name },
     );
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = f.write_all(line.as_bytes());
-    }
+    append_encoder_diag(&line);
 }
 
 fn log_encoder_missing(vendor_id: u32, w: u32, h: u32, codec: VideoCodec) {
-    let dir = crate::config::AppConfig::app_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("encoder_diag.log");
     let stamp = crate::win_ffi::unix_now_secs();
     let line = format!(
         "{stamp} vendor={} adapter_vendor_id=0x{vendor_id:04X} mft=<none> hardware_encoder_unavailable codec={} size={w}x{h}\n",
         classify_vendor(vendor_id).label(),
         codec.short_name(),
     );
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = f.write_all(line.as_bytes());
-    }
+    append_encoder_diag(&line);
 }
 
 fn ensure_mf_started() -> bool {
@@ -360,10 +350,61 @@ fn nv12_pool_size_for(w: u32, h: u32) -> usize {
     ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(6, 12)
 }
 
-fn advance_cfr_slot(start_qpc: i64, last_slot: i64, feed_qpc: i64, fps: u32) -> (i64, i64, i64) {
+const NV12_POOL_START: usize = 4;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SlotChoice {
+    Use(usize),
+    Grow,
+    None,
+}
+
+fn choose_nv12_slot(free: u32, avoid: Option<usize>, len: usize, max: usize) -> SlotChoice {
+    let free = free & ((1_u32 << len.min(31)) - 1);
+    let preferred = free & !avoid.map_or(0, |s| 1_u32 << s);
+    if preferred != 0 {
+        SlotChoice::Use(preferred.trailing_zeros() as usize)
+    } else if len < max {
+        SlotChoice::Grow
+    } else if free != 0 {
+        SlotChoice::Use(free.trailing_zeros() as usize)
+    } else {
+        SlotChoice::None
+    }
+}
+
+#[derive(Default)]
+struct SlotUses([AtomicU32; 32]);
+
+impl SlotUses {
+    fn free(&self) -> u32 {
+        let unused = |(_, uses): &(usize, &AtomicU32)| uses.load(Ordering::Acquire) == 0;
+        self.0.iter().enumerate().filter(unused).fold(0, |mask, (slot, _)| mask | 1 << slot)
+    }
+
+    fn take(&self, slot: usize) {
+        self.0[slot].fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn give_back(&self, slot: usize) {
+        if self.0[slot].load(Ordering::Acquire) > 0 {
+            self.0[slot].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn clear(&self) {
+        self.0.iter().for_each(|uses| uses.store(0, Ordering::Release));
+    }
+}
+
+const LOST_PICTURE_100NS: i64 = 10_000_000;
+
+type InFlight = (Option<usize>, u64, i64);
+
+fn advance_cfr_slot(start_qpc: i64, last_slot: i64, step: i64, feed_qpc: i64, fps: u32) -> (i64, i64, i64) {
     let fps_i = fps.max(1) as i128;
     let nominal_dur = (10_000_000_i128 / fps_i) as i64;
-    let next_slot = last_slot.saturating_add(1).max(0);
+    let next_slot = last_slot.saturating_add(step).max(0);
     let expected_rel = ((next_slot as i128 * 10_000_000) / fps_i) as i64;
     let actual_rel = feed_qpc.saturating_sub(start_qpc).max(0);
     let slot = if actual_rel <= expected_rel.saturating_add((nominal_dur * 3) / 4) {
@@ -374,6 +415,79 @@ fn advance_cfr_slot(start_qpc: i64, last_slot: i64, feed_qpc: i64, fps: u32) -> 
     let rel_pts = ((slot as i128 * 10_000_000) / fps_i) as i64;
     let abs_pts = start_qpc.saturating_add(rel_pts);
     (slot, rel_pts, abs_pts)
+}
+
+#[derive(Default)]
+struct Behind {
+    since: i64,
+    late: i64,
+    encoder_busy: i64,
+    slowest: i64,
+}
+
+impl Behind {
+    fn note(&mut self, now: i64, took: i64, skipped: i64, encoder_busy: bool, fps: u32) -> Option<String> {
+        const WINDOW: i64 = 50_000_000;
+        if self.since == 0 {
+            self.since = now;
+        }
+        self.late += skipped;
+        self.encoder_busy += encoder_busy as i64;
+        self.slowest = self.slowest.max(took);
+        if now - self.since < WINDOW {
+            return None;
+        }
+        let seen = std::mem::replace(self, Self { since: now, ..Self::default() });
+        let (missing, wanted) = (seen.late + seen.encoder_busy, WINDOW / 10_000_000 * fps as i64);
+        (missing * 50 >= wanted).then(|| {
+            format!(
+                "{missing} of {wanted} frames missing in 5 s: {} too late, {} waiting for the encoder, slowest frame {} ms",
+                seen.late,
+                seen.encoder_busy,
+                seen.slowest / 10_000
+            )
+        })
+    }
+}
+
+#[derive(Default)]
+struct Relief {
+    second: i64,
+    busy: u32,
+    half_until: i64,
+    rest: i64,
+    skip_next: bool,
+}
+
+impl Relief {
+    const REST: i64 = 300_000_000;
+    const LONGEST_REST: i64 = 8 * Self::REST;
+
+    fn active(&self, now: i64) -> bool {
+        now < self.half_until
+    }
+
+    fn feeds(&mut self, now: i64) -> bool {
+        self.skip_next = self.active(now) && !self.skip_next;
+        !self.skip_next
+    }
+
+    fn note(&mut self, now: i64, encoder_busy: bool, fps: u32) -> bool {
+        if now - self.second >= 10_000_000 {
+            (self.second, self.busy) = (now, 0);
+        }
+        self.busy += encoder_busy as u32;
+        if fps <= 60 || self.busy * 20 <= fps {
+            return false;
+        }
+        let already = self.active(now);
+        if !already {
+            let again = self.rest > 0 && now - self.half_until < 100_000_000;
+            self.rest = if again { (self.rest * 2).min(Self::LONGEST_REST) } else { Self::REST };
+        }
+        self.half_until = now + self.rest;
+        !already
+    }
 }
 
 struct WgcCapture {
@@ -564,7 +678,7 @@ pub struct GpuCapturePipeline {
     pkt_rx: Option<mpsc::Receiver<EncodedPacket>>,
     encode_stop: Arc<AtomicBool>,
     encode_worker: Option<JoinHandle<()>>,
-    free_slots: Arc<AtomicU32>,
+    slot_uses: Arc<SlotUses>,
     pool_epoch: Arc<std::sync::atomic::AtomicU64>,
     vp_device: Option<ID3D11VideoDevice>,
     vp_context: Option<ID3D11VideoContext>,
@@ -583,14 +697,22 @@ pub struct GpuCapturePipeline {
     started: bool,
     last_submitted_slot: i64,
     dropped_frames: u64,
+    behind: Behind,
+    relief: Option<Relief>,
     native_mode: bool,
     pub reinit_pending: bool,
     pub reinit_dims: Option<(u32, u32)>,
     pub hdr_active: bool,
     sharpen_strength: f32,
     sharpener: Option<GpuSharpener>,
+    pub colors: ColorAdjust,
+    color_adjuster: Option<GpuColorAdjuster>,
+    pub keys: Option<(KeystrokeConfig, Option<u32>)>,
+    keystroke_painter: Option<KeystrokePainter>,
+    video_painter: Option<Option<VideoFramePainter>>,
     hdr_tonemapper: Option<GpuHdrToneMapper>,
     force_idr: Arc<AtomicBool>,
+    pub screen_tap: Option<ScreenTap>,
 }
 
 fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (u32, u32) {
@@ -1033,17 +1155,16 @@ impl GpuCapturePipeline {
                 }
             }
 
-            let pool_mask = if nv12_pool.is_empty() {
-                0_u32
-            } else {
-                (1_u32 << nv12_pool.len().min(31)) - 1
-            };
-            let free_slots = Arc::new(AtomicU32::new(pool_mask));
+            let slot_uses = Arc::new(SlotUses::default());
             let pool_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let encode_stop = Arc::new(AtomicBool::new(false));
             let force_idr = Arc::new(AtomicBool::new(false));
             let has_encoder = encoder.is_some();
-            let pool_len = nv12_pool.len().max(4);
+            let pool_len = if nv12_pool.is_empty() {
+                4
+            } else {
+                nv12_pool_size_for(out_w, out_h)
+            };
             let (job_tx, pkt_rx, encode_worker) = if let Some(mft) = encoder {
                 let (jtx, jrx) = mpsc::sync_channel::<EncodeJob>(pool_len);
                 let (ptx, prx) = mpsc::channel::<EncodedPacket>();
@@ -1055,7 +1176,7 @@ impl GpuCapturePipeline {
                     seq_header,
                     pkt_scratch: Vec::with_capacity(256 * 1024),
                 };
-                let slots_ref = free_slots.clone();
+                let slots_ref = slot_uses.clone();
                 let epoch_ref = pool_epoch.clone();
                 let stop_ref = encode_stop.clone();
                 let idr_ref = force_idr.clone();
@@ -1114,7 +1235,7 @@ impl GpuCapturePipeline {
                 pkt_rx,
                 encode_stop,
                 encode_worker,
-                free_slots,
+                slot_uses,
                 pool_epoch,
                 vp_device,
                 vp_context,
@@ -1133,6 +1254,8 @@ impl GpuCapturePipeline {
                 started: false,
                 last_submitted_slot: -1,
                 dropped_frames: 0,
+                behind: Behind::default(),
+                relief: (!allow_upscale).then(Relief::default),
                 native_mode,
                 reinit_pending: false,
                 reinit_dims: None,
@@ -1143,8 +1266,14 @@ impl GpuCapturePipeline {
                     cfg.capture_sharpen.strength()
                 },
                 sharpener: None,
+                colors: cfg.colors,
+                color_adjuster: None,
+                keys: None,
+                keystroke_painter: None,
+                video_painter: None,
                 hdr_tonemapper: None,
                 force_idr,
+                screen_tap: None,
             })
         }
     }
@@ -1157,33 +1286,49 @@ impl GpuCapturePipeline {
         self.force_idr.store(true, Ordering::Release);
     }
 
-    fn acquire_free_nv12_slot(&self, avoid_slot: Option<usize>) -> Option<usize> {
+    fn acquire_free_nv12_slot(&mut self, avoid_slot: Option<usize>) -> Option<usize> {
         if self.nv12_pool.is_empty() {
             return None;
         }
-        let mask_all = (1_u32 << self.nv12_pool.len().min(31)) - 1;
-        for _ in 0..2 {
-            let cur = self.free_slots.load(Ordering::Acquire) & mask_all;
-            if cur == 0 {
-                break;
-            }
-            let preferred = if let Some(av) = avoid_slot {
-                let alt = cur & !(1_u32 << av);
-                if alt != 0 { alt } else { cur }
-            } else {
-                cur
-            };
-            let slot = preferred.trailing_zeros() as usize;
-            let bit = 1_u32 << slot;
-            if self
-                .free_slots
-                .compare_exchange_weak(cur, cur & !bit, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(slot);
+        let mut max = nv12_pool_size_for(self.width, self.height);
+        for _ in 0..3 {
+            match choose_nv12_slot(self.slot_uses.free(), avoid_slot, self.nv12_pool.len(), max) {
+                SlotChoice::Use(slot) => {
+                    self.slot_uses.take(slot);
+                    return Some(slot);
+                }
+                SlotChoice::Grow => {
+                    if !self.grow_nv12_pool() {
+                        max = self.nv12_pool.len();
+                    }
+                }
+                SlotChoice::None => break,
             }
         }
         None
+    }
+
+    fn grow_nv12_pool(&mut self) -> bool {
+        let (Some(vdev), Some(venum)) = (&self.vp_device, &self.vp_enum) else {
+            return false;
+        };
+        let surface = unsafe {
+            create_nv12_surface(
+                &self.device,
+                vdev,
+                venum,
+                self.width,
+                self.height,
+                self.encoder_uses_nv12,
+            )
+        };
+        match surface {
+            Ok(surface) => {
+                self.nv12_pool.push(surface);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     unsafe fn convert_bgra_to_nv12_slot(
@@ -1214,10 +1359,39 @@ impl GpuCapturePipeline {
         } else {
             src
         };
+        if let Some(tap) = &mut self.screen_tap {
+            tap.sample(&self.device, &self.context, sdr_src, qpc_now_100ns());
+        }
+
+        let target = self.nv12_pool[nv_slot].0.clone();
+        let same_size =
+            same_video_size((self.in_width, self.in_height), (self.width, self.height));
+        let mut painter = self.take_video_painter();
+        if same_size {
+            if let Some(p) = &mut painter {
+                let (x, y) = (placed(self.in_width, self.width), placed(self.in_height, self.height));
+                let area = Area { from: (x.0, y.0), to: (x.1, y.1), size: (x.2, y.2) };
+                let whole = area.size == (self.width, self.height);
+                if p.draw_frame(sdr_src, &target, area, whole, (self.colors, self.sharpen_strength)) {
+                    self.color_adjuster = None;
+                    self.keys_on_video(painter, &target);
+                    return Some(target);
+                }
+            }
+        }
+
+        let colored = adjust_colors(
+            &mut self.color_adjuster,
+            &self.device,
+            &self.context,
+            sdr_src,
+            self.colors,
+        );
+        let sdr_src = colored.as_ref().unwrap_or(sdr_src);
 
         let vp_src_holder: Option<ID3D11Texture2D>;
         let vp_src: &ID3D11Texture2D =
-            if self.sharpen_strength > 0.0 && (self.in_width != self.width || self.in_height != self.height) {
+            if self.sharpen_strength > 0.0 {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 sdr_src.GetDesc(&mut desc);
                 let need_new = self
@@ -1244,6 +1418,19 @@ impl GpuCapturePipeline {
                 sdr_src
             };
 
+        let with_keys = if painter.is_some() {
+            None
+        } else {
+            draw_keystrokes(
+                &mut self.keystroke_painter,
+                &self.device,
+                &self.context,
+                vp_src,
+                self.keys,
+            )
+        };
+        let vp_src = with_keys.as_ref().unwrap_or(vp_src);
+
         let (vdev, venum) = (self.vp_device.as_ref()?, self.vp_enum.as_ref()?);
         let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -1261,17 +1448,72 @@ impl GpuCapturePipeline {
         let in_view = iv?;
 
         let (vctx, vproc) = (self.vp_context.as_ref()?, self.vp.as_ref()?);
-        let (ref dst_tex, ref out_v) = self.nv12_pool[nv_slot];
-        blt_bgra_to_nv12(vctx, vproc, &in_view, out_v).ok()?;
-        Some(dst_tex.clone())
+        blt_bgra_to_nv12(vctx, vproc, &in_view, &self.nv12_pool[nv_slot].1).ok()?;
+        self.keys_on_video(painter, &target);
+        Some(target)
+    }
+
+    fn take_video_painter(&mut self) -> Option<VideoFramePainter> {
+        if !self.encoder_uses_nv12 {
+            self.video_painter = None;
+            return None;
+        }
+        let (device, context, full_range) = (&self.device, &self.context, self.encoder_full_range);
+        let painter = self
+            .video_painter
+            .get_or_insert_with(|| VideoFramePainter::new(device, context, full_range));
+        painter.take()
+    }
+
+    fn keys_on_video(&mut self, painter: Option<VideoFramePainter>, video: &ID3D11Texture2D) {
+        let Some(mut painter) = painter else {
+            return;
+        };
+        let held = ready_keys(
+            &mut self.keystroke_painter,
+            &self.device,
+            self.keys,
+            (self.width, self.height),
+        );
+        if let Some(keys) = &mut self.keystroke_painter {
+            keys.new_picture();
+            if let Some(held) = held {
+                if !keys.draw_on_video(&mut painter, &self.device, &self.context, video, held) {
+                    return;
+                }
+            }
+        }
+        self.video_painter = Some(Some(painter));
+    }
+
+    fn keys_changed_on_video(&self) -> bool {
+        let held = self.keys.and_then(|k| k.1);
+        matches!(self.video_painter, Some(Some(_)))
+            && self.keystroke_painter.as_ref().is_some_and(|keys| keys.changed(held))
+    }
+
+    fn keys_on_repeated_video(&mut self, video: &ID3D11Texture2D) {
+        let held = self.keys.and_then(|k| k.1);
+        if let (Some(Some(painter)), Some(keys)) = (&mut self.video_painter, &mut self.keystroke_painter) {
+            keys.redraw_on_video(painter, &self.context, video, held);
+        }
     }
 
     pub fn capture_and_encode_frame(&mut self) -> Vec<EncodedPacket> {
+        let began = qpc_now_100ns();
         let mut out_pkts = Vec::new();
         if let Some(rx) = &self.pkt_rx {
             out_pkts.extend(rx.try_iter());
         }
         if !self.has_encoder {
+            return out_pkts;
+        }
+
+        if let Some(tap) = &mut self.screen_tap {
+            tap.collect(&self.context);
+        }
+
+        if self.relief.as_mut().is_some_and(|r| !r.feeds(began)) {
             return out_pkts;
         }
 
@@ -1346,7 +1588,7 @@ impl GpuCapturePipeline {
                     }
                 }
                 if let (Some(slot), None) = (acquired_slot.take(), &direct_nv12) {
-                    self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
+                    self.slot_uses.give_back(slot);
                 }
             } else {
                 if self.duplication.is_none() && qpc_now_100ns() >= self.dup_next_attempt_100ns {
@@ -1399,7 +1641,7 @@ impl GpuCapturePipeline {
                                                 direct_nv12 = Some((slot, nv_tex));
                                                 got_new_frame = true;
                                             } else {
-                                                self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
+                                                self.slot_uses.give_back(slot);
                                             }
                                         }
                                         if !got_new_frame {
@@ -1462,15 +1704,15 @@ impl GpuCapturePipeline {
                                 }
                                 Some((nv_tex, Some(slot)))
                             } else {
-                                self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
+                                self.slot_uses.give_back(slot);
                                 None
                             }
                         } else {
-                            self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
+                            self.slot_uses.give_back(slot);
                             None
                         }
                     } else {
-                        self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
+                        None
                     }
                 } else {
                     self.last_bgra_tex.clone().map(|t| (t, None))
@@ -1483,38 +1725,51 @@ impl GpuCapturePipeline {
                             self.last_nv12_tex = Some((slot, nv_tex.clone()));
                             Some((nv_tex, Some(slot)))
                         } else {
-                            self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
-                            self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
+                            self.slot_uses.give_back(slot);
+                            None
                         }
                     } else {
-                        self.free_slots.fetch_or(1_u32 << slot, Ordering::AcqRel);
-                        self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
+                        self.slot_uses.give_back(slot);
+                        None
                     }
                 } else {
-                    self.last_nv12_tex.as_ref().map(|(_, t)| (t.clone(), None))
+                    self.has_valid_nv12 = false;
+                    None
                 }
-            } else if let Some((last_slot, tex)) = &self.last_nv12_tex {
-                let tex = tex.clone();
-                let avoid = Some(*last_slot);
-                if let Some(slot) = self.acquire_free_nv12_slot(avoid) {
-                    self.context.CopyResource(&self.nv12_pool[slot].0, &tex);
-                    Some((self.nv12_pool[slot].0.clone(), Some(slot)))
+            } else if let Some((last_slot, tex)) = self.last_nv12_tex.clone() {
+                if self.keys_changed_on_video() {
+                    if let Some(slot) = self.acquire_free_nv12_slot(Some(last_slot)) {
+                        let copy = self.nv12_pool[slot].0.clone();
+                        self.context.CopyResource(&copy, &tex);
+                        self.keys_on_repeated_video(&copy);
+                        self.last_nv12_tex = Some((slot, copy.clone()));
+                        Some((copy, Some(slot)))
+                    } else {
+                        None
+                    }
                 } else {
-                    Some((tex, None))
+                    self.slot_uses.take(last_slot);
+                    Some((tex, Some(last_slot)))
                 }
             } else {
                 self.last_bgra_tex.clone().map(|t| (t, None))
             };
 
+            let dropped_before = self.dropped_frames;
+            let no_room = prepared_tex.is_none() && self.last_nv12_tex.is_some();
+            let mut skipped = 0;
             if let Some((gpu_tex, used_slot)) = prepared_tex {
                 let feed_qpc = qpc_now_100ns();
+                let resting = self.relief.as_ref().is_some_and(|r| r.active(began));
+                let step = 1 + resting as i64;
                 let (slot_idx, cfr_rel_pts, abs_pts) = if !self.started {
                     self.start_qpc = feed_qpc;
                     self.started = true;
                     (0_i64, 0_i64, feed_qpc)
                 } else {
-                    advance_cfr_slot(self.start_qpc, self.last_submitted_slot, feed_qpc, self.fps)
+                    advance_cfr_slot(self.start_qpc, self.last_submitted_slot, step, feed_qpc, self.fps)
                 };
+                skipped = slot_idx - self.last_submitted_slot - step;
                 self.last_submitted_slot = slot_idx;
 
                 if let Some(tx) = &self.job_tx {
@@ -1529,14 +1784,24 @@ impl GpuCapturePipeline {
                     };
                     if tx.try_send(job).is_err() {
                         if let Some(s) = used_slot {
-                            self.free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
+                            self.slot_uses.give_back(s);
                         }
                         self.dropped_frames = self.dropped_frames.saturating_add(1);
                         self.force_idr.store(true, Ordering::Release);
                     }
                 } else if let Some(s) = used_slot {
-                    self.free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
+                    self.slot_uses.give_back(s);
                 }
+            }
+            let now = qpc_now_100ns();
+            let busy = no_room || self.dropped_frames != dropped_before;
+            let fps = self.fps;
+            if self.relief.as_mut().is_some_and(|r| r.note(now, busy, fps)) {
+                let half = fps / 2;
+                crate::log::warn("capture", &format!("video encoder is too busy, recording an even {half} fps for a while"));
+            }
+            if let Some(line) = self.behind.note(now, now - began, skipped, busy, self.fps) {
+                crate::log::warn("capture", &line);
             }
 
             if let Some(rx) = &self.pkt_rx {
@@ -1577,6 +1842,15 @@ impl GpuCapturePipeline {
         }
     }
 
+    pub fn wants_new_size(&self) -> bool {
+        self.reinit_pending
+            && (self.reinit_dims.is_none()
+                || self.target_hwnd.is_none_or(|game| {
+                    crate::game_detector::is_window_foreground(game)
+                        || !crate::game_detector::is_window_alive(game)
+                }))
+    }
+
     unsafe fn rebuild_video_processor_for_input(&mut self, in_w: u32, in_h: u32) {
         let in_w = in_w.max(2) & !1;
         let in_h = in_h.max(2) & !1;
@@ -1587,7 +1861,7 @@ impl GpuCapturePipeline {
         if self.native_mode {
             let target_w = in_w.max(2) & !1;
             let target_h = in_h.max(2) & !1;
-            if target_w != self.width.max(2) || target_h != self.height.max(2) {
+            if !same_video_size((target_w, target_h), (self.width, self.height)) {
                 self.reinit_pending = true;
                 self.reinit_dims = Some((target_w, target_h));
             } else {
@@ -1620,14 +1894,10 @@ impl GpuCapturePipeline {
                 self.vp_enum = Some(en);
                 self.vp = Some(proc_inst);
                 self.nv12_pool = pool;
+                self.video_painter = None;
                 self.last_nv12_tex = None;
                 self.pool_epoch.fetch_add(1, Ordering::AcqRel);
-                let mask_all = if self.nv12_pool.is_empty() {
-                    0_u32
-                } else {
-                    (1_u32 << self.nv12_pool.len().min(31)) - 1
-                };
-                self.free_slots.store(mask_all, Ordering::Release);
+                self.slot_uses.clear();
             }
         }
     }
@@ -1686,7 +1956,7 @@ fn run_encode_worker(
     mut send_mft: SendMft,
     job_rx: mpsc::Receiver<EncodeJob>,
     pkt_tx: mpsc::Sender<EncodedPacket>,
-    free_slots: Arc<AtomicU32>,
+    slot_uses: Arc<SlotUses>,
     pool_epoch: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
@@ -1707,7 +1977,7 @@ fn run_encode_worker(
         let mut need_input_count = 0_usize;
         let mut have_output_count = 0_usize;
         let mut in_flight_abs_pts: VecDeque<i64> = VecDeque::with_capacity(16);
-        let mut in_flight_slots: VecDeque<(Option<usize>, u64)> = VecDeque::with_capacity(16);
+        let mut in_flight_slots: VecDeque<InFlight> = VecDeque::with_capacity(16);
         let mut start_qpc = initial_qpc;
         let mut started = false;
         let mut ema_pkt_bytes: f64 = 0.0;
@@ -1736,10 +2006,10 @@ fn run_encode_worker(
             }
         };
 
-        let release_slot = |slot_info: (Option<usize>, u64)| {
-            if let (Some(s), job_epoch) = slot_info {
+        let release_slot = |slot_info: InFlight| {
+            if let (Some(s), job_epoch, _) = slot_info {
                 if job_epoch == pool_epoch.load(Ordering::Acquire) {
-                    free_slots.fetch_or(1_u32 << s, Ordering::AcqRel);
+                    slot_uses.give_back(s);
                 }
             }
         };
@@ -1749,7 +2019,7 @@ fn run_encode_worker(
                                  fallback_qpc: i64,
                                  nominal_dur: i64,
                                  in_flight_abs_pts: &mut VecDeque<i64>,
-                                 in_flight_slots: &mut VecDeque<(Option<usize>, u64)>,
+                                 in_flight_slots: &mut VecDeque<InFlight>,
                                  have_out: Option<&mut usize>,
                                  pkt_tx: &mpsc::Sender<EncodedPacket>,
                                  ema_pkt_bytes: &mut f64,
@@ -1790,10 +2060,12 @@ fn run_encode_worker(
                 }
                 let _ = pkt_tx.send(pkt);
             }
-            while in_flight_slots.len() > pool_len.max(4) {
-                if let Some(s) = in_flight_slots.pop_front() {
-                    release_slot(s);
-                }
+        };
+
+        let release_lost = |in_flight_slots: &mut VecDeque<InFlight>| {
+            let oldest_kept = qpc_now_100ns() - LOST_PICTURE_100NS;
+            while in_flight_slots.front().is_some_and(|s| s.2 < oldest_kept) {
+                in_flight_slots.pop_front().into_iter().for_each(&release_slot);
             }
         };
 
@@ -1834,6 +2106,7 @@ fn run_encode_worker(
                             &mut have_output_count,
                         );
                     }
+                    release_lost(&mut in_flight_slots);
                     match job_rx.recv_timeout(std::time::Duration::from_millis(1)) {
                         Ok(j) => break Some(j),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1851,7 +2124,7 @@ fn run_encode_worker(
                 break;
             };
             if stop.load(Ordering::Acquire) {
-                release_slot((job.slot, job.pool_epoch));
+                release_slot((job.slot, job.pool_epoch, job.abs_pts));
                 break;
             }
 
@@ -1990,7 +2263,7 @@ fn run_encode_worker(
                                 in_flight_abs_pts.pop_front();
                             }
                             in_flight_abs_pts.push_back(job.abs_pts);
-                            in_flight_slots.push_back((job.slot, job.pool_epoch));
+                            in_flight_slots.push_back((job.slot, job.pool_epoch, qpc_now_100ns()));
                         } else if send_mft.is_async {
                             need_input_count = 0;
                         }
@@ -1999,7 +2272,7 @@ fn run_encode_worker(
             }
             if !submitted {
                 force_idr.store(true, Ordering::Release);
-                release_slot((job.slot, job.pool_epoch));
+                release_slot((job.slot, job.pool_epoch, job.abs_pts));
             }
 
             if send_mft.is_async {
@@ -2032,6 +2305,10 @@ fn run_encode_worker(
 
         while let Some(s) = in_flight_slots.pop_front() {
             release_slot(s);
+        }
+        let _ = send_mft.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        if let Ok(shutdown) = send_mft.mft.cast::<IMFShutdown>() {
+            let _ = shutdown.Shutdown();
         }
     }
 }
@@ -2198,8 +2475,7 @@ unsafe fn create_nv12_video_processor(
     use_nv12: bool,
     full_range: bool,
 ) -> windows::core::Result<VideoProcessorBundle> {
-    let odd_crop_only = (in_w & !1) == out_w && (in_h & !1) == out_h && (in_w != out_w || in_h != out_h);
-    let scaling = (in_w != out_w || in_h != out_h) && !odd_crop_only;
+    let scaling = !same_video_size((in_w, in_h), (out_w, out_h));
     let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
         InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
         InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
@@ -2217,23 +2493,22 @@ unsafe fn create_nv12_video_processor(
     let enumerator = vdev.CreateVideoProcessorEnumerator(&content)?;
     let processor = vdev.CreateVideoProcessor(&enumerator, 0)?;
 
-    let src_w = if odd_crop_only { out_w } else { in_w };
-    let src_h = if odd_crop_only { out_h } else { in_h };
-    let src_rect = RECT {
-        left: 0,
-        top: 0,
-        right: src_w as i32,
-        bottom: src_h as i32,
+    let rect = |x: u32, y: u32, w: u32, h: u32| RECT {
+        left: x as i32,
+        top: y as i32,
+        right: (x + w) as i32,
+        bottom: (y + h) as i32,
     };
-    let dst_rect = RECT {
-        left: 0,
-        top: 0,
-        right: out_w as i32,
-        bottom: out_h as i32,
+    let whole = rect(0, 0, out_w, out_h);
+    let (src_rect, dst_rect) = if scaling {
+        (rect(0, 0, in_w, in_h), whole)
+    } else {
+        let ((src_x, dst_x, w), (src_y, dst_y, h)) = (placed(in_w, out_w), placed(in_h, out_h));
+        (rect(src_x, src_y, w, h), rect(dst_x, dst_y, w, h))
     };
     vctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
     vctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
-    vctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+    vctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&whole));
 
     let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
         _bitfield: 1 | (1 << 2) | (2 << 4),
@@ -2246,30 +2521,17 @@ unsafe fn create_nv12_video_processor(
     };
     vctx.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
     vctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-    let bg_color = if use_nv12 {
-        windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR {
-            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
-                YCbCr: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_YCbCrA {
-                    Y: if full_range { 0.0 } else { 16.0 / 255.0 },
-                    Cb: 0.5,
-                    Cr: 0.5,
-                    A: 1.0,
-                },
+    let black = windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR {
+        Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
+            RGBA: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_RGBA {
+                R: 0.0,
+                G: 0.0,
+                B: 0.0,
+                A: 1.0,
             },
-        }
-    } else {
-        windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR {
-            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_0 {
-                RGBA: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_COLOR_RGBA {
-                    R: 0.0,
-                    G: 0.0,
-                    B: 0.0,
-                    A: 1.0,
-                },
-            },
-        }
+        },
     };
-    vctx.VideoProcessorSetOutputBackgroundColor(&processor, use_nv12, &bg_color);
+    vctx.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
     if scaling {
         for filter in [
             D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION,
@@ -2280,7 +2542,22 @@ unsafe fn create_nv12_video_processor(
         }
     }
 
-    let tex_desc = D3D11_TEXTURE2D_DESC {
+    let mut pool = Vec::with_capacity(nv12_pool_size_for(out_w, out_h));
+    for _ in 0..NV12_POOL_START {
+        pool.push(create_nv12_surface(device, vdev, &enumerator, out_w, out_h, use_nv12)?);
+    }
+    Ok((enumerator, processor, pool))
+}
+
+unsafe fn create_nv12_surface(
+    device: &ID3D11Device,
+    vdev: &ID3D11VideoDevice,
+    enumerator: &ID3D11VideoProcessorEnumerator,
+    out_w: u32,
+    out_h: u32,
+    use_nv12: bool,
+) -> windows::core::Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
+    let mut tex_desc = D3D11_TEXTURE2D_DESC {
         Width: out_w,
         Height: out_h,
         MipLevels: 1,
@@ -2292,7 +2569,7 @@ unsafe fn create_nv12_video_processor(
         },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
@@ -2302,22 +2579,50 @@ unsafe fn create_nv12_video_processor(
             Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV { MipSlice: 0 },
         },
     };
-    let pool_count = nv12_pool_size_for(out_w, out_h);
-    let mut pool = Vec::with_capacity(pool_count);
-    for _ in 0..pool_count {
-        let mut nv12_tex = None;
+    let mut nv12_tex = None;
+    if !use_nv12 || device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex)).is_err() {
+        tex_desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
         device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex))?;
-        let tex = nv12_tex.ok_or_else(|| {
-            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
-        })?;
-        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-        vdev.CreateVideoProcessorOutputView(&tex, &enumerator, &out_desc, Some(&mut out_view))?;
-        let view = out_view.ok_or_else(|| {
-            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
-        })?;
-        pool.push((tex, view));
     }
-    Ok((enumerator, processor, pool))
+    let tex: ID3D11Texture2D = nv12_tex
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+    vdev.CreateVideoProcessorOutputView(&tex, enumerator, &out_desc, Some(&mut out_view))?;
+    let view = out_view
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    Ok((tex, view))
+}
+
+const WINDOW_WOBBLE_PX: u32 = 8;
+
+fn same_video_size(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0.abs_diff(b.0) <= WINDOW_WOBBLE_PX && a.1.abs_diff(b.1) <= WINDOW_WOBBLE_PX
+}
+
+fn placed(input: u32, output: u32) -> (u32, u32, u32) {
+    let shown = input.min(output);
+    ((input - shown) / 2, ((output - shown) / 2) & !1, shown)
+}
+
+fn adjust_colors(
+    adjuster: &mut Option<GpuColorAdjuster>,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    src: &ID3D11Texture2D,
+    colors: ColorAdjust,
+) -> Option<ID3D11Texture2D> {
+    if colors.is_neutral() {
+        *adjuster = None;
+        return None;
+    }
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { src.GetDesc(&mut desc) };
+    if adjuster.as_ref().map(|a| a.dimensions()) != Some((desc.Width, desc.Height)) {
+        *adjuster = GpuColorAdjuster::new(device, desc.Width, desc.Height);
+    }
+    adjuster
+        .as_mut()
+        .map(|a| a.apply(device, context, src, colors).clone())
 }
 
 unsafe fn blt_bgra_to_nv12(
@@ -2342,6 +2647,39 @@ unsafe fn blt_bgra_to_nv12(
     let res = vctx.VideoProcessorBlt(vp, out_view, 0, std::slice::from_ref(&stream));
     ManuallyDrop::drop(&mut stream.pInputSurface);
     res
+}
+
+fn draw_keystrokes(
+    painter: &mut Option<KeystrokePainter>,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    src: &ID3D11Texture2D,
+    keys: Option<(KeystrokeConfig, Option<u32>)>,
+) -> Option<ID3D11Texture2D> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { src.GetDesc(&mut desc) };
+    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+        return None;
+    }
+    let held = ready_keys(painter, device, keys, (desc.Width, desc.Height))?;
+    painter.as_mut()?.draw(device, context, src, held)
+}
+
+fn ready_keys(
+    painter: &mut Option<KeystrokePainter>,
+    device: &ID3D11Device,
+    keys: Option<(KeystrokeConfig, Option<u32>)>,
+    frame: (u32, u32),
+) -> Option<u32> {
+    let Some((config, held)) = keys else {
+        *painter = None;
+        return None;
+    };
+    let held = held?;
+    if !painter.as_ref().is_some_and(|p| p.fits(config, frame)) {
+        *painter = KeystrokePainter::new(device, config, frame);
+    }
+    Some(held)
 }
 
 unsafe fn encoder_reports_full_range(mft: &IMFTransform) -> bool {
@@ -3084,7 +3422,7 @@ unsafe fn extract_packet_from_sample(
         _ => fallback_abs_qpc,
     };
     let dur = sample.GetSampleDuration().unwrap_or(fallback_dur).max(10_000);
-    let data: Arc<[u8]> = Arc::from(scratch.as_slice());
+    let data = scratch.as_slice().into();
     if scratch.capacity() > 4 * 1024 * 1024 && scratch.len() < 1024 * 1024 {
         scratch.clear();
         scratch.shrink_to(1024 * 1024);
@@ -3232,7 +3570,7 @@ mod tests {
         for i in 1..120_i64 {
             let jitter = if i % 2 == 0 { 22_000 } else { -22_000 };
             let feed = start + ((i * 10_000_000) / 120) + jitter;
-            let (slot, rel_pts, abs_pts) = advance_cfr_slot(start, last_slot, feed, 120);
+            let (slot, rel_pts, abs_pts) = advance_cfr_slot(start, last_slot, 1, feed, 120);
             assert_eq!(slot, i, "jitter within 2.2ms must stay on slot {i}");
             assert_eq!(abs_pts - start, rel_pts);
             last_slot = slot;
@@ -3241,8 +3579,17 @@ mod tests {
         assert_eq!(last_rel, 9_916_666);
 
         let stall_feed = start + 10_000_000 + 166_666;
-        let (slot_after_stall, _, _) = advance_cfr_slot(start, last_slot, stall_feed, 120);
+        let (slot_after_stall, _, _) = advance_cfr_slot(start, last_slot, 1, stall_feed, 120);
         assert_eq!(slot_after_stall, 122);
+    }
+
+    #[test]
+    fn picture_slots_are_added_only_when_all_are_busy() {
+        assert_eq!(choose_nv12_slot(0b1111, Some(0), 4, 12), SlotChoice::Use(1));
+        assert_eq!(choose_nv12_slot(0b0001, Some(0), 4, 12), SlotChoice::Grow);
+        assert_eq!(choose_nv12_slot(0, None, 11, 12), SlotChoice::Grow);
+        assert_eq!(choose_nv12_slot(0, None, 12, 12), SlotChoice::None);
+        assert_eq!(choose_nv12_slot(0b1000, Some(3), 12, 12), SlotChoice::Use(3));
     }
 
     #[test]
@@ -3253,6 +3600,35 @@ mod tests {
         assert!(quality_vs_speed_for(120, false) <= 15);
         assert_eq!(quality_vs_speed_for(60, false), 75);
         assert_eq!(nv12_pool_size_for(1920, 1080), 12);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_closing_capture_frees_its_memory() {
+        let hw = detect_hardware();
+        let cfg = AppConfig {
+            codec: if hw.supports_hevc {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            },
+            encoder_preference: hw.native_encoder(),
+            fps: FrameRate::Fps60,
+            ..AppConfig::default()
+        };
+        let committed = || crate::win_ffi::current_process_memory_stats().commit_mb;
+        let mut after = Vec::new();
+        for _ in 0..12 {
+            let mut pipe = GpuCapturePipeline::open(&cfg, &hw).expect("capture did not open");
+            for _ in 0..25 {
+                let _ = pipe.capture_and_encode_frame();
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            drop(pipe);
+            after.push(committed());
+        }
+        println!("committed MB after each close: {after:.0?}");
+        assert!(after[11] - after[1] < 40.0);
     }
 
     #[test]
@@ -3385,5 +3761,368 @@ mod tests {
         // OBU_FRAME (type=6, has_size=1, size=2) without sequence header
         let non_kf = [0x32, 0x02, 0x00, 0x00];
         assert!(!has_av1_sequence_header(&non_kf));
+    }
+
+    struct Bench {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        vdev: ID3D11VideoDevice,
+        vctx: ID3D11VideoContext,
+        venum: ID3D11VideoProcessorEnumerator,
+        vp: ID3D11VideoProcessor,
+        pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+        size: u32,
+    }
+
+    impl Bench {
+        fn new(size: u32) -> Option<Self> {
+            Self::from_height(size, size)
+        }
+
+        fn from_height(in_h: u32, size: u32) -> Option<Self> {
+            unsafe {
+                let (mut device, mut context) = (None, None);
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .ok()?;
+                let (device, context) = (device?, context?);
+                let vdev: ID3D11VideoDevice = device.cast().ok()?;
+                let vctx: ID3D11VideoContext = context.cast().ok()?;
+                let (venum, vp, pool) = create_nv12_video_processor(
+                    &device, &vdev, &vctx, size, in_h, size, size, 60, true, false,
+                )
+                .ok()?;
+                Some(Self { device, context, vdev, vctx, venum, vp, pool, size })
+            }
+        }
+
+        fn solid(&self, bgra: [u8; 4]) -> ID3D11Texture2D {
+            self.texture(self.size, &bgra.repeat((self.size * self.size) as usize))
+        }
+
+        fn texture(&self, height: u32, pixels: &[u8]) -> ID3D11Texture2D {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: self.size,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let data = windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: self.size * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut texture = None;
+            unsafe { self.device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.unwrap();
+            texture.unwrap()
+        }
+
+        fn convert(&self, src: &ID3D11Texture2D) -> [u8; 3] {
+            let half = self.size as usize / 2;
+            self.convert_at(src, &[(half, half)])[0]
+        }
+
+        fn convert_at(
+            &self,
+            src: &ID3D11Texture2D,
+            spots: &[(usize, usize)],
+        ) -> Vec<[u8; 3]> {
+            unsafe {
+                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                let mut view = None;
+                self.vdev
+                    .CreateVideoProcessorInputView(src, &self.venum, &in_desc, Some(&mut view))
+                    .unwrap();
+                blt_bgra_to_nv12(&self.vctx, &self.vp, &view.unwrap(), &self.pool[0].1).unwrap();
+            }
+            self.read(spots)
+        }
+
+        fn read(&self, spots: &[(usize, usize)]) -> Vec<[u8; 3]> {
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+            };
+            unsafe {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                self.pool[0].0.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut staging: Option<ID3D11Texture2D> = None;
+                self.device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+                let staging = staging.unwrap();
+                self.context.CopyResource(&staging, &self.pool[0].0);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                let pitch = mapped.RowPitch as usize;
+                let at = |x: usize, y: usize| *(mapped.pData as *const u8).add(y * pitch + x);
+                let yuv = spots
+                    .iter()
+                    .map(|&(x, y)| {
+                        let chroma = self.size as usize + y / 2;
+                        [at(x, y), at(x & !1, chroma), at((x & !1) + 1, chroma)]
+                    })
+                    .collect();
+                self.context.Unmap(&staging, 0);
+                yuv
+            }
+        }
+    }
+
+    #[test]
+    fn neutral_colors_leave_frames_alone_and_each_slider_changes_them() {
+        let Some(b) = Bench::new(256) else {
+            return;
+        };
+        let mut adjuster = None;
+        let mut run = |bgra: [u8; 4], colors: ColorAdjust| {
+            let src = b.solid(bgra);
+            let out = adjust_colors(&mut adjuster, &b.device, &b.context, &src, colors);
+            assert_eq!(out.is_none(), colors.is_neutral());
+            b.convert(out.as_ref().unwrap_or(&src))
+        };
+        let zero = ColorAdjust::default();
+        let (grey, red) = ([120, 120, 120, 255], [40, 40, 200, 255]);
+        let (old_grey, old_red) = (b.convert(&b.solid(grey)), b.convert(&b.solid(red)));
+        assert_eq!((run(grey, zero), run(red, zero)), (old_grey, old_red));
+
+        let bright = run(grey, ColorAdjust { brightness: 40, ..zero });
+        assert!(bright[0].abs_diff(old_grey[0] + 44) <= 1, "{bright:?} {old_grey:?}");
+        let flat = run(red, ColorAdjust { contrast: -100, ..zero });
+        assert!(flat[0].abs_diff(126) <= 1 && flat[1].abs_diff(128) <= 1, "{flat:?}");
+        let pale = run(red, ColorAdjust { saturation: -100, ..zero });
+        assert!(pale[0].abs_diff(old_red[0]) <= 1, "{pale:?} {old_red:?}");
+        assert!(pale[1].abs_diff(128) <= 1 && pale[2].abs_diff(128) <= 1, "{pale:?}");
+        let turned = run(red, ColorAdjust { hue: 90, ..zero });
+        assert!(turned[2] < old_red[2] - 20, "{turned:?} {old_red:?}");
+
+        assert_eq!(run(red, zero), old_red);
+    }
+
+    #[test]
+    fn a_window_that_changes_by_a_few_pixels_keeps_the_video_size() {
+        let full = (1920, 1080);
+        assert!(same_video_size((1920, 1078), full) && same_video_size(full, (1920, 1078)));
+        assert!(same_video_size(full, full));
+        for other in [(1280, 720), (1920, 1040), (1902, 1080), (2560, 1440)] {
+            assert!(!same_video_size(other, full), "{other:?}");
+        }
+        assert_eq!(placed(1078, 1080), (0, 0, 1078));
+        assert_eq!(placed(1080, 1078), (1, 0, 1078));
+        assert_eq!(placed(1081, 1080), (0, 0, 1080));
+        assert_eq!(placed(1074, 1080), (0, 2, 1074));
+    }
+
+    #[test]
+    fn a_picture_two_rows_shorter_stays_sharp_and_in_place() {
+        let (Some(same), Some(short)) = (Bench::new(1080), Bench::from_height(1078, 1080)) else {
+            return;
+        };
+        let stripes = |b: &Bench, height: u32| {
+            let row = |y: u32| [if y.is_multiple_of(2) { 230 } else { 20 }; 4].repeat(1080);
+            b.texture(height, &(0..height).flat_map(row).collect::<Vec<_>>())
+        };
+        let rows: Vec<(usize, usize)> = (0..1078).step_by(7).map(|y| (500, y)).collect();
+        let luma = |b: &Bench, height: u32, spots: &[(usize, usize)]| {
+            let yuv = b.convert_at(&stripes(b, height), spots);
+            yuv.iter().map(|p| p[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(luma(&short, 1078, &rows), luma(&same, 1080, &rows));
+        assert_eq!(luma(&short, 1078, &[(500, 1078), (500, 1079)]), [16, 16]);
+    }
+
+    #[test]
+    fn frames_that_go_missing_are_counted_and_reported_once() {
+        let mut behind = Behind::default();
+        let secs = |s: f64| (s * 1e7) as i64;
+        for n in 0..590 {
+            assert_eq!(behind.note(secs(n as f64 / 120.0), secs(0.001), 0, false, 120), None);
+        }
+        behind.note(secs(4.95), secs(0.2), 40, false, 120);
+        behind.note(secs(4.96), secs(0.001), 0, true, 120);
+        let line = behind.note(secs(5.1), secs(0.001), 0, false, 120).unwrap();
+        assert!(line.contains("41 of 600") && line.contains("1 waiting for the encoder"), "{line}");
+        assert!(line.contains("200 ms"), "{line}");
+        assert_eq!(behind.note(secs(10.3), secs(0.001), 0, false, 120), None);
+    }
+
+    #[test]
+    fn a_picture_that_waits_twice_keeps_its_slot_until_both_are_encoded() {
+        let uses = SlotUses::default();
+        uses.take(0);
+        uses.take(0);
+        assert_eq!(uses.free() & 0b11, 0b10);
+        uses.give_back(0);
+        assert_eq!(choose_nv12_slot(uses.free(), None, 1, 1), SlotChoice::None);
+        uses.give_back(0);
+        uses.give_back(0);
+        assert_eq!(choose_nv12_slot(uses.free(), None, 1, 1), SlotChoice::Use(0));
+        uses.take(0);
+        assert_eq!(uses.free() & 1, 0);
+    }
+
+    #[test]
+    fn a_busy_encoder_gets_an_even_half_rate_and_then_another_try() {
+        let secs = |s: f64| (s * 1e7) as i64;
+        let mut relief = Relief::default();
+        let mut run = |from: f64, to: f64, busy_every: usize, fps: u32| {
+            let ticks = ((to - from) * fps as f64) as usize;
+            let fed = (0..ticks).filter(|n| {
+                let now = secs(from + *n as f64 / fps as f64);
+                let feed = relief.feeds(now);
+                if feed {
+                    relief.note(now, busy_every > 0 && n % busy_every == 0, fps);
+                }
+                feed
+            });
+            fed.count()
+        };
+        assert_eq!(run(1.0, 11.0, 0, 120), 1200);
+        assert_eq!(run(11.0, 13.0, 60, 120), 240);
+        let start = run(13.0, 15.0, 4, 120);
+        assert!((120..150).contains(&start), "{start}");
+        assert_eq!(run(15.0, 40.0, 0, 120), 1500);
+        assert!(run(40.0, 60.0, 0, 120) > 1700);
+        assert_eq!(run(60.0, 70.0, 0, 120), 1200);
+        assert_eq!(run(70.0, 80.0, 2, 60), 600);
+        run(100.0, 101.0, 2, 120);
+        assert!(run(101.0, 135.0, 0, 120) > 2040);
+        run(135.0, 136.0, 2, 120);
+        assert_eq!(run(137.0, 190.0, 0, 120), 3180);
+        let mut last = 100;
+        for n in 1..50 {
+            let jitter = if n % 2 == 0 { 30_000 } else { -30_000 };
+            let at = (100 + n * 2) * 10_000_000 / 120 + 20_000 + jitter;
+            let slot = advance_cfr_slot(0, last, 2, at, 120).0;
+            assert_eq!(slot, last + 2);
+            last = slot;
+        }
+    }
+
+    #[test]
+    fn the_direct_picture_looks_like_the_video_processor_picture() {
+        let Some(b) = Bench::new(256) else {
+            return;
+        };
+        let mut painter = VideoFramePainter::new(&b.device, &b.context, false).unwrap();
+        let pixels: Vec<u8> = (0..256 * 256_u32)
+            .flat_map(|i| {
+                let (x, y) = (i % 256, i / 256);
+                let wave = |f: f32, p: f32| ((x as f32 * f + y as f32 * 0.07 + p).sin() * 110.0 + 128.0) as u8;
+                if y < 128 { [wave(0.05, 0.0), wave(0.08, 2.0), wave(0.03, 4.0), 255] }
+                else if (x / 8 + y / 8) % 2 == 0 { [30, 40, 220, 255] } else { [210, 200, 40, 255] }
+            })
+            .collect();
+        let src = b.texture(256, &pixels);
+        let spots: Vec<(usize, usize)> = (0..256).step_by(2).flat_map(|y| (0..256).step_by(2).map(move |x| (x, y))).collect();
+        let whole = Area { from: (0, 0), to: (0, 0), size: (256, 256) };
+        let look = ColorAdjust { brightness: 10, contrast: 20, saturation: 30, hue: 15 };
+        for (colors, strength) in [(ColorAdjust::default(), 0.0), (look, 0.0), (ColorAdjust::default(), 0.72)] {
+            let mut adjuster = None;
+            let adjusted = adjust_colors(&mut adjuster, &b.device, &b.context, &src, colors);
+            let sharpener = GpuSharpener::new(&b.device, 256, 256, strength);
+            let adjusted = adjusted.as_ref().unwrap_or(&src);
+            let sharp = sharpener.as_ref().map_or(adjusted, |s| s.apply(&b.device, &b.context, adjusted));
+            let old = b.convert_at(sharp, &spots);
+            if strength > 0.0 {
+                let soft = b.convert_at(&src, &spots);
+                assert!(old.iter().zip(&soft).any(|(a, b)| a[0].abs_diff(b[0]) > 15));
+            }
+            assert!(painter.draw_frame(&src, &b.pool[0].0, whole, true, (colors, strength)));
+            let new = b.read(&spots);
+            let mut worst = [0_u8; 3];
+            for (a, b) in old.iter().zip(&new) {
+                for i in 0..3 {
+                    worst[i] = worst[i].max(a[i].abs_diff(b[i]));
+                }
+            }
+            assert!(worst.iter().all(|w| *w <= 2), "{worst:?}");
+        }
+    }
+
+    #[test]
+    fn keys_on_the_video_frame_look_the_same_and_follow_a_still_picture() {
+        let Some(b) = Bench::new(1080) else {
+            return;
+        };
+        let src = b.solid([60, 180, 40, 255]);
+        let video = &b.pool[0].0;
+        let config = KeystrokeConfig { enabled: true, opacity: 80, ..KeystrokeConfig::default() };
+        let spots: Vec<(usize, usize)> =
+            (830..1070).step_by(2).flat_map(|y| (16..460).step_by(2).map(move |x| (x, y))).collect();
+        let worst = |a: &[[u8; 3]], b: &[[u8; 3]]| {
+            a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max()
+        };
+        let mut old = None;
+        let mut before = |held: u32| {
+            let out = draw_keystrokes(&mut old, &b.device, &b.context, &src, Some((config, Some(held))));
+            b.convert_at(&out.unwrap(), &spots)
+        };
+        let (idle, w_down) = (before(0), before(1 << 8));
+        let clean = b.convert_at(&src, &spots);
+
+        let mut painter = VideoFramePainter::new(&b.device, &b.context, false).unwrap();
+        let mut keys = KeystrokePainter::new(&b.device, config, (1080, 1080)).unwrap();
+        assert!(keys.draw_on_video(&mut painter, &b.device, &b.context, video, 1 << 8));
+        let pressed = b.read(&spots);
+        assert!(worst(&pressed, &w_down) <= Some(2), "{:?}", worst(&pressed, &w_down));
+        keys.redraw_on_video(&mut painter, &b.context, video, Some(0));
+        let released = b.read(&spots);
+        assert!(worst(&released, &idle) <= Some(2), "{:?}", worst(&released, &idle));
+        keys.redraw_on_video(&mut painter, &b.context, video, None);
+        assert_eq!(b.read(&spots), clean);
+    }
+
+    #[test]
+    fn pressed_keys_show_in_their_corner_and_nowhere_else() {
+        let Some(b) = Bench::new(1080) else {
+            return;
+        };
+        let src = b.solid([60, 180, 40, 255]);
+        let mut painter = None;
+        let config = KeystrokeConfig { enabled: true, opacity: 100, ..KeystrokeConfig::default() };
+        let mut run = |keys: Option<(KeystrokeConfig, Option<u32>)>, spots: &[(usize, usize)]| {
+            let out = draw_keystrokes(&mut painter, &b.device, &b.context, &src, keys);
+            assert_eq!(out.is_some(), keys.is_some_and(|k| k.1.is_some()));
+            assert_eq!(painter.is_some(), keys.is_some());
+            b.convert_at(out.as_ref().unwrap_or(&src), spots)
+        };
+        let elsewhere = [(540, 540), (1000, 40), (30, 40), (1000, 1000), (470, 1000)];
+        let no_mouse = KeystrokeConfig { mouse: false, ..config };
+        let big = KeystrokeConfig { scale: 200, ..config };
+        let clean = run(None, &elsewhere);
+        let (w_key, s_key, left_mouse) = ((123, 915), (123, 959), (358, 902));
+        let idle = run(Some((config, Some(0))), &[w_key, s_key, left_mouse]);
+        let w_down = run(Some((config, Some(1 << 8))), &[w_key, s_key]);
+        assert!(idle[0][0] < 90 && idle[1][0] < 90, "{idle:?}");
+        assert!(w_down[0][0] > 200, "{w_down:?}");
+        assert_eq!(w_down[1], idle[1]);
+        let clicked = run(Some((config, Some(1 << 26))), &[w_key, s_key, left_mouse]);
+        assert!(idle[2][0] < 90 && clicked[2][0] > 200, "{idle:?} {clicked:?}");
+        assert_eq!(clicked[..2], idle[..2]);
+        assert_eq!(run(Some((config, Some(1 << 8))), &elsewhere), clean);
+        assert_eq!(run(Some((config, None)), &[w_key]), vec![clean[0]]);
+        assert_eq!(run(Some((no_mouse, Some(0))), &[left_mouse]), vec![clean[0]]);
+        assert_ne!(run(Some((big, Some(0))), &[(470, 1000)]), vec![clean[0]]);
+        assert_eq!(run(None, &[w_key]), vec![clean[0]]);
     }
 }

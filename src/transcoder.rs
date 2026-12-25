@@ -30,6 +30,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 
 use crate::config::{AppConfig, ContainerFormat, VideoCodec};
 use crate::library::sanitize_filename;
+use crate::remuxer::build_kept_intervals;
 use crate::win_ffi::to_wide_null;
 
 pub const DISCORD_LIMIT_BYTES: u64 = 20_000_000;
@@ -434,6 +435,14 @@ fn prune_old_exports(dir: &Path, keep: usize) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExportEdits<'a> {
+    pub track_volumes: &'a [(usize, f32)],
+    pub cut_ranges: &'a [(f32, f32)],
+    pub audio_mute_ranges: &'a [(usize, f32, f32)],
+    pub speed: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_for_preset_with_mix(
     src_path: &Path,
@@ -443,7 +452,7 @@ pub fn encode_for_preset_with_mix(
     duration_hint_secs: f32,
     progress_pct: &Arc<AtomicU32>,
     cancel: &AtomicBool,
-    stem_gains: Option<&[(usize, f32)]>,
+    edits: ExportEdits<'_>,
 ) -> Result<(PathBuf, u64), String> {
     encode_for_preset_inner(
         src_path,
@@ -453,7 +462,7 @@ pub fn encode_for_preset_with_mix(
         duration_hint_secs,
         progress_pct,
         cancel,
-        stem_gains,
+        edits,
     )
 }
 
@@ -464,7 +473,7 @@ pub fn encode_for_discord_with_mix(
     duration_hint_secs: f32,
     progress_pct: &Arc<AtomicU32>,
     cancel: &AtomicBool,
-    stem_gains: Option<&[(usize, f32)]>,
+    edits: ExportEdits<'_>,
 ) -> Result<(PathBuf, u64), String> {
     encode_for_preset_with_mix(
         src_path,
@@ -474,7 +483,7 @@ pub fn encode_for_discord_with_mix(
         duration_hint_secs,
         progress_pct,
         cancel,
-        stem_gains,
+        edits,
     )
 }
 
@@ -494,7 +503,7 @@ pub fn encode_for_discord_cancellable(
         duration_hint_secs,
         progress_pct,
         cancel,
-        None,
+        ExportEdits::default(),
     )
 }
 
@@ -507,7 +516,7 @@ fn encode_for_preset_inner(
     duration_hint_secs: f32,
     progress_pct: &Arc<AtomicU32>,
     cancel: &AtomicBool,
-    stem_gains: Option<&[(usize, f32)]>,
+    edits: ExportEdits<'_>,
 ) -> Result<(PathBuf, u64), String> {
     if !src_path.exists() {
         return Err("Source clip file does not exist".to_owned());
@@ -531,7 +540,12 @@ fn encode_for_preset_inner(
         }
         _ => (0.0, full_dur),
     };
-    let seg_dur = (end_s - start_s).max(0.5);
+    let kept = build_kept_intervals(start_s, end_s, edits.cut_ranges);
+    if kept.is_empty() {
+        return Err("Nothing left in clip after cuts".to_owned());
+    }
+    let speed = crate::stretch::clip_speed(edits.speed);
+    let seg_dur = (kept.iter().map(|(s, e)| e - s).sum::<f32>() / speed).max(0.5);
     if preset.requires_encode() && seg_dur > MAX_ENCODE_DURATION_SECS {
         return Err(format!(
             "Video is too long to encode ({:.0}s > {:.0}s max). Trim it to 10 minutes or less, or export Original Quality.",
@@ -539,7 +553,8 @@ fn encode_for_preset_inner(
         ));
     }
 
-    let mut plan = compute_encode_plan(src_w, src_h, src_fps, seg_dur, has_audio, preset);
+    let out_fps = (src_fps as f32 * speed).round() as u32;
+    let mut plan = compute_encode_plan(src_w, src_h, out_fps, seg_dur, has_audio, preset);
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let tmp_seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -559,15 +574,14 @@ fn encode_for_preset_inner(
     run_with_fallbacks(
         src_path,
         &tmp_path,
-        start_s,
-        end_s,
+        &kept,
         plan,
         has_audio,
         progress_pct,
         0,
         95,
         cancel,
-        stem_gains,
+        edits,
     )?;
 
     if cancel.load(Ordering::Acquire) {
@@ -606,15 +620,14 @@ fn encode_for_preset_inner(
             run_with_fallbacks(
                 src_path,
                 &tmp_path,
-                start_s,
-                end_s,
+                &kept,
                 plan,
                 has_audio,
                 progress_pct,
                 50,
                 99,
                 cancel,
-                stem_gains,
+                edits,
             )?;
             actual_size = fs::metadata(&tmp_path)
                 .map_err(|e| format!("read retry output size: {e}"))?
@@ -760,21 +773,67 @@ unsafe fn seek_reader_to(reader: &IMFSourceReader, secs: f32) {
     );
 }
 
+fn export_time_100ns(ts: i64, kept: &[(f32, f32)]) -> Option<i64> {
+    let mut before = 0_i64;
+    for &(start, end) in kept {
+        let (start, end) = (secs_to_100ns(start), secs_to_100ns(end));
+        if (start..=end).contains(&ts) {
+            return Some(before + ts - start);
+        }
+        before += end - start;
+    }
+    None
+}
+
+fn pcm_byte_at(secs: f32) -> usize {
+    ((secs.max(0.0) as f64 * 48_000.0) as usize) * 4
+}
+
+fn keep_intervals_pcm(pcm: Vec<u8>, kept: &[(f32, f32)]) -> Vec<u8> {
+    if kept.len() < 2 {
+        return pcm;
+    }
+    let origin = pcm_byte_at(kept[0].0);
+    let mut out = Vec::with_capacity(pcm.len());
+    for &(start, end) in kept {
+        let from = (pcm_byte_at(start) - origin).min(pcm.len());
+        let to = (pcm_byte_at(end) - origin).min(pcm.len());
+        out.extend_from_slice(&pcm[from..to]);
+    }
+    out
+}
+
+fn mute_pcm_ranges(pcm: &mut [u8], track: usize, start_secs: f32, mutes: &[(usize, f32, f32)]) {
+    let origin = pcm_byte_at(start_secs);
+    for &(_, a, b) in mutes.iter().filter(|m| m.0 == track) {
+        let from = pcm_byte_at(a.min(b)).saturating_sub(origin).min(pcm.len());
+        let to = pcm_byte_at(a.max(b)).saturating_sub(origin).min(pcm.len());
+        pcm[from..to].fill(0);
+    }
+}
+
+fn secs_to_100ns(secs: f32) -> i64 {
+    (secs.max(0.0) as f64 * 10_000_000.0) as i64
+}
+
 const AUD_FRAMES_PER_CHUNK: usize = 4800;
 
 fn decode_mixed_audio(
     src_path: &Path,
     indices: &[u32],
-    start_secs: f32,
-    end_secs: f32,
+    kept: &[(f32, f32)],
     cancel: &AtomicBool,
-    stem_gains: Option<&[(usize, f32)]>,
+    edits: ExportEdits<'_>,
 ) -> Vec<u8> {
+    let (Some(&(start_secs, _)), Some(&(_, end_secs))) = (kept.first(), kept.last()) else {
+        return Vec::new();
+    };
     if indices.is_empty() {
         return Vec::new();
     }
     let track_names = crate::remuxer::probe_mp4_audio_track_names(src_path);
-    let has_master = track_names.len() >= 2
+    let has_master = indices.len() >= 2
+        && track_names.len() >= 2
         && track_names
             .first()
             .is_some_and(|n| crate::remuxer::is_mix_track_name(n));
@@ -783,7 +842,7 @@ fn decode_mixed_audio(
         ordered.reverse();
     }
     let selected: Vec<(usize, u32)> = if has_master {
-        if stem_gains.is_some() {
+        if !edits.track_volumes.is_empty() || !edits.audio_mute_ranges.is_empty() {
             ordered
                 .into_iter()
                 .skip(1)
@@ -808,14 +867,17 @@ fn decode_mixed_audio(
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            let gain = stem_gains
-                .and_then(|g| g.iter().find(|&&(i, _)| i == stem_idx).map(|&(_, v)| v))
+            let gain = edits
+                .track_volumes
+                .iter()
+                .find(|&&(i, _)| i == stem_idx)
+                .map(|&(_, v)| v)
                 .unwrap_or(1.0)
                 .clamp(0.0, 2.0);
             if gain <= 0.001 {
                 continue;
             }
-            if let Some(pcm) = crate::player::decode_single_audio_stream_window(
+            if let Some(mut pcm) = crate::player::decode_single_audio_stream_window(
                 src_path,
                 idx,
                 start_secs,
@@ -824,6 +886,7 @@ fn decode_mixed_audio(
                 cancel,
             ) {
                 if !pcm.is_empty() {
+                    mute_pcm_ranges(&mut pcm, stem_idx, start_secs, edits.audio_mute_ranges);
                     tracks.push((pcm, gain));
                 }
             }
@@ -832,7 +895,13 @@ fn decode_mixed_audio(
         if com_ok {
             CoUninitialize();
         }
-        mix_segment_weighted(&tracks, 0.0, (end_secs - start_secs).max(0.05))
+        let mixed = mix_segment_weighted(&tracks, 0.0, (end_secs - start_secs).max(0.05));
+        let mixed = keep_intervals_pcm(mixed, kept);
+        if crate::stretch::clip_speed(edits.speed) == 1.0 {
+            mixed
+        } else {
+            crate::stretch::stretch_pcm(&mixed, edits.speed)
+        }
     }
 }
 
@@ -905,17 +974,16 @@ fn flush_audio(
     sink_idx: u32,
     pcm: &[u8],
     cursor_frames: &mut usize,
-    base_rel: i64,
     until_rel: i64,
 ) -> Result<(), String> {
     let total = pcm.len() / 4;
     while *cursor_frames < total {
         let chunk = (total - *cursor_frames).min(AUD_FRAMES_PER_CHUNK);
-        let chunk_end = base_rel + (*cursor_frames as i64 + chunk as i64) * 10_000_000 / 48_000;
+        let chunk_end = (*cursor_frames as i64 + chunk as i64) * 10_000_000 / 48_000;
         if chunk_end > until_rel {
             break;
         }
-        let ts = base_rel + (*cursor_frames as i64) * 10_000_000 / 48_000;
+        let ts = (*cursor_frames as i64) * 10_000_000 / 48_000;
         write_audio_sample(writer, sink_idx, pcm, *cursor_frames, chunk, ts)?;
         *cursor_frames += chunk;
     }
@@ -966,15 +1034,14 @@ fn write_audio_sample(
 fn run_with_fallbacks(
     src_path: &Path,
     tmp_path: &Path,
-    start_s: f32,
-    end_s: f32,
+    kept: &[(f32, f32)],
     plan: EncodePlan,
     has_audio: bool,
     progress_pct: &Arc<AtomicU32>,
     pct_min: u32,
     pct_max: u32,
     cancel: &AtomicBool,
-    stem_gains: Option<&[(usize, f32)]>,
+    edits: ExportEdits<'_>,
 ) -> Result<(), String> {
     let attempts: &[(bool, bool)] = if plan.prefer_hevc {
         &[(true, true), (false, true), (false, false)]
@@ -990,8 +1057,7 @@ fn run_with_fallbacks(
         match transcode_pass(
             src_path,
             tmp_path,
-            start_s,
-            end_s,
+            kept,
             plan,
             has_audio,
             use_hevc,
@@ -1000,7 +1066,7 @@ fn run_with_fallbacks(
             pct_min,
             pct_max,
             cancel,
-            stem_gains,
+            edits,
         ) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -1019,8 +1085,7 @@ fn run_with_fallbacks(
 fn transcode_pass(
     src_path: &Path,
     out_path: &Path,
-    start_secs: f32,
-    end_secs: f32,
+    kept: &[(f32, f32)],
     plan: EncodePlan,
     want_audio: bool,
     use_hevc: bool,
@@ -1029,8 +1094,11 @@ fn transcode_pass(
     pct_min: u32,
     pct_max: u32,
     cancel: &AtomicBool,
-    stem_gains: Option<&[(usize, f32)]>,
+    edits: ExportEdits<'_>,
 ) -> Result<(), String> {
+    let start_secs = kept.first().map_or(0.0, |k| k.0);
+    let end_secs = kept.last().map_or(0.0, |k| k.1);
+    let speed = crate::stretch::clip_speed(edits.speed) as f64;
     unsafe {
         struct ComGuard(bool);
         impl Drop for ComGuard {
@@ -1124,7 +1192,7 @@ fn transcode_pass(
                 .max(src_coded_w);
 
             let mixed_audio = if want_audio {
-                decode_mixed_audio(src_path, &aud_indices, start_secs, end_secs, cancel, stem_gains)
+                decode_mixed_audio(src_path, &aud_indices, kept, cancel, edits)
             } else {
                 Vec::new()
             };
@@ -1301,17 +1369,16 @@ fn transcode_pass(
 
             let start_100ns = (start_secs.max(0.0) as f64 * 10_000_000.0) as i64;
             let end_100ns = (end_secs.max(start_secs + 0.1) as f64 * 10_000_000.0) as i64;
-            let seg_span_100ns = (end_100ns - start_100ns).max(1_000_000);
+            let span = kept.iter().map(|&(s, e)| secs_to_100ns(e) - secs_to_100ns(s)).sum::<i64>();
+            let seg_span_100ns = ((span as f64 / speed) as i64).max(1_000_000);
             let frame_dur_100ns = (10_000_000_i64) / (plan.target_fps.max(1) as i64);
             let out_nv12_bytes = (plan.out_w as usize) * (plan.out_h as usize) * 3 / 2;
             let out_buf_u32 = u32::try_from(out_nv12_bytes)
                 .map_err(|_| "output frame buffer size overflow".to_owned())?;
 
-            let mut base_100ns: Option<i64> = None;
             let mut next_vid_pts: i64 = 0;
             let mut vid_done = false;
             let mut aud_cursor_frames = 0_usize;
-            let mut aud_base_rel = 0_i64;
             let mut written_vid_frames = 0_u64;
             let mut last_pct = pct_min;
 
@@ -1374,9 +1441,10 @@ fn transcode_pass(
                     continue;
                 }
 
-                let base = *base_100ns.get_or_insert_with(|| ts_100ns.min(start_100ns));
-                let rel_ts = (ts_100ns - base).max(0);
-                aud_base_rel = (start_100ns - base).max(0);
+                let Some(rel_ts) = export_time_100ns(ts_100ns, kept) else {
+                    continue;
+                };
+                let rel_ts = (rel_ts as f64 / speed) as i64;
 
                 if actual_stream == vid_idx && !vid_done {
                     if rel_ts + (frame_dur_100ns / 4) < next_vid_pts {
@@ -1515,7 +1583,6 @@ fn transcode_pass(
                             s_aud,
                             &mixed_audio,
                             &mut aud_cursor_frames,
-                            aud_base_rel,
                             out_ts + frame_dur_100ns,
                         )?;
                     }
@@ -1535,7 +1602,6 @@ fn transcode_pass(
                     s_aud,
                     &mixed_audio,
                     &mut aud_cursor_frames,
-                    aud_base_rel,
                     i64::MAX,
                 )?;
             }
@@ -1864,7 +1930,7 @@ mod tests {
             30.0,
             &pct,
             &cancel,
-            None,
+            ExportEdits::default(),
         )
         .expect("30s discord export");
         assert!(bytes <= DISCORD_LIMIT_BYTES, "bytes={bytes}");
@@ -1995,6 +2061,35 @@ mod tests {
         assert!(plan.height <= 1080, "height={}", plan.height);
         assert_eq!(plan.width % 2, 0);
         assert_eq!(plan.height % 2, 0);
+    }
+
+    #[test]
+    fn cut_parts_are_left_out_of_an_export() {
+        let kept = build_kept_intervals(1.0, 10.0, &[(3.0, 5.0)]);
+        let at = |secs: f64| export_time_100ns((secs * 1e7) as i64, &kept);
+        assert_eq!(at(0.5), None);
+        assert_eq!(at(1.0), Some(0));
+        assert_eq!(at(4.0), None);
+        assert_eq!(at(5.0), Some(20_000_000));
+        assert_eq!(at(10.5), None);
+
+        let pcm: Vec<u8> = (1..10_u8)
+            .flat_map(|sec| vec![sec; 48_000 * 4])
+            .collect();
+        let out = keep_intervals_pcm(pcm, &kept);
+        assert_eq!(out.len(), 7 * 48_000 * 4);
+        assert_eq!(out[48_000 * 4 * 2 - 1], 2);
+        assert_eq!(out[48_000 * 4 * 2], 5);
+    }
+
+    #[test]
+    fn muted_parts_are_silent_in_an_export() {
+        let mut pcm = vec![7_u8; 48_000 * 4 * 4];
+        mute_pcm_ranges(&mut pcm, 1, 2.0, &[(1, 3.0, 4.0), (0, 2.0, 6.0)]);
+        let sec = 48_000 * 4;
+        assert!(pcm[..sec].iter().all(|&b| b == 7));
+        assert!(pcm[sec..2 * sec].iter().all(|&b| b == 0));
+        assert!(pcm[2 * sec..].iter().all(|&b| b == 7));
     }
 
     #[test]

@@ -1,0 +1,2884 @@
+use super::*;
+use rewind::audio::SoundCueKind;
+use rewind::ipc::DaemonSnapshot;
+use rewind::config::{
+    AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, EcoMode, KeystrokeConfig,
+    OverlayMode, OverlayPosition, SharpenLevel,
+};
+
+pub struct Page {
+    pub group: &'static str,
+    pub categories: &'static [SettingsCategory],
+    icon: Icon,
+    pub title: &'static str,
+    pub text: &'static str,
+    rows: &'static [&'static str],
+    pub advanced: &'static [&'static str],
+}
+
+pub static PAGES: [Page; 8] = [
+    Page {
+        group: "RECORDING",
+        categories: &[SettingsCategory::Capture],
+        icon: Icon::Capture,
+        title: "Video",
+        text: "How sharp your clips are, and how much space they take.",
+        rows: &[
+            "Quality",
+            "Resolution & Frame Rate",
+            "CQP Quality Target",
+            "CBR Bitrate Target",
+            "Encoder",
+            "Video Codec & Container",
+            "Hardware Encoder & Rate Control",
+            "Colors",
+            "Color Preview",
+            "Brightness",
+            "Contrast",
+            "Saturation",
+            "Hue",
+        ],
+        advanced: &[
+            "Capture Sharpening (Experimental)",
+            "Low-End / Eco Mode",
+            "VSync / Refresh Rate",
+        ],
+    },
+    Page {
+        group: "RECORDING",
+        categories: &[SettingsCategory::Audio],
+        icon: Icon::Audio,
+        title: "Audio",
+        text: "What gets recorded, and how loud it is.",
+        rows: &[
+            "Recording",
+            "Game Audio (System Loopback)",
+            "Microphone Device",
+            "Tracks",
+            "Separate Audio Tracks",
+            "Voice / Comms Track",
+            "Music / Media Track",
+            "Custom Keybind Sounds",
+            "Volume",
+            "Record Start",
+            "Record Stop",
+            "Microphone Unmute",
+            "Microphone Mute",
+        ],
+        advanced: &[
+            "Audio Diagnostics Log",
+        ],
+    },
+    Page {
+        group: "CLIPS",
+        categories: &[SettingsCategory::Clipping, SettingsCategory::Storage, SettingsCategory::Snipping],
+        icon: Icon::Clipping,
+        title: "Clipping & Storage",
+        text: "How long clips are, when Rewind saves them, and where they go.",
+        rows: &[
+            "Saving clips",
+            "Clip Length",
+            "Post-Clip Tail (Instant)",
+            "Voice Clip Trigger (\"Rewind, clip that\")",
+            "Storage",
+            "Clips Folder",
+            "Import from Another Clipper",
+            "Maximum Storage Limit",
+            "Auto-Delete Oldest Clips",
+            "Snipping Tool",
+            "Take Snip",
+            "Snipping Hotkey",
+            "Replace Windows Snip (Win+Shift+S)",
+            "Auto-Copy Lossless Image",
+            "Auto-Save Lossless PNG",
+        ],
+        advanced: &[
+            "Clip Editor",
+            "Clip Aspect Ratio",
+        ],
+    },
+    Page {
+        group: "CLIPS",
+        categories: &[SettingsCategory::AutoClipping, SettingsCategory::Games],
+        icon: Icon::AutoClipping,
+        title: "Auto Clip",
+        text: "Rewind saves the big moments for you.",
+        rows: &[
+            "Game Detection",
+            "Auto-Switch to Game Capture",
+            "Recognized Game Executables",
+            "Ignored Executables & Apps",
+            "When to clip",
+            "Enable Auto Clip",
+            "Loud Moment Detection (Any Game)",
+            "Loud Moment Sensitivity",
+            "Counter-Strike 2 & Dota 2",
+            "League of Legends",
+            "What gets clipped",
+        ],
+        advanced: &[
+            "Combine Nearby Moments",
+            "Wait Between Clips",
+        ],
+    },
+    Page {
+        group: "IN GAME",
+        categories: &[SettingsCategory::Hotkeys, SettingsCategory::Overlay],
+        icon: Icon::Hotkeys,
+        title: "Hotkeys & Overlay",
+        text: "Your shortcuts, and what you see while you play.",
+        rows: &[
+            "Hotkeys",
+            "Save Clip",
+            "Toggle Recording",
+            "Add Bookmark",
+            "Toggle Instant Replay",
+            "Toggle Microphone",
+            "Snipping Tool",
+            "Popup",
+            "Overlay Mode",
+            "Screen Corner",
+            "Preview Notification",
+            "Keystrokes",
+            "What Your Clips Show",
+            "Keystroke Preview",
+            "Keystroke Corner",
+            "Keystroke Size",
+            "Keystroke Distance",
+            "Keystroke Opacity",
+            "Show Mouse Buttons",
+            "Also on Desktop",
+        ],
+        advanced: &[
+            "Display Duration",
+            "Opacity",
+            "Smooth Animation",
+            "Hide from Recordings",
+        ],
+    },
+    Page {
+        group: "APP",
+        categories: &[SettingsCategory::Personalization, SettingsCategory::Discord],
+        icon: Icon::Personalization,
+        title: "Appearance",
+        text: "Make Rewind look like yours.",
+        rows: &[
+            "Theme",
+            "Interface Theme",
+            "App Size",
+            "Accent Color",
+            "Profile",
+            "Profile Picture",
+            "Display Name",
+            "Show Activity on Discord",
+            "Background",
+            "Background Image / Video",
+            "Background Blur",
+            "Background Brightness",
+            "Auto-Adjust Palette from Background",
+        ],
+        advanced: &[
+            "SteamGridDB Game Icons (Optional)",
+        ],
+    },
+    Page {
+        group: "APP",
+        categories: &[SettingsCategory::System, SettingsCategory::Updates],
+        icon: Icon::System,
+        title: "System",
+        text: "How Rewind starts and behaves on your PC.",
+        rows: &[
+            "Startup & language",
+            "Language",
+            "Start with Windows",
+            "Auto-Start Screen Capture on Launch",
+            "Close UI on Game Launch",
+            "Welcome & Quick Tour",
+            "Updates",
+            "Check Now",
+            "Releases",
+        ],
+        advanced: &[],
+    },
+    Page {
+        group: "APP",
+        categories: &[SettingsCategory::Info],
+        icon: Icon::Info,
+        title: "Info",
+        text: "Who made Rewind, and where to find us.",
+        rows: &[
+            "Creator",
+            "Credits",
+            "GitHub",
+            "Discord",
+            "Instagram",
+            "Biobuch",
+            "Louss",
+            "redivonaut",
+        ],
+        advanced: &[],
+    },
+];
+
+#[cfg(test)]
+pub fn last_page() -> SettingsCategory {
+    PAGES[PAGES.len() - 1].categories[0]
+}
+
+pub fn page_of(category: SettingsCategory) -> usize {
+    PAGES
+        .iter()
+        .position(|p| p.categories.contains(&category))
+        .unwrap_or(0)
+}
+
+fn page_note(state: &RewindUiState, category: SettingsCategory) -> String {
+    let snap = &state.snapshot;
+    let hw = &snap.hardware;
+    match category {
+        SettingsCategory::Capture if !hw.gpu_name.is_empty() => format!(
+            "{} ({} • {} MB VRAM) • {:.0} MB RAM",
+            hw.gpu_name, hw.encoder_backend, hw.vram_mb, snap.daemon_ram_mb
+        ),
+        SettingsCategory::Clipping => {
+            format!("~{} MB RAM", snap.config.ring_buffer_budget_bytes() / (1024 * 1024))
+        }
+        _ => String::new(),
+    }
+}
+
+fn row_icon(title: &str) -> Option<Icon> {
+    Some(match title {
+        "Resolution & Frame Rate"
+        | "Auto-Start Screen Capture on Launch"
+        | "Background Image / Video"
+        | "Clip Aspect Ratio"
+        | "VSync / Refresh Rate"
+        | "App Size" => Icon::Capture,
+        "Video Codec & Container" | "Clip Editor" => Icon::Clipping,
+        "Hardware Encoder & Rate Control" | "Low-End / Eco Mode" | "Language" => Icon::Settings,
+        "CQP Quality Target" | "CBR Bitrate Target" | "Capture Sharpening (Experimental)" => Icon::AutoClipping,
+        "Clip Length"
+        | "Post-Clip Tail (Instant)"
+        | "Combine Nearby Moments"
+        | "Wait Between Clips"
+        | "Display Duration" => Icon::Clock,
+        "Voice Clip Trigger (\"Rewind, clip that\")" | "Microphone Device" | "Voice / Comms Track" => Icon::Mic,
+        "Auto-Switch to Game Capture"
+        | "Counter-Strike 2 & Dota 2"
+        | "League of Legends"
+        | "Game Audio (System Loopback)"
+        | "Recognized Game Executables"
+        | "Ignored Executables & Apps"
+        | "SteamGridDB Game Icons (Optional)" => Icon::Games,
+        "Enable Auto Clip" => Icon::Scissors,
+        "Loud Moment Detection (Any Game)"
+        | "Loud Moment Sensitivity"
+        | "Separate Audio Tracks"
+        | "Music / Media Track"
+        | "Volume" => Icon::Audio,
+        "Take Snip" | "Replace Windows Snip (Win+Shift+S)" => Icon::Snipping,
+        "Snipping Hotkey" => Icon::Hotkeys,
+        "Auto-Copy Lossless Image" => Icon::Copy,
+        "Auto-Save Lossless PNG" | "Audio Diagnostics Log" | "Clips Folder" => Icon::Folder,
+        "Import from Another Clipper" => Icon::Export,
+        "Maximum Storage Limit" => Icon::Storage,
+        "Auto-Delete Oldest Clips" => Icon::Trash,
+        "Overlay Mode" | "Screen Corner" | "Opacity" | "Keystroke Preview"
+        | "Keystroke Corner" | "Keystroke Distance" | "Keystroke Opacity" => Icon::Overlay,
+        "What Your Clips Show" | "Keystroke Size" | "Show Mouse Buttons" => Icon::Hotkeys,
+        "Also on Desktop" | KEYSTROKE_WAIT => Icon::Capture,
+        "Preview Notification" | "Smooth Animation" | "Welcome & Quick Tour" => Icon::Play,
+        "Hide from Recordings" => Icon::Bell,
+        "Interface Theme"
+        | "Color Preview"
+        | "Brightness"
+        | "Contrast"
+        | "Saturation"
+        | "Hue"
+        | "Background Blur"
+        | "Background Brightness"
+        | "Auto-Adjust Palette from Background"
+        | "Accent Color" => Icon::Personalization,
+        "Profile Picture" | "Display Name" => Icon::Edit,
+        "Show Activity on Discord" => Icon::Discord,
+        "Start with Windows" | "Close UI on Game Launch" => Icon::System,
+        _ => return None,
+    })
+}
+
+pub fn found(text: &str, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    let hit = |s: &str| s.to_lowercase().contains(&query);
+    !query.is_empty() && (hit(text) || hit(tr_ui(text)))
+}
+
+fn page_matches(page: &Page, query: &str) -> bool {
+    query.trim().is_empty()
+        || found(page.title, query)
+        || page.rows.iter().chain(page.advanced).any(|r| found(r, query))
+}
+
+fn shown_page(category: SettingsCategory, query: &str) -> usize {
+    let current = page_of(category);
+    if page_matches(&PAGES[current], query) {
+        return current;
+    }
+    PAGES
+        .iter()
+        .position(|p| page_matches(p, query))
+        .unwrap_or(current)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Section(SettingsCategory),
+    FirstMatch,
+}
+
+#[derive(Clone, Copy)]
+struct Jump {
+    to: Spot,
+    y: Option<f32>,
+    frames: u8,
+}
+
+fn jump_id() -> Id {
+    Id::new("v1_settings_jump")
+}
+
+fn find_id() -> Id {
+    Id::new("v1_settings_find")
+}
+
+pub fn jump_to(ctx: &egui::Context, category: SettingsCategory) {
+    jump(ctx, Spot::Section(category));
+}
+
+fn jump(ctx: &egui::Context, to: Spot) {
+    ctx.data_mut(|d| d.insert_temp(jump_id(), Jump { to, y: None, frames: 3 }));
+}
+
+pub fn land_section(ui: &Ui, category: SettingsCategory) {
+    land(ui, Spot::Section(category), ui.cursor().top());
+}
+
+pub fn note_search(ctx: &egui::Context, query: &str) {
+    let last = ctx.data(|d| d.get_temp::<String>(find_id())).unwrap_or_default();
+    if last != query {
+        ctx.data_mut(|d| d.insert_temp(find_id(), query.to_owned()));
+        if !query.is_empty() {
+            jump(ctx, Spot::FirstMatch);
+        }
+    }
+}
+
+pub fn land_setting(ui: &Ui, title: &str) {
+    let query = ui.data(|d| d.get_temp::<String>(find_id())).unwrap_or_default();
+    if found(title, &query) {
+        land(ui, Spot::FirstMatch, ui.cursor().top() - 24.0);
+    }
+}
+
+pub fn mark_top(ui: &Ui) {
+    let top = ui.min_rect().top();
+    ui.data_mut(|d| d.insert_temp(jump_id(), top));
+}
+
+fn land(ui: &Ui, spot: Spot, top: f32) {
+    ui.data_mut(|d| {
+        if let Some(mut jump) = d.get_temp::<Jump>(jump_id()) {
+            if jump.to == spot && jump.y.is_none() {
+                jump.y = Some(top - d.get_temp::<f32>(jump_id()).unwrap_or(top));
+                d.insert_temp(jump_id(), jump);
+            }
+        }
+    });
+}
+
+pub fn finish_jump(ctx: &egui::Context, page: &Page, scroll: &str) {
+    let Some(mut jump) = ctx.data(|d| d.get_temp::<Jump>(jump_id())) else {
+        return;
+    };
+    let y = match jump.to {
+        Spot::Section(category) if page.categories.first() == Some(&category) => Some(0.0),
+        _ => jump.y,
+    };
+    let scroll = Id::new(("smooth_bounce_scroll", scroll));
+    ctx.data_mut(|d| {
+        if let (Some(y), Some(mut s)) = (y, d.get_temp::<BounceScrollState>(scroll)) {
+            s.target_y = y.clamp(0.0, s.last_max_y);
+            s.current_y = s.target_y;
+            d.insert_temp(scroll, s);
+        }
+        jump.frames -= 1;
+        jump.y = None;
+        if jump.frames == 0 {
+            d.remove::<Jump>(jump_id());
+        } else {
+            d.insert_temp(jump_id(), jump);
+        }
+    });
+    ctx.request_repaint();
+}
+
+pub struct Fold {
+    pub title: &'static str,
+    pub names: &'static [&'static str],
+    pub category: Option<SettingsCategory>,
+}
+
+pub const COLOR_FOLD: Fold = Fold {
+    title: "Colors",
+    names: &["Color Preview", "Brightness", "Contrast", "Saturation", "Hue"],
+    category: None,
+};
+
+pub const SOUND_FOLD: Fold = Fold {
+    title: "Custom Keybind Sounds",
+    names: &[
+        "Volume",
+        "Save Clip",
+        "Record Start",
+        "Record Stop",
+        "Microphone Unmute",
+        "Microphone Mute",
+        "Add Bookmark",
+        "Toggle Instant Replay",
+    ],
+    category: None,
+};
+
+pub const SNIP_FOLD: Fold = Fold {
+    title: "Snipping Tool",
+    names: &[
+        "Take Snip",
+        "Snipping Hotkey",
+        "Replace Windows Snip (Win+Shift+S)",
+        "Auto-Copy Lossless Image",
+        "Auto-Save Lossless PNG",
+    ],
+    category: Some(SettingsCategory::Snipping),
+};
+
+pub const KEYSTROKE_FOLD: Fold = Fold {
+    title: "Keystrokes",
+    names: &[
+        "What Your Clips Show",
+        "Keystroke Preview",
+        "Keystroke Corner",
+        "Keystroke Size",
+        "Keystroke Distance",
+        "Keystroke Opacity",
+        "Show Mouse Buttons",
+        "Also on Desktop",
+    ],
+    category: None,
+};
+
+pub fn advanced_fold(category: SettingsCategory) -> Fold {
+    Fold { title: "Advanced", names: PAGES[page_of(category)].advanced, category: None }
+}
+
+impl Fold {
+    pub fn id(&self) -> Id {
+        Id::new(("settings_fold", self.title, self.names))
+    }
+
+    pub fn has(&self, query: &str) -> bool {
+        found(self.title, query) || self.names.iter().any(|n| found(n, query))
+    }
+
+    pub fn inside(&self) -> String {
+        self.names.iter().map(|n| tr_ui(n)).collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn ready(&self, ui: &Ui, query: &str, hit: bool) {
+        motion::search_fold(ui.ctx(), self.id(), query, hit);
+        let Some(category) = self.category else {
+            return;
+        };
+        let jump = ui.data(|d| d.get_temp::<Jump>(jump_id()));
+        if jump.is_some_and(|j| j.to == Spot::Section(category)) {
+            motion::open_fold(ui.ctx(), self.id());
+        }
+        land_section(ui, category);
+    }
+}
+
+pub fn start_import(state: &mut RewindUiState) {
+    state.show_import_modal = true;
+    state.external_scan_done = false;
+    state.send_async(IpcRequest::ScanExternalClips);
+}
+
+pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
+    let area = ui.available_rect_before_wrap();
+    let query = state.settings_search.trim().to_lowercase();
+    note_search(ui.ctx(), &query);
+    let place = shown_page(state.settings_category, &query);
+    let (nav_left, nav_right) = pick((40.0, 252.0), (23.0, 250.0));
+    let nav = Rect::from_min_max(
+        Pos2::new(area.left() + nav_left, area.top()),
+        Pos2::new(area.left() + nav_right, area.bottom()),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
+        smooth_bounce_scroll(ui, "v1_settings_menu", |ui| {
+            if refresh() {
+                refresh_menu(ui, state, place);
+            } else {
+                menu(ui, state, place);
+            }
+        });
+    });
+    let info = &PAGES[place];
+    let (t, side) = motion::swap(ui.ctx(), Id::new("v1_settings_page"), place as i32, motion::PAGE);
+    let content = Rect::from_min_max(Pos2::new(nav.right() + pick(8.0, -9.0), area.top()), area.max)
+        .translate(Vec2::new(0.0, side * (1.0 - t) * 12.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+        ui.multiply_opacity(t);
+        compact(|| page(ui, info.title, |ui| {
+            ui.set_max_width(ui.available_width().min(pick(900.0, 1400.0)));
+            mark_top(ui);
+            page_title(ui, tr_ui(info.title));
+            let text = tr_ui(info.text);
+            if refresh() {
+                let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+                let cy = row.center().y;
+                let used = text_fit(ui, row.left(), cy, text, label_font(), ink_muted(), row.width());
+                let note = page_note(state, info.categories[0]);
+                if used.right() + 24.0 + text_w(ui, &note, caption_font()) <= row.right() {
+                    text_right(ui, row.right(), cy, &note, caption_font(), INK_DIM);
+                }
+                ui.add_space(8.0);
+            } else {
+                ui.add_space(4.0);
+                ui.label(RichText::new(text).font(label_font()).color(ink_muted()));
+                ui.add_space(8.0);
+            }
+            let changed = match info.categories[0] {
+                SettingsCategory::Audio => audio(ui, state),
+                SettingsCategory::Clipping => clips(ui, state, now_secs),
+                SettingsCategory::AutoClipping => auto_clip(ui, state),
+                SettingsCategory::Hotkeys => hotkeys_and_overlay(ui, state, now_secs),
+                SettingsCategory::Personalization => appearance(ui, state, now_secs),
+                SettingsCategory::System => system(ui, state),
+                SettingsCategory::Info => {
+                    about(ui, state);
+                    false
+                }
+                _ => video(ui, state, now_secs),
+            };
+            if changed {
+                state.pending_config_update = Some(state.snapshot.config.clone());
+                state.pending_config_at = now_secs;
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        }));
+    });
+    finish_jump(ui.ctx(), info, info.title);
+}
+
+fn menu(ui: &mut Ui, state: &mut RewindUiState, current: usize) {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    ui.add_space(32.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(200.0, 40.0), Sense::hover());
+    search_field(
+        ui,
+        rect,
+        Id::new("v1_settings_search"),
+        &mut state.settings_search,
+        tr_ui("Search Settings"),
+        10.0,
+        glass(surface_1()),
+    );
+    let mark = ui.painter().add(Shape::Noop);
+    let mut group = "";
+    for (i, page) in PAGES.iter().enumerate() {
+        if !page_matches(page, &state.settings_search) {
+            continue;
+        }
+        if group != page.group {
+            group = page.group;
+            ui.add_space(16.0);
+            let (label, _) = ui.allocate_exact_size(Vec2::new(200.0, 22.0), Sense::hover());
+            text_left(ui, label.left() + 14.0, label.center().y, tr_ui(group), micro_font(), ink_muted());
+        }
+        ui.add_space(2.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(200.0, 40.0), Sense::hover());
+        let id = Id::new(("v1_settings", page.title));
+        let hit = click(ui, rect, id, tr_ui(page.title), true);
+        let selected = i == current;
+        if selected {
+            highlight(ui, mark, Id::new("v1_settings_mark"), page.title, rect, 10.0);
+        }
+        let color = selected_ink(ui, id, &hit, selected);
+        ui.painter()
+            .rect_filled(rect, Rounding::same(10.0), hit.fill(Color32::TRANSPARENT));
+        let cy = rect.center().y;
+        icon_at(ui, Pos2::new(rect.left() + 23.0, cy), 18.0, page.icon, color);
+        text_fit(ui, rect.left() + 42.0, cy, tr_ui(page.title), label_font(), color, 150.0);
+        if hit.clicked() {
+            state.settings_category = page.categories[0];
+            let scroll = Id::new(("smooth_bounce_scroll", page.title));
+            ui.data_mut(|d| d.remove::<BounceScrollState>(scroll));
+        }
+    }
+    if group.is_empty() {
+        ui.add_space(32.0);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(200.0, 22.0), Sense::hover());
+        text_left(ui, row.left() + 14.0, row.center().y, tr_ui("Nothing found"), label_font(), ink_muted());
+    }
+    ui.add_space(32.0);
+}
+
+fn refresh_menu(ui: &mut Ui, state: &mut RewindUiState, current: usize) {
+    const W: f32 = 227.0;
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    ui.add_space(20.0);
+    let (head, _) = ui.allocate_exact_size(Vec2::new(W, 40.0), Sense::hover());
+    let logo = Rect::from_min_size(head.min + Vec2::new(8.0, 4.0), Vec2::splat(32.0));
+    shell::paint_logo(ui, state, logo, 9.0);
+    let x = logo.right() + 12.0;
+    text_left(ui, x, head.top() + 12.0, "Rewind", font(13.5, Weight::SemiBold), ink());
+    let version = format!("v{CURRENT_VERSION} • {:.0} MB", state.snapshot.daemon_ram_mb);
+    text_left(ui, x, head.top() + 29.0, &version, caption_font(), ink_muted());
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(W, 34.0), Sense::hover());
+    let id = Id::new("v1_settings_search");
+    let hint = tr_ui("Find a setting");
+    search_field(ui, rect, id, &mut state.settings_search, hint, 9.0, glass(surface_1()));
+    let mark = ui.painter().add(Shape::Noop);
+    let mut group = "";
+    for (i, page) in PAGES.iter().enumerate() {
+        if !page_matches(page, &state.settings_search) {
+            continue;
+        }
+        if group != page.group {
+            group = page.group;
+            ui.add_space(9.0);
+            let (label, _) = ui.allocate_exact_size(Vec2::new(W, 22.0), Sense::hover());
+            text_left(ui, label.left() + 12.0, label.center().y, tr_ui(group), micro_font(), INK_DIM);
+        }
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(W, 35.0), Sense::hover());
+        ui.add_space(1.0);
+        let id = Id::new(("v1_settings", page.title));
+        let hit = click(ui, rect, id, tr_ui(page.title), true);
+        let selected = i == current;
+        if selected {
+            let at = motion::glide(ui, Id::new("v1_settings_mark"), page.title, rect);
+            let fill = egui::epaint::RectShape::filled(at, Rounding::same(10.0), glass(surface_2()));
+            ui.painter().set(mark, fill);
+        }
+        let on = ui
+            .ctx()
+            .animate_bool_with_time(id.with("selected"), selected, HOVER_SECS);
+        ui.painter()
+            .rect_filled(rect, Rounding::same(10.0), hit.fill(Color32::TRANSPARENT));
+        let cy = rect.center().y;
+        let icon_color = lerp_color(hit.muted_to_ink(), accent().main, on);
+        icon_at(ui, Pos2::new(rect.left() + 21.0, cy), 16.0, page.icon, icon_color);
+        let color = lerp_color(hit.muted_to_ink(), ink(), on);
+        text_fit(ui, rect.left() + 40.0, cy, tr_ui(page.title), label_font(), color, W - 52.0);
+        if hit.clicked() {
+            state.settings_category = page.categories[0];
+            let scroll = Id::new(("smooth_bounce_scroll", page.title));
+            ui.data_mut(|d| d.remove::<BounceScrollState>(scroll));
+        }
+    }
+    if group.is_empty() {
+        ui.add_space(26.0);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(W, 22.0), Sense::hover());
+        text_left(ui, row.left() + 12.0, row.center().y, tr_ui("Nothing found"), label_font(), ink_muted());
+    }
+    ui.add_space(20.0);
+}
+
+fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::none()
+        .fill(glass(surface_1()))
+        .rounding(Rounding::same(pick(14.0, 15.0)))
+        .inner_margin(pick(Margin::symmetric(18.0, 14.0), Margin::symmetric(15.0, 13.0)))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    ui.add_space(10.0);
+}
+
+fn section(ui: &mut Ui, title: &str, category: Option<SettingsCategory>) {
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    if let Some(category) = category {
+        land(ui, Spot::Section(category), rect.top());
+    }
+    if found(title, &ui.data(|d| d.get_temp::<String>(find_id())).unwrap_or_default()) {
+        land(ui, Spot::FirstMatch, rect.top() - 12.0);
+    }
+    let title_font = font(14.0, Weight::SemiBold);
+    text_fit(ui, rect.left() + 2.0, rect.center().y, tr_ui(title), title_font, ink(), rect.width());
+    ui.add_space(6.0);
+}
+
+fn advanced(ui: &mut Ui, category: SettingsCategory, add: impl FnOnce(&mut Ui)) {
+    folding(ui, &advanced_fold(category), None, None, add);
+}
+
+fn folding(
+    ui: &mut Ui,
+    fold: &Fold,
+    status: Option<String>,
+    switch: Option<&mut bool>,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
+    let id = fold.id();
+    let query = ui.data(|d| d.get_temp::<String>(find_id())).unwrap_or_default();
+    ui.add_space(6.0);
+    fold.ready(ui, &query, fold.has(&query));
+    let open = motion::fold_open(ui.ctx(), id);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    if found(fold.title, &query) {
+        land(ui, Spot::FirstMatch, rect.top() - 12.0);
+    }
+    let title = tr_ui(fold.title);
+    let hit = click(ui, rect, id, title, true);
+    hit.resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title)
+    });
+    ui.painter()
+        .rect_filled(rect, Rounding::same(pick(14.0, 12.0)), hit.fill(glass(surface_1())));
+    let cy = rect.center().y;
+    let left = rect.left() + pick(18.0, 15.0);
+    let right = rect.right() - if switch.is_some() { 104.0 } else { 44.0 };
+    let title_font = font(pick(14.0, 13.0), Weight::SemiBold);
+    let name = text_fit(ui, left, cy, title, title_font, ink(), right - left);
+    let inside = status.unwrap_or_else(|| fold.inside());
+    let room = right - name.right() - 32.0;
+    if room > 40.0 {
+        text_fit(ui, name.right() + 16.0, cy, &inside, caption_font(), ink_muted(), room);
+    }
+    let turn = motion::fold_turn(ui.ctx(), id);
+    arrow(ui, Pos2::new(rect.right() - 24.0, cy), turn, Vec2::new(3.4, 1.7), ink_muted());
+    let mut changed = false;
+    if let Some(on) = switch {
+        let spot = Rect::from_center_size(Pos2::new(rect.right() - 68.0, cy), Vec2::new(44.0, 26.0));
+        changed = toggle_at(ui, spot, id.with("switch"), title, *on, true);
+        *on ^= changed;
+    }
+    if hit.clicked() {
+        motion::turn_fold(ui.ctx(), id);
+    }
+    ui.add_space(8.0);
+    motion::fold(ui, id, rect, add);
+    changed
+}
+
+fn row<R>(ui: &mut Ui, title: &str, hint: &str, controls: impl FnOnce(&mut Ui) -> R) -> R {
+    row_if(ui, true, title, hint, controls)
+}
+
+fn row_if<R>(
+    ui: &mut Ui,
+    enabled: bool,
+    title: &str,
+    hint: &str,
+    controls: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    if ui.min_rect().height() > 1.0 {
+        if refresh() {
+            ui.add_space(18.0);
+        } else {
+            line(ui, 11.0);
+        }
+    }
+    let icon = if refresh() { row_icon(title) } else { None };
+    let inset = if icon.is_some() { 45.0 } else { 0.0 };
+    let id = Id::new(("v1_row", title));
+    let size = ui.data(|d| d.get_temp::<Vec2>(id)).unwrap_or(Vec2::new(44.0, 0.0));
+    let full = ui.available_width();
+    let beside = full - inset - size.x - 24.0;
+    let stacked = beside < 200.0;
+    let text_width = if stacked { full - inset } else { beside };
+    let layout = |text: &str, font: FontId, color: Color32| {
+        ui.painter().layout(tr_ui(text).to_owned(), font, color, text_width)
+    };
+    let title_font = pick(body_font(), font(13.0, Weight::SemiBold));
+    let title_text = layout(title, title_font, ink());
+    let hint_text = (!hint.is_empty()).then(|| layout(hint, caption_font(), ink_muted()));
+    let text_h = title_text.size().y + hint_text.as_ref().map_or(0.0, |h| h.size().y + 2.0);
+    let text_h = if icon.is_some() { text_h.max(32.0) } else { text_h };
+    let height = if stacked {
+        text_h + 12.0 + size.y
+    } else {
+        text_h.max(size.y)
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(full, height), Sense::hover());
+    let query = ui.data(|d| d.get_temp::<String>(find_id())).unwrap_or_default();
+    if found(title, &query) {
+        let mark = rect.expand2(Vec2::new(pick(10.0, 8.0), 7.0));
+        ui.painter()
+            .rect_filled(mark, Rounding::same(10.0), accent().soft);
+        land(ui, Spot::FirstMatch, rect.top() - 24.0);
+    }
+    let mut inner = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    inner.spacing_mut().item_spacing.x = 10.0;
+    if !enabled {
+        inner.disable();
+        inner.multiply_opacity(0.75);
+    }
+    let top = if stacked { rect.top() } else { rect.center().y - text_h * 0.5 };
+    if let Some(icon) = icon {
+        let mark = Rect::from_min_size(Pos2::new(rect.left(), top + (text_h - 32.0) * 0.5), Vec2::splat(32.0));
+        inner
+            .painter()
+            .rect_filled(mark, Rounding::same(10.0), on_card(surface_2()));
+        icon_at(&inner, mark.center(), 15.0, icon, ink());
+    }
+    let left = rect.left() + inset;
+    let lines_h = title_text.size().y + hint_text.as_ref().map_or(0.0, |h| h.size().y + 2.0);
+    let top = top + (text_h - lines_h) * 0.5;
+    let hint_y = top + title_text.size().y + 2.0;
+    inner
+        .painter()
+        .galley(Pos2::new(left, top), title_text, ink());
+    if let Some(text) = hint_text {
+        inner
+            .painter()
+            .galley(Pos2::new(left, hint_y), text, ink_muted());
+    }
+    let area = if stacked {
+        Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - size.y), rect.max)
+    } else {
+        rect
+    };
+    let shown = inner.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(area)
+            .layout(Layout::right_to_left(Align::Center)),
+        controls,
+    );
+    let used = shown.response.rect.size();
+    if (used - size).length() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, used));
+        ui.ctx().request_repaint();
+    }
+    shown.inner
+}
+
+fn switch_row(ui: &mut Ui, title: &str, hint: &str, on: &mut bool) -> bool {
+    row(ui, title, hint, |ui| toggle(ui, title, tr_ui(title), on))
+}
+
+fn slider_row(
+    ui: &mut Ui,
+    title: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    text: impl Fn(f32) -> String,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 20.0), Sense::hover());
+    let before = *value;
+    ui.add_space(2.0);
+    slider(ui, title, tr_ui(title), value, range, step);
+    text_right(ui, rect.right(), rect.center().y, &text(*value), label_font(), ink());
+    *value != before
+}
+
+fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
+    all.iter().position(|v| *v == value).unwrap_or(0)
+}
+
+fn fit_frame_rate(cfg: &mut AppConfig, budget: u64) {
+    if budget == 0 || cfg.fits_encode_budget(budget) {
+        return;
+    }
+    let mut probe = cfg.clone();
+    cfg.fps = [FrameRate::Fps120, FrameRate::Fps60, FrameRate::Fps30]
+        .into_iter()
+        .filter(|fps| cfg.codec != VideoCodec::H264 || *fps != FrameRate::Fps120)
+        .find(|fps| {
+            probe.fps = *fps;
+            probe.fits_encode_budget(budget)
+        })
+        .unwrap_or(FrameRate::Fps30);
+}
+
+fn fit_resolution(cfg: &mut AppConfig, budget: u64) {
+    if budget == 0 || cfg.fits_encode_budget(budget) {
+        return;
+    }
+    let mut probe = cfg.clone();
+    cfg.resolution = [Resolution::P1440, Resolution::P1080, Resolution::P720]
+        .into_iter()
+        .find(|res| {
+            probe.resolution = *res;
+            probe.fits_encode_budget(budget)
+        })
+        .unwrap_or(Resolution::P720);
+}
+
+pub fn resolution_choices() -> Vec<(Resolution, Opt)> {
+    Resolution::ALL
+        .iter()
+        .map(|r| (*r, opt(tr_ui(r.label()), r.sublabel().map(tr_ui), true)))
+        .collect()
+}
+
+pub fn set_resolution(state: &mut RewindUiState, res: Resolution) {
+    let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
+    state.snapshot.config.resolution = res;
+    fit_frame_rate(&mut state.snapshot.config, budget);
+}
+
+pub fn frame_rate_choices(state: &RewindUiState) -> Vec<(FrameRate, bool)> {
+    let h264 = state.snapshot.config.codec == VideoCodec::H264;
+    FrameRate::ALL
+        .iter()
+        .map(|fps| (*fps, !(h264 && *fps == FrameRate::Fps120)))
+        .collect()
+}
+
+pub fn set_frame_rate(state: &mut RewindUiState, fps: FrameRate) {
+    let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
+    state.snapshot.config.fps = fps;
+    fit_resolution(&mut state.snapshot.config, budget);
+}
+
+fn opt(label: &str, detail: Option<&str>, enabled: bool) -> Opt {
+    Opt {
+        label: label.to_owned(),
+        detail: detail.map(str::to_owned),
+        enabled,
+    }
+}
+
+fn refresh_rate(ui: &Ui, now_secs: f64) -> (String, Color32) {
+    let (_, _, ui_fps, cached_hz, _) = ui
+        .data(|d| d.get_temp::<(f64, u32, f32, u32, bool)>(Id::new("ui_vsync_fps_meter")))
+        .unwrap_or((now_secs, 0, 0.0, 0, false));
+    let (_, _, video_fps) = ui
+        .data(|d| d.get_temp::<(f64, u32, f32)>(Id::new("ui_player_fps_meter")))
+        .unwrap_or((now_secs, 0, 0.0));
+    let hz = if cached_hz > 0 {
+        cached_hz
+    } else {
+        rewind::win_ffi::display_refresh_hz()
+    };
+    if ui_fps <= 0.1 {
+        return (format!("{hz} Hz · {}", tr_ui("Measuring...")), ink_muted());
+    }
+    let mut text = format!("{hz} Hz · UI {ui_fps:.0} fps");
+    if video_fps > 0.5 {
+        text += &format!(" · Video {video_fps:.0} fps");
+    }
+    let steady = ui_fps >= hz as f32 * 0.88;
+    (text, if steady { success() } else { recorder_off() })
+}
+
+fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    let mut changed = false;
+    let hw = state.snapshot.hardware.clone();
+    let budget = hw.encode_budget_pixels_per_sec;
+    let cfg = &mut state.snapshot.config;
+    section(ui, "Quality", None);
+    card(ui, |ui| {
+        row(ui, "Resolution & Frame Rate", "Synced live with the recorder pop-up", |ui| {
+            let current = cfg.resolution;
+            let list = || {
+                Resolution::ALL
+                    .iter()
+                    .map(|r| opt(tr_ui(r.label()), r.sublabel().map(tr_ui), true))
+                    .collect()
+            };
+            if let Some(i) = select(ui, "resolution", tr_ui(current.label()), None, list, |i| {
+                Resolution::ALL[i] == current
+            }) {
+                cfg.resolution = Resolution::ALL[i];
+                fit_frame_rate(cfg, budget);
+                changed = true;
+            }
+            let (current, h264) = (cfg.fps, cfg.codec == VideoCodec::H264);
+            let list = || {
+                FrameRate::ALL
+                    .iter()
+                    .map(|fps| {
+                        let blocked = h264 && *fps == FrameRate::Fps120;
+                        let why = blocked.then(|| tr_ui("Requires HEVC or AV1"));
+                        opt(fps.label(), why, !blocked)
+                    })
+                    .collect()
+            };
+            if let Some(i) = select(ui, "fps", current.label(), None, list, |i| {
+                FrameRate::ALL[i] == current
+            }) {
+                cfg.fps = FrameRate::ALL[i];
+                fit_resolution(cfg, budget);
+                changed = true;
+            }
+        });
+        let megabytes = cfg.estimated_clip_mb();
+        let size_note = |ui: &mut Ui, note: String| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(note).font(label_font()).color(ink_muted()));
+        };
+        if cfg.rate_control == RateControl::Cbr {
+            let hint = "Higher bitrate keeps more detail and makes bigger files";
+            row(ui, "CBR Bitrate Target", hint, |ui| {
+                let mut v = cfg.bitrate_mbps as f32;
+                if slider_row(ui, "CBR Bitrate Target", &mut v, 10.0..=80.0, 1.0, |v| {
+                    format!("{v:.0} Mbps")
+                }) {
+                    cfg.bitrate_mbps = v as u32;
+                    changed = true;
+                }
+                size_note(ui, format!("~{megabytes} MB"));
+            });
+        } else {
+            let hint = "Lower QP means higher visual fidelity (~18–20 recommended)";
+            row(ui, "CQP Quality Target", hint, |ui| {
+                let mut v = cfg.cqp_qp as f32;
+                if slider_row(ui, "CQP Quality Target", &mut v, 14.0..=28.0, 1.0, |v| {
+                    format!("CQP {v:.0}")
+                }) {
+                    cfg.cqp_qp = v as u32;
+                    changed = true;
+                }
+                size_note(ui, format!("~{megabytes} MB ({})", tr_ui("motion")));
+            });
+        }
+    });
+    section(ui, "Encoder", None);
+    card(ui, |ui| {
+        let hint = "Zero-copy D3D11 hardware MFT encoding with 1–2s IDR GOP";
+        row(ui, "Video Codec & Container", hint, |ui| {
+            let current = cfg.codec;
+            let list = || {
+                VideoCodec::ALL
+                    .iter()
+                    .map(|codec| {
+                        let ok = hw.is_codec_supported(*codec);
+                        opt(codec.label(), (!ok).then(|| tr_ui("Unsupported on this GPU")), ok)
+                    })
+                    .collect()
+            };
+            if let Some(i) = select(ui, "codec", current.label(), None, list, |i| {
+                VideoCodec::ALL[i] == current
+            }) {
+                cfg.codec = VideoCodec::ALL[i];
+                if cfg.codec == VideoCodec::H264 && cfg.fps == FrameRate::Fps120 {
+                    cfg.fps = FrameRate::Fps60;
+                }
+                changed = true;
+            }
+            const ALL: [ContainerFormat; 2] = [ContainerFormat::Mp4, ContainerFormat::Mkv];
+            let current = cfg.container;
+            let list = || ALL.iter().map(|c| Opt::from(c.label())).collect();
+            if let Some(i) = select(ui, "container", current.label(), None, list, |i| ALL[i] == current) {
+                cfg.container = ALL[i];
+                changed = true;
+            }
+        });
+        let hint = "CQP (~18–20) keeps fast motion sharp and static frames small";
+        row(ui, "Hardware Encoder & Rate Control", hint, |ui| {
+            let current = cfg.encoder_preference;
+            let list = || {
+                EncoderPreference::ALL
+                    .iter()
+                    .map(|enc| {
+                        if *enc == EncoderPreference::Auto {
+                            return Opt::from(enc.label());
+                        }
+                        let ok = hw.is_encoder_supported(*enc);
+                        let detail = if ok {
+                            "Detected on your GPU"
+                        } else {
+                            "Not available on this GPU"
+                        };
+                        opt(enc.label(), Some(tr_ui(detail)), ok)
+                    })
+                    .collect()
+            };
+            if let Some(i) = select(ui, "encoder", current.label(), None, list, |i| {
+                EncoderPreference::ALL[i] == current
+            }) {
+                cfg.encoder_preference = EncoderPreference::ALL[i];
+                changed = true;
+            }
+            const ALL: [RateControl; 2] = [RateControl::Cqp, RateControl::Cbr];
+            let current = cfg.rate_control;
+            let list = || ALL.iter().map(|c| Opt::from(c.label())).collect();
+            if let Some(i) = select(ui, "rate", current.label(), None, list, |i| ALL[i] == current) {
+                cfg.rate_control = ALL[i];
+                changed = true;
+            }
+        });
+    });
+    changed |= colors(ui, state);
+    let cfg = &mut state.snapshot.config;
+    advanced(ui, SettingsCategory::Capture, |ui| {
+        card(ui, |ui| {
+            let hint = SHARPEN_HINT;
+            row(ui, "Capture Sharpening (Experimental)", hint, |ui| {
+                let labels = SharpenLevel::ALL.map(|l| tr_ui(l.label()));
+                let at = index_of(&SharpenLevel::ALL, cfg.capture_sharpen);
+                if let Some(i) = options(ui, "sharpen", &labels, at) {
+                    cfg.capture_sharpen = SharpenLevel::ALL[i];
+                    changed = true;
+                }
+            });
+            let hint = "Auto-scales playback and pauses heavy UI effects on weak GPUs or battery";
+            row(ui, "Low-End / Eco Mode", hint, |ui| {
+                let labels = EcoMode::ALL.map(|m| tr_ui(m.label()));
+                let at = index_of(&EcoMode::ALL, cfg.eco_mode);
+                if let Some(i) = options(ui, "eco", &labels, at) {
+                    cfg.eco_mode = EcoMode::ALL[i];
+                    changed = true;
+                }
+            });
+            let hint = "Live UI frame rate matched against your active monitor refresh rate";
+            row(ui, "VSync / Refresh Rate", hint, |ui| {
+                let (text, color) = refresh_rate(ui, now_secs);
+                ui.label(RichText::new(text).font(label_font()).color(color));
+            });
+        });
+    });
+    changed
+}
+
+pub fn color_sliders(colors: &mut ColorAdjust) -> [ColorSlider<'_>; 4] {
+    [
+        ("Brightness", "Makes recordings lighter or darker", &mut colors.brightness, 100.0),
+        ("Contrast", "The difference between dark and bright areas", &mut colors.contrast, 100.0),
+        ("Saturation", "How strong the colors are", &mut colors.saturation, 100.0),
+        ("Hue", "Shifts all colors around the color wheel", &mut colors.hue, 180.0),
+    ]
+}
+
+pub type ColorSlider<'a> = (&'static str, &'static str, &'a mut i32, f32);
+
+pub fn color_value(title: &str, v: f32) -> String {
+    let unit = if title == "Hue" { "°" } else { "" };
+    let sign = if v > 0.0 { "+" } else { "" };
+    format!("{sign}{v:.0}{unit}")
+}
+
+pub const SHARPEN_HINT: &str = "Makes edges in your clips crisper. Files can get twice as big.";
+
+pub const COLOR_PREVIEW: (&str, &str) = (
+    "Color Preview",
+    "Changes new recordings only. Your screen and your old clips stay the same.",
+);
+
+fn colors(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+    let before = state.snapshot.config.colors;
+    folding(ui, &COLOR_FOLD, None, None, |ui| card(ui, |ui| {
+        let picture = state.color_preview(ui.ctx());
+        let colors = &mut state.snapshot.config.colors;
+        row(ui, COLOR_PREVIEW.0, COLOR_PREVIEW.1, |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(224.0, 126.0), Sense::hover());
+            let round = Rounding::same(10.0);
+            ui.painter().rect_filled(rect, round, surface_2());
+            if let Some(texture) = &picture {
+                egui::Image::new(texture).rounding(round).paint_at(ui, rect);
+            }
+            ui.add_space(8.0);
+            let label = tr_ui("Reset");
+            let size = Vec2::new(button_w(ui, Icons::default(), label), control_h());
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+            let used = !colors.is_neutral();
+            let hit = button_at(ui, rect, resp.id.with("reset"), Look::OnCard, Icons::default(), label, used);
+            if hit.resp.clicked() {
+                *colors = ColorAdjust::default();
+            }
+        });
+        for (title, hint, value, limit) in color_sliders(colors) {
+            row(ui, title, hint, |ui| {
+                let mut v = *value as f32;
+                if slider_row(ui, title, &mut v, -limit..=limit, 1.0, |v| color_value(title, v)) {
+                    *value = v.round() as i32;
+                }
+            });
+        }
+    }));
+    state.snapshot.config.colors != before
+}
+
+fn device_row(
+    ui: &mut Ui,
+    title: &'static str,
+    hint: &str,
+    source: (&str, Vec<String>),
+    level: &mut u32,
+    on: Option<&mut bool>,
+) -> (Option<String>, bool) {
+    let mut changed = false;
+    let picked = row(ui, title, hint, |ui| {
+        ui.spacing_mut().item_spacing.x = 24.0;
+        let enabled = match on {
+            Some(on) => {
+                changed |= toggle(ui, title, tr_ui(title), on);
+                *on
+            }
+            None => {
+                ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::hover());
+                true
+            }
+        };
+        if !enabled {
+            ui.disable();
+            ui.multiply_opacity(0.75);
+        }
+        changed |= volume(ui, title, tr_ui(title), level);
+        let (current, list) = source;
+        let names = list.clone();
+        select(
+            ui,
+            title,
+            tr_ui(current),
+            Some(220.0),
+            || names.iter().map(|n| Opt::from(tr_ui(n))).collect(),
+            |i| list[i].eq_ignore_ascii_case(current),
+        )
+        .map(|i| list[i].clone())
+    });
+    (picked, changed)
+}
+
+pub const SOUND_VOLUME: (&str, &str) = (
+    "Volume",
+    "Use custom audio files and per-hotkey volumes instead of default chimes",
+);
+
+pub const TAKE_SNIP: (&str, &str) = (
+    "Take Snip",
+    "Only runs when triggered by its hotkey or button; exits immediately after",
+);
+
+type SoundFields = fn(&mut AppConfig) -> (&mut String, &mut u32);
+
+const SOUNDS: [(&str, SoundCueKind, SoundFields); 7] = [
+    ("Save Clip", SoundCueKind::Clip, |c| {
+        (&mut c.custom_sound_clip, &mut c.custom_sound_clip_volume)
+    }),
+    ("Record Start", SoundCueKind::RecordStart, |c| {
+        (&mut c.custom_sound_record_start, &mut c.custom_sound_record_start_volume)
+    }),
+    ("Record Stop", SoundCueKind::RecordStop, |c| {
+        (&mut c.custom_sound_record_stop, &mut c.custom_sound_record_stop_volume)
+    }),
+    ("Microphone Unmute", SoundCueKind::MicUnmute, |c| {
+        (&mut c.custom_sound_mic_unmute, &mut c.custom_sound_mic_unmute_volume)
+    }),
+    ("Microphone Mute", SoundCueKind::MicMute, |c| {
+        (&mut c.custom_sound_mic_mute, &mut c.custom_sound_mic_mute_volume)
+    }),
+    ("Add Bookmark", SoundCueKind::Bookmark, |c| {
+        (&mut c.custom_sound_bookmark, &mut c.custom_sound_bookmark_volume)
+    }),
+    ("Toggle Instant Replay", SoundCueKind::ToggleReplay, |c| {
+        (&mut c.custom_sound_replay, &mut c.custom_sound_replay_volume)
+    }),
+];
+
+fn sound_row(
+    ui: &mut Ui,
+    title: &str,
+    kind: SoundCueKind,
+    (path, level): (&mut String, &mut u32),
+    master: u32,
+) -> bool {
+    let play = |path: &str, level: u32| {
+        rewind::audio::play_sound_cue(kind, path, (level.min(100) * master.min(100) + 50) / 100);
+    };
+    let mut changed = false;
+    row(ui, title, "", |ui| {
+        ui.spacing_mut().item_spacing.x = 24.0;
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(44.0, control_h()), Sense::hover());
+        let button = Rect::from_min_max(Pos2::new(slot.right() - control_h(), slot.top()), slot.max);
+        let id = Id::new(("v1_sound", title));
+        let hit = click(ui, button, id.with("play"), tr_ui("Preview sound"), true);
+        ui.painter()
+            .rect_filled(button, Rounding::same(pick(16.0, 9.0)), hit.fill(on_card(surface_3())));
+        icon_at(ui, button.center(), 13.0, Icon::Play, ink());
+        if hit.clicked() {
+            play(path, *level);
+        }
+        tip(hit.resp, tr_ui("Preview sound"), "");
+        changed |= volume(ui, title, tr_ui(title), level);
+
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(220.0, control_h()), Sense::hover());
+        let hit = click(ui, rect, id.with("file"), tr_ui("Browse"), true);
+        ui.painter()
+            .rect_filled(rect, Rounding::same(pick(12.0, 9.0)), hit.fill(on_card(surface_3())));
+        let cy = rect.center().y;
+        let browse = text_right(ui, rect.right() - 14.0, cy, tr_ui("Browse"), label_font(), ink());
+        let file = std::path::Path::new(path.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
+        let mut room = browse.left() - rect.left() - 26.0;
+        let mut reset = false;
+        if file.is_some() {
+            room -= 24.0;
+            let r = Rect::from_center_size(Pos2::new(browse.left() - 18.0, cy), Vec2::splat(24.0));
+            let hit = click(ui, r, id.with("reset"), tr_ui("Reset to default chime"), true);
+            icon_at(ui, r.center(), 11.0, Icon::Close, hit.muted_to_ink());
+            reset = hit.clicked();
+            tip(hit.resp, tr_ui("Reset to default chime"), "");
+        }
+        let (name, color) = match &file {
+            Some(name) => (name.as_str(), ink()),
+            None => (tr_ui("Default chime"), ink_muted()),
+        };
+        text_fit(ui, rect.left() + 14.0, cy, name, label_font(), color, room);
+        if reset {
+            path.clear();
+            changed = true;
+        } else if hit.clicked() {
+            if let Some(chosen) = pick_audio_file_dialog() {
+                *path = chosen;
+                changed = true;
+                play(path, *level);
+            }
+        }
+    });
+    changed
+}
+
+fn app_choices(state: &RewindUiState) -> Vec<String> {
+    let mut list = vec!["None".to_owned()];
+    for app in &state.snapshot.active_audio_apps {
+        let own = ["rewind.exe", "rewind-daemon.exe"]
+            .iter()
+            .any(|o| app.eq_ignore_ascii_case(o));
+        if !own && !list.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+            list.push(app.clone());
+        }
+    }
+    list
+}
+
+fn stored_app(name: String) -> String {
+    if name == "None" {
+        String::new()
+    } else {
+        name
+    }
+}
+
+fn shown_app(name: &str) -> String {
+    if name.trim().is_empty() {
+        "None".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn audio(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+    let mut changed = false;
+    let outputs = state.snapshot.audio_outputs.clone();
+    let inputs = state.snapshot.audio_inputs.clone();
+    let apps = app_choices(state);
+    let cfg = &mut state.snapshot.config;
+    section(ui, "Recording", None);
+    card(ui, |ui| {
+        let current = cfg.game_audio_device.clone();
+        let (picked, edited) = device_row(
+            ui,
+            "Game Audio (System Loopback)",
+            "Captures default system audio without touching any game process",
+            (&current, outputs),
+            &mut cfg.game_audio_volume,
+            None,
+        );
+        changed |= edited || picked.is_some();
+        cfg.game_audio_device = picked.unwrap_or(current);
+        let current = cfg.mic_device.clone();
+        let (picked, edited) = device_row(
+            ui,
+            "Microphone Device",
+            "Input microphone recorded on independent track",
+            (&current, inputs),
+            &mut cfg.mic_volume,
+            Some(&mut cfg.mic_enabled),
+        );
+        changed |= edited || picked.is_some();
+        cfg.mic_device = picked.unwrap_or(current);
+    });
+    section(ui, "Tracks", None);
+    card(ui, |ui| {
+        changed |= switch_row(
+            ui,
+            "Separate Audio Tracks",
+            "Rewind Mix + isolated Game, Voice, Music, and Microphone tracks",
+            &mut cfg.separate_audio_tracks,
+        );
+        if !cfg.separate_audio_tracks {
+            return;
+        }
+        let current = shown_app(&cfg.voice_comms_app);
+        let (picked, edited) = device_row(
+            ui,
+            "Voice / Comms Track",
+            "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)",
+            (&current, apps.clone()),
+            &mut cfg.voice_audio_volume,
+            Some(&mut cfg.voice_track_enabled),
+        );
+        changed |= edited || picked.is_some();
+        if let Some(app) = picked {
+            cfg.voice_comms_app = stored_app(app);
+        }
+        let current = shown_app(&cfg.music_app);
+        let (picked, edited) = device_row(
+            ui,
+            "Music / Media Track",
+            "Isolate music or browser onto Track 4 (excluded from Game Audio)",
+            (&current, apps),
+            &mut cfg.music_audio_volume,
+            Some(&mut cfg.music_track_enabled),
+        );
+        changed |= edited || picked.is_some();
+        if let Some(app) = picked {
+            cfg.music_app = stored_app(app);
+        }
+    });
+    let mut on = cfg.custom_keybind_sounds_enabled;
+    let switched = folding(ui, &SOUND_FOLD, None, Some(&mut on), |ui| card(ui, |ui| {
+        ui.add_enabled_ui(cfg.custom_keybind_sounds_enabled, |ui| {
+            let (title, hint) = SOUND_VOLUME;
+            changed |= row(ui, title, hint, |ui| {
+                volume(ui, title, tr_ui(title), &mut cfg.custom_sound_master_volume)
+            });
+            for (title, kind, fields) in SOUNDS {
+                let master = cfg.custom_sound_master_volume;
+                changed |= sound_row(ui, title, kind, fields(cfg), master);
+            }
+        });
+    }));
+    cfg.custom_keybind_sounds_enabled = on;
+    changed |= switched;
+    advanced(ui, SettingsCategory::Audio, |ui| {
+        card(ui, |ui| {
+            let hint = "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log";
+            row(ui, "Audio Diagnostics Log", hint, |ui| {
+                if button(ui, Look::OnCard, NO_ICON, tr_ui("Open Audio Log")).clicked() {
+                    let path = rewind::audio::audio_diag_log_path();
+                    if !path.exists() {
+                        rewind::audio::log_audio_diag("audio_diag.log opened from Settings");
+                    }
+                    rewind::win_ffi::reveal_in_explorer(&path.to_string_lossy());
+                }
+            });
+        });
+    });
+    changed
+}
+
+fn put_entry(raw: &str, list: &mut Vec<String>, other: &mut Vec<String>) -> bool {
+    let entry = normalize_game_entry(raw);
+    if entry.is_empty() {
+        return false;
+    }
+    let known = other.len() + list.len();
+    other.retain(|x| !x.eq_ignore_ascii_case(&entry));
+    if !list.iter().any(|x| x.eq_ignore_ascii_case(&entry)) {
+        list.push(entry);
+        return true;
+    }
+    known != other.len() + list.len()
+}
+
+fn exe_list(ui: &mut Ui, state: &mut RewindUiState, recognized: bool) -> bool {
+    let (title, hint, field_hint, add_label) = if recognized {
+        (
+            "Recognized Game Executables",
+            "Always treat windows matching these .exe or game names as capturable games",
+            "Game.exe or title...",
+            "Add",
+        )
+    } else {
+        (
+            "Ignored Executables & Apps",
+            "Exclude false-positive windows (e.g. Yapfast.exe) from Auto game detection",
+            "App.exe (e.g. Yapfast.exe)...",
+            "Ignore",
+        )
+    };
+    let active = state.snapshot.active_game.clone();
+    let apps = state.running_window_apps.clone();
+    let cfg = &mut state.snapshot.config;
+    let (input, list, other) = if recognized {
+        (&mut state.custom_game_input, &mut cfg.custom_games, &mut cfg.ignored_games)
+    } else {
+        (&mut state.ignored_game_input, &mut cfg.ignored_games, &mut cfg.custom_games)
+    };
+    let has = |list: &[String], exe: &str| {
+        let entry = normalize_game_entry(exe);
+        list.iter().any(|x| x.eq_ignore_ascii_case(&entry))
+    };
+    let mut changed = false;
+    let mut opened = false;
+    card(ui, |ui| {
+        row(ui, title, hint, |ui| {
+            let count = if list.is_empty() {
+                tr_ui("None").to_owned()
+            } else {
+                list.len().to_string()
+            };
+            ui.label(RichText::new(count).font(label_font()).color(ink_muted()));
+        });
+        ui.add_space(16.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+            let field = text_field(ui, Id::new(title), 320.0, input, tr_ui(field_hint), false);
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let add = button(ui, Look::Primary, NO_ICON, tr_ui(add_label)).clicked();
+            if (add || enter) && !input.trim().is_empty() {
+                changed |= put_entry(input, list, other);
+                input.clear();
+            }
+            ui.label(RichText::new(tr_ui("or")).font(caption_font()).color(ink_muted()));
+            let id = Id::new(("v1_select", title));
+            let was_open = popup_open(ui.ctx(), id);
+            let details = || {
+                apps.iter()
+                    .map(|app| {
+                        let is_active = active.as_deref().is_some_and(|g| {
+                            g.eq_ignore_ascii_case(&app.exe_name)
+                                || g.eq_ignore_ascii_case(&app.window_title)
+                        });
+                        let note = if is_active {
+                            Some("Active")
+                        } else if has(other, &app.exe_name) {
+                            Some(if recognized { "In Ignored" } else { "In Recognized" })
+                        } else {
+                            None
+                        };
+                        let detail = match note {
+                            Some(note) => format!("{} · {}", app.exe_name, tr_ui(note)),
+                            None => app.exe_name.clone(),
+                        };
+                        opt(&app.window_title, Some(&detail), true)
+                    })
+                    .collect()
+            };
+            let picked = select(ui, title, tr_ui("Running apps"), None, details, |i| {
+                has(list, &apps[i].exe_name)
+            });
+            opened = !was_open && popup_open(ui.ctx(), id);
+            if let Some(i) = picked {
+                let exe = &apps[i].exe_name;
+                if has(list, exe) {
+                    let entry = normalize_game_entry(exe);
+                    list.retain(|x| !x.eq_ignore_ascii_case(&entry));
+                    changed = true;
+                } else {
+                    changed |= put_entry(exe, list, other);
+                }
+            }
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Browse .exe...")).clicked() {
+                if let Some(chosen) = pick_exe_file_dialog() {
+                    changed |= put_entry(&chosen, list, other);
+                }
+            }
+        });
+        if list.is_empty() {
+            return;
+        }
+        ui.add_space(16.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+            let mut removed = None;
+            for (i, name) in list.iter().enumerate() {
+                let label = fit_text_width(ui.painter(), name, caption_font(), 300.0);
+                let w = text_w(ui, &label, caption_font()) + 42.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+                let remove = format!("{} {name}", tr_ui("Remove"));
+                let hit = click(ui, rect, Id::new((title, name)), &remove, true);
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(pick(15.0, 9.0)), hit.fill(on_card(surface_3())));
+                let cy = rect.center().y;
+                text_left(ui, rect.left() + 12.0, cy, &label, caption_font(), ink());
+                let x = Pos2::new(rect.right() - 15.5, cy);
+                icon_at(ui, x, 9.0, Icon::Close, hit.muted_to_ink());
+                if hit.clicked() {
+                    removed = Some(i);
+                }
+            }
+            if let Some(i) = removed {
+                list.remove(i);
+                changed = true;
+            }
+        });
+    });
+    if opened {
+        state.running_window_apps = rewind::game_detector::enumerate_running_window_apps();
+    }
+    changed
+}
+
+fn clips(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    let mut changed = false;
+    let voice = state.snapshot.voice_trigger_status.clone();
+    let cfg = &mut state.snapshot.config;
+    section(ui, "Saving clips", None);
+    card(ui, |ui| {
+        let hint = "How much gameplay is saved when you press the clip hotkey";
+        row(ui, "Clip Length", hint, |ui| {
+            let current = cfg.clip_length;
+            let list = || ClipLength::ALL.iter().map(|l| Opt::from(tr_ui(l.settings_label()))).collect();
+            if let Some(i) = select(ui, "clip_length", tr_ui(current.settings_label()), None, list, |i| {
+                ClipLength::ALL[i] == current
+            }) {
+                cfg.clip_length = ClipLength::ALL[i];
+                changed = true;
+            }
+        });
+        let hint = "Keep recording 5–15 seconds after pressing the clip hotkey";
+        row(ui, "Post-Clip Tail (Instant)", hint, |ui| {
+            const TAILS: [u32; 4] = [0, 5, 10, 15];
+            let label = |secs: u32| {
+                if secs == 0 {
+                    tr_ui("Instant (0s)").to_owned()
+                } else {
+                    format!("+{secs} {}", tr_ui("seconds"))
+                }
+            };
+            let current = cfg.clip_post_buffer_secs;
+            let list = || TAILS.iter().map(|t| Opt::from(label(*t))).collect();
+            if let Some(i) = select(ui, "tail", &label(current), None, list, |i| TAILS[i] == current) {
+                cfg.clip_post_buffer_secs = TAILS[i];
+                changed = true;
+            }
+        });
+        let title = "Voice Clip Trigger (\"Rewind, clip that\")";
+        row(ui, title, "Say \"Rewind, clip that\" or \"Rewind, clip it\"", |ui| {
+            changed |= toggle(ui, title, tr_ui(title), &mut cfg.voice_clip_enabled);
+            if cfg.voice_clip_enabled {
+                let status = tr_ui(voice.as_deref().unwrap_or("Listening"));
+                ui.label(RichText::new(status).font(caption_font()).color(ink_muted()));
+            }
+        });
+    });
+    changed |= storage(ui, state, now_secs);
+    changed |= snipping(ui, state, now_secs);
+    let cfg = &mut state.snapshot.config;
+    advanced(ui, SettingsCategory::Clipping, |ui| {
+        card(ui, |ui| {
+            if switch_row(
+                ui,
+                "Clip Editor",
+                "Show Edit mode in the clip player (split clips, cut segments, mute audio tracks)",
+                &mut cfg.clip_editor_enabled,
+            ) {
+                changed = true;
+                state.modal_editor_open &= cfg.clip_editor_enabled;
+            }
+            let hint = "Keep clips in their native aspect ratio or stretch them to 16:9 in the player";
+            row(ui, "Clip Aspect Ratio", hint, |ui| {
+                let labels = [tr_ui("Keep Original"), tr_ui("Stretch 16:9")];
+                if let Some(i) = options(ui, "aspect", &labels, usize::from(cfg.stretch_clips_16_9)) {
+                    cfg.stretch_clips_16_9 = i == 1;
+                    changed = true;
+                }
+            });
+        });
+    });
+    changed
+}
+
+fn auto_clip(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+    let mut changed = false;
+    let replay_on = state.snapshot.replay_on;
+    let status = state.snapshot.auto_clip_status.clone();
+    let diag = state.snapshot.auto_clip_diag.clone().unwrap_or_default();
+    section(ui, "Game Detection", Some(SettingsCategory::Games));
+    card(ui, |ui| {
+        changed |= switch_row(
+            ui,
+            "Auto-Switch to Game Capture",
+            "Switch from Desktop capture to game capture when a game launches",
+            &mut state.snapshot.config.auto_switch_to_game,
+        );
+    });
+    changed |= exe_list(ui, state, true);
+    changed |= exe_list(ui, state, false);
+    let cfg = &mut state.snapshot.config.auto_clip;
+    section(ui, "When to clip", None);
+    card(ui, |ui| {
+        let title = "Enable Auto Clip";
+        let hint = "Save clips by themselves when something happens in your game";
+        row(ui, title, hint, |ui| {
+            changed |= toggle(ui, title, tr_ui(title), &mut cfg.enabled);
+            if !cfg.enabled {
+                return;
+            }
+            let (text, color) = match status.as_deref() {
+                _ if !replay_on => (tr_ui("Paused, the recorder is off").to_owned(), recorder_off()),
+                Some(s) if s.starts_with("Auto clip failed") => (s.to_owned(), danger()),
+                Some(s) if s.starts_with("Triggered") => (tr_ui(s).to_owned(), success()),
+                Some(s) if s.starts_with("Coming soon") => (s.to_owned(), ink_muted()),
+                _ => (tr_ui("Ready, waiting for triggers").to_owned(), success()),
+            };
+            ui.add_space(6.0);
+            let label = ui.label(RichText::new(text).font(caption_font()).color(ink_muted()));
+            let dot = Pos2::new(label.rect.left() - 12.0, label.rect.center().y);
+            ui.painter().circle_filled(dot, 4.0, color);
+            ui.add_space(6.0);
+            if !diag.is_empty() {
+                tip(label, tr_ui("Last check"), &diag);
+            }
+        });
+        changed |= switch_row(
+            ui,
+            "Loud Moment Detection (Any Game)",
+            "Save a clip when game or mic volume suddenly spikes",
+            &mut cfg.audio_spike_enabled,
+        );
+        if cfg.audio_spike_enabled {
+            row(ui, "Loud Moment Sensitivity", cfg.sensitivity.description(), |ui| {
+                let labels = AutoClipSensitivity::ALL.map(|s| tr_ui(s.label()));
+                let at = index_of(&AutoClipSensitivity::ALL, cfg.sensitivity);
+                if let Some(i) = options(ui, "sensitivity", &labels, at) {
+                    cfg.sensitivity = AutoClipSensitivity::ALL[i];
+                    changed = true;
+                }
+            });
+        }
+        changed |= switch_row(
+            ui,
+            "Counter-Strike 2 & Dota 2",
+            "Uses Valve's official local game events",
+            &mut cfg.cs2_gsi_enabled,
+        );
+        changed |= switch_row(
+            ui,
+            "League of Legends",
+            "Uses Riot's official local game events",
+            &mut cfg.lol_live_enabled,
+        );
+    });
+    ui.add_space(10.0);
+    let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), pick(64.0, 58.0)), Sense::hover());
+    let search = Rect::from_min_size(
+        Pos2::new(head.right() - 240.0, head.top() + 6.0),
+        Vec2::new(240.0, control_h()),
+    );
+    let room = search.left() - head.left() - 20.0;
+    let title_font = font(14.0, Weight::SemiBold);
+    let title = tr_ui("What gets clipped");
+    text_fit(ui, head.left() + 2.0, head.top() + 13.0, title, title_font, ink(), room);
+    let text = tr_ui("Pick the moments you want for each game. Click one to turn it on or off.");
+    text_fit(ui, head.left() + 2.0, head.top() + 34.0, text, label_font(), ink_muted(), room);
+    search_field(
+        ui,
+        search,
+        Id::new("v1_auto_clip_search"),
+        &mut state.auto_clip_game_search,
+        tr_ui("Search Games"),
+        10.0,
+        glass(surface_1()),
+    );
+
+    let query = state.auto_clip_game_search.trim().to_lowercase();
+    let mut games: Vec<&AutoClipGameSpec> = AUTO_CLIP_GAMES
+        .iter()
+        .filter(|g| {
+            query.is_empty()
+                || g.name.to_lowercase().contains(&query)
+                || g.events
+                    .iter()
+                    .any(|e| tr_ui(e.label).to_lowercase().contains(&query))
+        })
+        .collect();
+    games.sort_by_key(|g| g.coming_soon());
+    if games.is_empty() {
+        ui.add_space(16.0);
+        ui.label(RichText::new(tr_ui("No matching games")).font(body_font()).color(ink_muted()));
+    }
+    let cols = if ui.available_width() < 800.0 { 1 } else { 2 };
+    let w = (ui.available_width() - 12.0 * (cols - 1) as f32) / cols as f32;
+    for pair in games.chunks(cols) {
+        let rows = pair.iter().map(|g| g.events.len().div_ceil(2)).max().unwrap_or(0);
+        let h = 80.0 + rows as f32 * 52.0;
+        let (area, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+        for (i, game) in pair.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(area.left() + i as f32 * (w + 12.0), area.top()),
+                Vec2::new(w, h),
+            );
+            changed |= game_rules(ui, state, rect, game);
+        }
+        ui.add_space(12.0);
+    }
+    let cfg = &mut state.snapshot.config.auto_clip;
+    advanced(ui, SettingsCategory::AutoClipping, |ui| {
+        card(ui, |ui| {
+            let seconds = |v: f32| format!("{v:.0}s");
+            let title = "Combine Nearby Moments";
+            row(ui, title, "Moments this close together become one clip", |ui| {
+                let mut v = cfg.merge_window_secs as f32;
+                if slider_row(ui, title, &mut v, 3.0..=30.0, 1.0, seconds) {
+                    cfg.merge_window_secs = v as u32;
+                    changed = true;
+                }
+            });
+            let title = "Wait Between Clips";
+            row(ui, title, "Pause before the next clip is saved", |ui| {
+                let mut v = cfg.cooldown_secs as f32;
+                if slider_row(ui, title, &mut v, 5.0..=120.0, 1.0, seconds) {
+                    cfg.cooldown_secs = v as u32;
+                    changed = true;
+                }
+            });
+        });
+    });
+    changed
+}
+
+fn game_rules(ui: &mut Ui, state: &mut RewindUiState, rect: Rect, game: &AutoClipGameSpec) -> bool {
+    let id = Id::new(("v1_rules", game.id));
+    let soon = game.coming_soon();
+    let mut rule = state.snapshot.config.auto_clip.rule_for_game(game.id);
+    let mut changed = false;
+    ui.painter().rect_filled(rect, Rounding::same(15.0), glass(surface_1()));
+    let icon = Rect::from_min_size(rect.min + Vec2::splat(16.0), Vec2::splat(40.0));
+    game_icon(ui, state, icon, game.name, 10.0);
+    let x = icon.right() + 14.0;
+    let room = rect.right() - 76.0 - x;
+    let color = if soon { ink_muted() } else { ink() };
+    text_fit(ui, x, rect.top() + 26.5, game.name, body_font(), color, room);
+    let auto = &state.snapshot.config.auto_clip;
+    let active = state.snapshot.active_game.as_deref();
+    let sources = if auto.enabled
+        && state.snapshot.replay_on
+        && active.is_some_and(|name| AutoClipConfig::match_game_id(name) == Some(game.id))
+    {
+        auto_clip_sources(auto, active)
+    } else {
+        Vec::new()
+    };
+    let (source, color) = if soon {
+        (tr_ui("Coming soon").to_owned(), ink_muted())
+    } else if !sources.is_empty() {
+        (format!("{}: {}", tr_ui("Listening"), sources.join(", ")), success())
+    } else {
+        let kind = match game.source_kind {
+            "GSI" | "Live API" => "Official Game Events",
+            "Logs" => "Game Log Files",
+            "Screen" => "Screen Detection",
+            _ => "Audio Highlights",
+        };
+        (tr_ui(kind).to_owned(), ink_muted())
+    };
+    text_fit(ui, x, rect.top() + 47.0, &source, caption_font(), color, room);
+    let switch = Rect::from_center_size(
+        Pos2::new(rect.right() - 38.0, icon.center().y),
+        Vec2::new(44.0, 26.0),
+    );
+    if toggle_at(ui, switch, id, game.name, rule.enabled && !soon, !soon) {
+        rule.enabled = !rule.enabled;
+        changed = true;
+    }
+    let cell_w = (rect.width() - 38.0) * 0.5;
+    for (i, event) in game.events.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            rect.min
+                + Vec2::new(
+                    16.0 + (i % 2) as f32 * (cell_w + 6.0),
+                    72.0 + (i / 2) as f32 * 52.0,
+                ),
+            Vec2::new(cell_w, 44.0),
+        );
+        let on = event.flag.is_some_and(|f| f.get(&rule));
+        let usable = event.flag.is_some() && rule.enabled && !soon;
+        let dim = if usable { 1.0 } else { 0.4 };
+        let hit = click(ui, cell, id.with(i), tr_ui(event.label), usable);
+        hit.resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, usable, on, tr_ui(event.label))
+        });
+        let t = ui.ctx().animate_bool_with_time(id.with((i, "on")), on, HOVER_SECS);
+        ui.painter()
+            .rect_filled(cell, Rounding::same(12.0), hit.fill(on_card(surface_3())).gamma_multiply(dim));
+        let cy = cell.center().y;
+        ui.scope(|ui| {
+            ui.set_opacity(dim);
+            check_box(ui, Pos2::new(cell.left() + 23.0, cy), t);
+        });
+        let color = lerp_color(ink_muted(), ink(), t.max(hit.hover)).gamma_multiply(dim);
+        let mut room = cell.width() - 53.0;
+        if event.flag.is_none() && !soon {
+            let soon = text_right(ui, cell.right() - 12.0, cy, tr_ui("Soon"), micro_font(), ink_muted());
+            room = soon.left() - cell.left() - 51.0;
+        }
+        text_fit(ui, cell.left() + 43.0, cy, tr_ui(event.label), label_font(), color, room);
+        if let (true, Some(flag)) = (hit.clicked(), event.flag) {
+            flag.set(&mut rule, !on);
+            if flag == AutoClipRuleFlag::ScreenKills {
+                state.snapshot.config.auto_clip.screen_detection_enabled = !on;
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        state.snapshot.config.auto_clip.set_rule_for_game(rule);
+    }
+    changed
+}
+
+fn hotkey_button(ui: &mut Ui, title: &str, combo: &str) -> bool {
+    let keys = key_labels(combo);
+    let text = if keys.is_empty() {
+        tr_ui("None").to_owned()
+    } else {
+        keys.join(" + ")
+    };
+    let w = text_w(ui, &text, label_font()) + 28.0;
+    let size = Vec2::new(pick(w, w.max(100.0)), 32.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let name = format!("{}: {text}", tr_ui(title));
+    let hit = click(ui, rect, Id::new(("v1_hotkey", title)), &name, true);
+    ui.painter().rect(
+        rect,
+        Rounding::same(pick(10.0, 9.0)),
+        hit.fill(pick(canvas(), surface_2())),
+        pick(Stroke::new(1.0_f32, hairline()), Stroke::NONE),
+    );
+    let color = if keys.is_empty() { ink_muted() } else { ink() };
+    let x = rect.left() + (rect.width() - w) * 0.5 + 14.0;
+    text_left(ui, x, rect.center().y, &text, label_font(), color);
+    let clicked = hit.clicked();
+    tip(hit.resp, tr_ui("Click to change"), "");
+    clicked
+}
+
+fn hotkeys_and_overlay(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    hotkeys(ui, state);
+    overlay(ui, state, now_secs)
+}
+
+fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) {
+    let cfg = &state.snapshot.config;
+    let rows = [
+        (
+            "Save Clip",
+            "Save the last minute of gameplay right away",
+            &cfg.hotkey_save_clip,
+            RebindTarget::SaveClip,
+        ),
+        (
+            "Toggle Recording",
+            "Start or stop continuous manual game/screen recording",
+            &cfg.hotkey_toggle_recording,
+            RebindTarget::ToggleRecording,
+        ),
+        (
+            "Add Bookmark",
+            "Place a highlight timestamp in active buffer",
+            &cfg.hotkey_add_bookmark,
+            RebindTarget::AddBookmark,
+        ),
+        (
+            "Toggle Instant Replay",
+            "Turn instant replay buffer on or off",
+            &cfg.hotkey_toggle_replay,
+            RebindTarget::ToggleReplay,
+        ),
+        (
+            "Toggle Microphone",
+            "Mute or unmute microphone recording globally",
+            &cfg.hotkey_toggle_mic,
+            RebindTarget::ToggleMic,
+        ),
+        (
+            "Snipping Tool",
+            "Launch lossless on-demand screenshot overlay",
+            &cfg.snip_hotkey,
+            RebindTarget::Snip,
+        ),
+    ];
+    let mut target = None;
+    section(ui, "Hotkeys", None);
+    card(ui, |ui| {
+        for (title, hint, combo, rebind) in rows {
+            if row(ui, title, hint, |ui| hotkey_button(ui, title, combo)) {
+                target = Some(rebind);
+            }
+        }
+    });
+    if let Some(target) = target {
+        state.rebind_target = target;
+    }
+}
+
+fn snipping(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    let mut changed = false;
+    let mut launch = false;
+    let mut rebind = false;
+    let cfg = &mut state.snapshot.config;
+    let mut enabled = cfg.snip_enabled;
+    let switched = folding(ui, &SNIP_FOLD, None, Some(&mut enabled), |ui| card(ui, |ui| {
+        let on = cfg.snip_enabled;
+        let (title, hint) = TAKE_SNIP;
+        row_if(ui, on, title, hint, |ui| {
+            launch = button(ui, Look::OnCard, NO_ICON, tr_ui(title)).clicked();
+        });
+        let title = "Snipping Hotkey";
+        row_if(ui, on, title, "Custom shortcut to open the snipping overlay", |ui| {
+            rebind = hotkey_button(ui, title, &cfg.snip_hotkey);
+        });
+        let title = "Replace Windows Snip (Win+Shift+S)";
+        let hint = "Disables the built-in Windows shortcut (sign out or restart Explorer once to apply)";
+        row_if(ui, on, title, hint, |ui| {
+            changed |= toggle(ui, title, tr_ui(title), &mut cfg.snip_replace_win_shift_s);
+        });
+        let title = "Auto-Copy Lossless Image";
+        let hint = "Copy pixel-exact PNG + DIB to clipboard when snipping";
+        row_if(ui, on, title, hint, |ui| {
+            changed |= toggle(ui, title, tr_ui(title), &mut cfg.snip_auto_copy);
+        });
+        let title = "Auto-Save Lossless PNG";
+        let folder = cfg.effective_snip_folder().display().to_string();
+        row_if(ui, on, title, &format!("{} {folder}", tr_ui("Save PNG to")), |ui| {
+            changed |= toggle(ui, title, tr_ui(title), &mut cfg.snip_auto_save);
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Browse")).clicked() {
+                if let Some(dir) = rewind::win_ffi::pick_folder_dialog(&folder) {
+                    cfg.snip_folder = dir;
+                    changed = true;
+                }
+            }
+        });
+    }));
+    cfg.snip_enabled = enabled;
+    changed |= switched;
+    if rebind {
+        state.rebind_target = RebindTarget::Snip;
+    }
+    if launch {
+        state.dispatch_ipc(IpcRequest::LaunchSnip, now_secs);
+    }
+    changed
+}
+
+fn storage(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    let mut changed = false;
+    section(ui, "Storage", Some(SettingsCategory::Storage));
+    card(ui, |ui| {
+        let folder = state.snapshot.config.clips_folder.clone();
+        row(ui, "Clips Folder", &folder, |ui| {
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Browse")).clicked() {
+                state.dispatch_ipc(IpcRequest::PickFolder, now_secs);
+            }
+            let rescan = button(ui, Look::OnCard, NO_ICON, tr_ui("Rescan"));
+            if rescan.clicked() {
+                state.dispatch_ipc(IpcRequest::SyncLibrary, now_secs);
+            }
+            tip(rescan.resp, tr_ui("Look for clips added outside Rewind"), "");
+        });
+        let hint = "Detect Medal, ShadowPlay, OBS, SteelSeries, Outplayed, or Xbox Game Bar clips";
+        row(ui, "Import from Another Clipper", hint, |ui| {
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Scan & Import")).clicked() {
+                start_import(state);
+            }
+        });
+        let used = state.used_storage_gb();
+        let cfg = &mut state.snapshot.config;
+        let limit = cfg.max_storage_gb;
+        let hint = if limit == 0 {
+            format!("{used:.2} GB {}", tr_ui("used"))
+        } else {
+            format!(
+                "{used:.2} GB {} {limit} GB. {}",
+                tr_ui("used of"),
+                tr_ui("Drag to the end for no limit")
+            )
+        };
+        let title = "Maximum Storage Limit";
+        row(ui, title, &hint, |ui| {
+            let mut v = if limit == 0 { 510.0 } else { limit.clamp(50, 500) as f32 };
+            if slider_row(ui, title, &mut v, 50.0..=510.0, 10.0, |v| {
+                if v >= 510.0 {
+                    tr_ui("No limit").to_owned()
+                } else {
+                    format!("{v:.0} GB")
+                }
+            }) {
+                cfg.max_storage_gb = if v >= 510.0 { 0 } else { v as u32 };
+                changed = true;
+            }
+        });
+        changed |= switch_row(
+            ui,
+            "Auto-Delete Oldest Clips",
+            "Automatically free space when reaching quota (Favorites are protected)",
+            &mut cfg.auto_delete_oldest,
+        );
+    });
+    changed
+}
+
+pub const KEYSTROKES: (&str, &str) = (
+    "What Your Clips Show",
+    "Experimental. Shows Q W E R T, A S D F G, Z X C V B, ~, 1 to 5, Shift, Ctrl, Alt, Space, Tab and the mouse buttons in new clips. That is enough to read parts of what you type in a game chat, so check a clip before you share it.",
+);
+
+pub const KEYSTROKE_PREVIEW: (&str, &str) = (
+    "Keystroke Preview",
+    "This is how the keys look in your clips. Pressed keys turn white.",
+);
+
+pub const KEYSTROKE_MOUSE: (&str, &str) = (
+    "Show Mouse Buttons",
+    "Draws a mouse next to the keys. Off shows only the keyboard.",
+);
+
+pub const KEYSTROKE_DESKTOP: (&str, &str) = (
+    "Also on Desktop",
+    "Shows the keys while you record the Desktop too. Clips can then show parts of passwords and messages you type.",
+);
+
+pub fn keystroke_preview_size(room: f32) -> Vec2 {
+    let w = if room < 700.0 { room.min(400.0) } else { 480.0 };
+    Vec2::new(w, w * 9.0 / 16.0).floor()
+}
+
+pub const KEYSTROKE_WAIT: &str = "Not showing right now";
+
+pub fn keystroke_wait(now: &DaemonSnapshot) -> Option<&'static str> {
+    let cfg = &now.config.keystrokes;
+    if !cfg.enabled {
+        None
+    } else if !now.replay_on && !now.recording_active {
+        Some("Paused, the recorder is off")
+    } else if now.manual_source.as_deref() == Some("Desktop") {
+        (!cfg.desktop).then_some("You are recording the Desktop. Keys show when Rewind records a game, or turn on Also on Desktop.")
+    } else if now.active_game.is_none() {
+        Some("Waiting for a game")
+    } else {
+        None
+    }
+}
+
+pub type KeystrokeSlider<'a> = (&'static str, &'static str, &'a mut u32, (f32, f32), &'static str);
+
+pub fn keystroke_sliders(cfg: &mut KeystrokeConfig) -> [KeystrokeSlider<'_>; 3] {
+    [
+        ("Keystroke Size", "How big the keys are in the video", &mut cfg.scale, (50.0, 200.0), "%"),
+        ("Keystroke Distance", "How far the keys are from the edge of the video", &mut cfg.margin, (0.0, 200.0), " px"),
+        ("Keystroke Opacity", "How see-through the keys are", &mut cfg.opacity, (20.0, 100.0), "%"),
+    ]
+}
+
+const CORNERS: [(OverlayPosition, &str); 4] = [
+    (OverlayPosition::TopLeft, "Top Left"),
+    (OverlayPosition::TopRight, "Top Right"),
+    (OverlayPosition::BottomLeft, "Bottom Left"),
+    (OverlayPosition::BottomRight, "Bottom Right"),
+];
+
+fn corner_select(ui: &mut Ui, id: &str, position: &mut OverlayPosition) -> bool {
+    let at = CORNERS.iter().position(|c| c.0 == *position).unwrap_or(1);
+    let list = || CORNERS.iter().map(|c| Opt::from(tr_ui(c.1))).collect();
+    let picked = select(ui, id, tr_ui(CORNERS[at].1), None, list, |i| i == at);
+    if let Some(i) = picked {
+        *position = CORNERS[i].0;
+    }
+    picked.is_some()
+}
+
+fn keystrokes(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+    let wait = keystroke_wait(&state.snapshot);
+    let status = wait.map(|why| format!("{}: {}", tr_ui(KEYSTROKE_WAIT), tr_ui(why)));
+    let before = state.snapshot.config.keystrokes;
+    let mut enabled = before.enabled;
+    folding(ui, &KEYSTROKE_FOLD, status, Some(&mut enabled), |ui| card(ui, |ui| {
+        let size = keystroke_preview_size(ui.available_width());
+        let scene = state.color_preview(ui.ctx());
+        let keys = state.keystroke_preview(ui.ctx(), size);
+        let cfg = &mut state.snapshot.config.keystrokes;
+        row(ui, KEYSTROKES.0, KEYSTROKES.1, |_| {});
+        if let Some(why) = wait {
+            row(ui, KEYSTROKE_WAIT, why, |_| {});
+        }
+        let on = cfg.enabled;
+        row_if(ui, on, KEYSTROKE_PREVIEW.0, KEYSTROKE_PREVIEW.1, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let round = Rounding::same(10.0);
+            ui.painter().rect_filled(rect, round, surface_2());
+            for texture in [&scene, &keys].into_iter().flatten() {
+                egui::Image::new(texture).rounding(round).paint_at(ui, rect);
+            }
+        });
+        let hint = "Choose which corner of the video shows the keys";
+        row_if(ui, on, "Keystroke Corner", hint, |ui| {
+            corner_select(ui, "keystroke_corner", &mut cfg.position);
+        });
+        for (title, hint, value, (low, high), unit) in keystroke_sliders(cfg) {
+            row_if(ui, on, title, hint, |ui| {
+                let mut v = *value as f32;
+                if slider_row(ui, title, &mut v, low..=high, 1.0, |v| format!("{v:.0}{unit}")) {
+                    *value = v.round() as u32;
+                }
+            });
+        }
+        let (title, hint) = KEYSTROKE_MOUSE;
+        row_if(ui, on, title, hint, |ui| toggle(ui, title, tr_ui(title), &mut cfg.mouse));
+        let (title, hint) = KEYSTROKE_DESKTOP;
+        row_if(ui, on, title, hint, |ui| toggle(ui, title, tr_ui(title), &mut cfg.desktop));
+    }));
+    state.snapshot.config.keystrokes.enabled = enabled;
+    state.snapshot.config.keystrokes != before
+}
+
+fn overlay(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    const MODES: [(OverlayMode, &str); 3] = [
+        (OverlayMode::CustomOverlay, "Overlay"),
+        (OverlayMode::NativeToast, "Windows Notifications"),
+        (OverlayMode::Disabled, "Off"),
+    ];
+    let mut changed = false;
+    let mut test = false;
+    let cfg = &mut state.snapshot.config.overlay;
+    let own = cfg.mode == OverlayMode::CustomOverlay;
+    section(ui, "Popup", Some(SettingsCategory::Overlay));
+    card(ui, |ui| {
+        row(ui, "Overlay Mode", "Choose how Rewind confirms saved clips and actions", |ui| {
+            let at = MODES.iter().position(|m| m.0 == cfg.mode).unwrap_or(0);
+            let list = || MODES.iter().map(|m| Opt::from(tr_ui(m.1))).collect();
+            if let Some(i) = select(ui, "overlay", tr_ui(MODES[at].1), None, list, |i| i == at) {
+                cfg.mode = MODES[i].0;
+                changed = true;
+            }
+        });
+        let hint = "Choose which corner of your screen shows the popup";
+        row_if(ui, own, "Screen Corner", hint, |ui| {
+            changed |= corner_select(ui, "corner", &mut cfg.position);
+        });
+        let shown = cfg.mode != OverlayMode::Disabled;
+        let hint = "Send a test popup right now to check its position and style";
+        row_if(ui, shown, "Preview Notification", hint, |ui| {
+            test = button(ui, Look::OnCard, NO_ICON, tr_ui("Test Overlay")).clicked();
+        });
+    });
+    changed |= keystrokes(ui, state);
+    let cfg = &mut state.snapshot.config.overlay;
+    advanced(ui, SettingsCategory::Hotkeys, |ui| {
+        card(ui, |ui| {
+            let title = "Display Duration";
+            row_if(ui, own, title, "How long the popup stays on screen", |ui| {
+                let mut v = cfg.duration_ms as f32;
+                if slider_row(ui, title, &mut v, 500.0..=10_000.0, 250.0, |v| {
+                    format!("{:.1}s", v / 1000.0)
+                }) {
+                    cfg.duration_ms = v as u32;
+                    changed = true;
+                }
+            });
+            let title = "Opacity";
+            row_if(ui, own, title, "How see-through the popup is", |ui| {
+                let mut v = (cfg.opacity as f32 / 2.55).round();
+                if slider_row(ui, title, &mut v, 40.0..=100.0, 1.0, |v| format!("{v:.0}%")) {
+                    cfg.opacity = (v * 2.55).round().clamp(100.0, 255.0) as u8;
+                    changed = true;
+                }
+            });
+            let title = "Smooth Animation";
+            row_if(ui, own, title, "Smoothly animate the popup in and out", |ui| {
+                changed |= toggle(ui, title, tr_ui(title), &mut cfg.animate_fade);
+            });
+            let title = "Hide from Recordings";
+            let hint = "Keep the popup invisible in your recorded clips and streams";
+            row_if(ui, own, title, hint, |ui| {
+                changed |= toggle(ui, title, tr_ui(title), &mut cfg.exclude_from_capture);
+            });
+        });
+    });
+    if test {
+        state.dispatch_ipc(IpcRequest::TestOverlayToast, now_secs);
+    }
+    changed
+}
+
+fn use_palette_from_background(ctx: &egui::Context, state: &mut RewindUiState) {
+    state.bg_cache_key = None;
+    if let Some(rgb) = state.ensure_background_loaded(ctx) {
+        if state.snapshot.config.auto_adjust_palette {
+            state.snapshot.config.set_theme_accent_rgb(Some(rgb));
+        }
+    }
+}
+
+fn appearance(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    let mut changed = false;
+    section(ui, "Theme", None);
+    card(ui, |ui| {
+        let hint = "Switch themes instantly. Your settings and clips stay the same";
+        row(ui, "Interface Theme", hint, |ui| {
+            let labels = UiTheme::ALL.map(|t| t.label());
+            let at = index_of(&UiTheme::ALL, state.snapshot.config.ui_theme);
+            if let Some(i) = options(ui, "theme", &labels, at) {
+                state.snapshot.config.ui_theme = UiTheme::ALL[i];
+                state.push_config_update(now_secs);
+            }
+        });
+        let hint = "Auto fits your screen. Ctrl + and Ctrl - work too";
+        row(ui, "App Size", hint, |ui| {
+            const SIZES: [u32; 4] = [0, 100, 125, 150];
+            let labels = [tr_ui("Auto"), "100%", "125%", "150%"];
+            let at = index_of(&SIZES, state.snapshot.config.app_size_pct);
+            if let Some(i) = options(ui, "app_size", &labels, at) {
+                state.snapshot.config.app_size_pct = SIZES[i];
+                changed = true;
+            }
+        });
+        let cfg = &state.snapshot.config;
+        let by_hand = cfg.background_image_path.is_empty() || !cfg.auto_adjust_palette;
+        let hint = "Colors the buttons, toggles, sliders and storage circle";
+        row_if(ui, by_hand, "Accent Color", hint, |ui| {
+            changed |= accent_picker(ui, &mut state.snapshot.config);
+        });
+    });
+    section(ui, "Profile", Some(SettingsCategory::Discord));
+    card(ui, |ui| {
+        let cfg = &mut state.snapshot.config;
+        row(ui, "Profile Picture", "The picture shown in Rewind", |ui| {
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Change Picture")).clicked() {
+                if let Some(chosen) = pick_image_file_dialog() {
+                    cfg.profile_avatar_path = chosen;
+                    changed = true;
+                }
+            }
+            if !cfg.profile_avatar_path.trim().is_empty()
+                && button(ui, Look::OnCard, NO_ICON, tr_ui("Reset")).clicked()
+            {
+                cfg.profile_avatar_path.clear();
+                changed = true;
+            }
+        });
+        row(ui, "Display Name", "How would you like to be called?", |ui| {
+            let id = Id::new("v1_display_name");
+            let hint = tr_ui("Your name");
+            changed |= text_field(ui, id, 220.0, &mut cfg.profile_name, hint, false).changed();
+        });
+        changed |= switch_row(
+            ui,
+            "Show Activity on Discord",
+            "Displays active game and Instant Replay status on your Discord profile",
+            &mut cfg.discord_rich_presence,
+        );
+    });
+    section(ui, "Background", None);
+    card(ui, |ui| {
+        let path = state.snapshot.config.background_image_path.clone();
+        let hint = if path.is_empty() {
+            "Optional PNG/JPG/GIF or looping MP4/MOV"
+        } else {
+            &path
+        };
+        row(ui, "Background Image / Video", hint, |ui| {
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Choose File...")).clicked() {
+                if let Some(chosen) = pick_image_file_dialog() {
+                    state.snapshot.config.background_image_path = chosen;
+                    use_palette_from_background(ui.ctx(), state);
+                    changed = true;
+                }
+            }
+            if !path.is_empty() && button(ui, Look::OnCard, NO_ICON, tr_ui("Reset")).clicked() {
+                let cfg = &mut state.snapshot.config;
+                cfg.background_image_path.clear();
+                cfg.auto_adjust_palette = false;
+                cfg.set_theme_accent_rgb(None);
+                state.bg_cache_key = None;
+                state.bg_texture = None;
+                state.bg_ambient_tint = None;
+                changed = true;
+            }
+        });
+        let has_image = !state.snapshot.config.background_image_path.is_empty();
+        let title = "Background Blur";
+        let hint = "Soften custom background image or video behind cards and navigation";
+        row_if(ui, has_image, title, hint, |ui| {
+            let mut v = state.snapshot.config.background_blur as f32;
+            if slider_row(ui, title, &mut v, 0.0..=40.0, 1.0, |v| format!("{v:.0} px")) {
+                state.snapshot.config.background_blur = v as u32;
+                changed = true;
+            }
+        });
+        let title = "Background Brightness";
+        let hint = "Adjust wallpaper dimming for contrast behind translucent UI";
+        row_if(ui, has_image, title, hint, |ui| {
+            let mut v = state.snapshot.config.background_brightness as f32;
+            if slider_row(ui, title, &mut v, 5.0..=100.0, 1.0, |v| format!("{v:.0}%")) {
+                state.snapshot.config.background_brightness = v as u32;
+                changed = true;
+            }
+        });
+        let title = "Auto-Adjust Palette from Background";
+        let hint = if has_image {
+            "Colors the app to match your background picture"
+        } else {
+            "Choose a background picture above to enable auto palette"
+        };
+        row_if(ui, has_image, title, hint, |ui| {
+            let mut on = has_image && state.snapshot.config.auto_adjust_palette;
+            if toggle(ui, title, tr_ui(title), &mut on) {
+                state.snapshot.config.auto_adjust_palette = on;
+                if on {
+                    use_palette_from_background(ui.ctx(), state);
+                } else {
+                    state.snapshot.config.set_theme_accent_rgb(None);
+                }
+                changed = true;
+            }
+        });
+    });
+    advanced(ui, SettingsCategory::Personalization, |ui| {
+        card(ui, |ui| {
+            let hint = "Fetches real game cover icons for library cards instead of letter badges";
+            row(ui, "SteamGridDB Game Icons (Optional)", hint, |ui| {
+                if button(ui, Look::OnCard, NO_ICON, tr_ui("Refresh")).clicked() {
+                    state.refresh_all_game_assets();
+                    changed = true;
+                }
+                if button(ui, Look::OnCard, NO_ICON, tr_ui("Get Key")).clicked() {
+                    open_url(STEAMGRIDDB_API_KEY_URL);
+                }
+                let id = Id::new("v1_steamgriddb_key");
+                let key = &mut state.snapshot.config.steamgriddb_api_key;
+                if text_field(ui, id, 170.0, key, tr_ui("Paste API key..."), true).changed() {
+                    state.clear_game_icon_cache();
+                    changed = true;
+                }
+            });
+        });
+    });
+    changed
+}
+
+fn accent_picker(ui: &mut Ui, cfg: &mut AppConfig) -> bool {
+    let mut changed = false;
+    let id = Id::new("v1_custom_accent");
+    let custom = cfg.custom_accent_rgb.is_some();
+    let look = if custom { Look::Primary } else { Look::OnCard };
+    let pick = button(ui, look, NO_ICON, tr_ui("Custom"));
+    if pick.clicked() {
+        set_popup(ui.ctx(), id, !popup_open(ui.ctx(), id));
+    }
+    popup(ui.ctx(), id, pick.resp.rect, 256.0, true, false, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+        ui.spacing_mut().slider_width = 228.0;
+        let mut color = cfg.effective_accent_color();
+        let alpha = egui::color_picker::Alpha::Opaque;
+        if egui::color_picker::color_picker_color32(ui, &mut color, alpha) {
+            cfg.custom_accent_rgb = Some([color.r(), color.g(), color.b()]);
+            changed = true;
+        }
+    });
+    for swatch in AccentColor::ALL.into_iter().rev() {
+        let selected = !custom && cfg.accent_color == swatch;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+        let name = format!("{swatch:?}");
+        let hit = click(ui, rect, Id::new(("v1_accent", &name)), tr_ui(&name), true);
+        let t = ui
+            .ctx()
+            .animate_bool_with_time(Id::new(("v1_accent_on", &name)), selected, HOVER_SECS);
+        ui.painter()
+            .circle_filled(rect.center(), 11.0, hit.fill_button(swatch.color()));
+        if t > 0.0 {
+            ui.painter()
+                .circle_stroke(rect.center(), 15.0, Stroke::new(2.0_f32, ink().gamma_multiply(t)));
+        }
+        if hit.clicked() {
+            cfg.accent_color = swatch;
+            cfg.custom_accent_rgb = None;
+            changed = true;
+        }
+        tip(hit.resp, tr_ui(&name), "");
+    }
+    changed
+}
+
+fn about(ui: &mut Ui, state: &RewindUiState) {
+    card(ui, |ui| {
+        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+        let logo = Rect::from_min_size(head.min, Vec2::splat(56.0));
+        shell::paint_logo(ui, state, logo, 14.0);
+        let x = logo.right() + 18.0;
+        let title = small_title(ui, "Rewind", head.right() - x);
+        paint_galley(ui, x, head.center().y - 11.0, title);
+        let version = format!("{} v{CURRENT_VERSION}", tr_ui("Version"));
+        text_left(ui, x, head.center().y + 15.0, &version, label_font(), ink_muted());
+    });
+    for (title, entries) in [("Project", &info::PROJECT[..]), ("Credits", &info::CREDITS[..])] {
+        ui.add_space(8.0);
+        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        text_left(ui, head.left() + 2.0, head.center().y, tr_ui(title), label_font(), ink_muted());
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            for entry in entries {
+                row(ui, entry.name, entry.text, |ui| {
+                    if entry.url.is_empty() {
+                        return;
+                    }
+                    let open = button(ui, Look::OnCard, NO_ICON, tr_ui(entry.action));
+                    if open.clicked() {
+                        open_url(entry.url);
+                    }
+                    tip(open.resp, entry.url, "");
+                });
+            }
+        });
+    }
+}
+
+fn update_card(ui: &mut Ui, state: &mut RewindUiState) {
+    card(ui, |ui| {
+        let title = format!("Rewind v{CURRENT_VERSION}");
+        let hint = match state.update_status {
+            UpdateStatus::Idle => format!("{} v{CURRENT_VERSION}", tr_ui("Installed version:")),
+            _ => panels::update_text(&state.update_status),
+        };
+        row(ui, &title, &hint, |ui| {
+            if button(ui, Look::Primary, NO_ICON, tr_ui("Check Now")).clicked() {
+                panels::check_now(state);
+            }
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Releases")).clicked() {
+                open_url(RELEASES_PAGE_URL);
+            }
+        });
+    });
+}
+
+fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+    let mut changed = false;
+    section(ui, "Startup & language", None);
+    card(ui, |ui| {
+        let cfg = &mut state.snapshot.config;
+        row(ui, "Language", "Choose display language for Rewind", |ui| {
+            let current = cfg.language;
+            let list = || AppLanguage::ALL.iter().map(|l| Opt::from(l.label())).collect();
+            if let Some(i) = select(ui, "language", current.label(), None, list, |i| {
+                AppLanguage::ALL[i] == current
+            }) {
+                cfg.language = AppLanguage::ALL[i];
+                changed = true;
+            }
+        });
+        changed |= switch_row(
+            ui,
+            "Start with Windows",
+            "Launch Rewind capture daemon automatically when Windows starts",
+            &mut cfg.start_with_windows,
+        );
+        changed |= switch_row(
+            ui,
+            "Auto-Start Screen Capture on Launch",
+            "Start desktop capture when Rewind starts (otherwise waits for a game or Desktop)",
+            &mut cfg.auto_start_capture,
+        );
+        changed |= switch_row(
+            ui,
+            "Close UI on Game Launch",
+            "Close the Rewind window when a game starts and reopen it after you exit the game",
+            &mut cfg.close_ui_on_game_launch,
+        );
+        let hint = "Replay the first-run setup questions and interactive feature tour";
+        row(ui, "Welcome & Quick Tour", hint, |ui| {
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Replay Tour")).clicked() {
+                state.force_onboarding_preview = true;
+                state.onboarding_step = 0;
+                state.tour_step = None;
+                state.active_tab = NavTab::Home;
+            }
+        });
+    });
+    section(ui, "Updates", Some(SettingsCategory::Updates));
+    update_card(ui, state);
+    changed
+}
+
+fn target_hotkey(cfg: &AppConfig, target: RebindTarget) -> (&'static str, &str) {
+    match target {
+        RebindTarget::SaveClip => ("Save Clip", &cfg.hotkey_save_clip),
+        RebindTarget::ToggleMic => ("Toggle Microphone", &cfg.hotkey_toggle_mic),
+        RebindTarget::AddBookmark => ("Add Bookmark", &cfg.hotkey_add_bookmark),
+        RebindTarget::ToggleRecording => ("Toggle Recording", &cfg.hotkey_toggle_recording),
+        RebindTarget::ToggleReplay => ("Toggle Instant Replay", &cfg.hotkey_toggle_replay),
+        RebindTarget::Snip => ("Snipping Tool", &cfg.snip_hotkey),
+        RebindTarget::None => ("", ""),
+    }
+}
+
+pub fn render_hotkey_screen(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
+    const SAVED_SECS: f64 = 0.9;
+    let id = Id::new("v1_hotkey_screen");
+    let waiting = state.rebind_target != RebindTarget::None;
+    if waiting {
+        ctx.data_mut(|d| d.insert_temp(id, (state.rebind_target, now_secs)));
+    }
+    let Some((target, last)) = ctx.data(|d| d.get_temp::<(RebindTarget, f64)>(id)) else {
+        return;
+    };
+    let age = now_secs - last;
+    if age > SAVED_SECS {
+        ctx.data_mut(|d| d.remove::<(RebindTarget, f64)>(id));
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    let held = ctx.input(|i| i.modifiers);
+    let held: Vec<&str> = [(held.ctrl, "Ctrl"), (held.alt, "Alt"), (held.shift, "Shift")]
+        .into_iter()
+        .filter_map(|(down, name)| down.then_some(name))
+        .collect();
+    let (name, combo) = target_hotkey(&state.snapshot.config, target);
+    let (title, text) = if !waiting {
+        let keys = key_labels(combo);
+        let shown = if keys.is_empty() {
+            tr_ui("No hotkey").to_owned()
+        } else {
+            keys.join(" + ")
+        };
+        (shown, "Saved")
+    } else if held.is_empty() {
+        (tr_ui("Press a key").to_owned(), "Press Esc for no hotkey")
+    } else {
+        (format!("{} +", held.join(" + ")), "Now press another key")
+    };
+    let screen = ctx.screen_rect();
+    egui::Area::new(id)
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let fade = ctx.animate_bool_with_time(id.with("fade"), waiting || age < SAVED_SECS - 0.15, 0.15);
+            ui.set_opacity(fade);
+            ui.painter().rect_filled(rect, Rounding::ZERO, black(0.92));
+            let c = rect.center();
+            let title = title_galley(ui, &title, 62.0, -0.04, Weight::Bold, rect.width() - 80.0);
+            paint_galley(ui, c.x - title.size().x * 0.5, c.y + 2.0, title);
+            let lines = [
+                (name, -54.5, font(18.0, Weight::Regular)),
+                (text, 56.0, body_font()),
+            ];
+            for (line, dy, line_font) in lines {
+                let w = text_w(ui, tr_ui(line), line_font.clone());
+                text_left(ui, c.x - w * 0.5, c.y + dy, tr_ui(line), line_font, ink_muted());
+            }
+            if waiting && resp.clicked() {
+                state.rebind_target = RebindTarget::None;
+                ctx.data_mut(|d| d.remove::<(RebindTarget, f64)>(id));
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_moves_to_the_first_matching_page() {
+        let shown = |q| PAGES[shown_page(SettingsCategory::Capture, q)].title;
+        assert_eq!(shown(""), "Video");
+        assert_eq!(shown("codec"), "Video");
+        assert_eq!(shown("bookmark"), "Hotkeys & Overlay");
+        assert_eq!(shown("steamgrid"), "Appearance");
+        assert_eq!(shown("zzz"), "Video");
+    }
+
+    #[test]
+    fn every_old_page_leads_to_one_new_page() {
+        for category in SettingsCategory::ALL {
+            let homes = PAGES.iter().filter(|p| p.categories.contains(&category));
+            assert_eq!(homes.count(), 1, "{category:?}");
+        }
+    }
+
+    const EVERY_SETTING: [&str; 85] = [
+        "Color Preview",
+        "Brightness",
+        "Contrast",
+        "Saturation",
+        "Hue",
+        "Resolution & Frame Rate",
+        "Video Codec & Container",
+        "Hardware Encoder & Rate Control",
+        "CQP Quality Target",
+        "CBR Bitrate Target",
+        "Capture Sharpening (Experimental)",
+        "Low-End / Eco Mode",
+        "VSync / Refresh Rate",
+        "Game Audio (System Loopback)",
+        "Microphone Device",
+        "Separate Audio Tracks",
+        "Voice / Comms Track",
+        "Music / Media Track",
+        "Volume",
+        "Record Start",
+        "Record Stop",
+        "Microphone Unmute",
+        "Microphone Mute",
+        "Audio Diagnostics Log",
+        "Recognized Game Executables",
+        "Ignored Executables & Apps",
+        "Clip Length",
+        "Post-Clip Tail (Instant)",
+        "Voice Clip Trigger (\"Rewind, clip that\")",
+        "Auto-Start Screen Capture on Launch",
+        "Auto-Switch to Game Capture",
+        "Clip Editor",
+        "Clip Aspect Ratio",
+        "Enable Auto Clip",
+        "Loud Moment Detection (Any Game)",
+        "Loud Moment Sensitivity",
+        "Combine Nearby Moments",
+        "Wait Between Clips",
+        "Take Snip",
+        "Snipping Hotkey",
+        "Replace Windows Snip (Win+Shift+S)",
+        "Auto-Copy Lossless Image",
+        "Auto-Save Lossless PNG",
+        "Clips Folder",
+        "Import from Another Clipper",
+        "Maximum Storage Limit",
+        "Auto-Delete Oldest Clips",
+        "Save Clip",
+        "Toggle Recording",
+        "Add Bookmark",
+        "Toggle Instant Replay",
+        "Toggle Microphone",
+        "Snipping Tool",
+        "Overlay Mode",
+        "Screen Corner",
+        "Preview Notification",
+        "Display Duration",
+        "Opacity",
+        "Smooth Animation",
+        "Hide from Recordings",
+        "What Your Clips Show",
+        "Keystroke Preview",
+        "Keystroke Corner",
+        "Keystroke Size",
+        "Keystroke Distance",
+        "Keystroke Opacity",
+        "Show Mouse Buttons",
+        "Also on Desktop",
+        "Interface Theme",
+        "App Size",
+        "Profile Picture",
+        "Display Name",
+        "Show Activity on Discord",
+        "Background Image / Video",
+        "Background Blur",
+        "Background Brightness",
+        "Auto-Adjust Palette from Background",
+        "Accent Color",
+        "SteamGridDB Game Icons (Optional)",
+        "Language",
+        "Start with Windows",
+        "Close UI on Game Launch",
+        "Welcome & Quick Tour",
+        "Counter-Strike 2 & Dota 2",
+        "League of Legends",
+    ];
+
+    fn drawn_rows(theme: UiTheme, rate_control: RateControl) -> Vec<Vec<&'static str>> {
+        let mut state = RewindUiState::for_tests();
+        let cfg = &mut state.snapshot.config;
+        cfg.ui_theme = theme;
+        cfg.rate_control = rate_control;
+        cfg.separate_audio_tracks = true;
+        cfg.auto_clip.audio_spike_enabled = true;
+        UI_THEME.with(|t| t.set(theme));
+        let drawn = PAGES.iter().map(|page| {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let advanced = advanced_fold(page.categories[0]);
+            for fold in [&COLOR_FOLD, &SOUND_FOLD, &SNIP_FOLD, &KEYSTROKE_FOLD, &advanced] {
+                motion::open_fold(&ctx, fold.id());
+            }
+            state.settings_category = page.categories[0];
+            for n in 0..3 {
+                let size = Vec2::new(1280.0, 4000.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(n as f64),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| render(ui, &mut state, n as f64));
+                });
+            }
+            let shown = |title: &&str| {
+                ctx.data(|d| d.get_temp::<Vec2>(Id::new(("v1_row", *title))).is_some())
+            };
+            EVERY_SETTING.into_iter().filter(shown).collect()
+        });
+        let drawn = drawn.collect();
+        UI_THEME.with(|t| t.set(UiTheme::Rewind));
+        drawn
+    }
+
+    #[test]
+    fn no_setting_got_lost() {
+        for theme in [UiTheme::Rewind, UiTheme::RewindRefresh] {
+            let cqp = drawn_rows(theme, RateControl::Cqp);
+            let cbr = drawn_rows(theme, RateControl::Cbr);
+            for title in EVERY_SETTING {
+                let on = |page: usize| {
+                    let known = PAGES[page].rows.iter().chain(PAGES[page].advanced).any(|r| *r == title);
+                    known && (cqp[page].contains(&title) || cbr[page].contains(&title))
+                };
+                let drawn: Vec<usize> = (0..PAGES.len()).filter(|p| on(*p)).collect();
+                assert_eq!(drawn.len(), 1, "{title} is drawn on {drawn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_or_a_search_scrolls_to_its_place() {
+        let scrolled = |category: SettingsCategory, query: &str| {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut state = RewindUiState::for_tests();
+            state.settings_category = category;
+            state.settings_search = query.to_owned();
+            jump_to(&ctx, category);
+            for n in 0..8 {
+                let size = Vec2::new(1280.0, 600.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(n as f64 * 0.1),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| render(ui, &mut state, n as f64));
+                });
+            }
+            let page = &PAGES[shown_page(category, query)];
+            let scroll = Id::new(("smooth_bounce_scroll", page.title));
+            ctx.data(|d| d.get_temp::<BounceScrollState>(scroll)).map_or(-1.0, |s| s.current_y)
+        };
+        assert_eq!(scrolled(SettingsCategory::Clipping, ""), 0.0);
+        assert!(scrolled(SettingsCategory::Storage, "") > 150.0);
+        assert!(scrolled(SettingsCategory::Snipping, "") > scrolled(SettingsCategory::Storage, ""));
+        assert!(scrolled(SettingsCategory::Capture, "opacity") > 400.0);
+    }
+
+    #[test]
+    fn an_app_is_only_in_one_list() {
+        let mut games = vec!["cs2.exe".to_owned()];
+        let mut ignored = vec!["Yapfast.exe".to_owned()];
+        assert!(put_entry("yapfast.exe", &mut games, &mut ignored));
+        assert!(ignored.is_empty());
+        assert_eq!(games.len(), 2);
+        assert!(!put_entry("CS2.exe", &mut games, &mut ignored));
+        assert!(!put_entry("  ", &mut games, &mut ignored));
+    }
+}

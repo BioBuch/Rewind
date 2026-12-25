@@ -43,6 +43,20 @@ fn open_log_file(path: &PathBuf) -> (Option<File>, u64) {
     (file, size)
 }
 
+pub fn append_rotating(path: &std::path::Path, max_bytes: u64, line: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+        let old = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(path, &old);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 fn state() -> &'static Mutex<LogState> {
     LOG_STATE.get_or_init(|| {
         let dir = crate::config::AppConfig::app_data_dir();
@@ -112,4 +126,28 @@ pub fn install_panic_hook(component: &'static str) {
         error(component, &format!("PANIC at {loc}: {msg}"));
         prev(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_logs_stop_growing() {
+        let dir = std::env::temp_dir().join(format!("rewind_log_{}", std::process::id()));
+        let path = dir.join("encoder_diag.log");
+        for _ in 0..500 {
+            append_rotating(&path, 1000, "one line of forty characters in the log\n");
+        }
+        let size = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
+        assert!(size(&path) <= 1040);
+        assert!(size(&dir.join("encoder_diag.log.old")) <= 1040);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tests_never_touch_the_real_data_folder() {
+        let dir = crate::config::AppConfig::app_data_dir();
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+    }
 }

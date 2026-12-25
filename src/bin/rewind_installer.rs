@@ -1241,7 +1241,7 @@ fn remove_clips_recursive(dir: &Path) {
                 })
                 .unwrap_or(false);
             if is_clip {
-                let _ = fs::remove_file(p);
+                let _ = rewind::win_ffi::move_to_recycle_bin(&p);
             }
         }
     }

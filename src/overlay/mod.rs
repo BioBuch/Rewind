@@ -1,3 +1,4 @@
+pub mod keystrokes;
 pub mod win32_toast;
 
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -11,12 +12,16 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_QUIT};
 
 pub(crate) const WM_APP_OVERLAY_CMD: u32 = WM_APP + 42;
 
+pub const DOT_SAVED: [u8; 3] = [0x22, 0xC5, 0x5E];
+pub const DOT_RECORDING: [u8; 3] = [0xF4, 0x36, 0x30];
+pub const DOT_STOPPED: [u8; 3] = [0x99, 0x99, 0x99];
+
 #[derive(Debug, Clone)]
 pub(crate) enum OverlayCommand {
     Show {
         title: String,
         subtitle: Option<String>,
-        accent_rgb: [u8; 3],
+        dot_rgb: [u8; 3],
     },
     UpdateConfig(OverlayConfig),
 }
@@ -59,7 +64,7 @@ impl OverlayHandle {
         &self,
         title: impl Into<String>,
         subtitle: Option<String>,
-        accent_rgb: [u8; 3],
+        dot_rgb: [u8; 3],
     ) {
         let title_str = title.into();
         let mode = self
@@ -78,7 +83,7 @@ impl OverlayHandle {
                 let _ = self.tx.try_send(OverlayCommand::Show {
                     title: title_str,
                     subtitle,
-                    accent_rgb,
+                    dot_rgb,
                 });
                 self.wake_window(WM_APP_OVERLAY_CMD);
             }

@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, S
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, SelectObject, SetBkMode, SetTextColor,
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, CLEARTYPE_NATURAL_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
     TRANSPARENT,
 };
@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, KillTimer, PostQuitMessage, RegisterClassExW, SetTimer,
+    GetMessageW, GetWindowRect, KillTimer, PostQuitMessage, RegisterClassExW, SetTimer,
     SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindow, HCURSOR, HICON,
     MSG, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
@@ -36,8 +36,11 @@ const TIMER_HIDE: usize = 2;
 const FADE_IN_MS: f32 = 220.0;
 const FADE_OUT_MS: f32 = 180.0;
 const ANIM_TICK_MS: u32 = 8;
-const LOGICAL_TOAST_W: i32 = 308;
-const LOGICAL_TOAST_H: i32 = 68;
+const LOGICAL_PILL_H: i32 = 40;
+const LOGICAL_PILL_MAX_W: i32 = 380;
+const PILL_TEXT_X: f32 = 34.0;
+const PILL_GAP: f32 = 10.0;
+const PILL_END: f32 = 18.0;
 const LOGICAL_MEDAL_W: i32 = 236;
 const LOGICAL_MEDAL_H: i32 = 46;
 const LOGICAL_SHADOW_PAD: i32 = 10;
@@ -51,21 +54,15 @@ enum AnimPhase {
     FadeOut,
 }
 
-struct RaiiDib {
-    dc: HDC,
+pub(super) struct RaiiDib {
+    pub(super) dc: HDC,
     bmp: HGDIOBJ,
-    bits: *mut u8,
     w: i32,
     h: i32,
-    bar_x0: i32,
-    bar_x1: i32,
-    bar_y0: i32,
-    bar_y1: i32,
-    accent_rgb: [u8; 3],
 }
 
 impl RaiiDib {
-    fn new(w: i32, h: i32) -> Option<(Self, *mut u8)> {
+    pub(super) fn new(w: i32, h: i32) -> Option<(Self, *mut u8)> {
         unsafe {
             let dc = CreateCompatibleDC(HDC::default());
             if dc.0.is_null() {
@@ -94,46 +91,11 @@ impl RaiiDib {
                 Self {
                     dc,
                     bmp: HGDIOBJ(bmp.0),
-                    bits: ptr,
                     w,
                     h,
-                    bar_x0: 0,
-                    bar_x1: 0,
-                    bar_y0: 0,
-                    bar_y1: 0,
-                    accent_rgb: [52, 211, 153],
                 },
                 ptr,
             ))
-        }
-    }
-
-    /// Updates only the ~2px-tall countdown bar strip in-place (<2 us, zero allocations).
-    fn update_countdown_bar(&self, fraction: f32) {
-        if self.bits.is_null() || self.bar_x1 <= self.bar_x0 || self.bar_y1 <= self.bar_y0 {
-            return;
-        }
-        let f = fraction.clamp(0.0, 1.0);
-        let fill_end = self.bar_x0 + (((self.bar_x1 - self.bar_x0) as f32) * f).round() as i32;
-        let len = (self.w as usize) * (self.h as usize) * 4;
-        let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
-
-        let ar = (16.0 + (self.accent_rgb[0] as f32 - 16.0) * 0.78).round() as u8;
-        let ag = (16.0 + (self.accent_rgb[1] as f32 - 16.0) * 0.78).round() as u8;
-        let ab = (20.0 + (self.accent_rgb[2] as f32 - 20.0) * 0.78).round() as u8;
-        let active_px = [ab, ag, ar, 255];
-        let track_px = [32_u8, 28, 28, 255];
-
-        for y in self.bar_y0..self.bar_y1 {
-            let row = (y as usize) * (self.w as usize) * 4;
-            for x in self.bar_x0..self.bar_x1 {
-                let off = row + (x as usize) * 4;
-                if x < fill_end {
-                    buf[off..off + 4].copy_from_slice(&active_px);
-                } else {
-                    buf[off..off + 4].copy_from_slice(&track_px);
-                }
-            }
         }
     }
 }
@@ -158,7 +120,7 @@ struct OverlayState {
     base_rect: RECT,
     phase: AnimPhase,
     anim_start: Instant,
-    hold_start: Instant,
+    animate: bool,
     title_font: HFONT,
     sub_font: HFONT,
     last_dpi: u32,
@@ -169,13 +131,13 @@ impl OverlayState {
     fn new(config: OverlayConfig, rx: Receiver<OverlayCommand>) -> Self {
         let (title_font, sub_font) = create_toast_fonts(96);
         Self {
+            animate: config.animate_fade,
             config,
             rx,
             dib: None,
             base_rect: RECT::default(),
             phase: AnimPhase::Hidden,
             anim_start: Instant::now(),
-            hold_start: Instant::now(),
             title_font,
             sub_font,
             last_dpi: 96,
@@ -218,9 +180,9 @@ impl OverlayState {
                 OverlayCommand::Show {
                     title,
                     subtitle,
-                    accent_rgb,
+                    dot_rgb,
                 } => {
-                    self.show_toast(hwnd, &title, subtitle.as_deref(), accent_rgb);
+                    self.show_toast(hwnd, &title, subtitle.as_deref(), dot_rgb);
                 }
             }
         }
@@ -231,9 +193,11 @@ impl OverlayState {
         hwnd: HWND,
         title: &str,
         subtitle: Option<&str>,
-        accent_rgb: [u8; 3],
+        dot_rgb: [u8; 3],
     ) {
-        let (work_rect, dpi) = active_monitor_work_area_and_dpi();
+        let subtitle = subtitle.map(str::trim).filter(|s| !s.is_empty());
+        let (work_rect, dpi, over_fullscreen) = active_monitor_work_area_and_dpi();
+        self.animate = self.config.animate_fade && !over_fullscreen;
         self.ensure_fonts_for_dpi(dpi);
         let scale = dpi as f32 / 96.0;
         let pad = (LOGICAL_SHADOW_PAD as f32 * scale).round() as i32;
@@ -245,8 +209,8 @@ impl OverlayState {
             )
         } else {
             (
-                (LOGICAL_TOAST_W as f32 * scale).round() as i32,
-                (LOGICAL_TOAST_H as f32 * scale).round() as i32,
+                pill_width(scale, title, subtitle, self.title_font, self.sub_font),
+                (LOGICAL_PILL_H as f32 * scale).round() as i32,
             )
         };
         let card_rect = compute_toast_rect(work_rect, card_w, card_h, margin, self.config.position);
@@ -260,14 +224,14 @@ impl OverlayState {
         let new_dib = if self.config.medal_style {
             render_medal_pill_dib(card_w, card_h, pad, scale, title, self.title_font)
         } else {
-            render_toast_dib(
+            render_pill_dib(
                 card_w,
                 card_h,
                 pad,
                 scale,
                 title,
                 subtitle,
-                accent_rgb,
+                dot_rgb,
                 self.title_font,
                 self.sub_font,
             )
@@ -282,7 +246,7 @@ impl OverlayState {
             let _ = KillTimer(hwnd, TIMER_HIDE);
         }
 
-        if self.config.animate_fade {
+        if self.animate {
             self.phase = AnimPhase::FadeIn;
             self.anim_start = Instant::now();
             self.timer_1ms = Some(TimerPeriodGuard::acquire_1ms());
@@ -293,7 +257,6 @@ impl OverlayState {
             }
         } else {
             self.phase = AnimPhase::Hold;
-            self.hold_start = Instant::now();
             self.timer_1ms = None;
             self.push_layered_frame(hwnd, 1.0, 1.0);
             unsafe {
@@ -308,10 +271,7 @@ impl OverlayState {
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_HIDE);
             }
-            if self.config.animate_fade {
-                if let Some(dib) = &self.dib {
-                    dib.update_countdown_bar(0.0);
-                }
+            if self.animate {
                 self.phase = AnimPhase::FadeOut;
                 self.anim_start = Instant::now();
                 self.timer_1ms = Some(TimerPeriodGuard::acquire_1ms());
@@ -334,24 +294,12 @@ impl OverlayState {
                     self.push_layered_frame(hwnd, alpha_ease, slide_ease);
                     if t >= 1.0 {
                         self.phase = AnimPhase::Hold;
-                        self.hold_start = Instant::now();
                         self.timer_1ms = None;
                         unsafe {
                             let _ = KillTimer(hwnd, TIMER_ANIM);
                             let _ = SetTimer(hwnd, TIMER_HIDE, self.config.duration_ms, None);
-                            if !self.config.medal_style {
-                                let _ = SetTimer(hwnd, TIMER_ANIM, 33, None);
-                            }
                         }
                     }
-                }
-                AnimPhase::Hold => {
-                    if let Some(dib) = &self.dib {
-                        let elapsed = self.hold_start.elapsed().as_secs_f32() * 1000.0;
-                        let rem = 1.0 - (elapsed / (self.config.duration_ms as f32).max(1.0));
-                        dib.update_countdown_bar(rem);
-                    }
-                    self.push_layered_frame(hwnd, 1.0, 1.0);
                 }
                 AnimPhase::FadeOut => {
                     let elapsed_ms = self.anim_start.elapsed().as_secs_f32() * 1000.0;
@@ -362,7 +310,7 @@ impl OverlayState {
                         self.hide_now(hwnd);
                     }
                 }
-                AnimPhase::Hidden => unsafe {
+                AnimPhase::Hold | AnimPhase::Hidden => unsafe {
                     self.timer_1ms = None;
                     let _ = KillTimer(hwnd, TIMER_ANIM);
                 },
@@ -487,8 +435,8 @@ pub(crate) fn run_overlay_thread(
             WS_POPUP,
             0,
             0,
-            LOGICAL_TOAST_W,
-            LOGICAL_TOAST_H,
+            LOGICAL_PILL_MAX_W,
+            LOGICAL_PILL_H,
             None,
             None,
             hinst,
@@ -593,7 +541,7 @@ pub fn compute_toast_rect(
     }
 }
 
-fn active_monitor_work_area_and_dpi() -> (RECT, u32) {
+fn active_monitor_work_area_and_dpi() -> (RECT, u32, bool) {
     unsafe {
         let fg = GetForegroundWindow();
         let hmon = if !fg.0.is_null() {
@@ -605,7 +553,10 @@ fn active_monitor_work_area_and_dpi() -> (RECT, u32) {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
+        let mut over_fullscreen = false;
         let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let mut window = RECT::default();
+            over_fullscreen = GetWindowRect(fg, &mut window).is_ok() && window == mi.rcMonitor;
             mi.rcWork
         } else {
             RECT {
@@ -616,7 +567,7 @@ fn active_monitor_work_area_and_dpi() -> (RECT, u32) {
             }
         };
         let dpi = query_monitor_dpi(hmon);
-        (work, dpi)
+        (work, dpi, over_fullscreen)
     }
 }
 
@@ -643,7 +594,7 @@ fn query_monitor_dpi(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> u32 {
 fn create_toast_fonts(dpi: u32) -> (HFONT, HFONT) {
     let scale = dpi as f32 / 96.0;
     let title_h = -((13.5 * scale).round() as i32);
-    let sub_h = -((12.0 * scale).round() as i32);
+    let sub_h = -((13.0 * scale).round() as i32);
     let face = to_wide_null("Segoe UI");
     unsafe {
         let tf = CreateFontW(
@@ -658,7 +609,7 @@ fn create_toast_fonts(dpi: u32) -> (HFONT, HFONT) {
             0,
             0,
             0,
-            ANTIALIASED_QUALITY.0 as u32,
+            CLEARTYPE_NATURAL_QUALITY,
             0,
             PCWSTR(face.as_ptr()),
         );
@@ -674,7 +625,7 @@ fn create_toast_fonts(dpi: u32) -> (HFONT, HFONT) {
             0,
             0,
             0,
-            ANTIALIASED_QUALITY.0 as u32,
+            CLEARTYPE_NATURAL_QUALITY,
             0,
             PCWSTR(face.as_ptr()),
         );
@@ -682,150 +633,94 @@ fn create_toast_fonts(dpi: u32) -> (HFONT, HFONT) {
     }
 }
 
-/// Renders an SDF anti-aliased premultiplied-alpha rounded toast DIB with soft drop shadow,
-/// top-edge glass rim, left accent icon badge + checkmark, slim bottom accent bar, and Segoe UI text.
+fn text_width(font: HFONT, text: &str) -> i32 {
+    let mut wide = to_wide_null(text);
+    let len = wide.len().saturating_sub(1);
+    let mut r = RECT::default();
+    unsafe {
+        let dc = CreateCompatibleDC(HDC::default());
+        if dc.0.is_null() {
+            return 0;
+        }
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        let _ = DrawTextW(dc, &mut wide[..len], &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        let _ = SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+    }
+    r.right
+}
+
+fn pill_width(
+    scale: f32,
+    title: &str,
+    subtitle: Option<&str>,
+    title_font: HFONT,
+    sub_font: HFONT,
+) -> i32 {
+    let px = |v: f32| (v * scale).round() as i32;
+    let sub = subtitle.map_or(0, |s| px(PILL_GAP) + text_width(sub_font, s));
+    (px(PILL_TEXT_X) + text_width(title_font, title) + sub + px(PILL_END))
+        .min(px(LOGICAL_PILL_MAX_W as f32))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_toast_dib(
+fn render_pill_dib(
     card_w: i32,
     card_h: i32,
     pad: i32,
     scale: f32,
     title: &str,
     subtitle: Option<&str>,
-    accent_rgb: [u8; 3],
+    dot_rgb: [u8; 3],
     title_font: HFONT,
     sub_font: HFONT,
 ) -> Option<RaiiDib> {
     let w = card_w + pad * 2;
     let h = card_h + pad * 2;
-    let (mut dib, bits) = RaiiDib::new(w, h)?;
+    let (dib, bits) = RaiiDib::new(w, h)?;
     if bits.is_null() {
         return None;
     }
-    let bar_inset = (14.0 * scale).round() as i32;
-    let bar_y0 = pad + card_h - (4.5 * scale).round() as i32;
-    let bar_y1 = (bar_y0 + (2.0 * scale).round().max(2.0) as i32).min(pad + card_h - 2);
-    dib.bar_x0 = pad + bar_inset;
-    dib.bar_x1 = pad + card_w - bar_inset;
-    dib.bar_y0 = bar_y0;
-    dib.bar_y1 = bar_y1;
-    dib.accent_rgb = accent_rgb;
-
     let len = (w as usize) * (h as usize) * 4;
     let buf = unsafe { std::slice::from_raw_parts_mut(bits, len) };
 
-    let radius = 14.0 * scale;
     let half_cw = card_w as f32 * 0.5;
     let half_ch = card_h as f32 * 0.5;
     let card_cx = pad as f32 + half_cw;
     let card_cy = pad as f32 + half_ch;
-    let border_w = 1.0 * scale;
     let shadow_falloff = (3.8 * scale).max(1.0);
-
-    // Left 30x30 rounded icon badge
-    let badge_cx = pad as f32 + 29.0 * scale;
-    let badge_cy = card_cy;
-    let badge_half = 15.0 * scale;
-    let badge_rad = 8.0 * scale;
-    let glow_falloff = (14.0 * scale).max(1.0);
-
-    // Checkmark vertices relative to badge center
-    let ck_a = (badge_cx - 5.2 * scale, badge_cy + 0.3 * scale);
-    let ck_b = (badge_cx - 1.2 * scale, badge_cy + 4.3 * scale);
-    let ck_c = (badge_cx + 5.8 * scale, badge_cy - 3.7 * scale);
-    let ck_r = (1.35 * scale).max(1.0);
-
-    // Slim bottom accent line
-    let bar_half_w = half_cw - 14.0 * scale;
-    let bar_half_h = 1.0 * scale;
-    let bar_cy = pad as f32 + card_h as f32 - 3.5 * scale;
+    let dot_x = pad as f32 + 20.0 * scale;
 
     for y in 0..h {
         let fy = y as f32 + 0.5;
-        let py = fy - card_cy;
-        let y_grad = ((fy - pad as f32) / card_h as f32).clamp(0.0, 1.0);
-        let top_rim = (1.0 - ((fy - pad as f32 - 1.0).abs() / (1.3 * scale))).clamp(0.0, 1.0);
-
         for x in 0..w {
             let fx = x as f32 + 0.5;
-            let px = fx - card_cx;
-            let dist = sd_rounded_box(px, py, half_cw - 0.5, half_ch - 0.5, radius);
+            let dist = sd_rounded_box(
+                fx - card_cx,
+                fy - card_cy,
+                half_cw - 0.5,
+                half_ch - 0.5,
+                half_ch - 0.5,
+            );
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
-
             if cov <= 0.001 {
-                if dist > 0.0 && dist < pad as f32 {
-                    let s_cov = (0.40 * (-dist / shadow_falloff).exp()
-                        * (1.0 - (dist / pad as f32).powi(2)))
-                    .clamp(0.0, 1.0);
-                    buf[off..off + 4].copy_from_slice(&[0, 0, 0, (s_cov * 255.0).round() as u8]);
-                } else {
-                    buf[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                if dist < pad as f32 {
+                    let shade = 0.40
+                        * (-dist / shadow_falloff).exp()
+                        * (1.0 - (dist / pad as f32).powi(2));
+                    buf[off + 3] = (shade.clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
                 continue;
             }
-
-            // Vertical dark gradient (#1A1A20 -> #101014) + inner border (#2E2E35)
-            let base_r = lerp(26.0, 16.0, y_grad);
-            let base_g = lerp(26.0, 16.0, y_grad);
-            let base_b = lerp(32.0, 20.0, y_grad);
-            let is_border = ((dist + border_w).max(0.0) / border_w).clamp(0.0, 1.0);
-            let mut r = lerp(base_r, 46.0, is_border);
-            let mut g = lerp(base_g, 46.0, is_border);
-            let mut b = lerp(base_b, 53.0, is_border);
-
-            // Crisp top-edge glass highlight
-            if top_rim > 0.0 && is_border < 0.5 {
-                let rim_a = top_rim * 0.10;
-                r = lerp(r, 255.0, rim_a);
-                g = lerp(g, 255.0, rim_a);
-                b = lerp(b, 255.0, rim_a);
+            let edge = ((dist + scale) / scale).clamp(0.0, 1.0);
+            let dot = ((fx - dot_x).powi(2) + (fy - card_cy).powi(2)).sqrt();
+            let dot_cov = (0.5 - (dot - 4.0 * scale)).clamp(0.0, 1.0);
+            for (i, channel) in dot_rgb.iter().rev().enumerate() {
+                let v = lerp(lerp(20.0, 38.0, edge), *channel as f32, dot_cov);
+                buf[off + i] = (v * cov).round() as u8;
             }
-
-            // Soft radial accent glow behind left icon badge
-            let g_dist = ((fx - badge_cx).powi(2) + (fy - badge_cy).powi(2)).sqrt();
-            let glow_a = (0.14 * (-g_dist / glow_falloff).exp()).clamp(0.0, 0.14);
-            if glow_a > 0.002 {
-                r = lerp(r, accent_rgb[0] as f32, glow_a);
-                g = lerp(g, accent_rgb[1] as f32, glow_a);
-                b = lerp(b, accent_rgb[2] as f32, glow_a);
-            }
-
-            // Rounded 30x30 left accent badge
-            let b_dist = sd_rounded_box(fx - badge_cx, fy - badge_cy, badge_half, badge_half, badge_rad);
-            let b_cov = (0.5 - b_dist).clamp(0.0, 1.0);
-            if b_cov > 0.0 {
-                let b_border = ((b_dist + border_w).max(0.0) / border_w).clamp(0.0, 1.0);
-                let fill_a = lerp(0.18, 0.55, b_border) * b_cov;
-                r = lerp(r, accent_rgb[0] as f32, fill_a);
-                g = lerp(g, accent_rgb[1] as f32, fill_a);
-                b = lerp(b, accent_rgb[2] as f32, fill_a);
-
-                let d1 = sd_segment((fx, fy), ck_a, ck_b);
-                let d2 = sd_segment((fx, fy), ck_b, ck_c);
-                let ck_cov = (0.5 - (d1.min(d2) - ck_r)).clamp(0.0, 1.0);
-                if ck_cov > 0.0 {
-                    r = lerp(r, accent_rgb[0] as f32, ck_cov);
-                    g = lerp(g, accent_rgb[1] as f32, ck_cov);
-                    b = lerp(b, accent_rgb[2] as f32, ck_cov);
-                }
-            }
-
-            // Slim bottom accent line
-            let line_dist = sd_rounded_box(px, fy - bar_cy, bar_half_w, bar_half_h, bar_half_h);
-            let line_cov = (0.5 - line_dist).clamp(0.0, 1.0);
-            if line_cov > 0.0 {
-                let la = line_cov * 0.72;
-                r = lerp(r, accent_rgb[0] as f32, la);
-                g = lerp(g, accent_rgb[1] as f32, la);
-                b = lerp(b, accent_rgb[2] as f32, la);
-            }
-
-            let a_u8 = (cov * 255.0).round() as u8;
-            buf[off] = (b * cov).round() as u8;
-            buf[off + 1] = (g * cov).round() as u8;
-            buf[off + 2] = (r * cov).round() as u8;
-            buf[off + 3] = a_u8;
+            buf[off + 3] = (cov * 255.0).round() as u8;
         }
     }
 
@@ -833,87 +728,63 @@ fn render_toast_dib(
         if !text_bits.is_null() {
             let tbuf = unsafe { std::slice::from_raw_parts_mut(text_bits, len) };
             tbuf.fill(0);
-
-            let text_left = pad + (54.0 * scale).round() as i32;
-            let text_right = pad + card_w - (16.0 * scale).round() as i32;
-            let split_y = pad + (34.0 * scale).round() as i32;
+            let px = |v: f32| (v * scale).round() as i32;
+            let left = pad + px(PILL_TEXT_X);
+            let end = pad + card_w - px(PILL_END);
+            let title_end = (left + text_width(title_font, title)).min(end);
+            let sub_left = title_end + px(PILL_GAP);
             unsafe {
                 let _ = SetBkMode(text_dib.dc, TRANSPARENT);
                 let _ = SetTextColor(text_dib.dc, COLORREF(0x00FFFFFF));
-
-                let old_f = SelectObject(text_dib.dc, HGDIOBJ(title_font.0));
-                if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
-                    let mut tr = RECT {
-                        left: text_left,
-                        top: pad + (11.0 * scale).round() as i32,
-                        right: text_right,
-                        bottom: split_y,
-                    };
-                    let mut tw = to_wide_null(title);
-                    let tlen = tw.len().saturating_sub(1);
-                    let _ = DrawTextW(
-                        text_dib.dc,
-                        &mut tw[..tlen],
-                        &mut tr,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-
-                    let _ = SelectObject(text_dib.dc, HGDIOBJ(sub_font.0));
-                    let mut sr = RECT {
-                        left: text_left,
-                        top: split_y,
-                        right: text_right,
-                        bottom: pad + (54.0 * scale).round() as i32,
-                    };
-                    let mut sw = to_wide_null(sub);
-                    let slen = sw.len().saturating_sub(1);
-                    let _ = DrawTextW(
-                        text_dib.dc,
-                        &mut sw[..slen],
-                        &mut sr,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    let _ = SelectObject(text_dib.dc, old_f);
-
-                    composite_text_mask(buf, tbuf, w, h, split_y);
-                } else {
-                    let mut tr = RECT {
-                        left: text_left,
+                let line = |font: HFONT, text: &str, left: i32, right: i32| {
+                    if right <= left {
+                        return;
+                    }
+                    let old = SelectObject(text_dib.dc, HGDIOBJ(font.0));
+                    let mut wide = to_wide_null(text);
+                    let len = wide.len().saturating_sub(1);
+                    let mut r = RECT {
+                        left,
                         top: pad,
-                        right: text_right,
+                        right,
                         bottom: pad + card_h,
                     };
-                    let mut tw = to_wide_null(title);
-                    let tlen = tw.len().saturating_sub(1);
                     let _ = DrawTextW(
                         text_dib.dc,
-                        &mut tw[..tlen],
-                        &mut tr,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        &mut wide[..len],
+                        &mut r,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
-                    let _ = SelectObject(text_dib.dc, old_f);
-
-                    composite_text_mask(buf, tbuf, w, h, pad + card_h);
+                    let _ = SelectObject(text_dib.dc, old);
+                };
+                line(title_font, title, left, title_end);
+                if let Some(sub) = subtitle {
+                    line(sub_font, sub, sub_left, end);
                 }
             }
+            composite_text_mask(buf, tbuf, w, h, sub_left, [255.0; 3]);
         }
     }
-
-    dib.update_countdown_bar(1.0);
     Some(dib)
 }
 
-fn composite_text_mask(card_bgra: &mut [u8], mask_bgra: &[u8], w: i32, h: i32, split_y: i32) {
+fn composite_text_mask(
+    card_bgra: &mut [u8],
+    mask_bgra: &[u8],
+    w: i32,
+    h: i32,
+    split_x: i32,
+    title_rgb: [f32; 3],
+) {
     let w_us = w as usize;
     for y in 0..h {
-        let is_title = y < split_y;
-        let (tr, tg, tb) = if is_title {
-            (244.0_f32, 244.0_f32, 246.0_f32) // #F4F4F6
-        } else {
-            (161.0_f32, 161.0_f32, 170.0_f32) // #A1A1AA
-        };
         let row_off = (y as usize) * w_us * 4;
         for x in 0..w_us {
+            let [tr, tg, tb] = if (x as i32) < split_x {
+                title_rgb
+            } else {
+                [153.0; 3]
+            };
             let off = row_off + x * 4;
             let cov = mask_bgra[off + 1] as f32 / 255.0;
             if cov <= 0.005 {
@@ -1070,7 +941,7 @@ fn render_medal_pill_dib(
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
                 let _ = SelectObject(text_dib.dc, old_f);
-                composite_text_mask(buf, tbuf, w, h, pad + card_h);
+                composite_text_mask(buf, tbuf, w, h, w, [244.0, 244.0, 246.0]);
             }
         }
     }
@@ -1106,6 +977,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Gdi::GetPixel;
 
     #[test]
     fn corner_positioning_respects_work_area_and_margin() {
@@ -1123,28 +995,36 @@ mod tests {
     }
 
     #[test]
-    fn sdf_premultiplied_dib_renders_50_rapid_cycles_without_failure() {
+    fn pill_fits_its_text_and_shows_the_dot() {
         let (tf, sf) = create_toast_fonts(96);
-        for i in 0..50 {
-            let dib = render_toast_dib(
-                308,
-                68,
-                10,
-                1.0,
-                "Clip Saved",
-                Some(&format!("30s · 18.{i} MB")),
-                [52, 211, 153],
-                tf,
-                sf,
-            )
-            .expect("render_toast_dib");
-            assert_eq!((dib.w, dib.h), (328, 88));
-            dib.update_countdown_bar(0.5);
+        let short = pill_width(1.0, "Bookmark Added", None, tf, sf);
+        let saved = pill_width(1.0, "Clip Saved", Some("30s · 18.4 MB"), tf, sf);
+        let long = "A very long game name ".repeat(12);
+        let capped = pill_width(1.0, "Recording Started", Some(&long), tf, sf);
+        assert!(short < saved && saved < capped, "{short} {saved} {capped}");
+        assert_eq!(capped, LOGICAL_PILL_MAX_W);
+
+        for (w, sub) in [(saved, "30s · 18.4 MB"), (capped, long.as_str())] {
+            let dot = crate::overlay::DOT_SAVED;
+            let dib = render_pill_dib(w, 40, 10, 1.0, "Clip Saved", Some(sub), dot, tf, sf)
+                .expect("render_pill_dib");
+            assert_eq!((dib.w, dib.h), (w + 20, 60));
+            let at = |x: i32, y: i32| pixel(&dib, x, y);
+            assert_eq!(at(30, 30), dot);
+            assert_eq!(at(10 + w / 2, 14), [20; 3]);
+            assert_eq!(at(0, 0), [0; 3]);
+            let end_is_clear = (16..44).all(|y| at(10 + w - 14, y) == at(10 + w - 14, 30));
+            assert!(end_is_clear, "text runs into the end of the pill");
         }
         unsafe {
             let _ = DeleteObject(HGDIOBJ(tf.0));
             let _ = DeleteObject(HGDIOBJ(sf.0));
         }
+    }
+
+    fn pixel(dib: &RaiiDib, x: i32, y: i32) -> [u8; 3] {
+        let c = unsafe { GetPixel(dib.dc, x, y) }.0;
+        [c as u8, (c >> 8) as u8, (c >> 16) as u8]
     }
 
     #[test]

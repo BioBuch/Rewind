@@ -36,6 +36,17 @@ const SHERPA_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/d
 const SHERPA_MODEL_SHA256: &str = "68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6";
 const SHERPA_RUNTIME_DIR: &str = "sherpa-onnx-v2.0.3-win-x64-shared-MT-MinSizeRel-no-tts";
 const SHERPA_MODEL_DIR: &str = "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20";
+const OLD_SHERPA_MODEL_DIR: &str = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile";
+const MODEL_ENCODER: &str = "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx";
+const MODEL_DECODER: &str = "decoder-epoch-13-avg-2-chunk-16-left-64.onnx";
+const MODEL_JOINER: &str = "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx";
+const MODEL_FILES: [&str; 5] = [
+    MODEL_ENCODER,
+    MODEL_DECODER,
+    MODEL_JOINER,
+    "tokens.txt",
+    "en.phone",
+];
 
 pub fn normalize_phrase(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -77,7 +88,7 @@ fn build_phrase_aliases(lang: AppLanguage) -> Vec<String> {
     out
 }
 
-pub fn build_kws_keywords_buf_for_lang(_en_phone_txt: &str, lang: AppLanguage) -> String {
+pub fn build_kws_keywords_buf_for_lang(lang: AppLanguage) -> String {
     let mut lines = vec![
         "R IY1 W AY0 N D K L IH1 P DH AE1 T @rewind_clip_that",
         "R IY0 W AY1 N D K L IH1 P DH AE1 T @rewind_clip_that",
@@ -508,17 +519,27 @@ fn kws_paths() -> (PathBuf, PathBuf) {
 }
 
 fn model_files_ready(model_dir: &Path) -> bool {
-    model_dir
-        .join("encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
-        .is_file()
-        && model_dir
-            .join("decoder-epoch-13-avg-2-chunk-16-left-64.onnx")
-            .is_file()
-        && model_dir
-            .join("joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
-            .is_file()
-        && model_dir.join("tokens.txt").is_file()
-        && model_dir.join("en.phone").is_file()
+    MODEL_FILES.iter().all(|name| model_dir.join(name).is_file())
+}
+
+fn remove_unused_kws_files(kws_root: &Path) {
+    let runtime = kws_root.join(SHERPA_RUNTIME_DIR);
+    let model = kws_root.join(SHERPA_MODEL_DIR);
+    for archive in ["runtime.tar.bz2", "model.tar.bz2"] {
+        let _ = std::fs::remove_file(kws_root.join(archive));
+    }
+    let _ = std::fs::remove_dir_all(kws_root.join(OLD_SHERPA_MODEL_DIR));
+    let _ = std::fs::remove_dir_all(model.join("test_wavs"));
+    if runtime.join("lib").join("sherpa-onnx-c-api.dll").is_file() {
+        let _ = std::fs::remove_dir_all(runtime.join("bin"));
+    }
+    for entry in std::fs::read_dir(&model).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".onnx") && !MODEL_FILES.contains(&&*name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn archive_paths_are_safe(tar_path: &Path) -> bool {
@@ -650,14 +671,15 @@ fn ensure_sherpa_kws_assets(
     status: &Arc<Mutex<Option<String>>>,
 ) -> Option<(PathBuf, PathBuf)> {
     let (dll, model_dir) = kws_paths();
+    let kws_root = AppConfig::app_data_dir().join("kws");
     if dll.is_file() && model_files_ready(&model_dir) {
+        remove_unused_kws_files(&kws_root);
         return Some((dll, model_dir));
     }
     if stop.load(Ordering::Acquire) {
         return None;
     }
 
-    let kws_root = AppConfig::app_data_dir().join("kws");
     let _ = std::fs::create_dir_all(&kws_root);
     set_status(status, "Downloading neural speech model (~40 MB)...");
 
@@ -690,6 +712,7 @@ fn ensure_sherpa_kws_assets(
     }
 
     if dll.is_file() && model_files_ready(&model_dir) {
+        remove_unused_kws_files(&kws_root);
         Some((dll, model_dir))
     } else {
         None
@@ -726,11 +749,16 @@ fn run_voice_worker(
     }
 }
 
+const LOUD_ENOUGH_FOR_SPEECH: f32 = 0.002;
+const PRE_ROLL_SAMPLES: usize = 8000;
+
 struct VoiceFrontEnd {
     prev_x: f32,
     prev_y: f32,
     noise_floor: f32,
     agc_env: f32,
+    noise_peak: f32,
+    recent_loud: u16,
 }
 
 impl VoiceFrontEnd {
@@ -740,14 +768,13 @@ impl VoiceFrontEnd {
             prev_y: 0.0,
             noise_floor: 0.0005,
             agc_env: 0.05,
+            noise_peak: 0.0005,
+            recent_loud: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.prev_x = 0.0;
-        self.prev_y = 0.0;
-        self.noise_floor = 0.0005;
-        self.agc_env = 0.05;
+        *self = Self::new();
     }
 
     fn process_chunk(&mut self, samples: &mut [f32]) -> (bool, f32) {
@@ -775,7 +802,11 @@ impl VoiceFrontEnd {
             }
         }
         let gain = (0.14 / self.agc_env.max(0.004)).clamp(1.0, 14.0);
-        (active, gain)
+        self.noise_peak *= if rms > self.noise_peak { 1.03 } else { 0.9997 };
+        self.noise_peak = self.noise_peak.clamp(0.0001, LOUD_ENOUGH_FOR_SPEECH);
+        let loud = active && rms >= (self.noise_peak * 1.25).min(LOUD_ENOUGH_FOR_SPEECH);
+        self.recent_loud = ((self.recent_loud << 1) | u16::from(loud)) & 0x3FF;
+        (self.recent_loud.count_ones() >= 3, gain)
     }
 }
 
@@ -804,11 +835,7 @@ fn run_sherpa_kws_loop(
     status: &Arc<Mutex<Option<String>>>,
     on_trigger: &Arc<dyn Fn() + Send + Sync>,
 ) -> bool {
-    let Ok(en_phone_txt) = std::fs::read_to_string(model_dir.join("en.phone")) else {
-        crate::log::warn("voice_trigger", "en.phone missing in KWS model dir");
-        return false;
-    };
-    let kw_buf_str = build_kws_keywords_buf_for_lang(&en_phone_txt, language);
+    let kw_buf_str = build_kws_keywords_buf_for_lang(language);
     if kw_buf_str.is_empty() {
         return false;
     }
@@ -823,21 +850,21 @@ fn run_sherpa_kws_loop(
 
     let enc = CString::new(
         model_dir
-            .join("encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
+            .join(MODEL_ENCODER)
             .to_string_lossy()
             .as_ref(),
     )
     .ok();
     let dec = CString::new(
         model_dir
-            .join("decoder-epoch-13-avg-2-chunk-16-left-64.onnx")
+            .join(MODEL_DECODER)
             .to_string_lossy()
             .as_ref(),
     )
     .ok();
     let joi = CString::new(
         model_dir
-            .join("joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
+            .join(MODEL_JOINER)
             .to_string_lossy()
             .as_ref(),
     )
@@ -936,7 +963,7 @@ fn run_sherpa_kws_loop(
     let mut frontend = VoiceFrontEnd::new();
     let mut mono_16k: Vec<f32> = Vec::with_capacity(2048);
     let mut gained_buf: Vec<f32> = Vec::with_capacity(4096);
-    let mut pre_roll: Vec<f32> = Vec::with_capacity(4800);
+    let mut pre_roll: Vec<f32> = Vec::with_capacity(PRE_ROLL_SAMPLES);
     let mut decim_acc = 0.0_f32;
     let mut decim_cnt = 0_usize;
     let mut hangover_chunks = 0_u32;
@@ -1050,8 +1077,8 @@ fn run_sherpa_kws_loop(
                 }
             } else if !mono_16k.is_empty() {
                 pre_roll.extend_from_slice(&mono_16k);
-                if pre_roll.len() > 4800 {
-                    let drop_n = pre_roll.len() - 4800;
+                if pre_roll.len() > PRE_ROLL_SAMPLES {
+                    let drop_n = pre_roll.len() - PRE_ROLL_SAMPLES;
                     pre_roll.drain(..drop_n);
                 }
             }
@@ -1311,6 +1338,9 @@ mod tests {
             let s = (i as f32 * 0.25).sin() * 0.02 + 0.02;
             speech.push(s);
         }
+        for _ in 0..2 {
+            let _ = fe.process_chunk(&mut speech.clone());
+        }
         let (active_sp, gain) = fe.process_chunk(&mut speech);
         assert!(active_sp, "quiet 0.02 speech must trigger VAD");
         assert!(gain > 2.0 && gain <= 14.0, "AGC should boost quiet speech, got {gain}");
@@ -1318,11 +1348,70 @@ mod tests {
 
     #[test]
     fn kws_keywords_include_accent_variants_and_gate_accepts() {
-        let buf = build_kws_keywords_buf_for_lang("", AppLanguage::English);
+        let buf = build_kws_keywords_buf_for_lang(AppLanguage::English);
         assert!(buf.contains("K L IY1 P DH AE1 T @rewind_clip_that"));
         assert!(buf.contains("K L IH1 P DH AA1 T @rewind_clip_that"));
         assert!(buf.contains("K L IH1 P DH AE1 @rewind_clip_that"));
         let mut gate = VoiceTriggerGate::new_for_lang(AppLanguage::English);
         assert!(gate.should_fire("rewind_clip_that", 1, Instant::now()));
+    }
+
+    fn feed_level(frontend: &mut VoiceFrontEnd, rms: f32) -> bool {
+        let mut chunk: Vec<f32> = (0..320).map(|i| if i % 4 < 2 { rms } else { -rms }).collect();
+        frontend.process_chunk(&mut chunk).0
+    }
+
+    #[test]
+    fn room_hiss_does_not_wake_the_speech_model() {
+        let mut frontend = VoiceFrontEnd::new();
+        let opened = (0..3000)
+            .filter(|i| feed_level(&mut frontend, if i % 12 == 0 { 0.0017 } else { 0.0005 }))
+            .count();
+        assert_eq!(opened, 0);
+        assert!((0..10).any(|_| feed_level(&mut frontend, 0.004)));
+    }
+
+    #[test]
+    fn quiet_microphones_still_wake_the_speech_model() {
+        let mut frontend = VoiceFrontEnd::new();
+        for _ in 0..250 {
+            feed_level(&mut frontend, 0.0001);
+        }
+        assert!((0..10).any(|_| feed_level(&mut frontend, 0.001)));
+    }
+
+    #[test]
+    fn unused_voice_files_are_removed_and_used_ones_kept() {
+        let root = std::env::temp_dir().join(format!("rewind_kws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let model = root.join(SHERPA_MODEL_DIR);
+        let runtime = root.join(SHERPA_RUNTIME_DIR);
+        let old_model = root.join(OLD_SHERPA_MODEL_DIR);
+        let used: Vec<_> = MODEL_FILES
+            .iter()
+            .map(|n| model.join(n))
+            .chain(["sherpa-onnx-c-api.dll", "onnxruntime.dll"].map(|n| runtime.join("lib").join(n)))
+            .chain([root.join("my notes.txt")])
+            .collect();
+        let unused = [
+            root.join("model.tar.bz2"),
+            root.join("runtime.tar.bz2"),
+            old_model.join("tokens.txt"),
+            runtime.join("bin").join("onnxruntime.dll"),
+            model.join("encoder-epoch-13-avg-2-chunk-8-left-64.onnx"),
+            model.join("test_wavs").join("en_0.wav"),
+        ];
+        for path in used.iter().chain(&unused) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        remove_unused_kws_files(&root);
+        for path in &used {
+            assert!(path.exists(), "{} is needed", path.display());
+        }
+        for path in &unused {
+            assert!(!path.exists(), "{} is not used", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

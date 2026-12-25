@@ -2458,6 +2458,7 @@ enum PlayerCmd {
     SetScrubbing(bool),
     SetZeroCopy(bool),
     SetTrackVolumes(Vec<(usize, f32)>),
+    SetSpeed(f32),
     SetEditState {
         muted_tracks: Vec<usize>,
         audio_mute_ranges: Vec<(usize, f32, f32)>,
@@ -2482,6 +2483,7 @@ struct PlayerShared {
     preload_ready: bool,
     preload_progress: f32,
     audio_tracks: Vec<AudioTrackInfo>,
+    audio_pending: bool,
 }
 
 struct FramePoolInner {
@@ -2596,6 +2598,7 @@ pub struct VideoDecoder {
     seek_seq: Arc<AtomicU64>,
     last_playing: AtomicBool,
     last_gain_bits: AtomicU32,
+    last_speed_bits: AtomicU32,
     pool: FrameBufferPool,
     worker: Option<JoinHandle<()>>,
 }
@@ -2632,6 +2635,7 @@ impl VideoDecoder {
             preload_ready: false,
             preload_progress: 0.0,
             audio_tracks: Vec::new(),
+            audio_pending: false,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let gl_warmed = Arc::new(AtomicBool::new(false));
@@ -2672,6 +2676,7 @@ impl VideoDecoder {
             seek_seq,
             last_playing: AtomicBool::new(true),
             last_gain_bits: AtomicU32::new(0.85_f32.to_bits()),
+            last_speed_bits: AtomicU32::new(1.0_f32.to_bits()),
             pool,
             worker: Some(worker),
         })
@@ -2713,6 +2718,13 @@ impl VideoDecoder {
         let prev = f32::from_bits(self.last_gain_bits.swap(clamped.to_bits(), Ordering::AcqRel));
         if (prev - clamped).abs() > 0.0005 {
             let _ = self.cmd_tx.send(PlayerCmd::SetGain(clamped));
+        }
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        let speed = crate::stretch::clip_speed(speed);
+        if self.last_speed_bits.swap(speed.to_bits(), Ordering::AcqRel) != speed.to_bits() {
+            let _ = self.cmd_tx.send(PlayerCmd::SetSpeed(speed));
         }
     }
 
@@ -2762,6 +2774,10 @@ impl VideoDecoder {
             .lock()
             .map(|g| g.audio_tracks.clone())
             .unwrap_or_default()
+    }
+
+    pub fn audio_pending(&self) -> bool {
+        self.shared.lock().is_ok_and(|g| g.audio_pending)
     }
 
     pub fn preload_progress(&self) -> (bool, f32) {
@@ -2929,6 +2945,7 @@ fn run_player_worker(
     initial_zero_copy: bool,
 ) {
     const AUDIO_STAGE1_SECS: f32 = 10.0;
+    const CARD_PICTURES_PER_SEC: f32 = 125.0;
     let audio_path = path.clone();
     let audio_cancel = cancel.clone();
     let (stage1_tx, stage1_rx) =
@@ -3004,9 +3021,13 @@ fn run_player_worker(
         g.native_dims = (video.width, video.height);
     }
 
+    let mut spare: Option<HwVideoReader> = None;
+    let mut spare_tried = false;
     let mut playing = true;
     let mut scrubbing = false;
     let mut audio_gain = 0.85_f32;
+    let mut speed = 1.0_f32;
+    let mut stretcher: Option<crate::stretch::Stretcher> = None;
     let mut pending_seek: Option<f32> = None;
     let mut muted_tracks: Vec<usize> = Vec::new();
     let mut track_volumes: Vec<(usize, f32)> = Vec::new();
@@ -3027,6 +3048,7 @@ fn run_player_worker(
             PlayerCmd::SetScrubbing(s) => scrubbing = s,
             PlayerCmd::SetZeroCopy(zc) => video.zero_copy = zc,
             PlayerCmd::SetTrackVolumes(tv) => track_volumes = tv,
+            PlayerCmd::SetSpeed(s) => speed = s,
             PlayerCmd::SetEditState {
                 muted_tracks: mt,
                 audio_mute_ranges: amr,
@@ -3081,6 +3103,7 @@ fn run_player_worker(
                 PlayerCmd::SetScrubbing(s) => scrubbing = s,
                 PlayerCmd::SetZeroCopy(zc) => video.zero_copy = zc,
                 PlayerCmd::SetTrackVolumes(tv) => track_volumes = tv,
+                PlayerCmd::SetSpeed(s) => speed = s,
                 PlayerCmd::SetEditState {
                     muted_tracks: mt,
                     audio_mute_ranges: amr,
@@ -3181,6 +3204,7 @@ fn run_player_worker(
                     }
                 }
                 PlayerCmd::SetTrackVolumes(tv) => track_volumes = tv,
+                PlayerCmd::SetSpeed(s) => speed = s,
                 PlayerCmd::SetEditState {
                     muted_tracks: mt,
                     audio_mute_ranges: amr,
@@ -3257,6 +3281,7 @@ fn run_player_worker(
 
     if let Ok(mut g) = shared.lock() {
         g.warmup_zc = None;
+        g.audio_pending = stage1_pending;
         g.preload_progress = 1.0;
         g.preload_ready = true;
     }
@@ -3316,7 +3341,7 @@ fn run_player_worker(
                         wave_out = wo;
                         let cur = play_anchor
                             .map(|(inst, origin_pts)| {
-                                (origin_pts + inst.elapsed().as_secs_f32()).clamp(0.0, total_dur)
+                                (origin_pts + inst.elapsed().as_secs_f32() * speed).clamp(0.0, total_dur)
                             })
                             .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
                         audio_cursor = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
@@ -3328,6 +3353,14 @@ fn run_player_worker(
                     stage1_pending = false;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if !stage1_pending {
+                if let Ok(mut g) = shared.lock() {
+                    g.audio_pending = false;
+                }
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
             }
         }
 
@@ -3350,7 +3383,7 @@ fn run_player_worker(
                         track_pcms = full_tracks;
                         let cur = play_anchor
                             .map(|(inst, origin_pts)| {
-                                (origin_pts + inst.elapsed().as_secs_f32()).clamp(0.0, total_dur)
+                                (origin_pts + inst.elapsed().as_secs_f32() * speed).clamp(0.0, total_dur)
                             })
                             .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
                         let cur_bytes = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
@@ -3380,6 +3413,7 @@ fn run_player_worker(
                               playing: &mut bool,
                               scrubbing: &mut bool,
                               audio_gain: &mut f32,
+                              speed: &mut f32,
                               seek_req: &mut Option<f32>,
                               stop: &mut bool,
                               mute_flushed: &mut bool,
@@ -3408,7 +3442,7 @@ fn run_player_worker(
                             }
                             if let Some((inst, origin_pts)) = *play_anchor {
                                 let cur =
-                                    (origin_pts + inst.elapsed().as_secs_f32()).clamp(0.0, total_dur);
+                                    (origin_pts + inst.elapsed().as_secs_f32() * *speed).clamp(0.0, total_dur);
                                 if let Ok(mut g) = shared.lock() {
                                     g.pos_secs = cur;
                                 }
@@ -3446,7 +3480,7 @@ fn run_player_worker(
                         if seek_req.is_none() {
                             let cur = play_anchor
                                 .map(|(inst, origin_pts)| {
-                                    (origin_pts + inst.elapsed().as_secs_f32()).clamp(0.0, total_dur)
+                                    (origin_pts + inst.elapsed().as_secs_f32() * *speed).clamp(0.0, total_dur)
                                 })
                                 .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
                             *seek_req = Some(cur);
@@ -3461,6 +3495,17 @@ fn run_player_worker(
                         *mute_flushed = true;
                     }
                     *audio_gain = g;
+                }
+                PlayerCmd::SetSpeed(s) => {
+                    if let Some((inst, origin_pts)) = *play_anchor {
+                        let cur = (origin_pts + inst.elapsed().as_secs_f32() * *speed).clamp(0.0, total_dur);
+                        *play_anchor = Some((Instant::now(), cur));
+                    }
+                    *speed = s;
+                    if let Some(wo) = wave_out {
+                        wo.reset();
+                    }
+                    *mute_flushed = true;
                 }
                 PlayerCmd::SetTrackVolumes(tv) => {
                     *track_volumes = tv;
@@ -3493,6 +3538,7 @@ fn run_player_worker(
                     &mut playing,
                     &mut scrubbing,
                     &mut audio_gain,
+                    &mut speed,
                     &mut seek_req,
                     &mut stop,
                     &mut mute_flushed,
@@ -3581,13 +3627,36 @@ fn run_player_worker(
         }
         let _ = edit_dirty;
         if mute_flushed {
+            stretcher = None;
             let cur = play_anchor
-                .map(|(inst, origin_pts)| (origin_pts + inst.elapsed().as_secs_f32()).clamp(0.0, total_dur))
+                .map(|(inst, origin_pts)| (origin_pts + inst.elapsed().as_secs_f32() * speed).clamp(0.0, total_dur))
                 .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
             audio_cursor = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
             audio_anchor_bytes = audio_cursor;
             last_presented_pts = cur;
             last_av_sync_at = Instant::now();
+        }
+
+        let on_card = video.fps_num as f32 * speed <= CARD_PICTURES_PER_SEC;
+        if on_card != video.blitter.is_some() && (!on_card || seek_req.is_some()) {
+            if !spare_tried && !on_card {
+                spare_tried = true;
+                spare = HwVideoReader::open(&path, false).ok().filter(|r| r.blitter.is_none());
+            }
+            if let Some(other) = &mut spare {
+                std::mem::swap(&mut video, other);
+                drain_queue_to_pool(&mut queue, &pool);
+                buffer_cap = if on_card {
+                    6
+                } else {
+                    buffer_capacity_for_mode(video.width, video.height, video.emit_nv12)
+                };
+                seek_req = seek_req.or(Some(
+                    play_anchor
+                        .map(|(inst, origin_pts)| origin_pts + inst.elapsed().as_secs_f32() * speed)
+                        .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0)),
+                ));
+            }
         }
 
         if let Some(s) = seek_req {
@@ -3676,7 +3745,7 @@ fn run_player_worker(
             continue;
         };
         let mut target_pts = monotonic_playback_pos(
-            origin_pts + origin_inst.elapsed().as_secs_f32(),
+            origin_pts + origin_inst.elapsed().as_secs_f32() * speed,
             last_presented_pts,
             last_reported_pos,
             total_dur,
@@ -3692,13 +3761,13 @@ fn run_player_worker(
                 if let Some(played) = wo.played_bytes() {
                     if played > 0 {
                         let audio_pts =
-                            ((audio_anchor_bytes as u64 + played) as f32) / (48_000.0 * 4.0);
-                        let drift = audio_pts - (origin_pts + origin_inst.elapsed().as_secs_f32());
+                            (audio_anchor_bytes as f32 + played as f32 * speed) / (48_000.0 * 4.0);
+                        let drift = audio_pts - (origin_pts + origin_inst.elapsed().as_secs_f32() * speed);
                         if drift.abs() > 0.025 && drift.abs() < 0.75 {
                             origin_pts += (drift * 0.25).clamp(-0.010, 0.010);
                             play_anchor = Some((origin_inst, origin_pts));
                             target_pts = monotonic_playback_pos(
-                                origin_pts + origin_inst.elapsed().as_secs_f32(),
+                                origin_pts + origin_inst.elapsed().as_secs_f32() * speed,
                                 last_presented_pts,
                                 last_reported_pos,
                                 total_dur,
@@ -3795,9 +3864,29 @@ fn run_player_worker(
         if let Some(wo) = &mut wave_out {
             if max_audio_bytes > 0 {
                 let want_bytes =
-                    ((((target_pts + 0.120) * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
+                    ((((target_pts + 0.120 * speed) * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
                 let chunk_bytes: usize = 7680;
-                while audio_cursor + chunk_bytes <= want_bytes {
+                while speed != 1.0 && audio_cursor < want_bytes {
+                    let mut stretch = stretcher
+                        .take()
+                        .filter(|s| s.position() * 4 == audio_cursor)
+                        .unwrap_or_else(|| crate::stretch::Stretcher::new(audio_cursor / 4, speed));
+                    wo.push_pcm(stretch.next(|part| {
+                        mix_tracks_slice(
+                            &track_pcms,
+                            &muted_tracks,
+                            &track_volumes,
+                            &audio_mute_ranges,
+                            part.start * 4,
+                            part.end * 4,
+                            audio_gain,
+                            &mut mix_accum,
+                        )
+                    }));
+                    audio_cursor = stretch.position() * 4;
+                    stretcher = Some(stretch);
+                }
+                while speed == 1.0 && audio_cursor + chunk_bytes <= want_bytes {
                     let chunk = mix_tracks_slice(
                         &track_pcms,
                         &muted_tracks,
@@ -3811,7 +3900,7 @@ fn run_player_worker(
                     wo.push_pcm(chunk);
                     audio_cursor += chunk_bytes;
                 }
-                if want_bytes == max_audio_bytes && audio_cursor < want_bytes {
+                if speed == 1.0 && want_bytes == max_audio_bytes && audio_cursor < want_bytes {
                     let chunk = mix_tracks_slice(
                         &track_pcms,
                         &muted_tracks,
@@ -3840,14 +3929,14 @@ fn run_player_worker(
         } else {
             display_hz
         };
-        min_blit_interval = if video.fps_num > eff_hz.max(30) + 5 {
-            1.0 / ((eff_hz.max(30) as f32) * 1.15)
+        min_blit_interval = if video.fps_num as f32 * speed > (eff_hz.max(30) + 5) as f32 {
+            speed / ((eff_hz.max(30) as f32) * 1.15)
         } else {
             0.0
         };
 
         if !eof && queue.len() < buffer_cap {
-            let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
+            let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32() * speed;
             let tail_pts = queue.back().map(|f| f.pts).unwrap_or(last_video_pts);
             let behind = now_pts - tail_pts;
             if should_catchup_seek(behind, last_catchup_seek_at.elapsed()) && !keyframe_pts.is_empty() {
@@ -3920,7 +4009,7 @@ fn run_player_worker(
 
         if let Some(front) = queue.front() {
             let now_pts = monotonic_playback_pos(
-                origin_pts + origin_inst.elapsed().as_secs_f32(),
+                origin_pts + origin_inst.elapsed().as_secs_f32() * speed,
                 last_presented_pts,
                 last_reported_pos,
                 total_dur,
@@ -3954,8 +4043,8 @@ fn run_player_worker(
             let wait_100ns = queue
                 .front()
                 .map(|f| {
-                    let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32();
-                    (((f.pts - now_pts) * 10_000_000.0).clamp(5_000.0, 40_000.0)) as i64
+                    let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32() * speed;
+                    (((f.pts - now_pts) / speed * 10_000_000.0).clamp(5_000.0, 40_000.0)) as i64
                 })
                 .unwrap_or(20_000);
             if let Some(t) = &wait_timer {

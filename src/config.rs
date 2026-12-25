@@ -140,6 +140,7 @@ impl FrameRate {
 }
 
 pub const ENCODE_BUDGET_TOLERANCE_PCT: u64 = 110;
+pub const SCREEN_DETECTION_RETENTION_SECS: u32 = 180;
 
 pub fn fits_encode_budget(pixels_per_sec: u64, budget_pixels_per_sec: u64) -> bool {
     budget_pixels_per_sec == 0
@@ -336,6 +337,7 @@ impl ClipLength {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccentColor {
+    White,
     Blue,
     Purple,
     Emerald,
@@ -344,7 +346,8 @@ pub enum AccentColor {
 }
 
 impl AccentColor {
-    pub const ALL: [AccentColor; 5] = [
+    pub const ALL: [AccentColor; 6] = [
+        AccentColor::White,
         AccentColor::Blue,
         AccentColor::Purple,
         AccentColor::Emerald,
@@ -354,6 +357,7 @@ impl AccentColor {
 
     pub fn rgb(self) -> [u8; 3] {
         match self {
+            AccentColor::White => [255, 255, 255],
             AccentColor::Blue => [76, 141, 255],
             AccentColor::Purple => [139, 92, 246],
             AccentColor::Emerald => [16, 185, 129],
@@ -372,6 +376,82 @@ impl AccentColor {
     pub fn soft_bg(self) -> Color32 {
         let c = self.color();
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 34)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ColorAdjust {
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub hue: i32,
+}
+
+impl ColorAdjust {
+    pub fn is_neutral(self) -> bool {
+        self.clamped() == Self::default()
+    }
+
+    fn clamped(self) -> Self {
+        Self {
+            brightness: self.brightness.clamp(-100, 100),
+            contrast: self.contrast.clamp(-100, 100),
+            saturation: self.saturation.clamp(-100, 100),
+            hue: self.hue.clamp(-180, 180),
+        }
+    }
+
+    pub fn matrix(self) -> [[f32; 4]; 3] {
+        let c = self.clamped();
+        let contrast = 1.0 + c.contrast as f32 / 100.0;
+        let saturation = 1.0 + c.saturation as f32 / 100.0;
+        let offset = 0.5 - 0.5 * contrast + c.brightness as f32 / 200.0;
+        let (sin, cos) = (c.hue as f32).to_radians().sin_cos();
+        let mut m = [[0.0, 0.0, 0.0, offset]; 3];
+        for channel in 0..3 {
+            let mut rgb = [0.0_f32; 3];
+            rgb[channel] = 1.0;
+            let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            let (cb, cr) = ((rgb[2] - luma) / 1.8556, (rgb[0] - luma) / 1.5748);
+            let turned_cb = (cb * cos - cr * sin) * saturation;
+            let turned_cr = (cb * sin + cr * cos) * saturation;
+            m[0][channel] = contrast * (luma + 1.5748 * turned_cr);
+            m[1][channel] = contrast * (luma - 0.187324 * turned_cb - 0.468124 * turned_cr);
+            m[2][channel] = contrast * (luma + 1.8556 * turned_cb);
+        }
+        m
+    }
+
+    pub fn apply(m: &[[f32; 4]; 3], rgb: [u8; 3]) -> [u8; 3] {
+        let [r, g, b] = rgb.map(|v| v as f32);
+        m.map(|row| (row[0] * r + row[1] * g + row[2] * b + row[3] * 255.0).round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeystrokeConfig {
+    pub enabled: bool,
+    pub position: OverlayPosition,
+    pub scale: u32,
+    pub margin: u32,
+    pub opacity: u32,
+    pub mouse: bool,
+    pub desktop: bool,
+}
+
+impl Default for KeystrokeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: OverlayPosition::BottomLeft,
+            scale: 100,
+            margin: 24,
+            opacity: 90,
+            mouse: true,
+            desktop: false,
+        }
     }
 }
 
@@ -424,19 +504,31 @@ impl EcoMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "String")]
 pub enum UiTheme {
     #[default]
     Rewind,
-    #[serde(alias = "Normal", alias = "normal")]
+    RewindRefresh,
     Medal,
 }
 
+impl From<String> for UiTheme {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "RewindRefresh" => Self::RewindRefresh,
+            "Medal" | "Normal" | "normal" => Self::Medal,
+            _ => Self::Rewind,
+        }
+    }
+}
+
 impl UiTheme {
-    pub const ALL: [UiTheme; 2] = [UiTheme::Rewind, UiTheme::Medal];
+    pub const ALL: [UiTheme; 3] = [UiTheme::Rewind, UiTheme::RewindRefresh, UiTheme::Medal];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Rewind => "Rewind",
+            Self::RewindRefresh => "Rewind Refresh",
             Self::Medal => "Medal",
         }
     }
@@ -524,6 +616,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub capture_sharpen: SharpenLevel,
     #[serde(default)]
+    pub colors: ColorAdjust,
+    #[serde(default)]
+    pub keystrokes: KeystrokeConfig,
+    #[serde(default)]
     pub auto_switch_to_game: bool,
     #[serde(default)]
     pub stretch_clips_16_9: bool,
@@ -563,6 +659,8 @@ pub struct AppConfig {
     pub h264_120fps_ok: bool,
     #[serde(default)]
     pub ui_theme: UiTheme,
+    #[serde(default)]
+    pub app_size_pct: u32,
     #[serde(default)]
     pub auto_clip: AutoClipConfig,
     #[serde(default)]
@@ -676,6 +774,7 @@ pub struct AutoClipGameRule {
     pub clip_multikills: bool,
     pub clip_wins: bool,
     pub clip_highlights: bool,
+    pub screen_detection: bool,
 }
 
 impl Default for AutoClipGameRule {
@@ -687,8 +786,67 @@ impl Default for AutoClipGameRule {
             clip_multikills: true,
             clip_wins: true,
             clip_highlights: true,
+            screen_detection: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoClipRuleFlag {
+    Kills,
+    Multikills,
+    Wins,
+    Highlights,
+    ScreenKills,
+}
+
+impl AutoClipRuleFlag {
+    pub fn get(self, rule: &AutoClipGameRule) -> bool {
+        match self {
+            Self::Kills => rule.clip_kills,
+            Self::Multikills => rule.clip_multikills,
+            Self::Wins => rule.clip_wins,
+            Self::Highlights => rule.clip_highlights,
+            Self::ScreenKills => rule.screen_detection,
+        }
+    }
+
+    pub fn set(self, rule: &mut AutoClipGameRule, value: bool) {
+        match self {
+            Self::Kills => rule.clip_kills = value,
+            Self::Multikills => rule.clip_multikills = value,
+            Self::Wins => rule.clip_wins = value,
+            Self::Highlights => rule.clip_highlights = value,
+            Self::ScreenKills => rule.screen_detection = value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutoClipGameCaps {
+    pub kills: bool,
+    pub multikills: bool,
+    pub wins: bool,
+    pub audio: bool,
+    pub kill_sounds: bool,
+    pub screen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoClipEventOption {
+    pub label: &'static str,
+    pub flag: Option<AutoClipRuleFlag>,
+}
+
+const fn event_supported(label: &'static str, flag: AutoClipRuleFlag) -> AutoClipEventOption {
+    AutoClipEventOption {
+        label,
+        flag: Some(flag),
+    }
+}
+
+const fn event_soon(label: &'static str) -> AutoClipEventOption {
+    AutoClipEventOption { label, flag: None }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -696,95 +854,277 @@ pub struct AutoClipGameSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub source_kind: &'static str,
-    pub events: [&'static str; 4],
+    pub caps: AutoClipGameCaps,
+    pub events: &'static [AutoClipEventOption],
 }
+
+impl AutoClipGameSpec {
+    pub fn supports_game_events(&self) -> bool {
+        self.caps.kills || self.caps.multikills || self.caps.wins
+    }
+
+    pub fn coming_soon(&self) -> bool {
+        !self.supports_game_events() && !self.caps.screen
+    }
+
+    pub fn supported_events(&self) -> impl Iterator<Item = &AutoClipEventOption> {
+        self.events.iter().filter(|ev| ev.flag.is_some())
+    }
+
+    pub fn upcoming_events(&self) -> impl Iterator<Item = &AutoClipEventOption> {
+        self.events.iter().filter(|ev| ev.flag.is_none())
+    }
+}
+
+pub fn auto_clip_game_spec(game_id: &str) -> Option<&'static AutoClipGameSpec> {
+    AUTO_CLIP_GAMES
+        .iter()
+        .find(|spec| spec.id.eq_ignore_ascii_case(game_id))
+}
+
+const AUDIO_ONLY_CAPS: AutoClipGameCaps = AutoClipGameCaps {
+    kills: false,
+    multikills: false,
+    wins: false,
+    audio: true,
+    kill_sounds: true,
+    screen: false,
+};
+
+const SCREEN_CAPS: AutoClipGameCaps = AutoClipGameCaps {
+    kills: false,
+    multikills: false,
+    wins: false,
+    audio: true,
+    kill_sounds: true,
+    screen: true,
+};
 
 pub const AUTO_CLIP_GAMES: &[AutoClipGameSpec] = &[
     AutoClipGameSpec {
         id: "cs2",
         name: "Counter-Strike 2",
         source_kind: "GSI",
-        events: ["Kills", "Headshots", "Multi-Kills / Ace", "Round Wins / Clutch"],
+        caps: AutoClipGameCaps {
+            kills: true,
+            multikills: false,
+            wins: true,
+            audio: false,
+            kill_sounds: false,
+            screen: false,
+        },
+        events: &[
+            event_supported("Kills & Headshots", AutoClipRuleFlag::Kills),
+            event_supported("Round Wins", AutoClipRuleFlag::Wins),
+        ],
     },
     AutoClipGameSpec {
         id: "dota2",
         name: "Dota 2",
         source_kind: "GSI",
-        events: ["Kills", "Multi-Kills", "Roshan / Rampage", "Match Wins"],
+        caps: AutoClipGameCaps {
+            kills: true,
+            multikills: false,
+            wins: true,
+            audio: false,
+            kill_sounds: false,
+            screen: false,
+        },
+        events: &[
+            event_supported("Kills", AutoClipRuleFlag::Kills),
+            event_supported("Match Wins", AutoClipRuleFlag::Wins),
+            event_soon("Multi-Kills"),
+            event_soon("Roshan / Rampage"),
+        ],
     },
     AutoClipGameSpec {
         id: "lol",
         name: "League of Legends",
         source_kind: "Live API",
-        events: ["Champion Kills", "Multi-Kills", "Ace / Objectives", "Victory"],
+        caps: AutoClipGameCaps {
+            kills: true,
+            multikills: true,
+            wins: true,
+            audio: false,
+            kill_sounds: false,
+            screen: false,
+        },
+        events: &[
+            event_supported("Champion Kills", AutoClipRuleFlag::Kills),
+            event_supported("Multi-Kills & Ace", AutoClipRuleFlag::Multikills),
+            event_supported("Victory", AutoClipRuleFlag::Wins),
+        ],
     },
     AutoClipGameSpec {
         id: "valorant",
         name: "Valorant",
-        source_kind: "Audio / HUD",
-        events: ["Eliminations", "Multi-Kills / Ace", "Round / Match Win", "Audio Highlights"],
+        source_kind: "Screen",
+        caps: SCREEN_CAPS,
+        events: &[
+            event_supported("Kills (Screen)", AutoClipRuleFlag::ScreenKills),
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Round / Match Win"),
+        ],
     },
     AutoClipGameSpec {
         id: "rocket_league",
         name: "Rocket League",
-        source_kind: "Log / Audio",
-        events: ["Goals", "Saves", "Epic Highlights", "Match Wins"],
+        source_kind: "Logs",
+        caps: AutoClipGameCaps {
+            kills: true,
+            multikills: false,
+            wins: true,
+            audio: false,
+            kill_sounds: false,
+            screen: false,
+        },
+        events: &[
+            event_supported("Goals", AutoClipRuleFlag::Kills),
+            event_supported("Match Wins", AutoClipRuleFlag::Wins),
+            event_soon("Saves"),
+            event_soon("Epic Highlights"),
+        ],
     },
     AutoClipGameSpec {
         id: "fortnite",
         name: "Fortnite",
-        source_kind: "Audio / HUD",
-        events: ["Eliminations", "Multi-Kills", "Victory Royale", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Victory Royale"),
+        ],
     },
     AutoClipGameSpec {
         id: "apex",
         name: "Apex Legends",
-        source_kind: "Audio / HUD",
-        events: ["Eliminations", "Squad Wipe", "Champion", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Squad Wipe"),
+            event_soon("Champion"),
+        ],
     },
     AutoClipGameSpec {
         id: "minecraft",
         name: "Minecraft",
-        source_kind: "Log / Audio",
-        events: ["Advancements", "Boss Kills", "Deaths", "Audio Highlights"],
+        source_kind: "Logs",
+        caps: AutoClipGameCaps {
+            kills: true,
+            multikills: true,
+            wins: true,
+            audio: false,
+            kill_sounds: false,
+            screen: false,
+        },
+        events: &[
+            event_supported("Deaths", AutoClipRuleFlag::Kills),
+            event_supported("Advancements", AutoClipRuleFlag::Multikills),
+            event_supported("Boss Kills", AutoClipRuleFlag::Wins),
+        ],
     },
     AutoClipGameSpec {
         id: "overwatch2",
         name: "Overwatch 2",
-        source_kind: "Audio / HUD",
-        events: ["Eliminations", "Play of the Game", "Victory", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Play of the Game"),
+            event_soon("Victory"),
+        ],
     },
     AutoClipGameSpec {
         id: "r6_siege",
         name: "Rainbow Six Siege",
-        source_kind: "Audio / HUD",
-        events: ["Kills", "Multi-Kills / Clutch", "Round / Match Win", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Round / Match Win"),
+        ],
     },
     AutoClipGameSpec {
         id: "cod",
         name: "Call of Duty",
-        source_kind: "Audio / HUD",
-        events: ["Eliminations", "Killstreaks", "Victory", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Killstreaks"),
+            event_soon("Victory"),
+        ],
     },
     AutoClipGameSpec {
         id: "rust",
         name: "Rust",
-        source_kind: "Audio / HUD",
-        events: ["PvP Kills", "Raid Highlights", "Deaths", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Raid Highlights"),
+        ],
     },
     AutoClipGameSpec {
         id: "pubg",
         name: "PUBG",
-        source_kind: "Audio / HUD",
-        events: ["Kills", "Multi-Kills", "Chicken Dinner", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Chicken Dinner"),
+        ],
     },
     AutoClipGameSpec {
         id: "gta5",
         name: "Grand Theft Auto V",
-        source_kind: "Audio / HUD",
-        events: ["Heists / Stunts", "PvP Kills", "Missions", "Audio Highlights"],
+        source_kind: "Audio",
+        caps: AUDIO_ONLY_CAPS,
+        events: &[
+            event_supported("Kill Sounds", AutoClipRuleFlag::Kills),
+            event_supported("Audio Highlights", AutoClipRuleFlag::Highlights),
+            event_soon("Heists / Stunts"),
+            event_soon("Missions"),
+        ],
     },
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoClipSensitivity {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl AutoClipSensitivity {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Low => "Pickiest: only huge, sustained audio spikes trigger a clip",
+            Self::Medium => "Balanced: strong audio spikes trigger a clip, smaller spikes are ignored",
+            Self::High => "Most sensitive: smaller or shorter audio spikes trigger more clips",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -793,6 +1133,9 @@ pub struct AutoClipConfig {
     pub cs2_gsi_enabled: bool,
     pub lol_live_enabled: bool,
     pub audio_spike_enabled: bool,
+    /// Screen-based kill detection (beta). Off by default; separate from official events and audio.
+    pub screen_detection_enabled: bool,
+    pub sensitivity: AutoClipSensitivity,
     pub clip_kills: bool,
     pub clip_multikills: bool,
     pub clip_wins: bool,
@@ -809,6 +1152,8 @@ impl Default for AutoClipConfig {
             cs2_gsi_enabled: true,
             lol_live_enabled: true,
             audio_spike_enabled: false,
+            screen_detection_enabled: false,
+            sensitivity: AutoClipSensitivity::Medium,
             clip_kills: true,
             clip_multikills: true,
             clip_wins: true,
@@ -869,14 +1214,26 @@ impl AutoClipConfig {
     }
 
     pub fn rule_for_game(&self, game_id: &str) -> AutoClipGameRule {
-        self.game_rules
+        let mut rule = self
+            .game_rules
             .iter()
             .find(|r| r.game_id.eq_ignore_ascii_case(game_id))
             .cloned()
             .unwrap_or_else(|| AutoClipGameRule {
                 game_id: game_id.to_owned(),
                 ..AutoClipGameRule::default()
-            })
+            });
+        rule.enabled &= !auto_clip_game_spec(game_id).is_some_and(|spec| spec.coming_soon());
+        rule
+    }
+
+    pub fn screen_kills_on(&self, game_id: &str) -> bool {
+        let rule = self.rule_for_game(game_id);
+        self.enabled
+            && self.screen_detection_enabled
+            && rule.enabled
+            && rule.screen_detection
+            && auto_clip_game_spec(game_id).is_some_and(|spec| spec.caps.screen)
     }
 
     pub fn set_rule_for_game(&mut self, rule: AutoClipGameRule) {
@@ -935,7 +1292,7 @@ impl Default for AppConfig {
             mic_device: "Default Input Device".to_owned(),
             mic_enabled: true,
             mic_volume: 85,
-            clip_editor_enabled: false,
+            clip_editor_enabled: true,
             separate_audio_tracks: false,
             audio_tracks_v2_migrated: true,
             excluded_apps: Vec::new(),
@@ -955,7 +1312,7 @@ impl Default for AppConfig {
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
             max_storage_gb: 0,
             auto_delete_oldest: false,
-            accent_color: AccentColor::Blue,
+            accent_color: AccentColor::White,
             replay_on: true,
             auto_start_capture: false,
             start_with_windows: false,
@@ -975,6 +1332,8 @@ impl Default for AppConfig {
             clip_post_buffer_secs: 0,
             suppress_recording_close_prompt: false,
             capture_sharpen: SharpenLevel::Off,
+            colors: ColorAdjust::default(),
+            keystrokes: KeystrokeConfig::default(),
             auto_switch_to_game: false,
             stretch_clips_16_9: false,
             profile_name: String::new(),
@@ -994,6 +1353,7 @@ impl Default for AppConfig {
             eco_mode: EcoMode::Auto,
             h264_120fps_ok: false,
             ui_theme: UiTheme::Rewind,
+            app_size_pct: 0,
             auto_clip: AutoClipConfig::default(),
             desktop_monitor_index: 0,
             custom_keybind_sounds_enabled: false,
@@ -1179,6 +1539,22 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     cfg
 }
 
+fn salvage_config(raw: &str) -> Option<AppConfig> {
+    let read = |table: &toml::Table| toml::from_str::<AppConfig>(&toml::to_string(table).ok()?).ok();
+    let mut table: toml::Table = toml::from_str(raw).ok()?;
+    table.retain(|key, value| {
+        read(&toml::Table::from_iter([(key.to_owned(), value.clone())])).is_some()
+    });
+    read(&table)
+}
+
+fn is_cargo_test_exe(exe: &Path) -> bool {
+    exe.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl AppConfig {
     pub fn effective_overlay_config(&self) -> OverlayConfig {
         let mut ov = self.overlay.clone().normalized();
@@ -1195,6 +1571,9 @@ impl AppConfig {
     }
     pub fn app_data_dir() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
+            if cfg!(debug_assertions) && is_cargo_test_exe(&exe) {
+                return std::env::temp_dir().join("rewind-tests");
+            }
             if let Some(dir) = exe.parent() {
                 if dir.join("portable.flag").exists() {
                     return dir.join("data");
@@ -1249,12 +1628,15 @@ impl AppConfig {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let mut salvaged = None;
         if let Some(err) = toml_err {
+            salvaged = fs::read_to_string(&toml_path).ok().and_then(|raw| salvage_config(&raw));
             let bad = dir.join(format!("config.toml.bad.{unix}"));
             let _ = fs::rename(&toml_path, &bad);
             let msg = format!(
-                "config.toml failed to parse ({err}); backed up to {} and reset to defaults.",
-                bad.display()
+                "config.toml failed to parse ({err}); backed up to {} and {}.",
+                bad.display(),
+                if salvaged.is_some() { "kept every setting that still works" } else { "reset to defaults" }
             );
             crate::log::error("config", &msg);
             *LAST_CONFIG_WARNING
@@ -1275,7 +1657,7 @@ impl AppConfig {
                 .unwrap_or_else(|e| e.into_inner()) = Some(msg);
         }
 
-        let cfg = Self::default();
+        let cfg = salvaged.map_or_else(Self::default, normalize_loaded_config);
         let _ = cfg.save_to_dir(dir);
         cfg
     }
@@ -1325,7 +1707,7 @@ impl AppConfig {
             }
             RateControl::Cbr => self.bitrate_mbps as f32,
         };
-        let total_secs = self.total_replay_window_secs() as f32;
+        let total_secs = self.replay_retention_secs() as f32;
         ((effective_mbps * total_secs) / 8.0).round() as u32
     }
 
@@ -1337,13 +1719,35 @@ impl AppConfig {
         self.clip_length.seconds().saturating_add(post)
     }
 
+    /// Extra ring-buffer retention so a multi-kill burst (which waits for the merge
+    /// window before saving) still has the lead-up to its first event.
+    pub fn auto_clip_retention_slack_secs(&self) -> u32 {
+        if self.auto_clip.enabled {
+            self.auto_clip.merge_window_secs.clamp(3, 45).saturating_add(10)
+        } else {
+            0
+        }
+    }
+
+    /// Ring-buffer retention window: normal replay window plus Auto Clip burst slack.
+    pub fn replay_retention_secs(&self) -> u32 {
+        let base = self
+            .total_replay_window_secs()
+            .saturating_add(self.auto_clip_retention_slack_secs());
+        if self.auto_clip.screen_kills_on("valorant") {
+            base.max(SCREEN_DETECTION_RETENTION_SECS)
+        } else {
+            base
+        }
+    }
+
     pub fn ring_buffer_budget_bytes(&self) -> usize {
         self.ring_buffer_budget_bytes_for((1920, 1080))
     }
 
     pub fn ring_buffer_budget_bytes_for(&self, source: (u32, u32)) -> usize {
         let clip_mb = self.estimated_clip_mb_for(source) as u64;
-        let audio_mb = (self.total_replay_window_secs() as u64 * 384) / 1024;
+        let audio_mb = (self.replay_retention_secs() as u64 * 384) / 1024;
         let headroom_pct = match self.rate_control {
             RateControl::Cqp => 300,
             RateControl::Cbr => 180,
@@ -1639,8 +2043,54 @@ mod tests {
     }
 
     #[test]
+    fn rewind_refresh_is_its_own_theme_and_round_trips() {
+        assert_ne!(UiTheme::RewindRefresh, UiTheme::Rewind);
+        assert_eq!(UiTheme::RewindRefresh.label(), "Rewind Refresh");
+        let cfg = AppConfig {
+            ui_theme: UiTheme::RewindRefresh,
+            ..AppConfig::default()
+        };
+        let toml_txt = toml::to_string_pretty(&cfg).expect("serialize toml");
+        assert!(toml_txt.contains("\"RewindRefresh\""));
+        let back: AppConfig = toml::from_str(&toml_txt).expect("parse toml");
+        assert_eq!(back.ui_theme, UiTheme::RewindRefresh);
+    }
+
+    #[test]
+    fn a_theme_this_version_does_not_know_keeps_the_other_settings() {
+        let cfg: AppConfig =
+            toml::from_str("ui_theme = \"FromTheFuture\"\nmax_storage_gb = 77").expect("parse toml");
+        assert_eq!(cfg.ui_theme, UiTheme::Rewind);
+        assert_eq!(cfg.max_storage_gb, 77);
+    }
+
+    #[test]
+    fn one_unreadable_setting_does_not_reset_the_others() {
+        let dir = std::env::temp_dir().join(format!("rewind_salvage_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let clips = dir.join("clips").to_string_lossy().replace('\\', "/");
+        fs::write(
+            dir.join("config.toml"),
+            format!("clips_folder = \"{clips}\"\naccent_color = \"Plaid\"\nmax_storage_gb = 77\n[overlay]\nopacity = \"no\"\n"),
+        )
+        .unwrap();
+        let cfg = AppConfig::load_from_dir(&dir);
+        assert_eq!(cfg.max_storage_gb, 77);
+        assert_eq!(cfg.clips_folder, clips);
+        assert_eq!(cfg.accent_color, AppConfig::default().accent_color);
+        assert_eq!(AppConfig::load_from_dir(&dir), cfg);
+        fs::write(dir.join("config.toml"), "max_storage_gb = = 5").unwrap();
+        assert_eq!(AppConfig::load_from_dir(&dir).max_storage_gb, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn medal_theme_accepts_legacy_normal_aliases() {
-        assert_eq!(UiTheme::ALL, [UiTheme::Rewind, UiTheme::Medal]);
+        assert_eq!(
+            UiTheme::ALL,
+            [UiTheme::Rewind, UiTheme::RewindRefresh, UiTheme::Medal]
+        );
         assert_eq!(UiTheme::Rewind.label(), "Rewind");
         assert_eq!(UiTheme::Medal.label(), "Medal");
         assert_eq!(serde_json::from_str::<UiTheme>("\"Normal\"").unwrap(), UiTheme::Medal);
@@ -1677,10 +2127,32 @@ mod tests {
         assert_eq!(cfg.effective_accent_color(), Color32::from_rgb(16, 185, 129));
         assert_eq!(cfg.custom_accent_rgb, None);
         cfg.ui_theme = UiTheme::Rewind;
-        assert_eq!(cfg.effective_accent_color(), AccentColor::Blue.color());
+        assert_eq!(cfg.effective_accent_color(), AccentColor::White.color());
         cfg.set_theme_accent_rgb(Some([1, 2, 3]));
         assert_eq!(cfg.medal_accent_rgb, Some([16, 185, 129]));
         assert_eq!(cfg.custom_accent_rgb, Some([1, 2, 3]));
+    }
+
+    #[test]
+    fn screen_detection_retention_is_three_minutes() {
+        let mut cfg = AppConfig::default();
+        let base = cfg.replay_retention_secs();
+        assert!(base < SCREEN_DETECTION_RETENTION_SECS);
+        cfg.auto_clip.enabled = true;
+        cfg.auto_clip.screen_detection_enabled = true;
+        let mut rule = cfg.auto_clip.rule_for_game("valorant");
+        rule.enabled = true;
+        rule.screen_detection = true;
+        cfg.auto_clip.set_rule_for_game(rule.clone());
+        assert_eq!(cfg.replay_retention_secs(), SCREEN_DETECTION_RETENTION_SECS);
+        rule.enabled = false;
+        cfg.auto_clip.set_rule_for_game(rule.clone());
+        assert!(cfg.replay_retention_secs() < SCREEN_DETECTION_RETENTION_SECS);
+        rule.enabled = true;
+        cfg.auto_clip.set_rule_for_game(rule);
+        assert!(cfg.ring_buffer_budget_bytes() > 0);
+        cfg.clip_length = ClipLength::Min5;
+        assert!(cfg.replay_retention_secs() >= 300);
     }
 
     #[test]
@@ -1712,6 +2184,115 @@ mod tests {
         assert!(!cfg.rule_for_game("cs2").enabled);
         assert!(!cfg.rule_for_game("cs2").clip_kills);
         assert_eq!(cfg.game_rules.len(), 1);
+    }
+
+    #[test]
+    fn games_without_their_own_detection_are_coming_soon_and_stay_off() {
+        let soon: Vec<&str> = AUTO_CLIP_GAMES
+            .iter()
+            .filter(|spec| spec.coming_soon())
+            .map(|spec| spec.id)
+            .collect();
+        assert_eq!(
+            soon,
+            ["fortnite", "apex", "overwatch2", "r6_siege", "cod", "rust", "pubg", "gta5"]
+        );
+        let mut cfg = AutoClipConfig::default();
+        for game_id in soon {
+            cfg.set_rule_for_game(AutoClipGameRule {
+                game_id: game_id.to_owned(),
+                ..AutoClipGameRule::default()
+            });
+            assert!(!cfg.rule_for_game(game_id).enabled, "{game_id}");
+        }
+        assert!(cfg.rule_for_game("valorant").enabled);
+    }
+
+    #[test]
+    fn auto_clip_specs_declare_real_capabilities() {
+        let valorant = auto_clip_game_spec("valorant").expect("valorant spec");
+        assert!(valorant.caps.audio);
+        assert!(valorant.caps.kill_sounds);
+        assert!(valorant.caps.screen);
+        assert!(!valorant.supports_game_events());
+        assert!(!valorant.caps.kills);
+        assert!(!valorant.caps.multikills);
+        assert!(!valorant.caps.wins);
+        assert!(valorant
+            .upcoming_events()
+            .any(|ev| ev.label == "Round / Match Win"));
+        assert_eq!(
+            valorant
+                .supported_events()
+                .map(|ev| ev.label)
+                .collect::<Vec<_>>(),
+            vec!["Kills (Screen)", "Kill Sounds", "Audio Highlights"]
+        );
+        let fortnite = auto_clip_game_spec("fortnite").expect("fortnite spec");
+        assert!(!fortnite.caps.screen);
+
+        let cs2 = auto_clip_game_spec("cs2").expect("cs2 spec");
+        assert!(cs2.caps.kills);
+        assert!(cs2.caps.wins);
+        assert!(!cs2.caps.multikills);
+        assert!(!cs2.caps.audio);
+
+        let lol = auto_clip_game_spec("lol").expect("lol spec");
+        assert!(lol.supports_game_events());
+        assert_eq!(lol.supported_events().count(), 3);
+
+        let audio_only = AUTO_CLIP_GAMES
+            .iter()
+            .filter(|spec| spec.caps.audio && !spec.supports_game_events())
+            .count();
+        assert_eq!(audio_only, 9);
+        let event_games = AUTO_CLIP_GAMES
+            .iter()
+            .filter(|spec| spec.supports_game_events())
+            .count();
+        assert_eq!(event_games, 5);
+
+        let mut rule = AutoClipGameRule::default();
+        AutoClipRuleFlag::Kills.set(&mut rule, false);
+        AutoClipRuleFlag::Multikills.set(&mut rule, false);
+        assert!(!AutoClipRuleFlag::Kills.get(&rule));
+        assert!(!AutoClipRuleFlag::Multikills.get(&rule));
+        assert!(AutoClipRuleFlag::Wins.get(&rule));
+        assert!(AutoClipRuleFlag::Highlights.get(&rule));
+    }
+
+    #[test]
+    fn auto_clip_sensitivity_defaults_to_medium_and_round_trips() {
+        assert_eq!(AutoClipSensitivity::default(), AutoClipSensitivity::Medium);
+        assert_eq!(
+            AutoClipSensitivity::ALL,
+            [
+                AutoClipSensitivity::Low,
+                AutoClipSensitivity::Medium,
+                AutoClipSensitivity::High,
+            ]
+        );
+
+        // Configs written before the sensitivity field existed should get the new default.
+        let legacy: AppConfig =
+            toml::from_str("[auto_clip]\nenabled = true\ncooldown_secs = 25\n")
+                .expect("legacy auto_clip table should parse");
+        assert_eq!(legacy.auto_clip.sensitivity, AutoClipSensitivity::Medium);
+        assert_eq!(legacy.auto_clip.cooldown_secs, 25);
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_clip.sensitivity = AutoClipSensitivity::Low;
+        cfg.auto_clip.cooldown_secs = 42;
+        let toml_txt = toml::to_string_pretty(&cfg).expect("serialize toml");
+        let back_toml: AppConfig = toml::from_str(&toml_txt).expect("parse toml");
+        assert_eq!(back_toml.auto_clip.sensitivity, AutoClipSensitivity::Low);
+        assert_eq!(back_toml.auto_clip.cooldown_secs, 42);
+        assert!(toml_txt.contains("Low"));
+
+        let json_txt = serde_json::to_string(&cfg).expect("serialize json");
+        let back_json: AppConfig = serde_json::from_str(&json_txt).expect("parse json");
+        assert_eq!(back_json.auto_clip.sensitivity, AutoClipSensitivity::Low);
+        assert_eq!(back_json.auto_clip.cooldown_secs, 42);
     }
 
     #[test]
@@ -1803,5 +2384,37 @@ mod tests {
         assert_eq!(norm.overlay.opacity, 100);
         assert!(!norm.overlay.exclude_from_capture);
         assert!(!norm.overlay.animate_fade);
+    }
+
+    #[test]
+    fn color_sliders_do_what_they_say() {
+        let run = |c: ColorAdjust, rgb| ColorAdjust::apply(&c.matrix(), rgb);
+        let zero = ColorAdjust::default();
+        assert!(zero.is_neutral());
+        for rgb in [[0, 0, 0], [255, 255, 255], [200, 40, 40], [17, 133, 250]] {
+            assert_eq!(run(zero, rgb), rgb);
+        }
+        assert_eq!(run(ColorAdjust { brightness: 20, ..zero }, [100; 3]), [126; 3]);
+        assert_eq!(run(ColorAdjust { contrast: 100, ..zero }, [158; 3]), [189; 3]);
+        assert_eq!(run(ColorAdjust { contrast: -100, ..zero }, [9, 80, 250]), [128; 3]);
+        let grey = run(ColorAdjust { saturation: -100, ..zero }, [200, 40, 40]);
+        assert!(grey[0] == grey[1] && grey[1] == grey[2]);
+        let vivid = run(ColorAdjust { saturation: 50, ..zero }, [160, 100, 100]);
+        assert!(vivid[0] > 160 && vivid[1] < 100);
+        let turned = run(ColorAdjust { hue: 120, ..zero }, [180, 90, 90]);
+        assert!(turned[1] > turned[0] && turned[1] > turned[2], "{turned:?}");
+        assert_eq!(run(ColorAdjust { hue: 77, ..zero }, [90; 3]), [90; 3]);
+        assert!(ColorAdjust { hue: 9000, ..zero }.matrix() == ColorAdjust { hue: 180, ..zero }.matrix());
+    }
+
+    #[test]
+    fn old_settings_files_get_neutral_colors() {
+        let cfg: AppConfig = toml::from_str("cqp_qp = 21").expect("old file");
+        assert!(cfg.colors.is_neutral());
+        assert!(!cfg.keystrokes.enabled);
+        assert!(!cfg.keystrokes.desktop);
+        let colors = ColorAdjust { hue: -30, contrast: 12, ..ColorAdjust::default() };
+        let text = toml::to_string(&AppConfig { colors, ..AppConfig::default() }).expect("write");
+        assert_eq!(toml::from_str::<AppConfig>(&text).expect("read").colors, colors);
     }
 }

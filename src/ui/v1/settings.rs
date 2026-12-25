@@ -131,7 +131,6 @@ pub static PAGES: [Page; 8] = [
             "Hotkeys",
             "Save Clip",
             "Toggle Recording",
-            "Add Bookmark",
             "Toggle Instant Replay",
             "Toggle Microphone",
             "Snipping Tool",
@@ -443,7 +442,6 @@ pub const SOUND_FOLD: Fold = Fold {
         "Record Stop",
         "Microphone Unmute",
         "Microphone Mute",
-        "Add Bookmark",
         "Toggle Instant Replay",
     ],
     category: None,
@@ -557,9 +555,9 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
                 ui.add_space(8.0);
             }
             let changed = match info.categories[0] {
-                SettingsCategory::Audio => audio(ui, state),
+                SettingsCategory::Audio => audio(ui, state, now_secs),
                 SettingsCategory::Clipping => clips(ui, state, now_secs),
-                SettingsCategory::AutoClipping => auto_clip(ui, state),
+                SettingsCategory::AutoClipping => auto_clip(ui, state, now_secs),
                 SettingsCategory::Hotkeys => hotkeys_and_overlay(ui, state, now_secs),
                 SettingsCategory::Personalization => appearance(ui, state, now_secs),
                 SettingsCategory::System => system(ui, state),
@@ -1262,7 +1260,7 @@ pub const TAKE_SNIP: (&str, &str) = (
 
 type SoundFields = fn(&mut AppConfig) -> (&mut String, &mut u32);
 
-const SOUNDS: [(&str, SoundCueKind, SoundFields); 7] = [
+const SOUNDS: [(&str, SoundCueKind, SoundFields); 6] = [
     ("Save Clip", SoundCueKind::Clip, |c| {
         (&mut c.custom_sound_clip, &mut c.custom_sound_clip_volume)
     }),
@@ -1277,9 +1275,6 @@ const SOUNDS: [(&str, SoundCueKind, SoundFields); 7] = [
     }),
     ("Microphone Mute", SoundCueKind::MicMute, |c| {
         (&mut c.custom_sound_mic_mute, &mut c.custom_sound_mic_mute_volume)
-    }),
-    ("Add Bookmark", SoundCueKind::Bookmark, |c| {
-        (&mut c.custom_sound_bookmark, &mut c.custom_sound_bookmark_volume)
     }),
     ("Toggle Instant Replay", SoundCueKind::ToggleReplay, |c| {
         (&mut c.custom_sound_replay, &mut c.custom_sound_replay_volume)
@@ -1380,8 +1375,9 @@ fn shown_app(name: &str) -> String {
     }
 }
 
-fn audio(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut changed = false;
+    let mut mic_toggled = None;
     let outputs = state.snapshot.audio_outputs.clone();
     let inputs = state.snapshot.audio_inputs.clone();
     let apps = app_choices(state);
@@ -1400,7 +1396,9 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState) -> bool {
         changed |= edited || picked.is_some();
         cfg.game_audio_device = picked.unwrap_or(current);
         let current = cfg.mic_device.clone();
-        let (picked, edited) = device_row(
+        let mic_before = cfg.mic_enabled;
+        let vol_before = cfg.mic_volume;
+        let (picked, _edited) = device_row(
             ui,
             "Microphone Device",
             "Input microphone recorded on independent track",
@@ -1408,9 +1406,16 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState) -> bool {
             &mut cfg.mic_volume,
             Some(&mut cfg.mic_enabled),
         );
-        changed |= edited || picked.is_some();
+        if cfg.mic_enabled != mic_before {
+            mic_toggled = Some(cfg.mic_enabled);
+        }
+        changed |= cfg.mic_volume != vol_before || picked.is_some();
         cfg.mic_device = picked.unwrap_or(current);
     });
+    if let Some(on) = mic_toggled {
+        state.dispatch_ipc(IpcRequest::SetMicEnabled(on), now_secs);
+    }
+    let cfg = &mut state.snapshot.config;
     section(ui, "Tracks", None);
     card(ui, |ui| {
         changed |= switch_row(
@@ -1694,8 +1699,9 @@ fn clips(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     changed
 }
 
-fn auto_clip(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+fn auto_clip(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut changed = false;
+    let mut auto_clip_toggled = None;
     let replay_on = state.snapshot.replay_on;
     let status = state.snapshot.auto_clip_status.clone();
     let diag = state.snapshot.auto_clip_diag.clone().unwrap_or_default();
@@ -1716,7 +1722,9 @@ fn auto_clip(ui: &mut Ui, state: &mut RewindUiState) -> bool {
         let title = "Enable Auto Clip";
         let hint = "Save clips by themselves when something happens in your game";
         row(ui, title, hint, |ui| {
-            changed |= toggle(ui, title, tr_ui(title), &mut cfg.enabled);
+            if toggle(ui, title, tr_ui(title), &mut cfg.enabled) {
+                auto_clip_toggled = Some(cfg.enabled);
+            }
             if !cfg.enabled {
                 return;
             }
@@ -1765,6 +1773,9 @@ fn auto_clip(ui: &mut Ui, state: &mut RewindUiState) -> bool {
             &mut cfg.lol_live_enabled,
         );
     });
+    if let Some(on) = auto_clip_toggled {
+        state.dispatch_ipc(IpcRequest::SetAutoClipEnabled(on), now_secs);
+    }
     ui.add_space(10.0);
     let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), pick(64.0, 58.0)), Sense::hover());
     let search = Rect::from_min_size(
@@ -1978,12 +1989,6 @@ fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) {
             "Start or stop continuous manual game/screen recording",
             &cfg.hotkey_toggle_recording,
             RebindTarget::ToggleRecording,
-        ),
-        (
-            "Add Bookmark",
-            "Place a highlight timestamp in active buffer",
-            &cfg.hotkey_add_bookmark,
-            RebindTarget::AddBookmark,
         ),
         (
             "Toggle Instant Replay",
@@ -2608,7 +2613,6 @@ fn target_hotkey(cfg: &AppConfig, target: RebindTarget) -> (&'static str, &str) 
     match target {
         RebindTarget::SaveClip => ("Save Clip", &cfg.hotkey_save_clip),
         RebindTarget::ToggleMic => ("Toggle Microphone", &cfg.hotkey_toggle_mic),
-        RebindTarget::AddBookmark => ("Add Bookmark", &cfg.hotkey_add_bookmark),
         RebindTarget::ToggleRecording => ("Toggle Recording", &cfg.hotkey_toggle_recording),
         RebindTarget::ToggleReplay => ("Toggle Instant Replay", &cfg.hotkey_toggle_replay),
         RebindTarget::Snip => ("Snipping Tool", &cfg.snip_hotkey),
@@ -2687,7 +2691,7 @@ mod tests {
         let shown = |q| PAGES[shown_page(SettingsCategory::Capture, q)].title;
         assert_eq!(shown(""), "Video");
         assert_eq!(shown("codec"), "Video");
-        assert_eq!(shown("bookmark"), "Hotkeys & Overlay");
+        assert_eq!(shown("keystroke"), "Hotkeys & Overlay");
         assert_eq!(shown("steamgrid"), "Appearance");
         assert_eq!(shown("zzz"), "Video");
     }
@@ -2700,7 +2704,7 @@ mod tests {
         }
     }
 
-    const EVERY_SETTING: [&str; 85] = [
+    const EVERY_SETTING: [&str; 84] = [
         "Color Preview",
         "Brightness",
         "Contrast",
@@ -2750,7 +2754,6 @@ mod tests {
         "Auto-Delete Oldest Clips",
         "Save Clip",
         "Toggle Recording",
-        "Add Bookmark",
         "Toggle Instant Replay",
         "Toggle Microphone",
         "Snipping Tool",

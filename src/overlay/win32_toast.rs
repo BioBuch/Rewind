@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::config::{OverlayConfig, OverlayPosition};
 use crate::overlay::{OverlayCommand, WM_APP_OVERLAY_CMD};
-use crate::win_ffi::{to_wide_null, TimerPeriodGuard};
+use crate::win_ffi::{query_monitor_dpi, to_wide_null, TimerPeriodGuard};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -569,26 +569,6 @@ fn active_monitor_work_area_and_dpi() -> (RECT, u32, bool) {
         let dpi = query_monitor_dpi(hmon);
         (work, dpi, over_fullscreen)
     }
-}
-
-fn query_monitor_dpi(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> u32 {
-    #[link(name = "shcore")]
-    extern "system" {
-        fn GetDpiForMonitor(
-            hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
-            dpi_type: i32,
-            dpi_x: *mut u32,
-            dpi_y: *mut u32,
-        ) -> i32;
-    }
-    let mut dx = 96_u32;
-    let mut dy = 96_u32;
-    unsafe {
-        if GetDpiForMonitor(hmon, 0, &mut dx, &mut dy) == 0 && dx >= 72 {
-            return dx;
-        }
-    }
-    96
 }
 
 fn create_toast_fonts(dpi: u32) -> (HFONT, HFONT) {

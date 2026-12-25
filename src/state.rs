@@ -152,7 +152,6 @@ pub enum RebindTarget {
     None,
     SaveClip,
     ToggleMic,
-    AddBookmark,
     ToggleRecording,
     ToggleReplay,
     Snip,
@@ -594,6 +593,7 @@ pub struct RewindUiState {
     pub export_progress: Option<Arc<AtomicU32>>,
     pub export_cancel: Option<Arc<AtomicBool>>,
     export_rx: Option<Receiver<Result<(PathBuf, u64), String>>>,
+    pub copy_video_rx: Option<Receiver<Result<(), String>>>,
     pub export_active_kind: Option<ExportPresetKind>,
     /// Clip id whose export-preset popover is open, if any.
     pub export_preset_menu_clip: Option<i64>,
@@ -875,6 +875,7 @@ impl RewindUiState {
             export_progress: None,
             export_cancel: None,
             export_rx: None,
+            copy_video_rx: None,
             export_active_kind: None,
             export_preset_menu_clip: None,
             onboarding_step: 0,
@@ -943,6 +944,9 @@ impl RewindUiState {
                     self.snapshot.capture_active = false;
                 }
             }
+            IpcRequest::SetMicEnabled(on) => {
+                self.snapshot.config.mic_enabled = *on;
+            }
             IpcRequest::SetAutoClipEnabled(on) => {
                 self.snapshot.config.auto_clip.enabled = *on;
             }
@@ -963,6 +967,15 @@ impl RewindUiState {
                 if !trimmed.is_empty() {
                     if let Some(clip) = self.snapshot.clips.iter_mut().find(|c| c.id == *id) {
                         clip.title = trimmed.to_owned();
+                    }
+                }
+            }
+            IpcRequest::SetClipMarkers { id, markers } => {
+                if let Some(clip) = self.snapshot.clips.iter_mut().find(|c| c.id == *id) {
+                    if let Ok(cleaned) =
+                        rewind::library::clean_markers(markers.clone(), clip.duration_secs)
+                    {
+                        clip.markers = cleaned;
                     }
                 }
             }
@@ -1281,13 +1294,41 @@ impl RewindUiState {
                 }
             }
         }
+        if let Some(rx) = &self.copy_video_rx {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.copy_video_rx = None;
+                    let lang = self.snapshot.config.language;
+                    self.status_banner = Some((
+                        rewind::i18n::tr_dyn(lang, "Video copied to clipboard").to_owned(),
+                        now_secs + 1.5,
+                    ));
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.copy_video_rx = None;
+                    let lang = self.snapshot.config.language;
+                    let prefix = rewind::i18n::tr_dyn(lang, "Could not copy edited video");
+                    self.status_banner = Some((format!("{prefix}: {err}"), now_secs + 2.5));
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.copy_video_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let focused = ctx.input(|i| i.focused);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let poll_interval = if !self.daemon_connected || self.restarting_from_pid.is_some() {
             0.25
         } else if minimized || !focused {
             1.5
-        } else if self.snapshot.recording_active || self.export_rx.is_some() {
+        } else if self.snapshot.recording_active
+            || self.export_rx.is_some()
+            || self.copy_video_rx.is_some()
+        {
             0.25
         } else {
             1.0
@@ -2463,7 +2504,6 @@ impl RewindUiState {
         match self.rebind_target {
             RebindTarget::SaveClip => self.snapshot.config.hotkey_save_clip = combo,
             RebindTarget::ToggleMic => self.snapshot.config.hotkey_toggle_mic = combo,
-            RebindTarget::AddBookmark => self.snapshot.config.hotkey_add_bookmark = combo,
             RebindTarget::ToggleRecording => self.snapshot.config.hotkey_toggle_recording = combo,
             RebindTarget::ToggleReplay => self.snapshot.config.hotkey_toggle_replay = combo,
             RebindTarget::Snip => self.snapshot.config.snip_hotkey = combo,
@@ -2471,6 +2511,90 @@ impl RewindUiState {
         }
         self.rebind_target = RebindTarget::None;
         self.push_config_update(now_secs);
+    }
+
+    pub fn manual_bookmark_near(&self, clip_id: i64, at_secs: f32) -> Option<usize> {
+        let clip = self.snapshot.clips.iter().find(|c| c.id == clip_id)?;
+        clip.markers
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.kind == rewind::library::ClipMarkerKind::Manual
+                    && (m.time_secs - at_secs).abs() <= 0.75
+            })
+            .min_by(|(_, a), (_, b)| {
+                (a.time_secs - at_secs)
+                    .abs()
+                    .total_cmp(&(b.time_secs - at_secs).abs())
+            })
+            .map(|(i, _)| i)
+    }
+
+    pub fn toggle_player_bookmark(&mut self, clip_id: i64, at_secs: f32, now_secs: f64) {
+        let Some(clip) = self.snapshot.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        let dur = clip.duration_secs.max(0.0);
+        let at_secs = if at_secs.is_finite() {
+            at_secs.clamp(0.0, dur)
+        } else {
+            return;
+        };
+        let lang = self.snapshot.config.language;
+        let mut markers = clip.markers.clone();
+        if let Some(idx) = self.manual_bookmark_near(clip_id, at_secs) {
+            markers.remove(idx);
+            self.dispatch_ipc(IpcRequest::SetClipMarkers { id: clip_id, markers }, now_secs);
+            self.status_banner = Some((
+                rewind::i18n::tr_dyn(lang, "Bookmark removed").to_owned(),
+                now_secs + 1.2,
+            ));
+            return;
+        }
+        if markers.len() >= rewind::library::MAX_CLIP_MARKERS {
+            self.status_banner = Some((
+                rewind::i18n::tr_dyn(lang, "Marker limit reached").to_owned(),
+                now_secs + 1.5,
+            ));
+            return;
+        }
+        markers.push(rewind::library::ClipMarker {
+            time_secs: at_secs,
+            label: "Bookmark".to_owned(),
+            kind: rewind::library::ClipMarkerKind::Manual,
+        });
+        self.dispatch_ipc(IpcRequest::SetClipMarkers { id: clip_id, markers }, now_secs);
+        self.status_banner = Some((
+            rewind::i18n::tr_dyn(lang, "Bookmark added").to_owned(),
+            now_secs + 1.2,
+        ));
+    }
+
+    pub fn remove_clip_marker(&mut self, clip_id: i64, marker_idx: usize, now_secs: f64) {
+        let Some(clip) = self.snapshot.clips.iter().find(|c| c.id == clip_id) else {
+            return;
+        };
+        if marker_idx >= clip.markers.len() {
+            return;
+        }
+        let mut markers = clip.markers.clone();
+        markers.remove(marker_idx);
+        self.dispatch_ipc(IpcRequest::SetClipMarkers { id: clip_id, markers }, now_secs);
+        let lang = self.snapshot.config.language;
+        self.status_banner = Some((
+            rewind::i18n::tr_dyn(lang, "Marker removed").to_owned(),
+            now_secs + 1.2,
+        ));
+    }
+
+    pub fn seek_to_marker(&mut self, at_secs: f32, dur: f32) {
+        let start = self.trim_start_secs.clamp(0.0, dur);
+        let end = self.trim_end_secs.clamp(start, dur);
+        let target = at_secs.clamp(start, end);
+        self.player_pos_secs = target;
+        if let Some(dec) = &self.decoder {
+            dec.seek(target);
+        }
     }
 
     pub fn used_storage_gb(&self) -> f32 {
@@ -2667,6 +2791,7 @@ mod medal_state_tests {
             collection: None,
             auto_clip: false,
             event_label: None,
+            markers: Vec::new(),
         }
     }
 
@@ -2729,6 +2854,48 @@ mod medal_state_tests {
         snap.clip_flash_counter = 1;
         st.apply_snapshot(snap, 13.0);
         assert_eq!(st.clip_flash_start, Some(13.0));
+    }
+
+    #[test]
+    fn player_bookmark_toggle_preserves_kill_markers_and_seeks_clamped() {
+        let mut snap = empty_snapshot();
+        let mut clip = clip(1, 100, 30.0, 10);
+        clip.markers = vec![rewind::library::ClipMarker {
+            time_secs: 12.0,
+            label: "Kill".to_owned(),
+            kind: rewind::library::ClipMarkerKind::Kill,
+        }];
+        snap.clips.push(clip);
+        let mut st = RewindUiState::from_initial_snapshot(false, snap, false);
+        st.trim_start_secs = 2.0;
+        st.trim_end_secs = 25.0;
+
+        st.toggle_player_bookmark(1, 18.0, 1.0);
+        assert_eq!(st.snapshot.clips[0].markers.len(), 2);
+        assert_eq!(
+            st.snapshot.clips[0].markers[0].kind,
+            rewind::library::ClipMarkerKind::Kill
+        );
+        assert_eq!(
+            st.snapshot.clips[0].markers[1].kind,
+            rewind::library::ClipMarkerKind::Manual
+        );
+        assert!((st.snapshot.clips[0].markers[1].time_secs - 18.0).abs() < 0.01);
+
+        st.toggle_player_bookmark(1, 18.4, 2.0);
+        assert_eq!(st.snapshot.clips[0].markers.len(), 1);
+        assert_eq!(
+            st.snapshot.clips[0].markers[0].kind,
+            rewind::library::ClipMarkerKind::Kill
+        );
+
+        st.seek_to_marker(12.0, 30.0);
+        assert!((st.player_pos_secs - 12.0).abs() < 0.01);
+        st.seek_to_marker(29.0, 30.0);
+        assert!((st.player_pos_secs - 25.0).abs() < 0.01);
+
+        st.remove_clip_marker(1, 0, 3.0);
+        assert!(st.snapshot.clips[0].markers.is_empty());
     }
 }
 

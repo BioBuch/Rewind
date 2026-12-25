@@ -395,6 +395,7 @@ pub struct Cs2GsiState {
     pub last_round_kills: u32,
     pub last_round_killhs: u32,
     pub last_round_phase: Option<String>,
+    pub last_player_team: Option<String>,
     pub round_win_emitted: bool,
 }
 
@@ -417,6 +418,53 @@ fn parse_cs2_gsi_value(
     let mut events = Vec::new();
 
     let round_phase = val.pointer("/round/phase").and_then(|v| v.as_str());
+    let spectating = matches!(
+        (
+            val.pointer("/provider/steamid").and_then(|v| v.as_str()),
+            val.pointer("/player/steamid").and_then(|v| v.as_str()),
+        ),
+        (Some(provider_id), Some(player_id))
+            if !provider_id.is_empty() && !player_id.is_empty() && provider_id != player_id
+    );
+
+    if spectating {
+        if let Some(phase) = round_phase {
+            let was_over = state.last_round_phase.as_deref() == Some("over");
+            if phase != "over" && was_over {
+                state.last_round_kills = 0;
+                state.last_round_killhs = 0;
+                state.round_win_emitted = false;
+            }
+            if state.last_round_phase.as_deref() != Some(phase) {
+                state.last_round_phase = Some(phase.to_string());
+            }
+        }
+        if state.initialized && round_phase == Some("over") && !state.round_win_emitted {
+            let win_team = val.pointer("/round/win_team").and_then(|v| v.as_str());
+            let own_team = state.last_player_team.as_deref();
+            if let (Some(wt), Some(pt)) = (win_team, own_team) {
+                if wt.eq_ignore_ascii_case(pt) {
+                    state.round_win_emitted = true;
+                    events.push(AutoClipEvent {
+                        game: "Counter-Strike 2".to_string(),
+                        kind: AutoClipEventKind::Victory,
+                        label: "Round Win".to_string(),
+                        confidence: 0.85,
+                        timestamp_secs: now_secs,
+                    });
+                }
+            }
+        }
+        return events;
+    }
+
+    if let Some(pt) = val
+        .pointer("/player/team")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        state.last_player_team = Some(pt.to_string());
+    }
 
     if !state.initialized {
         state.initialized = true;
@@ -730,7 +778,7 @@ fn read_http_post_body(stream: &mut TcpStream) -> Option<String> {
         }
 
         if let Some(end) = header_end {
-            if buf.len() >= end + content_length {
+            if buf.len() >= end.saturating_add(content_length) {
                 break;
             }
         }
@@ -982,10 +1030,7 @@ pub fn parse_lol_eventdata_json(
             }
             "Ace" => {
                 let acer = item.get("Acer").and_then(|v| v.as_str());
-                let Some(me) = local_player else {
-                    continue;
-                };
-                if !acer.is_some_and(|ac| ac.eq_ignore_ascii_case(me)) {
+                if !matches_local_player(acer, local_player) {
                     continue;
                 }
                 out.push(AutoClipEvent {
@@ -1019,8 +1064,26 @@ pub fn parse_lol_eventdata_json(
 }
 
 fn matches_local_player(actor: Option<&str>, local_player: Option<&str>) -> bool {
-    match (actor, local_player) {
-        (Some(actor), Some(me)) => actor.eq_ignore_ascii_case(me),
+    let (Some(actor), Some(me)) = (actor, local_player) else {
+        return false;
+    };
+    let actor = actor.trim();
+    let me = me.trim();
+    if actor.is_empty() || me.is_empty() {
+        return false;
+    }
+    if actor.eq_ignore_ascii_case(me) {
+        return true;
+    }
+    match (actor.split_once('#'), me.split_once('#')) {
+        (Some((a_name, _)), None) => {
+            let a_name = a_name.trim();
+            !a_name.is_empty() && a_name.eq_ignore_ascii_case(me)
+        }
+        (None, Some((m_name, _))) => {
+            let m_name = m_name.trim();
+            !m_name.is_empty() && actor.eq_ignore_ascii_case(m_name)
+        }
         _ => false,
     }
 }
@@ -1256,7 +1319,7 @@ fn file_identity(_path: &Path) -> Option<u64> {
 #[derive(Debug, Clone, Default)]
 pub struct LogTailState {
     pub offsets: HashMap<PathBuf, LogCursor>,
-    line_buf: String,
+    line_buf: Vec<u8>,
 }
 
 impl LogTailState {
@@ -1332,12 +1395,18 @@ impl LogTailState {
         }
 
         let mut reader = BufReader::new(file);
+        let mut consumed = offset;
         loop {
             self.line_buf.clear();
-            match reader.read_line(&mut self.line_buf) {
+            match reader.read_until(b'\n', &mut self.line_buf) {
                 Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = self.line_buf.trim_end_matches(&['\r', '\n'][..]);
+                Ok(n) => {
+                    if !self.line_buf.ends_with(b"\n") {
+                        break;
+                    }
+                    consumed = consumed.saturating_add(n as u64);
+                    let line = String::from_utf8_lossy(&self.line_buf);
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                     if !trimmed.is_empty() {
                         on_line(trimmed);
                     }
@@ -1346,11 +1415,10 @@ impl LogTailState {
             }
         }
 
-        let pos = reader.stream_position().unwrap_or(file_len);
         self.offsets.insert(
             path.to_path_buf(),
             LogCursor {
-                offset: pos,
+                offset: consumed,
                 created,
             },
         );
@@ -2467,7 +2535,7 @@ mod tests {
                 created: 0,
             },
         );
-        state.line_buf.push_str(&"x".repeat(20_000));
+        state.line_buf.resize(20_000, b'x');
         state.clear();
         assert!(state.offsets.is_empty());
         assert_eq!(state.offsets.capacity(), 0);
@@ -2998,5 +3066,157 @@ mod tests {
         };
         assert_eq!(send("User-Agent: Valve/Steam HTTP Client\r\n").as_deref(), Some("{}"));
         assert_eq!(send("Origin: https://example.com\r\n"), None);
+    }
+
+    #[test]
+    fn game_event_listener_handles_huge_content_length_without_overflow() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.write_all(
+                format!(
+                    "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{{}}",
+                    usize::MAX
+                )
+                .as_bytes(),
+            );
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(read_http_post_body(&mut server).as_deref(), Some("{}"));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn cs2_gsi_ignores_spectated_teammate_kills() {
+        let mut state = Cs2GsiState::default();
+        let init = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "round_kills": 0, "round_killhs": 0 },
+                "match_stats": { "kills": 3 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        assert!(parse_cs2_gsi_json(init, &mut state, 1.0).is_empty());
+
+        let spectating_teammate = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000002",
+                "team": "CT",
+                "state": { "round_kills": 3, "round_killhs": 2 },
+                "match_stats": { "kills": 12 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        assert!(parse_cs2_gsi_json(spectating_teammate, &mut state, 2.0).is_empty());
+        assert_eq!(state.last_round_kills, 0);
+        assert_eq!(state.last_match_kills, Some(3));
+
+        let spectating_round_over = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000002",
+                "team": "CT",
+                "state": { "round_kills": 3, "round_killhs": 2 },
+                "match_stats": { "kills": 12 }
+            },
+            "round": { "phase": "over", "win_team": "CT" }
+        }"#;
+        let round_end_events = parse_cs2_gsi_json(spectating_round_over, &mut state, 3.0);
+        assert_eq!(round_end_events.len(), 1);
+        assert_eq!(round_end_events[0].kind, AutoClipEventKind::Victory);
+
+        let own_kill_next_round = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "round_kills": 1, "round_killhs": 1 },
+                "match_stats": { "kills": 4 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        let events = parse_cs2_gsi_json(own_kill_next_round, &mut state, 4.0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, AutoClipEventKind::HeadshotKill);
+
+        let spectating_enemy_win = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "player": {
+                "steamid": "76561198000000009",
+                "team": "T",
+                "state": { "round_kills": 2, "round_killhs": 1 },
+                "match_stats": { "kills": 8 }
+            },
+            "round": { "phase": "over", "win_team": "T" }
+        }"#;
+        assert!(parse_cs2_gsi_json(spectating_enemy_win, &mut state, 5.0).is_empty());
+    }
+
+    #[test]
+    fn lol_matches_riot_id_with_or_without_tag() {
+        let mut seen = HashSet::new();
+        let json = r#"{
+            "Events": [
+                { "EventID": 1, "EventName": "ChampionKill", "EventTime": 10.0, "KillerName": "Faker" },
+                { "EventID": 2, "EventName": "Ace", "EventTime": 20.0, "Acer": "Faker" },
+                { "EventID": 3, "EventName": "ChampionKill", "EventTime": 30.0, "KillerName": "Faker#NA1" }
+            ]
+        }"#;
+        let events = parse_lol_eventdata_json(json, Some("Faker#KR1"), &mut seen);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, AutoClipEventKind::Kill);
+        assert_eq!(events[1].kind, AutoClipEventKind::ClutchOrAce);
+    }
+
+    #[test]
+    fn log_tail_waits_for_complete_line_before_advancing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_log_tail_partial_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("partial.log");
+        std::fs::write(&path, "boot\n").unwrap();
+        let mut state = LogTailState::new();
+        assert!(state.read_new_lines(&path).is_empty());
+
+        std::fs::write(&path, "boot\n[0050.00] GameEvent: Goal").unwrap();
+        assert!(state.read_new_lines(&path).is_empty());
+
+        std::fs::write(&path, "boot\n[0050.00] GameEvent: GoalScored\n").unwrap();
+        assert_eq!(
+            state.read_new_lines(&path),
+            vec!["[0050.00] GameEvent: GoalScored".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_tail_skips_non_utf8_line_and_reads_following_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "rewind_log_tail_utf8_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("utf8.log");
+        std::fs::write(&path, b"boot\n").unwrap();
+        let mut state = LogTailState::new();
+        assert!(state.read_new_lines(&path).is_empty());
+
+        let mut payload = b"boot\n".to_vec();
+        payload.extend_from_slice(b"chat \xff\xfe bad\n[0050.00] GameEvent: GoalScored\n");
+        std::fs::write(&path, &payload).unwrap();
+        let lines = state.read_new_lines(&path);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], "[0050.00] GameEvent: GoalScored");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

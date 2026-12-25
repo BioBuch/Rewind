@@ -490,6 +490,95 @@ impl Relief {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Overload {
+    pub reached_pixels_per_sec: u64,
+    pub lasted_secs: u32,
+}
+
+#[derive(Default)]
+struct Strain {
+    since: i64,
+    ticks: u32,
+    wanted: u32,
+    missed: u32,
+    bad: u32,
+}
+
+impl Strain {
+    const WINDOW: i64 = 30_000_000;
+
+    fn note(&mut self, now: i64, encoder_busy: bool, frames_wanted: u32) -> Option<(f64, u32)> {
+        if self.since == 0 {
+            self.since = now;
+        }
+        self.ticks += 1;
+        self.wanted += frames_wanted;
+        self.missed += encoder_busy as u32;
+        if now - self.since < Self::WINDOW {
+            return None;
+        }
+        let kept = ((self.ticks - self.missed) as f64 / self.wanted as f64).min(0.9);
+        let bad = if self.missed * 20 >= self.ticks { self.bad + 1 } else { 0 };
+        *self = Self { since: now, bad, ..Self::default() };
+        (bad >= 3).then_some((kept, bad * (Self::WINDOW / 10_000_000) as u32))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum StillPicture {
+    Wait,
+    ReopenWindow,
+    UseMonitor,
+}
+
+#[derive(Default)]
+struct StillWatch {
+    empty: u32,
+    frames: u32,
+    reopened: u32,
+}
+
+impl StillWatch {
+    fn frame(&mut self) {
+        self.empty = 0;
+        self.frames += 1;
+        if self.frames >= 10 {
+            self.reopened = 0;
+        }
+    }
+
+    fn nothing(
+        &mut self,
+        fps: u32,
+        seen_any: bool,
+        in_front: impl Fn() -> bool,
+        fills_monitor: impl Fn() -> bool,
+    ) -> StillPicture {
+        let second = fps.max(30);
+        if seen_any && !in_front() {
+            self.empty = 0;
+            return StillPicture::Wait;
+        }
+        self.empty += 1;
+        if !seen_any {
+            return if self.empty >= second { StillPicture::UseMonitor } else { StillPicture::Wait };
+        }
+        if self.empty < second * 2 {
+            return StillPicture::Wait;
+        }
+        let window_is_gone = self.reopened > 0 && self.frames == 0;
+        if window_is_gone || fills_monitor() {
+            return StillPicture::UseMonitor;
+        }
+        if self.empty < (second * 2) << self.reopened.min(5) {
+            return StillPicture::Wait;
+        }
+        *self = Self { reopened: self.reopened + 1, ..Self::default() };
+        StillPicture::ReopenWindow
+    }
+}
+
 struct WgcCapture {
     _item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
@@ -689,7 +778,7 @@ pub struct GpuCapturePipeline {
     last_nv12_tex: Option<(usize, ID3D11Texture2D)>,
     has_valid_nv12: bool,
     has_real_frame: bool,
-    wgc_empty_ticks: u32,
+    still_watch: StillWatch,
     last_bgra_tex: Option<ID3D11Texture2D>,
     dup_next_attempt_100ns: i64,
     dup_fail_ticks: u32,
@@ -699,6 +788,10 @@ pub struct GpuCapturePipeline {
     dropped_frames: u64,
     behind: Behind,
     relief: Option<Relief>,
+    strain: Strain,
+    encode_budget: u64,
+    refused_size: Option<RefusedSize>,
+    pub overload: Option<Overload>,
     native_mode: bool,
     pub reinit_pending: bool,
     pub reinit_dims: Option<(u32, u32)>,
@@ -713,6 +806,15 @@ pub struct GpuCapturePipeline {
     hdr_tonemapper: Option<GpuHdrToneMapper>,
     force_idr: Arc<AtomicBool>,
     pub screen_tap: Option<ScreenTap>,
+}
+
+type RefusedSize = ((u32, u32), (u32, u32));
+
+fn size_after_refusal(wanted: (u32, u32), refused: Option<RefusedSize>) -> (u32, u32) {
+    match refused {
+        Some((asked, got)) if same_video_size(asked, wanted) => got,
+        _ => wanted,
+    }
 }
 
 fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (u32, u32) {
@@ -1023,8 +1125,12 @@ impl GpuCapturePipeline {
                 fallback_dims
             };
             let (in_w, in_h) = (in_w.max(2) & !1, in_h.max(2) & !1);
-            let (out_w, out_h) = if native_mode {
-                cfg.resolution.resolved_dimensions((in_w, in_h))
+            let (mut out_w, mut out_h) = if native_mode {
+                Resolution::native_size_for(
+                    (in_w, in_h),
+                    cfg.fps.as_u32(),
+                    hw.encode_budget_pixels_per_sec,
+                )
             } else if allow_upscale {
                 preset_dims
             } else {
@@ -1061,41 +1167,56 @@ impl GpuCapturePipeline {
             let eco_active = is_eco_active(cfg, hw);
             let primary_codec = choose_supported_codec(cfg.codec, hw);
             let mut selected_encoder = None;
-            for candidate_codec in codec_fallback_chain(primary_codec, hw) {
-                if let Some((mft, nv12, is_async, eg, _name, full_range)) =
-                    create_hardware_encoder_mft_with_fallback(
-                        candidate_codec,
-                        out_w,
-                        out_h,
-                        fps,
-                        cfg,
-                        &dxgi_manager,
-                        dxgi_vendor_id,
-                        eco_active,
-                    )
-                {
-                    if candidate_codec != primary_codec {
-                        crate::log::warn(
-                            "capture",
-                            &format!(
-                                "encoder fallback: {} -> {} ({}x{}@{}fps)",
-                                primary_codec.short_name(),
-                                candidate_codec.short_name(),
-                                out_w,
-                                out_h,
-                                fps
-                            ),
-                        );
+            let mut refused_size = None;
+            let mut sizes = vec![(out_w, out_h)];
+            if !allow_upscale {
+                sizes.extend(Resolution::smaller_sizes((out_w, out_h)));
+            }
+            'sizes: for (try_w, try_h) in sizes {
+                for candidate_codec in codec_fallback_chain(primary_codec, hw) {
+                    if let Some((mft, nv12, is_async, eg, _name, full_range)) =
+                        create_hardware_encoder_mft_with_fallback(
+                            candidate_codec,
+                            try_w,
+                            try_h,
+                            fps,
+                            cfg,
+                            &dxgi_manager,
+                            dxgi_vendor_id,
+                            eco_active,
+                        )
+                    {
+                        if candidate_codec != primary_codec {
+                            crate::log::warn(
+                                "capture",
+                                &format!(
+                                    "encoder fallback: {} -> {} ({}x{}@{}fps)",
+                                    primary_codec.short_name(),
+                                    candidate_codec.short_name(),
+                                    try_w,
+                                    try_h,
+                                    fps
+                                ),
+                            );
+                        }
+                        selected_encoder = Some((
+                            candidate_codec,
+                            Some(mft),
+                            nv12,
+                            is_async,
+                            eg,
+                            full_range,
+                        ));
+                        if (try_w, try_h) != (out_w, out_h) {
+                            crate::log::warn(
+                                "capture",
+                                &format!("the encoder refused {out_w}x{out_h}, recording {try_w}x{try_h}"),
+                            );
+                            refused_size = Some(((out_w, out_h), (try_w, try_h)));
+                            (out_w, out_h) = (try_w, try_h);
+                        }
+                        break 'sizes;
                     }
-                    selected_encoder = Some((
-                        candidate_codec,
-                        Some(mft),
-                        nv12,
-                        is_async,
-                        eg,
-                        full_range,
-                    ));
-                    break;
                 }
             }
             let (chosen_codec, encoder, encoder_uses_nv12, is_async_mft, ev_gen, full_range) =
@@ -1246,7 +1367,7 @@ impl GpuCapturePipeline {
                 last_nv12_tex: None,
                 has_valid_nv12: false,
                 has_real_frame: false,
-                wgc_empty_ticks: 0,
+                still_watch: StillWatch::default(),
                 last_bgra_tex: None,
                 dup_next_attempt_100ns: 0,
                 dup_fail_ticks: 0,
@@ -1256,6 +1377,10 @@ impl GpuCapturePipeline {
                 dropped_frames: 0,
                 behind: Behind::default(),
                 relief: (!allow_upscale).then(Relief::default),
+                strain: Strain::default(),
+                encode_budget: hw.encode_budget_pixels_per_sec,
+                refused_size,
+                overload: None,
                 native_mode,
                 reinit_pending: false,
                 reinit_dims: None,
@@ -1276,6 +1401,11 @@ impl GpuCapturePipeline {
                 screen_tap: None,
             })
         }
+    }
+
+    pub fn shrunk_from(&self) -> Option<(u32, u32)> {
+        let source = (self.in_width, self.in_height);
+        (self.native_mode && !same_video_size(source, (self.width, self.height))).then_some(source)
     }
 
     pub fn has_hardware_encoder(&self) -> bool {
@@ -1561,23 +1691,26 @@ impl GpuCapturePipeline {
                 self.wgc = wgc;
                 if got_new_frame {
                     self.has_real_frame = true;
-                    self.wgc_empty_ticks = 0;
+                    self.still_watch.frame();
                 } else {
-                    self.wgc_empty_ticks = self.wgc_empty_ticks.saturating_add(1);
-                    let fg_fallback = self.has_real_frame
-                        && self.wgc_empty_ticks >= self.fps.max(30).saturating_mul(2)
-                        && self
-                            .target_hwnd
-                            .is_none_or(crate::game_detector::is_window_foreground);
-                    if (!self.has_real_frame && self.wgc_empty_ticks >= self.fps.max(30))
-                        || fg_fallback
-                    {
+                    let window = self.target_hwnd;
+                    let next = self.still_watch.nothing(
+                        self.fps,
+                        self.has_real_frame,
+                        || window.is_none_or(crate::game_detector::is_window_foreground),
+                        || window.is_none_or(crate::game_detector::fills_its_monitor),
+                    );
+                    if next == StillPicture::ReopenWindow {
+                        self.wgc = None;
+                        self.wgc = window.and_then(|h| WgcCapture::open_for_window(&self.device, h));
+                    }
+                    if next == StillPicture::UseMonitor || self.wgc.is_none() {
                         crate::log::warn(
                             "capture",
                             "WGC produced no frames; falling back to DXGI desktop duplication",
                         );
                         self.wgc = None;
-                        self.wgc_empty_ticks = 0;
+                        self.still_watch = StillWatch::default();
                         self.dup_fail_ticks = 0;
                         self.dup_next_attempt_100ns = 0;
                     }
@@ -1803,6 +1936,16 @@ impl GpuCapturePipeline {
             if let Some(line) = self.behind.note(now, now - began, skipped, busy, self.fps) {
                 crate::log::warn("capture", &line);
             }
+            let frames_wanted = 1 + self.relief.as_ref().is_some_and(|r| r.active(began)) as u32;
+            let strain = self.strain.note(now, busy, frames_wanted);
+            if let Some((kept, lasted_secs)) = strain.filter(|_| self.native_mode) {
+                let rate = self.width as f64 * self.height as f64 * self.fps as f64 * kept;
+                let source = (self.in_width, self.in_height);
+                let smaller = Resolution::native_size_for(source, self.fps, rate as u64);
+                if smaller != (self.width, self.height) {
+                    self.overload = Some(Overload { reached_pixels_per_sec: rate as u64, lasted_secs });
+                }
+            }
 
             if let Some(rx) = &self.pkt_rx {
                 out_pkts.extend(rx.try_iter());
@@ -1859,11 +2002,11 @@ impl GpuCapturePipeline {
         self.vp_in_views.clear();
         self.has_valid_nv12 = false;
         if self.native_mode {
-            let target_w = in_w.max(2) & !1;
-            let target_h = in_h.max(2) & !1;
-            if !same_video_size((target_w, target_h), (self.width, self.height)) {
+            let target = Resolution::native_size_for((in_w, in_h), self.fps, self.encode_budget);
+            let target = size_after_refusal(target, self.refused_size);
+            if !same_video_size(target, (self.width, self.height)) {
                 self.reinit_pending = true;
-                self.reinit_dims = Some((target_w, target_h));
+                self.reinit_dims = Some((in_w, in_h));
             } else {
                 self.reinit_pending = false;
                 self.reinit_dims = None;
@@ -3633,6 +3776,129 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn live_native_picture_keeps_its_frame_rate_at_every_screen_size() {
+        let mut hw = detect_hardware();
+        hw.encode_budget_pixels_per_sec = probe_encode_budget(&hw);
+        println!("budget {} Mpix/s", hw.encode_budget_pixels_per_sec / 1_000_000);
+        let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
+        crate::win_ffi::boost_current_thread_priority();
+        let mut failed = Vec::new();
+        for (size, fps) in [
+            ((1920, 1080), FrameRate::Fps60),
+            ((2560, 1440), FrameRate::Fps60),
+            ((5120, 1440), FrameRate::Fps60),
+        ] {
+            let cfg = AppConfig {
+                resolution: Resolution::Native,
+                fps,
+                ..AppConfig::default()
+            };
+            let mut hw = hw.clone();
+            let mut pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(size))
+                .expect("capture did not open");
+            let step = std::time::Duration::from_secs_f64(1.0 / pipe.fps as f64);
+            let mut pts = Vec::new();
+            let mut start = std::time::Instant::now();
+            let mut next = start;
+            while start.elapsed().as_secs_f32() < 11.0 {
+                if let Some(Overload { reached_pixels_per_sec: rate, .. }) = pipe.overload.take() {
+                    println!("  {}x{} was too much, reached {} Mpix/s", pipe.width, pipe.height, rate / 1_000_000);
+                    hw.encode_budget_pixels_per_sec = rate;
+                    drop(pipe);
+                    pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(size))
+                        .expect("capture did not open");
+                    pts.clear();
+                    start = std::time::Instant::now();
+                    next = start;
+                }
+                pts.extend(
+                    pipe.capture_and_encode_frame()
+                        .iter()
+                        .filter(|p| p.track == PacketTrack::Video)
+                        .map(|p| p.pts_100ns),
+                );
+                next += step;
+                while std::time::Instant::now() < next {
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                }
+            }
+            let got = pts.len() as f64 / start.elapsed().as_secs_f64();
+            let gap = pts.windows(2).map(|w| (w[1] - w[0]) / 10_000).max().unwrap_or(0);
+            println!(
+                "{}x{} {} fps: encoder={} video {}x{} at {} fps, got {got:.1} fps, longest gap {gap} ms, {} dropped",
+                size.0,
+                size.1,
+                fps.as_u32(),
+                pipe.has_encoder,
+                pipe.width,
+                pipe.height,
+                pipe.fps,
+                pipe.dropped_frames
+            );
+            if got < pipe.fps as f64 * 0.95 {
+                failed.push((size, fps, got));
+            }
+        }
+        assert!(failed.is_empty(), "too slow: {failed:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_still_window_gives_a_picture_again_when_reopened() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
+        };
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                windows::core::w!("STATIC"),
+                windows::core::w!("Rewind still window test"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let mut results = Vec::new();
+            for _ in 0..3 {
+                let began = std::time::Instant::now();
+                let mut wgc = WgcCapture::open_for_window(&device, window.0 as isize).unwrap();
+                let opened = began.elapsed();
+                let mut frames = 0;
+                while began.elapsed().as_millis() < 700 {
+                    frames += wgc.capture_latest(|_| true).0 as u32;
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                results.push((opened, frames));
+            }
+            let _ = DestroyWindow(window);
+            println!("opened in, pictures: {results:?}");
+            assert!(results.iter().all(|r| (1..10).contains(&r.1)), "{results:?}");
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn live_1080p120_steady_fps() {
         let hw = detect_hardware();
         let cfg = AppConfig {
@@ -3963,6 +4229,71 @@ mod tests {
         assert!(line.contains("41 of 600") && line.contains("1 waiting for the encoder"), "{line}");
         assert!(line.contains("200 ms"), "{line}");
         assert_eq!(behind.note(secs(10.3), secs(0.001), 0, false, 120), None);
+    }
+
+    #[test]
+    fn an_encoder_that_stays_too_slow_is_reported_but_a_short_hiccup_is_not() {
+        let run = |strain: &mut Strain, from: i64, to: i64, busy_every: i64, wanted: u32| {
+            (from * 60..to * 60)
+                .filter_map(|n| strain.note(n * 10_000_000 / 60, busy_every > 0 && n % busy_every == 0, wanted))
+                .collect::<Vec<_>>()
+        };
+        let mut strain = Strain::default();
+        assert!(run(&mut strain, 1, 30, 0, 1).is_empty());
+        assert!(run(&mut strain, 30, 33, 4, 1).is_empty());
+        assert!(run(&mut strain, 33, 60, 30, 1).is_empty());
+        let kept = run(&mut strain, 60, 75, 16, 1);
+        assert!(!kept.is_empty() && kept[0] == (0.9, 9), "{kept:?}");
+        let mut strain = Strain::default();
+        let kept = run(&mut strain, 60, 75, 4, 1);
+        assert!(!kept.is_empty() && (kept[0].0 - 0.75).abs() < 0.03, "{kept:?}");
+        assert!(kept.last().unwrap().1 >= 12, "{kept:?}");
+        let mut strain = Strain::default();
+        let kept = run(&mut strain, 60, 75, 4, 2);
+        assert!((kept[0].0 - 0.375).abs() < 0.02, "half rate counted as full: {kept:?}");
+    }
+
+    #[test]
+    fn a_still_window_is_never_swapped_for_the_whole_monitor() {
+        let mut watch = StillWatch::default();
+        let mut reopened = Vec::new();
+        watch.frame();
+        for tick in 0..60 * 600 {
+            match watch.nothing(60, true, || true, || false) {
+                StillPicture::Wait => {}
+                StillPicture::ReopenWindow => {
+                    reopened.push(tick / 60);
+                    watch.frame();
+                }
+                StillPicture::UseMonitor => panic!("whole monitor after {tick} ticks"),
+            }
+        }
+        assert!((3..20).contains(&reopened.len()), "{reopened:?}");
+    }
+
+    #[test]
+    fn a_window_that_gives_no_picture_at_all_falls_back_to_the_monitor() {
+        let run = |watch: &mut StillWatch, seen: bool, front: bool, fills: bool| {
+            (0..60 * 20)
+                .map(|_| watch.nothing(60, seen, || front, || fills))
+                .filter(|next| *next != StillPicture::Wait)
+                .take(2)
+                .collect::<Vec<_>>()
+        };
+        let new = StillWatch::default;
+        assert_eq!(run(&mut new(), false, true, false)[0], StillPicture::UseMonitor);
+        assert_eq!(run(&mut new(), true, true, true)[0], StillPicture::UseMonitor);
+        let dead = run(&mut new(), true, true, false);
+        assert_eq!(dead, [StillPicture::ReopenWindow, StillPicture::UseMonitor]);
+        assert!(run(&mut new(), true, false, true).is_empty());
+    }
+
+    #[test]
+    fn a_size_the_encoder_refused_is_not_asked_for_again() {
+        let refused = Some(((3840, 2160), (2560, 1440)));
+        assert_eq!(size_after_refusal((3840, 2160), refused), (2560, 1440));
+        assert_eq!(size_after_refusal((1920, 1080), refused), (1920, 1080));
+        assert_eq!(size_after_refusal((3840, 2160), None), (3840, 2160));
     }
 
     #[test]

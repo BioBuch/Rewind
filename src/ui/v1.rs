@@ -543,7 +543,11 @@ pub(super) fn render_page(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64)
     }
 }
 
-pub(super) use clip::{fullscreen_controls, leave as leave_clip, render as render_clip, render_leaving as render_clip_leaving, Leave, Page as ClipPage};
+pub(super) use clip::{
+    fullscreen_controls, leave as leave_clip, marker_display_label, paint_marker_glyph,
+    render as render_clip, render_leaving as render_clip_leaving, Leave, Page as ClipPage,
+    BOOKMARK_MARKER_COLOR,
+};
 pub(super) use library::{render_clip_menu, render_selection_bar};
 pub(super) use motion::{leave as leave_layers, reduced as reduced_motion};
 pub(super) use settings::render_hotkey_screen;

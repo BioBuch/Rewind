@@ -976,7 +976,7 @@ pub fn render_clip_menu(ctx: &egui::Context, state: &mut RewindUiState, now_secs
                 state.rename_modal_clip = Some((clip_id, clip.title.clone()));
                 state.rename_modal_just_opened = true;
             }
-            if refresh() && row(ui, Icon::Folder, "Show in folder", ink()) {
+            if row(ui, Icon::Folder, "Show in folder", ink()) {
                 reveal_clip_with_toast(state, &clip.file_path, now_secs);
             }
             if row(ui, Icon::Copy, "Copy", ink()) {

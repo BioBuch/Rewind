@@ -457,8 +457,8 @@ fn refreshed(ui: &mut Ui, state: &mut RewindUiState, page: &Page, panel: Rect, n
     video_click(ui, state, video.with_max_y(video.bottom() - bar_space));
     let x = video.shrink2(Vec2::new(16.0, 0.0)).x_range();
     let bar = Rect::from_x_y_ranges(x, video.bottom() - 52.0..=video.bottom() - 38.0);
-    progress(ui, state, bar, page.dur());
-    controls(ui, state, x, video.bottom() - 21.0, page.dur());
+    progress(ui, state, bar, page.dur(), now_secs);
+    controls(ui, state, x, video.bottom() - 21.0, page.dur(), now_secs);
 
     for (label, key, icon, to, x) in [
         ("Previous", "←", Icon::ChevronLeft, page.prev, middle.left() + 23.0),
@@ -627,11 +627,11 @@ fn stage(ui: &mut Ui, state: &mut RewindUiState, page: &Page, body: Rect, left: 
             ui.multiply_opacity(alpha);
             shade(ui, video, (20.0 - gap).max(0.0));
             let x = video.shrink2(Vec2::new(16.0, 0.0)).x_range();
-            controls(ui, state, x, video.bottom() - 21.0, page.dur());
+            controls(ui, state, x, video.bottom() - 21.0, page.dur(), now_secs);
             if !editing {
                 ui.multiply_opacity(mode_opacity(ui, state));
                 let bar = Rect::from_x_y_ranges(x, video.bottom() - 52.0..=video.bottom() - 38.0);
-                progress(ui, state, bar, page.dur());
+                progress(ui, state, bar, page.dur(), now_secs);
             }
         });
     }
@@ -808,7 +808,14 @@ fn controls_alpha(ui: &Ui, state: &RewindUiState, video: Rect, now_secs: f64) ->
     let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down());
     let on_video = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| video.contains(p));
     let on_bar = on_video && ui.rect_contains_pointer(video.with_min_y(video.bottom() - CONTROLS_H));
-    let focused = ["v1_play", "v1_player_mute", "v1_player_volume", "v1_progress", "v1_fullscreen"]
+    let focused = [
+        "v1_play",
+        "v1_player_mute",
+        "v1_player_volume",
+        "v1_progress",
+        "v1_bookmark",
+        "v1_fullscreen",
+    ]
         .iter()
         .any(|name| ctx.memory(|m| m.has_focus(Id::new(name))));
     let busy = !state.player_playing || on_bar || focused || ctx.is_using_pointer() || (on_video && moved);
@@ -968,7 +975,127 @@ fn video_click(ui: &Ui, state: &mut RewindUiState, video: Rect) {
     }
 }
 
-fn controls(ui: &mut Ui, state: &mut RewindUiState, x: egui::Rangef, cy: f32, dur: f32) {
+const KILL_MARKER_COLOR: Color32 = Color32::from_rgb(244, 63, 94);
+pub const BOOKMARK_MARKER_COLOR: Color32 = Color32::from_rgb(250, 204, 21);
+
+pub fn marker_display_label(marker: &rewind::library::ClipMarker) -> String {
+    let raw = marker.label.trim();
+    if raw.is_empty() {
+        let fallback = match marker.kind {
+            rewind::library::ClipMarkerKind::Kill => "Kill",
+            rewind::library::ClipMarkerKind::Manual => "Bookmark",
+        };
+        tr_ui(fallback).to_owned()
+    } else {
+        tr_ui(raw).to_owned()
+    }
+}
+
+pub fn paint_marker_glyph(
+    painter: &egui::Painter,
+    center: Pos2,
+    kind: rewind::library::ClipMarkerKind,
+    hovered: bool,
+) {
+    let edge = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(10, 10, 14, 220));
+    match kind {
+        rewind::library::ClipMarkerKind::Kill => {
+            let r = if hovered { 6.2 } else { 5.0 };
+            let pts = vec![
+                Pos2::new(center.x, center.y - r),
+                Pos2::new(center.x + r, center.y),
+                Pos2::new(center.x, center.y + r),
+                Pos2::new(center.x - r, center.y),
+            ];
+            painter.add(Shape::convex_polygon(pts, KILL_MARKER_COLOR, edge));
+        }
+        rewind::library::ClipMarkerKind::Manual => {
+            let w = if hovered { 4.2 } else { 3.4 };
+            let top = center.y - if hovered { 6.5 } else { 5.4 };
+            let mid = center.y + if hovered { 2.0 } else { 1.4 };
+            let bot = center.y + if hovered { 5.5 } else { 4.6 };
+            let pts = vec![
+                Pos2::new(center.x - w, top),
+                Pos2::new(center.x + w, top),
+                Pos2::new(center.x + w, bot),
+                Pos2::new(center.x, mid),
+                Pos2::new(center.x - w, bot),
+            ];
+            painter.add(Shape::convex_polygon(
+                vec![pts[0], pts[1], Pos2::new(center.x + w, mid), Pos2::new(center.x - w, mid)],
+                BOOKMARK_MARKER_COLOR,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::convex_polygon(
+                vec![Pos2::new(center.x - w, mid), pts[3], pts[4]],
+                BOOKMARK_MARKER_COLOR,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::convex_polygon(
+                vec![Pos2::new(center.x + w, mid), pts[2], pts[3]],
+                BOOKMARK_MARKER_COLOR,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::closed_line(pts, edge));
+        }
+    }
+}
+
+fn interact_timeline_markers(
+    ui: &mut Ui,
+    state: &mut RewindUiState,
+    clip_id: i64,
+    rect: Rect,
+    cy: f32,
+    dur: f32,
+    now_secs: f64,
+    salt: &str,
+) -> (bool, Vec<(Pos2, rewind::library::ClipMarkerKind, bool)>) {
+    let markers = state
+        .snapshot
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .map(|c| c.markers.clone())
+        .unwrap_or_default();
+    if markers.is_empty() || dur <= 0.0 {
+        return (false, Vec::new());
+    }
+    let mut handled = false;
+    let mut remove_idx = None;
+    let mut jump_to = None;
+    let mut glyphs = Vec::with_capacity(markers.len());
+    for (idx, marker) in markers.iter().enumerate() {
+        let frac = (marker.time_secs / dur).clamp(0.0, 1.0);
+        let center = Pos2::new(rect.left() + rect.width() * frac, cy);
+        let hit_rect = Rect::from_center_size(center, Vec2::splat(16.0));
+        let resp = ui
+            .interact(hit_rect, Id::new((salt, clip_id, idx)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hovered = resp.hovered();
+        if resp.clicked() {
+            jump_to = Some(marker.time_secs);
+            handled = true;
+        } else if resp.secondary_clicked() {
+            remove_idx = Some(idx);
+            handled = true;
+        }
+        let title = format!("{} · {}", marker_display_label(marker), format_m_ss(marker.time_secs));
+        tip(resp, &title, tr_ui("Click to jump · Right-click to remove"));
+        glyphs.push((center, marker.kind, hovered));
+    }
+    if let Some(t) = jump_to {
+        state.seek_to_marker(t, dur);
+        ui.ctx().request_repaint();
+    }
+    if let Some(idx) = remove_idx {
+        state.remove_clip_marker(clip_id, idx, now_secs);
+        ui.ctx().request_repaint();
+    }
+    (handled, glyphs)
+}
+
+fn controls(ui: &mut Ui, state: &mut RewindUiState, x: egui::Rangef, cy: f32, dur: f32, now_secs: f64) {
     let play = Rect::from_center_size(Pos2::new(x.min + 10.0, cy), Vec2::splat(30.0));
     let label = tr_ui(if state.player_playing { "Pause" } else { "Play" });
     let hit = click(ui, play, Id::new("v1_play"), label, true);
@@ -1002,6 +1129,26 @@ fn controls(ui: &mut Ui, state: &mut RewindUiState, x: egui::Rangef, cy: f32, du
     let time = format!("{} / {}", format_m_ss(state.player_pos_secs), format_m_ss(dur));
     text_left(ui, x.min + 136.0, cy, &time, label_font(), ink());
 
+    if let Some(clip_id) = state.selected_clip_id {
+        let has_bm = state.manual_bookmark_near(clip_id, state.player_pos_secs).is_some();
+        let bm_rect = Rect::from_center_size(Pos2::new(x.max - 46.0, cy), Vec2::splat(30.0));
+        let bm_label = tr_ui(if has_bm { "Remove Bookmark" } else { "Add Bookmark" });
+        let hit = click(ui, bm_rect, Id::new("v1_bookmark"), bm_label, true);
+        let bm_fill = if has_bm {
+            BOOKMARK_MARKER_COLOR.gamma_multiply(0.18)
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter()
+            .rect_filled(bm_rect, Rounding::same(8.0), hit.fill(bm_fill));
+        let bm_color = if has_bm { BOOKMARK_MARKER_COLOR } else { ink() };
+        icon_at(ui, bm_rect.center(), 16.0, Icon::Bookmark, bm_color);
+        if hit.clicked() {
+            state.toggle_player_bookmark(clip_id, state.player_pos_secs, now_secs);
+        }
+        tip(hit.resp, bm_label, "B");
+    }
+
     let full = Rect::from_center_size(Pos2::new(x.max - 10.0, cy), Vec2::splat(32.0));
     let label = tr_ui(if state.modal_fullscreen { "Exit full screen" } else { "Full screen" });
     let hit = click(ui, full, Id::new("v1_fullscreen"), label, true);
@@ -1012,7 +1159,14 @@ fn controls(ui: &mut Ui, state: &mut RewindUiState, x: egui::Rangef, cy: f32, du
     tip(hit.resp, label, "F");
 }
 
-pub fn fullscreen_controls(ui: &mut Ui, state: &mut RewindUiState, area: Rect, dur: f32, alpha: f32) {
+pub fn fullscreen_controls(
+    ui: &mut Ui,
+    state: &mut RewindUiState,
+    area: Rect,
+    dur: f32,
+    alpha: f32,
+    now_secs: f64,
+) {
     let shown = alpha > 0.01;
     let video = Rect::from_min_max(area.min, Pos2::new(area.right(), area.bottom() - if shown { 110.0 } else { 0.0 }));
     video_click(ui, state, video);
@@ -1024,24 +1178,28 @@ pub fn fullscreen_controls(ui: &mut Ui, state: &mut RewindUiState, area: Rect, d
         shade(ui, area, 0.0);
         let inner = area.shrink2(Vec2::new(24.0, 0.0));
         let bar = Rect::from_center_size(Pos2::new(area.center().x, area.bottom() - 88.0), Vec2::new(inner.width(), 14.0));
-        progress(ui, state, bar, dur);
-        controls(ui, state, inner.x_range(), area.bottom() - 44.0, dur);
+        progress(ui, state, bar, dur, now_secs);
+        controls(ui, state, inner.x_range(), area.bottom() - 44.0, dur, now_secs);
     });
 }
 
-fn progress(ui: &mut Ui, state: &mut RewindUiState, rect: Rect, dur: f32) {
+fn progress(ui: &mut Ui, state: &mut RewindUiState, rect: Rect, dur: f32, now_secs: f64) {
     let clip_id = state.selected_clip_id.unwrap_or(0);
     let resp = ui
         .interact(rect.expand2(Vec2::new(0.0, 8.0)), Id::new("v1_progress"), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
     let at = state.player_pos_secs;
     resp.widget_info(|| egui::WidgetInfo::slider(true, at as f64, tr_ui("Position")));
+    let (marker_handled, marker_glyphs) =
+        interact_timeline_markers(ui, state, clip_id, rect, rect.center().y, dur, now_secs, "v1_bar_m");
     let down = resp.is_pointer_button_down_on();
-    if let Some(p) = press_pos(ui, &resp) {
-        let t = (p.x - rect.left()) / rect.width().max(1.0) * dur;
-        let start = state.trim_start_secs.clamp(0.0, dur);
-        let to = t.clamp(start, state.trim_end_secs.clamp(start, dur));
-        scrub(ui, state, to, Id::new(("player_scrub_drag", clip_id)));
+    if !marker_handled {
+        if let Some(p) = press_pos(ui, &resp) {
+            let t = (p.x - rect.left()) / rect.width().max(1.0) * dur;
+            let start = state.trim_start_secs.clamp(0.0, dur);
+            let to = t.clamp(start, state.trim_end_secs.clamp(start, dur));
+            scrub(ui, state, to, Id::new(("player_scrub_drag", clip_id)));
+        }
     }
     let x = rect.left() + rect.width() * (state.player_pos_secs / dur).clamp(0.0, 1.0);
     let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
@@ -1052,27 +1210,21 @@ fn progress(ui: &mut Ui, state: &mut RewindUiState, rect: Rect, dur: f32) {
     p.rect_filled(track, Rounding::same(2.0), ink().gamma_multiply(0.3));
     let fill = Rect::from_min_max(track.min, Pos2::new(x, track.bottom()));
     p.rect_filled(fill, Rounding::same(2.0), accent().main);
+    for &(center, kind, hovered) in &marker_glyphs {
+        paint_marker_glyph(p, center, kind, hovered);
+    }
     let knob = Pos2::new(x, rect.center().y);
     p.circle_filled(knob, 12.0, ink().gamma_multiply(0.16 * hover));
     p.circle_filled(knob, 7.0, ink());
-    if !down {
+    if !down && !marker_glyphs.iter().any(|&(_, _, h)| h) {
         paint_scrub_preview(ui, state, rect, dur);
     }
 }
 
 fn scrub(ui: &Ui, state: &mut RewindUiState, to: f32, drag_flag: Id) {
-    let now = ui.input(|i| i.time);
-    let moved = (state.player_pos_secs - to).abs() > 0.001;
     state.player_pos_secs = to;
-    let sent = Id::new("v1_scrub_sent");
-    let last = ui.data(|d| d.get_temp::<f64>(sent)).unwrap_or(-1.0);
-    ui.data_mut(|d| d.insert_temp(drag_flag, true));
-    if moved && now - last >= 0.05 {
-        ui.data_mut(|d| d.insert_temp(sent, now));
-        if let Some(dec) = &state.decoder {
-            dec.seek(to);
-        }
-    }
+    let action = crate::ui::plan_scrub(ui.ctx(), to, drag_flag);
+    crate::ui::apply_scrub_action(state.decoder.as_ref(), action);
     ui.ctx().request_repaint();
 }
 
@@ -1104,14 +1256,32 @@ fn side_panel(ui: &mut Ui, state: &mut RewindUiState, page: &Page, rect: Rect, n
         (false, true) => 112.0,
         (false, false) => 64.0,
     };
-    let needed = |n: usize| {
+    let markers = clip.markers.clone();
+    let base_height = |n: usize| {
         let top = if n == 0 { 64.0 } else { first + step * n as f32 - 4.0 };
         (top, top + buttons_h + SPEED_H + 16.0 + bottom_h)
     };
-    if compact && needed(rows.len()).1 > rect.height() {
+    if compact && base_height(rows.len()).1 > rect.height() {
         rows.clear();
     }
-    let (top, height) = needed(rows.len());
+    let (top, base_h) = base_height(rows.len());
+    let free_for_markers = (rect.height() - base_h).max(0.0);
+    let max_marker_rows = if free_for_markers >= 62.0 {
+        ((free_for_markers - 32.0) / 30.0).floor() as usize
+    } else {
+        0
+    };
+    let markers_rows = if !compact && !markers.is_empty() {
+        markers.len().div_ceil(2).min(4).min(max_marker_rows)
+    } else {
+        0
+    };
+    let markers_h = if markers_rows > 0 {
+        32.0 + markers_rows as f32 * 30.0
+    } else {
+        0.0
+    };
+    let height = base_h + markers_h;
 
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     if !fits {
@@ -1156,6 +1326,50 @@ fn side_panel(ui: &mut Ui, state: &mut RewindUiState, page: &Page, rect: Rect, n
                 }
             }
             speed_slider(ui, state, Rect::from_min_size(slot(y + buttons_h + 14.0).min, Vec2::new(r.width() - 48.0, 58.0)));
+            if markers_h > 0.0 {
+                let m_top = y + buttons_h + SPEED_H + 16.0;
+                text_left(ui, r.left() + 24.0, m_top + 9.0, tr_ui("Markers"), body_font(), ink_muted());
+                let avail_w = r.width() - 48.0;
+                let col_w = (avail_w - 6.0) * 0.5;
+                let mut jump_to = None;
+                let mut remove_idx = None;
+                for (idx, marker) in markers.iter().take(markers_rows * 2).enumerate() {
+                    let row_i = idx / 2;
+                    let col_i = idx % 2;
+                    let chip = Rect::from_min_size(
+                        Pos2::new(r.left() + 24.0 + col_i as f32 * (col_w + 6.0), m_top + 24.0 + row_i as f32 * 30.0),
+                        Vec2::new(col_w, 24.0),
+                    );
+                    let label_text = marker_display_label(marker);
+                    let time_text = format_m_ss(marker.time_secs);
+                    let hit = click(ui, chip, Id::new(("v1_side_m", clip.id, idx)), &label_text, true);
+                    ui.painter()
+                        .rect_filled(chip, Rounding::same(7.0), hit.fill(on_card(surface_2())));
+                    paint_marker_glyph(
+                        ui.painter(),
+                        Pos2::new(chip.left() + 10.0, chip.center().y),
+                        marker.kind,
+                        hit.hover > 0.1,
+                    );
+                    let time_w = text_w(ui, &time_text, micro_font());
+                    text_right(ui, chip.right() - 7.0, chip.center().y, &time_text, micro_font(), ink_muted());
+                    let text_room = (chip.width() - 26.0 - time_w).max(20.0);
+                    text_fit(ui, chip.left() + 20.0, chip.center().y, &label_text, micro_font(), ink(), text_room);
+                    if hit.clicked() {
+                        jump_to = Some(marker.time_secs);
+                    } else if hit.resp.secondary_clicked() {
+                        remove_idx = Some(idx);
+                    }
+                    let tip_title = format!("{label_text} · {time_text}");
+                    tip(hit.resp, &tip_title, tr_ui("Click to jump · Right-click to remove"));
+                }
+                if let Some(t) = jump_to {
+                    state.seek_to_marker(t, page.dur());
+                }
+                if let Some(idx) = remove_idx {
+                    state.remove_clip_marker(clip.id, idx, now_secs);
+                }
+            }
             let bottom = r.bottom();
             let whole_panel = ui.opacity();
             if fits {
@@ -1218,6 +1432,8 @@ fn copy_video(state: &mut RewindUiState, page: &Page, now_secs: f64) {
     let muted = state.effective_muted_tracks(page.tracks.len());
     let volumes = state.active_stem_gains_vec(page.tracks.len());
     let speed = state.saved_speed(id);
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.copy_video_rx = Some(rx);
     state.status_banner = Some((tr_ui("Preparing the edited video for the clipboard…").to_owned(), now_secs));
     std::thread::spawn(move || {
         let dir = std::env::temp_dir();
@@ -1249,11 +1465,17 @@ fn copy_video(state: &mut RewindUiState, page: &Page, now_secs: f64) {
             speed,
             cancel: None,
         };
-        let done = rewind::remuxer::edit_mp4_lossless(std::path::Path::new(&source), &target, &spec);
-        match done {
-            Ok(_) => copy_file_to_clipboard(&target.to_string_lossy()),
-            Err(_) => copy_file_to_clipboard(&source),
+        let result = match rewind::remuxer::edit_mp4_lossless(std::path::Path::new(&source), &target, &spec) {
+            Ok(_) => {
+                if copy_file_to_clipboard(&target.to_string_lossy()) {
+                    Ok(())
+                } else {
+                    Err("Clipboard unavailable".to_owned())
+                }
+            }
+            Err(err) => Err(err),
         };
+        let _ = tx.send(result);
     });
 }
 
@@ -1678,6 +1900,19 @@ fn clip_layer(ui: &mut Ui, state: &mut RewindUiState, page: &Page, row: Rect, x:
         let x = at(state.player_pos_secs);
         p.circle_filled(Pos2::new(x, track.top() - 2.0), 4.0, accent().main);
     }
+    let (_, filmstrip_markers) = interact_timeline_markers(
+        ui,
+        state,
+        page.clip.id,
+        track,
+        track.top() + 8.0,
+        dur,
+        now_secs,
+        "v1_film_m",
+    );
+    for &(center, kind, hovered) in &filmstrip_markers {
+        paint_marker_glyph(ui.painter(), center, kind, hovered);
+    }
 
     for is_start in [true, false] {
         let handle = if is_start {
@@ -1863,6 +2098,29 @@ mod tests {
         assert_eq!(label_step(28.0, 1108.0), 4.0);
     }
 
+    #[test]
+    fn dragging_reaches_the_spot_where_the_pointer_stops() {
+        let ctx = egui::Context::default();
+        let mut state = RewindUiState::for_tests();
+        for (time, to) in [(1.00, 5.0), (1.02, 6.0), (1.10, 6.0)] {
+            let input = egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::PointerButton {
+                    pos: Pos2::new(10.0, 10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| scrub(ui, &mut state, to, Id::new("spot")));
+            });
+        }
+        let sent = ctx.data(|d| d.get_temp::<(f64, f32)>(Id::new("player_scrub_sent")));
+        assert_eq!(sent, Some((1.10, 6.0)));
+    }
+
     fn click_from_to(from: Pos2, to: Pos2) -> bool {
         let ctx = egui::Context::default();
         let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
@@ -1918,6 +2176,7 @@ mod tests {
             collection: None,
             auto_clip: false,
             event_label: None,
+            markers: Vec::new(),
         })
         .collect()
     }

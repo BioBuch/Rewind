@@ -251,6 +251,10 @@ impl VoiceTriggerManager {
         self.status.lock().ok().and_then(|g| g.clone())
     }
 
+    pub fn status_slot(&self) -> Arc<Mutex<Option<String>>> {
+        self.status.clone()
+    }
+
     pub fn stop(&mut self) {
         if let Some((handle, stop_flag, wake_raw)) = self.worker.take() {
             stop_flag.store(true, Ordering::Release);
@@ -600,15 +604,13 @@ fn download_and_extract_tar_bz2(
             "3",
             "--retry-delay",
             "2",
-            "--max-time",
-            "180",
             "-A",
             "Rewind-VoiceTrigger",
             "-o",
             &tar_path.to_string_lossy(),
-            "--",
-            url,
         ])
+        .args(crate::updater::CURL_STOP_WHEN_STALLED)
+        .args(["--", url])
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
     {

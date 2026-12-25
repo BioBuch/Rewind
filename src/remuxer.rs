@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 use std::path::Path;
 
 use windows::core::GUID;
@@ -17,6 +18,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
 use crate::config::{ContainerFormat, VideoCodec};
+use crate::player::SoundWriter;
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
 
 const MF_MEDIATYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
@@ -117,7 +119,7 @@ pub fn mux_packets_to_mp4(
     let voice_pcm = TrackTimeline::new(packets, PacketTrack::VoiceAudio, v_start, total_frames);
     let music_pcm = TrackTimeline::new(packets, PacketTrack::MusicAudio, v_start, total_frames);
     let mic_pcm = TrackTimeline::new(packets, PacketTrack::MicAudio, v_start, total_frames);
-    let master_pcm = TimelineMix::new([&game_pcm, &voice_pcm, &music_pcm, &mic_pcm]);
+    let master_pcm = TimelineMix::new(&[&game_pcm, &voice_pcm, &music_pcm, &mic_pcm]);
 
     let mut sps_list: Vec<Vec<u8>> = Vec::new();
     let mut pps_list: Vec<Vec<u8>> = Vec::new();
@@ -309,7 +311,7 @@ impl Drop for RemuxTmpGuard {
         1,
         movie_dur_ms,
         video_timescale,
-        vid_total_ticks as u32,
+        vid_total_ticks,
         width,
         height,
         &v_stsd,
@@ -322,7 +324,7 @@ impl Drop for RemuxTmpGuard {
             (idx + 2) as u32,
             dur_ms,
             audio_timescale,
-            tr.total_ticks as u32,
+            tr.total_ticks,
             &tr.stsd,
             &tr.samples,
             tr.name,
@@ -469,14 +471,14 @@ impl PcmSource for TrackTimeline<'_> {
 const MIX_CHUNK_BYTES: usize = 4096;
 
 struct TimelineMix<'a> {
-    layers: Vec<&'a TrackTimeline<'a>>,
+    layers: Vec<&'a dyn PcmSource>,
     scale: f32,
     total_bytes: usize,
 }
 
 impl<'a> TimelineMix<'a> {
-    fn new(layers: [&'a TrackTimeline<'a>; 4]) -> Self {
-        let layers: Vec<_> = layers.into_iter().filter(|l| l.byte_len() > 0).collect();
+    fn new(layers: &[&'a dyn PcmSource]) -> Self {
+        let layers: Vec<_> = layers.iter().copied().filter(|l| l.byte_len() > 0).collect();
         let mut mix = Self {
             total_bytes: layers.first().map_or(0, |l| l.byte_len()),
             layers,
@@ -532,42 +534,105 @@ impl PcmSource for TimelineMix<'_> {
     }
 }
 
-fn mix_pcm_layers(layers: &[&[u8]]) -> Vec<u8> {
-    let max_len = layers.iter().map(|l| l.len()).max().unwrap_or(0) & !3;
-    if max_len == 0 {
-        return Vec::new();
+struct EditedTrack<'a> {
+    pcm: &'a [u8],
+    gain: f32,
+    mutes: Vec<Range<usize>>,
+    parts: Vec<(usize, Range<usize>)>,
+}
+
+impl<'a> EditedTrack<'a> {
+    fn new(spec: &ClipEditSpec<'_>, track: usize, pcm: &'a [u8], kept: &[(f32, f32)]) -> Self {
+        let bytes = |from: f32, to: f32| {
+            let at = |secs: f32| (secs.max(0.0) * 48_000.0) as usize * 4;
+            at(from)..at(to.max(from))
+        };
+        let mutes = spec
+            .audio_mute_ranges
+            .iter()
+            .filter(|&&(t, _, _)| t == track)
+            .map(|&(_, a, b)| bytes(a.min(b), a.max(b)))
+            .collect();
+        let mut at = 0;
+        let parts = kept
+            .iter()
+            .map(|&(from, to)| {
+                let source = bytes(from, to);
+                let start = at;
+                at += source.len();
+                (start, source)
+            })
+            .collect();
+        Self { pcm, gain: gain_of(spec, track), mutes, parts }
     }
-    let mut accum = vec![0_i32; max_len / 2];
-    let mut max_abs = 0_i32;
-    for layer in layers {
-        let usable = layer.len().min(max_len) & !1;
-        for (idx, ch) in layer[..usable].as_chunks::<2>().0.iter().enumerate() {
-            let v = accum[idx] + i16::from_le_bytes([ch[0], ch[1]]) as i32;
-            accum[idx] = v;
-            let a = v.abs();
-            if a > max_abs {
-                max_abs = a;
+}
+
+impl PcmSource for EditedTrack<'_> {
+    fn byte_len(&self) -> usize {
+        self.parts.last().map_or(0, |(start, source)| start + source.len())
+    }
+
+    fn read_at(&self, offset: usize, out: &mut [u8]) {
+        out.fill(0);
+        if self.gain <= 0.001 {
+            return;
+        }
+        let end = offset + out.len();
+        for (start, source) in &self.parts {
+            let from = offset.max(*start);
+            let to = end.min(start + source.len());
+            if from >= to {
+                continue;
+            }
+            let first = source.start + from - start;
+            let frames = out[from - offset..to - offset].as_chunks_mut::<4>().0;
+            let sound = self.pcm.get(first..).unwrap_or_default().as_chunks::<4>().0;
+            for (i, (dst, frame)) in frames.iter_mut().zip(sound).enumerate() {
+                if self.mutes.iter().any(|m| m.contains(&(first + i * 4))) {
+                    continue;
+                }
+                for (dst, v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(frame.as_chunks::<2>().0) {
+                    let v = (i16::from_le_bytes(*v) as f32 * self.gain).round();
+                    *dst = (v.clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes();
+                }
             }
         }
     }
-    let scale = if max_abs > i16::MAX as i32 {
-        i16::MAX as f32 / max_abs as f32
+}
+
+fn write_edited_sound<W: Write + Seek>(
+    f: &mut W,
+    sound: &impl PcmSource,
+    speed: f32,
+) -> Result<(Vec<MuxedSample>, u64, Vec<u8>), String> {
+    let failed = || "Could not save the sound of this clip".to_owned();
+    let (written, bytes) = if speed == 1.0 {
+        (write_encoded_audio_pcm_bitrate(f, sound, 24_000)?, sound.byte_len())
     } else {
-        1.0_f32
+        let mut stretched = SoundWriter::new((sound.byte_len() as f64 / speed as f64) as usize + 4);
+        let mut pushed = Ok(());
+        crate::stretch::stretch_parts(
+            sound.byte_len(),
+            speed,
+            |r| {
+                let mut part = vec![0; r.len()];
+                sound.read_at(r.start, &mut part);
+                part
+            },
+            |part| {
+                if pushed.is_ok() {
+                    pushed = stretched.push(part);
+                }
+            },
+        );
+        pushed.map_err(|e| format!("{}: {e}", failed()))?;
+        let stretched = stretched.finish()?;
+        (write_encoded_audio_pcm_bitrate(f, &*stretched, 24_000)?, stretched.len())
     };
-    let mut out = vec![0_u8; max_len];
-    for (idx, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let scaled = if scale < 1.0 {
-            (accum[idx] as f32 * scale).round() as i32
-        } else {
-            accum[idx]
-        };
-        let s = scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let b = s.to_le_bytes();
-        dst[0] = b[0];
-        dst[1] = b[1];
+    if written.0.is_empty() || written.1 + 24_000 < (bytes / 4) as u64 {
+        return Err(failed());
     }
-    out
+    Ok(written)
 }
 
 fn write_encoded_audio_pcm_bitrate<W: Write + Seek>(
@@ -883,7 +948,7 @@ fn mux_packets_to_mkv(
     let voice_pcm = TrackTimeline::new(packets, PacketTrack::VoiceAudio, v_start, total_frames);
     let music_pcm = TrackTimeline::new(packets, PacketTrack::MusicAudio, v_start, total_frames);
     let mic_pcm = TrackTimeline::new(packets, PacketTrack::MicAudio, v_start, total_frames);
-    let master_pcm = TimelineMix::new([&game_pcm, &voice_pcm, &music_pcm, &mic_pcm]);
+    let master_pcm = TimelineMix::new(&[&game_pcm, &voice_pcm, &music_pcm, &mic_pcm]);
 
     enum MkvAudioEncoded {
         Aac { frames: Vec<Vec<u8>>, asc: Vec<u8> },
@@ -1837,7 +1902,7 @@ pub fn remux_mkv_to_mp4(src_path: &Path, dst_path: &Path) -> Result<Mp4Metadata,
         1,
         movie_dur_ms,
         video_timescale,
-        vid_total_ticks as u32,
+        vid_total_ticks,
         width,
         height,
         &v_stsd,
@@ -1851,7 +1916,7 @@ pub fn remux_mkv_to_mp4(src_path: &Path, dst_path: &Path) -> Result<Mp4Metadata,
             (idx + 2) as u32,
             dur_ms,
             audio_timescale,
-            tr.total_ticks as u32,
+            tr.total_ticks,
             &tr.stsd,
             &tr.samples,
             tr.name,
@@ -2281,10 +2346,18 @@ fn build_tkhd(
     box_bytes(*b"tkhd", &b)
 }
 
-fn build_mdhd(timescale: u32, duration: u32) -> Vec<u8> {
+fn build_mdhd(timescale: u32, duration: u64) -> Vec<u8> {
+    let Ok(short) = u32::try_from(duration) else {
+        let mut b = vec![0_u8; 36];
+        b[0] = 1;
+        b[20..24].copy_from_slice(&timescale.to_be_bytes());
+        b[24..32].copy_from_slice(&duration.to_be_bytes());
+        b[32..34].copy_from_slice(&0x55C4_u16.to_be_bytes());
+        return box_bytes(*b"mdhd", &b);
+    };
     let mut b = vec![0_u8; 24];
     b[12..16].copy_from_slice(&timescale.to_be_bytes());
-    b[16..20].copy_from_slice(&duration.to_be_bytes());
+    b[16..20].copy_from_slice(&short.to_be_bytes());
     b[20..22].copy_from_slice(&0x55C4_u16.to_be_bytes());
     box_bytes(*b"mdhd", &b)
 }
@@ -2482,7 +2555,7 @@ fn build_video_trak(
     track_id: u32,
     movie_dur: u32,
     timescale: u32,
-    media_dur: u32,
+    media_dur: u64,
     width: u32,
     height: u32,
     stsd: &[u8],
@@ -2513,7 +2586,7 @@ fn build_audio_trak(
     track_id: u32,
     movie_dur: u32,
     timescale: u32,
-    media_dur: u32,
+    media_dur: u64,
     stsd: &[u8],
     samples: &[MuxedSample],
     handler_name: &[u8],
@@ -3116,8 +3189,9 @@ pub fn probe_mp4_metadata(path: &Path) -> Result<Mp4Metadata, String> {
             );
         }
     }
-    let fps = if vid.mdhd_duration > 0 && !vid.samples.is_empty() && duration_secs > 0.05 {
-        (vid.samples.len() as f32 / duration_secs)
+    let shown = vid.samples.iter().filter(|s| s.duration_ticks > 1).count();
+    let fps = if vid.mdhd_duration > 0 && shown > 0 && duration_secs > 0.05 {
+        (shown as f32 / duration_secs)
             .round()
             .clamp(1.0, 1000.0) as u32
     } else if vid.samples.len() >= 2 {
@@ -3230,35 +3304,11 @@ fn mutes_of(spec: &ClipEditSpec<'_>, track: usize) -> Vec<(f32, f32)> {
         .collect()
 }
 
-fn cut_pcm(pcm: &[u8], gain: f32, mutes: &[(f32, f32)], start_secs: f32, end_secs: f32) -> Option<Vec<u8>> {
-    let s_frame = (start_secs.max(0.0) * 48_000.0) as usize;
-    let e_frame = ((end_secs.max(start_secs) * 48_000.0) as usize).max(s_frame);
-    let sb = (s_frame * 4).min(pcm.len());
-    let eb = (e_frame * 4).min(pcm.len());
-    if eb <= sb {
-        return None;
-    }
-    let mut layer = vec![0_u8; (e_frame - s_frame) * 4];
-    for (fi, (frame, dst)) in pcm[sb..eb]
-        .as_chunks::<4>()
-        .0
+fn gain_of(spec: &ClipEditSpec<'_>, track: usize) -> f32 {
+    spec.track_volumes
         .iter()
-        .zip(layer.as_chunks_mut::<4>().0.iter_mut())
-        .enumerate()
-    {
-        let t_sec = start_secs + (fi as f32 / 48_000.0);
-        if mutes.iter().any(|&(ms, me)| t_sec >= ms && t_sec < me) {
-            continue;
-        }
-        let scaled = |lo: u8, hi: u8| {
-            (i16::from_le_bytes([lo, hi]) as f32 * gain)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16
-        };
-        dst[..2].copy_from_slice(&scaled(frame[0], frame[1]).to_le_bytes());
-        dst[2..].copy_from_slice(&scaled(frame[2], frame[3]).to_le_bytes());
-    }
-    Some(layer)
+        .find(|&&(idx, _)| idx == track)
+        .map_or(1.0, |&(_, g)| g.clamp(0.0, 2.0))
 }
 
 fn encode_silent_aac_frame() -> Option<Vec<u8>> {
@@ -3272,6 +3322,23 @@ pub fn edit_mp4_lossless(
     dst_path: &Path,
     spec: &ClipEditSpec<'_>,
 ) -> Result<Mp4Metadata, String> {
+    edit_mp4_lossless_parts(src_path, dst_path, spec).map(|(meta, _)| meta)
+}
+
+struct VideoPart {
+    hidden_from: usize,
+    from: usize,
+    to: usize,
+    from_secs: f32,
+    to_secs: f32,
+}
+
+#[allow(clippy::type_complexity)]
+pub fn edit_mp4_lossless_parts(
+    src_path: &Path,
+    dst_path: &Path,
+    spec: &ClipEditSpec<'_>,
+) -> Result<(Mp4Metadata, Vec<(f32, f32)>), String> {
     let kept_intervals = build_kept_intervals(spec.start_secs, spec.end_secs, spec.cut_ranges);
     if kept_intervals.is_empty() {
         return Err("Nothing left in clip after cuts".to_owned());
@@ -3336,51 +3403,43 @@ pub fn edit_mp4_lossless(
         .ok_or_else(|| "Source MP4 missing video track".to_owned())?;
 
     let vid = &tracks[vid_idx];
-    let mut vid_segments: Vec<(usize, usize, f32, f32)> = Vec::new();
+    let mut vid_segments: Vec<VideoPart> = Vec::new();
     let mut min_next_sample = 0_usize;
+    let mut starts = Vec::with_capacity(vid.samples.len() + 1);
+    let mut acc = 0_u64;
+    for s in &vid.samples {
+        starts.push(acc);
+        acc += s.duration_ticks as u64;
+    }
+    starts.push(acc);
 
     for &(iv_start, iv_end) in &kept_intervals {
-        let target_start_ticks = (iv_start.max(0.0) * vid.timescale as f32) as u64;
-        let target_end_ticks = (iv_end.max(iv_start + 0.05) * vid.timescale as f32) as u64;
-
-        let mut acc = 0_u64;
-        let mut start_sample_idx = min_next_sample;
-        let mut actual_start_ticks = 0_u64;
-        let mut found_sync = false;
-        let mut end_sample_idx = vid.samples.len();
-
-        for (i, s) in vid.samples.iter().enumerate() {
-            if i >= min_next_sample && s.is_sync && (acc <= target_start_ticks || (!found_sync && acc < target_end_ticks)) {
-                start_sample_idx = i;
-                actual_start_ticks = acc;
-                found_sync = true;
-            } else if i == min_next_sample && !found_sync {
-                actual_start_ticks = acc;
-            }
-            acc += s.duration_ticks as u64;
-            if acc >= target_end_ticks && i >= start_sample_idx {
-                end_sample_idx = i + 1;
-                break;
-            }
-        }
-        if !found_sync {
+        let ticks = |secs: f64| (secs * vid.timescale as f64).round() as u64;
+        let wanted_from = starts.partition_point(|&t| t <= ticks(iv_start.max(0.0) as f64 + 0.001)) - 1;
+        let to = starts
+            .partition_point(|&t| t < ticks(iv_end.max(iv_start + 0.05) as f64))
+            .min(vid.samples.len());
+        let wanted_from = wanted_from.max(min_next_sample);
+        if wanted_from >= to {
             continue;
         }
-        if start_sample_idx >= end_sample_idx {
-            if min_next_sample < vid.samples.len() {
-                end_sample_idx = (start_sample_idx + 1).min(vid.samples.len());
-            } else {
-                continue;
-            }
-        }
-        min_next_sample = end_sample_idx;
-        let actual_start_secs = actual_start_ticks as f32 / vid.timescale as f32;
-        let vid_slice_ticks: u64 = vid.samples[start_sample_idx..end_sample_idx]
+        let Some(key) = vid.samples[..=wanted_from]
             .iter()
-            .map(|s| s.duration_ticks as u64)
-            .sum();
-        let actual_end_secs = actual_start_secs + (vid_slice_ticks as f32 / vid.timescale as f32);
-        vid_segments.push((start_sample_idx, end_sample_idx, actual_start_secs, actual_end_secs));
+            .rposition(|s| s.is_sync)
+            .or_else(|| (wanted_from..to).find(|&i| vid.samples[i].is_sync))
+        else {
+            continue;
+        };
+        let from = if key >= min_next_sample { key } else { wanted_from };
+        min_next_sample = to;
+        let secs = |sample: usize| (starts[sample] as f64 / vid.timescale as f64) as f32;
+        vid_segments.push(VideoPart {
+            hidden_from: key,
+            from,
+            to,
+            from_secs: secs(from),
+            to_secs: secs(to),
+        });
     }
 
     if vid_segments.is_empty() {
@@ -3418,84 +3477,53 @@ pub fn edit_mp4_lossless(
             .first()
             .is_some_and(|n| is_mix_track_name(n));
     let speed = crate::stretch::clip_speed(spec.speed);
+    let volume_changed = |track: usize| (gain_of(spec, track) - 1.0).abs() > 0.001;
+    let stem_tracks: Vec<&ParsedTrack> = tracks
+        .iter()
+        .filter(|t| !t.is_video)
+        .skip(usize::from(has_master_and_stems))
+        .collect();
+    let any_volume_changed = (0..stem_tracks.len()).any(volume_changed);
     let needs_mix_burn_in = has_master_and_stems
         && (speed != 1.0
             || !spec.muted_audio_tracks.is_empty()
-            || !spec.track_volumes.is_empty()
+            || any_volume_changed
             || !spec.audio_mute_ranges.is_empty());
 
+    let kept: Vec<(f32, f32)> = vid_segments.iter().map(|p| (p.from_secs, p.to_secs)).collect();
     let mut burned_master: Option<(Vec<MuxedSample>, u64, Vec<u8>)> = None;
-    let stems = if needs_mix_burn_in || speed != 1.0 {
-        crate::player::decode_audio_tracks_for_export(effective_src, spec.end_secs)
+    let stems = if needs_mix_burn_in || speed != 1.0 || any_volume_changed {
+        let stems = crate::player::decode_audio_tracks_for_export(effective_src, spec.end_secs);
+        let last = kept.iter().fold(0.0_f32, |last, part| last.max(part.1));
+        let cut_off = |track: &ParsedTrack, pcm: &crate::player::Sound| {
+            let ticks: u64 = track.samples.iter().map(|s| s.duration_ticks as u64).sum();
+            let own = ticks as f32 / track.timescale.max(1) as f32;
+            !pcm.complete || pcm.len() as f32 / (48_000.0 * 4.0) + 0.5 < own.min(last)
+        };
+        if stems.len() != stem_tracks.len()
+            || stem_tracks.iter().zip(&stems).any(|(track, (_, pcm))| cut_off(track, pcm))
+        {
+            return Err("Could not read the sound of this clip".to_owned());
+        }
+        stems
     } else {
         Vec::new()
     };
-    if speed != 1.0 && stems.len() < audio_track_names.len() - usize::from(has_master_and_stems) {
-        return Err("Could not read the sound of this clip".to_owned());
-    }
     if needs_mix_burn_in {
-        let any_audible_stem = stems.iter().enumerate().any(|(stem_idx, (_, pcm))| {
-            !spec.muted_audio_tracks.contains(&stem_idx)
-                && !pcm.is_empty()
-                && spec
-                    .track_volumes
-                    .iter()
-                    .find(|&&(idx, _)| idx == stem_idx)
-                    .map(|&(_, g)| g > 0.001)
-                    .unwrap_or(true)
-        });
-        if any_audible_stem {
-            let mut seg_pcms: Vec<u8> = Vec::new();
-            for &(_, _, actual_start_secs, actual_end_secs) in &vid_segments {
-                let s_frame = (actual_start_secs.max(0.0) * 48_000.0) as usize;
-                let e_frame = ((actual_end_secs.max(actual_start_secs) * 48_000.0) as usize).max(s_frame);
-                let seg_bytes = (e_frame - s_frame) * 4;
-                if seg_bytes == 0 {
-                    continue;
-                }
-                let mut stem_layers: Vec<Vec<u8>> = Vec::new();
-                for (stem_idx, (_, pcm)) in stems.iter().enumerate() {
-                    if spec.muted_audio_tracks.contains(&stem_idx) || pcm.is_empty() {
-                        continue;
-                    }
-                    let gain = spec
-                        .track_volumes
-                        .iter()
-                        .find(|&&(idx, _)| idx == stem_idx)
-                        .map(|&(_, g)| g.clamp(0.0, 2.0))
-                        .unwrap_or(1.0);
-                    if gain <= 0.001 {
-                        continue;
-                    }
-                    let mute_wins = mutes_of(spec, stem_idx);
-                    let Some(layer) = cut_pcm(pcm, gain, &mute_wins, actual_start_secs, actual_end_secs) else {
-                        continue;
-                    };
-                    stem_layers.push(layer);
-                }
-                let layer_refs: Vec<&[u8]> = stem_layers.iter().map(|v| v.as_slice()).collect();
-                let mixed = mix_pcm_layers(&layer_refs);
-                if mixed.is_empty() {
-                    seg_pcms.resize(seg_pcms.len() + seg_bytes, 0);
-                } else {
-                    seg_pcms.extend_from_slice(&mixed);
-                }
-            }
-            if !seg_pcms.is_empty() {
-                if speed != 1.0 {
-                    seg_pcms = crate::stretch::stretch_pcm(&seg_pcms, speed);
-                }
-                if let Ok((samples, ticks, stsd)) = write_encoded_audio_pcm_bitrate(&mut f, seg_pcms.as_slice(), 24_000) {
-                    if !samples.is_empty() {
-                        burned_master = Some((samples, ticks, stsd));
-                    }
-                }
-            }
+        let layers: Vec<EditedTrack<'_>> = stems
+            .iter()
+            .enumerate()
+            .filter(|&(i, (_, pcm))| !spec.muted_audio_tracks.contains(&i) && !pcm.is_empty())
+            .map(|(i, (_, pcm))| EditedTrack::new(spec, i, pcm, &kept))
+            .collect();
+        if !layers.is_empty() {
+            let layers: Vec<&dyn PcmSource> = layers.iter().map(|l| l as &dyn PcmSource).collect();
+            burned_master = Some(write_edited_sound(&mut f, &TimelineMix::new(&layers), speed)?);
         }
     }
 
     let mut out_tracks_samples: Vec<(usize, Vec<MuxedSample>, u64)> = Vec::new();
-    let mut stretched_stsd: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut encoded_stsd: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut audio_ordinal = 0_usize;
     for (t_idx, tr) in tracks.iter().enumerate() {
         if !tr.is_video {
@@ -3513,30 +3541,24 @@ pub fn edit_mp4_lossless(
                 continue;
             }
             let mute_wins = mutes_of(spec, cur_ord);
-            if speed != 1.0 {
+            if speed != 1.0 || volume_changed(cur_ord) {
                 if spec
                     .cancel
                     .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
                 {
                     return Err("Cancelled".to_owned());
                 }
-                let mut pcm = Vec::new();
-                for &(_, _, start, end) in &vid_segments {
-                    let frames = (end * 48_000.0) as usize - (start * 48_000.0) as usize;
-                    let part = cut_pcm(&stems[cur_ord].1, 1.0, &mute_wins, start, end);
-                    pcm.extend(part.unwrap_or_else(|| vec![0; frames * 4]));
-                }
-                let pcm = crate::stretch::stretch_pcm(&pcm, speed);
-                let (samples, ticks, stsd) = write_encoded_audio_pcm_bitrate(&mut f, pcm.as_slice(), 24_000)?;
+                let edited = EditedTrack::new(spec, cur_ord, &stems[cur_ord].1, &kept);
+                let (samples, ticks, stsd) = write_edited_sound(&mut f, &edited, speed)?;
                 out_tracks_samples.push((t_idx, samples, ticks));
-                stretched_stsd.push((t_idx, stsd));
+                encoded_stsd.push((t_idx, stsd));
                 continue;
             }
 
             let mut copied = Vec::new();
             let mut total_ticks = 0_u64;
             let mut cum_target_ticks = 0_u64;
-            for &(_, _, actual_start_secs, actual_end_secs) in &vid_segments {
+            for &(actual_start_secs, actual_end_secs) in &kept {
                 let t_start = (actual_start_secs * tr.timescale as f32) as u64;
                 let seg_dur_ticks =
                     ((actual_end_secs - actual_start_secs).max(0.0) * tr.timescale as f32).round() as u64;
@@ -3630,8 +3652,8 @@ pub fn edit_mp4_lossless(
 
         let mut copied = Vec::new();
         let mut total_ticks = 0_u64;
-        for &(s_from, s_to, _, _) in &vid_segments {
-            for s in &tr.samples[s_from..s_to] {
+        for part in &vid_segments {
+            for (i, s) in (part.hidden_from..part.to).map(|i| (i, &tr.samples[i])) {
                 if spec
                     .cancel
                     .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
@@ -3647,14 +3669,16 @@ pub fn edit_mp4_lossless(
                         &mut f,
                         &mut copy_buf,
                     )?;
+                    let hidden = i < part.from;
+                    let duration_ticks = if hidden { 1 } else { s.duration_ticks };
                     copied.push(MuxedSample {
                         offset: new_off,
                         size: s.size,
-                        duration_ticks: s.duration_ticks,
-                        cts_offset: s.cts_offset,
+                        duration_ticks,
+                        cts_offset: if hidden { 0 } else { s.cts_offset },
                         is_sync: s.is_sync,
                     });
-                    total_ticks += s.duration_ticks as u64;
+                    total_ticks += duration_ticks as u64;
                 }
             }
         }
@@ -3696,8 +3720,8 @@ pub fn edit_mp4_lossless(
             continue;
         }
         let tr = &tracks[t_idx];
-        let stretched = stretched_stsd.iter().find(|(ti, _)| *ti == t_idx).map(|(_, stsd)| stsd);
-        let timescale = match (tr.is_video, stretched) {
+        let encoded = encoded_stsd.iter().find(|(ti, _)| *ti == t_idx).map(|(_, stsd)| stsd);
+        let timescale = match (tr.is_video, encoded) {
             (true, _) => vid_timescale_out,
             (false, Some(_)) => 48_000,
             (false, None) => tr.timescale,
@@ -3709,7 +3733,7 @@ pub fn edit_mp4_lossless(
                 next_tid,
                 dur_ms,
                 timescale,
-                ticks_out as u32,
+                ticks_out,
                 out_w,
                 out_h,
                 &stsd_with_pasp,
@@ -3722,7 +3746,7 @@ pub fn edit_mp4_lossless(
                     next_tid,
                     bm_dur_ms,
                     48_000,
-                    bm_ticks as u32,
+                    bm_ticks,
                     bm_stsd,
                     bm_samples,
                     MIX_TRACK_NAME.as_bytes(),
@@ -3739,8 +3763,8 @@ pub fn edit_mp4_lossless(
                 next_tid,
                 dur_ms,
                 timescale,
-                ticks_out as u32,
-                stretched.unwrap_or(&tr.stsd_box),
+                ticks_out,
+                encoded.unwrap_or(&tr.stsd_box),
                 &samples_out,
                 if tr.handler_name.is_empty() {
                     b"Rewind Audio"
@@ -3777,7 +3801,7 @@ pub fn edit_mp4_lossless(
         let _ = fs::remove_file(&bak_path);
     }
     tmp_guard.0 = None;
-    probe_mp4_metadata(dst_path)
+    Ok((probe_mp4_metadata(dst_path)?, kept))
 }
 
 #[cfg(test)]
@@ -3985,7 +4009,7 @@ mod tests {
             let pkts = [tone(PacketTrack::GameAudio, a), tone(PacketTrack::MicAudio, b)];
             let game = TrackTimeline::new(&pkts, PacketTrack::GameAudio, 0, 6000);
             let mic = TrackTimeline::new(&pkts, PacketTrack::MicAudio, 0, 6000);
-            let mix = TimelineMix::new([&game, &none, &none, &mic]);
+            let mix = TimelineMix::new(&[&game, &none, &none, &mic]);
             let mut out = vec![0_u8; mix.byte_len()];
             mix.read_at(0, &mut out);
             assert_eq!(out.len(), 24_000);

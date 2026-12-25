@@ -12,7 +12,7 @@ Windows 11 PC gamers who clip gameplay in the background while playing competiti
 
 ## Product Purpose
 
-Rewind is a local-only, open-source (GPL-3.0) instant-replay clipper and recorder written in Rust. It keeps a rolling RAM ring buffer on the GPU with minimal overhead, lets users save instant replays or record manually, trim clips losslessly, edit audio/segments, and export clips strictly under Discord's 20 MB limit in one click.
+Rewind is a local-only, open-source (GPL-3.0) instant-replay clipper and recorder written in Rust. It keeps a rolling RAM ring buffer with minimal overhead, lets users save instant replays or record manually, trim clips losslessly, edit audio/segments, and export clips strictly under Discord's 20 MB limit in one click.
 
 ## Positioning
 

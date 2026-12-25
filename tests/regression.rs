@@ -4,9 +4,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rewind::config::{normalize_loaded_config, AppConfig, ClipLength, ContainerFormat, VideoCodec};
-use rewind::library::ClipLibrary;
+use rewind::library::{markers_after_edit, ClipLibrary, ClipMarker, ClipMarkerKind};
 use rewind::remuxer::{
-    edit_mp4_lossless, is_mix_track_name, mux_packets_to_file, mux_packets_to_mp4,
+    edit_mp4_lossless, edit_mp4_lossless_parts, is_mix_track_name, mux_packets_to_file, mux_packets_to_mp4,
     probe_mp4_audio_track_names, probe_mp4_metadata, ClipEditSpec, MIX_TRACK_NAME,
 };
 use rewind::ring_buffer::{CompressedRingBuffer, EncodedPacket, PacketTrack};
@@ -492,6 +492,129 @@ fn a_clip_saved_at_another_speed_keeps_its_tracks_and_pitch() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn tone(hz: f64, sec: i64, loudness: f64) -> Vec<u8> {
+    (0..48_000)
+        .flat_map(|i| {
+            let t = sec as f64 + i as f64 / 48_000.0;
+            let v = ((t * hz * std::f64::consts::TAU).sin() * loudness) as i16;
+            [v.to_le_bytes(), v.to_le_bytes()].concat()
+        })
+        .collect()
+}
+
+fn loudness_at(pcm: &[u8], secs: usize) -> i32 {
+    pcm.chunks(4)
+        .skip(secs * 48_000)
+        .take(24_000)
+        .map(|f| (i16::from_le_bytes([f[0], f[1]]) as i32).abs())
+        .max()
+        .unwrap_or(0)
+}
+
+fn clip_with_tones(path: &std::path::Path, secs: i64, tracks: &[PacketTrack], separate: bool) {
+    let second = tone(440.0, 0, 8_000.0);
+    let mut packets: Vec<_> = (0..secs * 2)
+        .map(|i| make_h264_packet(i as usize, i % 2 == 0, i * 5_000_000, 5_000_000))
+        .collect();
+    for sec in 0..secs {
+        for &track in tracks {
+            packets.push(EncodedPacket {
+                track,
+                pts_100ns: sec * 10_000_000,
+                dts_100ns: sec * 10_000_000,
+                duration_100ns: 10_000_000,
+                is_idr_keyframe: false,
+                data: second.clone().into(),
+            });
+        }
+    }
+    mux_packets_to_mp4(path, &packets, 640, 360, 2, VideoCodec::H264, separate).expect("mux tones");
+}
+
+fn assert_loudness(pcm: &[u8], secs: usize, wanted: i32, what: &str) {
+    let got = loudness_at(pcm, secs);
+    assert!((got - wanted).abs() < 500, "{what}: loudness at {secs} s is {got}, wanted {wanted}");
+}
+
+#[test]
+fn a_clip_longer_than_twelve_minutes_keeps_its_sound_to_the_end() {
+    let dir = make_temp_dir("long_sound");
+    let src = dir.join("long.mp4");
+    clip_with_tones(&src, 730, &[PacketTrack::GameAudio], false);
+    let sound = rewind::player::decode_audio_tracks_for_export(&src, 730.0);
+    for secs in [1, 690, 705, 728] {
+        assert_loudness(&sound[0].1, secs, 8_000, "played");
+    }
+    let out = dir.join("quiet.mp4");
+    edit_mp4_lossless(
+        &src,
+        &out,
+        &ClipEditSpec {
+            end_secs: 730.0,
+            track_volumes: &[(0, 0.5)],
+            ..Default::default()
+        },
+    )
+    .expect("save long clip");
+    let sound = rewind::player::decode_audio_tracks_for_export(&out, 730.0);
+    for secs in [1, 690, 705, 728] {
+        assert_loudness(&sound[0].1, secs, 4_000, "saved");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_volume_change_is_in_every_track() {
+    let dir = make_temp_dir("volumes");
+    let src = dir.join("one.mp4");
+    clip_with_tones(&src, 4, &[PacketTrack::GameAudio], false);
+    let stems_src = dir.join("stems.mp4");
+    clip_with_tones(&stems_src, 4, &[PacketTrack::GameAudio, PacketTrack::MicAudio], true);
+    for speed in [1.0, 2.0] {
+        for (src, volumes, wanted) in [
+            (&src, vec![(0, 0.5)], vec![4_000]),
+            (&stems_src, vec![(0, 0.5)], vec![4_000, 8_000]),
+            (&stems_src, vec![(0, 1.5), (1, 0.0)], vec![12_000, 0]),
+        ] {
+            let out = dir.join("out.mp4");
+            edit_mp4_lossless(
+                src,
+                &out,
+                &ClipEditSpec { end_secs: 4.0, track_volumes: &volumes, speed, ..Default::default() },
+            )
+            .expect("save volumes");
+            assert_eq!(probe_mp4_audio_track_names(&out), probe_mp4_audio_track_names(src));
+            let sound = rewind::player::decode_audio_tracks_for_export(&out, 4.0);
+            assert_eq!(sound.len(), wanted.len());
+            for ((name, pcm), wanted) in sound.iter().zip(wanted) {
+                assert_loudness(pcm, 1, wanted, &format!("{name} {volumes:?} at {speed}x"));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_sound_stops_the_save_and_keeps_the_clip() {
+    let dir = make_temp_dir("bad_sound");
+    let src = dir.join("clip.mp4");
+    clip_with_tones(&src, 4, &[PacketTrack::GameAudio, PacketTrack::MicAudio], true);
+    let mut bytes = fs::read(&src).unwrap();
+    let last = bytes.windows(4).rposition(|w| w == b"mp4a").unwrap();
+    bytes[last..last + 4].copy_from_slice(b"zzzz");
+    fs::write(&src, &bytes).unwrap();
+    for volumes in [[(0, 0.5)], [(1, 0.5)]] {
+        let saved = edit_mp4_lossless(
+            &src,
+            &src,
+            &ClipEditSpec { end_secs: 4.0, track_volumes: &volumes, ..Default::default() },
+        );
+        assert!(saved.is_err(), "saved without a track: {saved:?}");
+        assert!(fs::read(&src).unwrap() == bytes, "the clip was changed");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn mkv_remux_and_lossless_trim_roundtrip() {
     let dir = make_temp_dir("mkv_trim");
@@ -695,5 +818,177 @@ fn mux_rejects_empty_and_audio_only_snapshots_without_creating_file() {
     );
     assert!(res_audio.is_err());
     assert!(!out_audio.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_short_cut_between_two_keyframes_loses_no_wanted_video() {
+    let dir = make_temp_dir("short_cut");
+    let src = build_two_second_fixture(&dir);
+    let out = dir.join("cut.mp4");
+    let meta = edit_mp4_lossless(
+        &src,
+        &out,
+        &ClipEditSpec { end_secs: 2.0, cut_ranges: &[(0.6, 0.8)], ..Default::default() },
+    )
+    .expect("cut 0.2 s");
+    assert!((meta.duration_secs - 1.8).abs() < 0.04, "length after the cut: {}", meta.duration_secs);
+    assert_eq!(meta.fps, 30);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_video_of_twenty_hours_keeps_its_length() {
+    let dir = make_temp_dir("twenty_hours");
+    let path = dir.join("long.mp4");
+    let five_hours = 5 * 3_600 * 10_000_000_i64;
+    let packets: Vec<_> =
+        (0..4).map(|i| make_h264_packet(i as usize, true, i * five_hours, five_hours)).collect();
+    mux_packets_to_mp4(&path, &packets, 640, 360, 1, VideoCodec::H264, false).expect("mux long video");
+    let secs = probe_mp4_metadata(&path).expect("probe long video").duration_secs;
+    assert!((secs - 72_000.0).abs() < 1.0, "20 hours became {secs} s");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renaming_a_clip_never_replaces_another_file() {
+    let dir = make_temp_dir("rename");
+    let root = dir.join("clips");
+    fs::create_dir_all(&root).unwrap();
+    let lib = ClipLibrary::open(&dir.join("clips.db")).expect("open db");
+    let clip = root.join("old.mp4");
+    fs::write(&clip, b"mine").unwrap();
+    let id = lib
+        .register_clip(&clip, &root, "Old", "Game", 1.0, 640, 360, 30, "H264", 100)
+        .expect("register")
+        .id;
+    let others = [root.join("Ace.mp4"), root.join(format!("Ace_{id}.mp4"))];
+    for other in &others {
+        fs::write(other, b"other").unwrap();
+    }
+    let renamed = lib.rename_clip(id, "Ace").expect("rename");
+    for other in &others {
+        assert_eq!(fs::read(other).unwrap(), b"other", "{other:?} was replaced");
+    }
+    assert_eq!(fs::read(&renamed.file_path).unwrap(), b"mine");
+    let again = lib.rename_clip(id, "Ace").expect("rename again");
+    assert_eq!(again.file_path, renamed.file_path);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn marker(time_secs: f32, label: &str) -> ClipMarker {
+    ClipMarker { time_secs, label: label.to_owned(), kind: ClipMarkerKind::Kill }
+}
+
+#[test]
+fn clip_markers_are_checked_sorted_and_saved() {
+    let dir = make_temp_dir("markers");
+    let root = dir.join("clips");
+    fs::create_dir_all(&root).unwrap();
+    let db = dir.join("clips.db");
+    let clip = root.join("a.mp4");
+    fs::write(&clip, b"clip").unwrap();
+    let lib = ClipLibrary::open(&db).expect("open db");
+    let id = lib
+        .register_clip(&clip, &root, "A", "Game", 10.0, 640, 360, 30, "H264", 100)
+        .expect("register")
+        .id;
+    let long = "ä".repeat(500);
+    lib.set_clip_markers(id, vec![marker(99.0, " late\n"), marker(-3.0, &long), marker(4.0, "Ace")])
+        .expect("save markers");
+    drop(lib);
+    let lib = ClipLibrary::open(&db).expect("open db again");
+    let saved = lib.get_by_id(id).unwrap().unwrap().markers;
+    assert_eq!(saved, [marker(0.0, &"ä".repeat(80)), marker(4.0, "Ace"), marker(10.0, "late")]);
+    for bad in [f32::NAN, f32::INFINITY] {
+        assert!(lib.set_clip_markers(id, vec![marker(bad, "x")]).is_err());
+    }
+    assert!(lib.set_clip_markers(id, vec![marker(1.0, "x"); 201]).is_err());
+    assert!(lib.set_clip_markers(id + 1, Vec::new()).is_err());
+    assert_eq!(lib.get_by_id(id).unwrap().unwrap().markers, saved);
+    lib.set_clip_markers(id, Vec::new()).expect("clear markers");
+    assert!(lib.list_active_clips().unwrap()[0].markers.is_empty());
+    assert_eq!(
+        serde_json::from_str::<ClipMarker>(r#"{"time_secs":1.0,"label":"x"}"#).unwrap().kind,
+        ClipMarkerKind::Manual
+    );
+    assert_eq!(serde_json::to_string(&ClipMarkerKind::Kill).unwrap(), "\"kill\"");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_library_from_before_the_markers_still_opens() {
+    let dir = make_temp_dir("old_db");
+    let root = dir.join("clips");
+    fs::create_dir_all(&root).unwrap();
+    let db = dir.join("clips.db");
+    let clip = root.join("a.mp4");
+    fs::write(&clip, b"clip").unwrap();
+    let lib = ClipLibrary::open(&db).expect("open db");
+    lib.register_clip(&clip, &root, "A", "Game", 10.0, 640, 360, 30, "H264", 100).expect("register");
+    drop(lib);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("ALTER TABLE clips DROP COLUMN markers_json", []).expect("make an old library");
+    drop(conn);
+    let lib = ClipLibrary::open(&db).expect("open old db");
+    let rec = lib.list_active_clips().unwrap().remove(0);
+    assert_eq!((rec.title.as_str(), rec.markers.len()), ("A", 0));
+    lib.set_clip_markers(rec.id, vec![marker(1.0, "Kill")]).expect("save marker");
+    assert_eq!(lib.get_by_id(rec.id).unwrap().unwrap().markers.len(), 1);
+    assert_eq!(lib.folders_with_clips(), [dir.clone(), root.clone()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn markers_stay_on_the_same_picture_after_an_edit() {
+    let dir = make_temp_dir("marker_edit");
+    let src = build_two_second_fixture(&dir);
+    let markers = [marker(0.3, "a"), marker(0.7, "cut"), marker(0.9, "b"), marker(1.9, "c")];
+    for speed in [1.0, 2.0] {
+        let (meta, kept) = edit_mp4_lossless_parts(
+            &src,
+            &dir.join("cut.mp4"),
+            &ClipEditSpec { end_secs: 2.0, cut_ranges: &[(0.6, 0.8)], speed, ..Default::default() },
+        )
+        .expect("cut");
+        let moved = markers_after_edit(&markers, &kept, speed);
+        let wanted = [("a", 0.3), ("b", 0.7), ("c", 1.7)];
+        assert_eq!(moved.len(), wanted.len(), "{moved:?}");
+        for (got, (label, secs)) in moved.iter().zip(wanted) {
+            assert_eq!(got.label, label);
+            assert!((got.time_secs - secs / speed).abs() < 0.04, "{got:?} at {speed}x");
+            assert!(got.time_secs <= meta.duration_secs);
+        }
+    }
+    let (_, kept) = edit_mp4_lossless_parts(
+        &src,
+        &dir.join("trim.mp4"),
+        &ClipEditSpec { start_secs: 0.8, end_secs: 2.0, ..Default::default() },
+    )
+    .expect("trim");
+    assert!((kept[0].0 - 0.5).abs() < 0.01, "a trim starts at the keyframe before it: {kept:?}");
+    let moved = markers_after_edit(&markers, &kept, 1.0);
+    assert!((moved[1].time_secs - 0.4).abs() < 0.01, "{moved:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn turning_every_track_to_zero_keeps_a_silent_mix() {
+    let dir = make_temp_dir("all_zero");
+    let src = dir.join("stems.mp4");
+    clip_with_tones(&src, 4, &[PacketTrack::GameAudio, PacketTrack::MicAudio], true);
+    let out = dir.join("out.mp4");
+    edit_mp4_lossless(
+        &src,
+        &out,
+        &ClipEditSpec { end_secs: 4.0, track_volumes: &[(0, 0.0), (1, 0.0)], ..Default::default() },
+    )
+    .expect("save silent clip");
+    let names = probe_mp4_audio_track_names(&out);
+    assert_eq!(names, probe_mp4_audio_track_names(&src));
+    assert!(names.iter().any(|n| is_mix_track_name(n)), "{names:?}");
+    for (_, pcm) in rewind::player::decode_audio_tracks_for_export(&out, 4.0) {
+        assert_loudness(&pcm, 1, 0, "silent");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

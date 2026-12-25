@@ -446,6 +446,15 @@ fn verify_authenticode_if_signed(path: &std::path::Path) -> AuthenticodeOutcome 
     }
 }
 
+pub(crate) const CURL_STOP_WHEN_STALLED: [&str; 6] = [
+    "--connect-timeout",
+    "20",
+    "--speed-limit",
+    "1000",
+    "--speed-time",
+    "30",
+];
+
 pub fn updates_dir() -> PathBuf {
     crate::config::AppConfig::app_data_dir().join("updates")
 }
@@ -505,15 +514,13 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
             "3",
             "--retry-delay",
             "2",
-            "--max-time",
-            "180",
             "-A",
             "Rewind-Updater",
             "-o",
             &dst_str,
-            "--",
-            url,
         ])
+        .args(CURL_STOP_WHEN_STALLED)
+        .args(["--", url])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|e| format!("Failed to download installer: {e}"))?;

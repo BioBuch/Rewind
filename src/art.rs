@@ -41,6 +41,7 @@ pub enum UiIcon {
     Link,
     Edit,
     Gamepad,
+    Bookmark,
 }
 
 pub fn paint_fluent_background(
@@ -762,6 +763,16 @@ pub fn paint_icon_stroke(
             let br = (s * 0.1).max(1.0);
             painter.circle_filled(Pos2::new(c.x + s * 0.32, c.y - s * 0.18), br, cut);
             painter.circle_filled(Pos2::new(c.x + s * 0.48, c.y + s * 0.02), br, cut);
+        }
+        UiIcon::Bookmark => {
+            let pts = vec![
+                Pos2::new(c.x - s * 0.46, c.y - s * 0.72),
+                Pos2::new(c.x + s * 0.46, c.y - s * 0.72),
+                Pos2::new(c.x + s * 0.46, c.y + s * 0.74),
+                Pos2::new(c.x, c.y + s * 0.34),
+                Pos2::new(c.x - s * 0.46, c.y + s * 0.74),
+            ];
+            painter.add(Shape::closed_line(pts, stroke));
         }
     }
 }

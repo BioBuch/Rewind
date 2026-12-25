@@ -83,6 +83,32 @@ impl Resolution {
         }
     }
 
+    pub fn native_size_for(source: (u32, u32), fps: u32, budget_pixels_per_sec: u64) -> (u32, u32) {
+        let native = Self::resolve_native_dimensions(source);
+        let sizes = Self::smaller_sizes(native);
+        std::iter::once(native)
+            .chain(sizes.iter().copied())
+            .find(|&(w, h)| {
+                fits_encode_budget(w as u64 * h as u64 * fps as u64, budget_pixels_per_sec)
+            })
+            .or(sizes.last().copied())
+            .unwrap_or(native)
+    }
+
+    pub fn smaller_sizes(size: (u32, u32)) -> Vec<(u32, u32)> {
+        let pixels = size.0 as u64 * size.1 as u64;
+        [Resolution::P1440, Resolution::P1080, Resolution::P720]
+            .into_iter()
+            .map(Resolution::pixel_count)
+            .filter(|&wanted| wanted < pixels)
+            .map(|wanted| {
+                let scale = (wanted as f64 / pixels as f64).sqrt();
+                let even = |v: u32| ((v as f64 * scale + 0.001) as u32).max(2) & !1;
+                (even(size.0), even(size.1))
+            })
+            .collect()
+    }
+
     pub fn pixel_count(self) -> u64 {
         match self.dimensions() {
             Some((w, h)) => w as u64 * h as u64,
@@ -1976,6 +2002,21 @@ mod tests {
             ..AppConfig::default()
         });
         assert_eq!(loaded.fps, FrameRate::Fps120);
+    }
+
+    #[test]
+    fn a_native_picture_never_asks_for_more_than_the_encoder_can_do() {
+        let size = |w, h, fps, budget: u64| Resolution::native_size_for((w, h), fps, budget * 1_000_000);
+        assert_eq!(size(1920, 1080, 60, 243), (1920, 1080));
+        assert_eq!(size(2560, 1440, 60, 243), (2560, 1440));
+        assert_eq!(size(2560, 1440, 120, 243), (1920, 1080));
+        assert_eq!(size(2560, 1440, 60, 160), (1920, 1080));
+        assert_eq!(size(2560, 1440, 120, 0), (2560, 1440));
+        assert_eq!(size(3840, 2160, 60, 243), (2560, 1440));
+        assert_eq!(size(1280, 720, 120, 10), (1280, 720));
+        let (w, h) = size(3440, 1440, 120, 243);
+        assert!((w as f64 / h as f64 - 3440.0 / 1440.0).abs() < 0.01, "{w}x{h}");
+        assert!(w % 2 == 0 && h % 2 == 0 && w * h <= 1920 * 1080, "{w}x{h}");
     }
 
     #[test]

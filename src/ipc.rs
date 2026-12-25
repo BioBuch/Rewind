@@ -34,7 +34,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::capture::HardwareInfo;
 use crate::config::AppConfig;
-use crate::library::{ClipRecord, ExternalClipSource};
+use crate::library::{ClipMarker, ClipRecord, ExternalClipSource};
 use crate::win_ffi::to_wide_null;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\RewindCaptureDaemonPipe";
@@ -101,6 +101,7 @@ pub enum IpcRequest {
     ToggleFavorite { id: i64 },
     RenameClip { id: i64, title: String },
     SetCollection { id: i64, collection: Option<String> },
+    SetClipMarkers { id: i64, markers: Vec<ClipMarker> },
     DeleteClip { id: i64 },
     UndoDelete { id: i64 },
     TrimClip {

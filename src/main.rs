@@ -228,14 +228,17 @@ fn main() -> eframe::Result<()> {
     };
     #[cfg(not(target_os = "windows"))]
     let (screen_w, screen_h) = (1920.0_f32, 1080.0_f32);
-    let raw_w = (cfg.window_width.unwrap_or(1280) as f32).clamp(960.0, 3840.0);
-    let raw_h = (cfg.window_height.unwrap_or(800) as f32).clamp(600.0, 2160.0);
-    let oversized_saved = raw_w >= screen_w - 40.0 && raw_h >= screen_h - 60.0;
-    let saved_size_bogus = cfg.window_width.is_some_and(|w| w <= 961)
-        && cfg.window_height.is_some_and(|h| h <= 601);
-    let reset_size = stale_fullscreen || oversized_saved || saved_size_bogus;
-    let win_w = if reset_size { 1280.0 } else { raw_w };
-    let win_h = if reset_size { 800.0 } else { raw_h };
+    #[cfg(target_os = "windows")]
+    let scale = rewind::win_ffi::primary_monitor_scale();
+    #[cfg(not(target_os = "windows"))]
+    let scale = 1.0_f32;
+    let saved_size = if stale_fullscreen {
+        None
+    } else {
+        cfg.window_width.zip(cfg.window_height)
+    };
+    let saved = rewind::win_ffi::restored_window_size(saved_size, (screen_w, screen_h), scale);
+    let (win_w, win_h) = saved.unwrap_or((1280.0, 800.0));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Rewind")
         .with_inner_size([win_w, win_h])
@@ -248,49 +251,14 @@ fn main() -> eframe::Result<()> {
             width: 256,
             height: 256,
         }));
-    if !reset_size {
-        if let (Some(wx), Some(wy)) = (cfg.window_x, cfg.window_y) {
-            let wx = wx as f32;
-            let wy = wy as f32;
-            #[cfg(target_os = "windows")]
-            let (vx, vy, vr, vb) = unsafe {
-                use windows::Win32::Foundation::RECT;
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    GetSystemMetrics, SystemParametersInfoW, SM_CXVIRTUALSCREEN,
-                    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                };
-                let mut work = RECT::default();
-                if SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    Some((&mut work as *mut RECT).cast()),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-                .is_ok()
-                    && work.right > work.left
-                    && work.bottom > work.top
-                {
-                    (
-                        work.left as f32,
-                        work.top as f32,
-                        work.right as f32,
-                        work.bottom as f32,
-                    )
-                } else {
-                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
-                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
-                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1280) as f32;
-                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(720) as f32;
-                    (vx, vy, vx + vw, vy + vh)
-                }
-            };
-            #[cfg(not(target_os = "windows"))]
-            let (vx, vy, vr, vb) = (0.0_f32, 0.0_f32, 3840.0_f32, 2160.0_f32);
-            if wy >= vy && wy + 46.0 <= vb && wx + win_w - 40.0 >= vx {
-                let max_x = (vr - win_w).max(vx);
-                let max_y = (vb - win_h).max(vy);
-                viewport = viewport.with_position([wx.clamp(vx, max_x), wy.clamp(vy, max_y)]);
+    if saved.is_some() {
+        if let Some(corner) = cfg.window_x.zip(cfg.window_y) {
+            let size_px = ((win_w * scale) as i32, (win_h * scale) as i32);
+            let corner = rewind::win_ffi::work_area_near(corner, size_px).and_then(|area| {
+                rewind::win_ffi::restored_window_corner(corner, (win_w, win_h), area, scale)
+            });
+            if let Some(corner) = corner {
+                viewport = viewport.with_position(corner);
             }
         }
     }

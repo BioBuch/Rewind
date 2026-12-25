@@ -35,6 +35,11 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings
 
+      - name: Check the Snipping Tool build
+        run: cargo check --locked --no-default-features --bin rewind-snip
+        env:
+          RUSTFLAGS: -Dwarnings
+
       # A few existing lints are grandfathered; everything else denies warnings.
       #   too_many_arguments   - worker signatures in capture.rs / player.rs
       #   type_complexity      - channel types in state.rs

@@ -1,4 +1,5 @@
 use std::fs;
+use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -803,13 +804,20 @@ fn keep_intervals_pcm(pcm: Vec<u8>, kept: &[(f32, f32)]) -> Vec<u8> {
     out
 }
 
-fn mute_pcm_ranges(pcm: &mut [u8], track: usize, start_secs: f32, mutes: &[(usize, f32, f32)]) {
+fn muted_bytes(track: usize, start_secs: f32, mutes: &[(usize, f32, f32)]) -> Vec<Range<usize>> {
     let origin = pcm_byte_at(start_secs);
-    for &(_, a, b) in mutes.iter().filter(|m| m.0 == track) {
-        let from = pcm_byte_at(a.min(b)).saturating_sub(origin).min(pcm.len());
-        let to = pcm_byte_at(a.max(b)).saturating_sub(origin).min(pcm.len());
-        pcm[from..to].fill(0);
-    }
+    let at = |secs: f32| pcm_byte_at(secs).saturating_sub(origin);
+    mutes
+        .iter()
+        .filter(|m| m.0 == track)
+        .map(|&(_, a, b)| at(a.min(b))..at(a.max(b)))
+        .collect()
+}
+
+struct ExportTrack<P> {
+    pcm: P,
+    gain: f32,
+    muted: Vec<Range<usize>>,
 }
 
 fn secs_to_100ns(secs: f32) -> i64 {
@@ -824,12 +832,12 @@ fn decode_mixed_audio(
     kept: &[(f32, f32)],
     cancel: &AtomicBool,
     edits: ExportEdits<'_>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let (Some(&(start_secs, _)), Some(&(_, end_secs))) = (kept.first(), kept.last()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if indices.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let track_names = crate::remuxer::probe_mp4_audio_track_names(src_path);
     let has_master = indices.len() >= 2
@@ -860,9 +868,10 @@ fn decode_mixed_audio(
             if com_ok {
                 CoUninitialize();
             }
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut tracks: Vec<(Vec<u8>, f32)> = Vec::with_capacity(selected.len());
+        let mut tracks = Vec::with_capacity(selected.len());
+        let mut complete = true;
         for (stem_idx, idx) in selected {
             if cancel.load(Ordering::Acquire) {
                 break;
@@ -877,35 +886,45 @@ fn decode_mixed_audio(
             if gain <= 0.001 {
                 continue;
             }
-            if let Some(mut pcm) = crate::player::decode_single_audio_stream_window(
+            let Some(pcm) = crate::player::decode_single_audio_stream_window(
                 src_path,
                 idx,
                 start_secs,
                 end_secs,
                 true,
                 cancel,
-            ) {
-                if !pcm.is_empty() {
-                    mute_pcm_ranges(&mut pcm, stem_idx, start_secs, edits.audio_mute_ranges);
-                    tracks.push((pcm, gain));
-                }
+            ) else {
+                complete = cancel.load(Ordering::Acquire);
+                break;
+            };
+            complete &= pcm.complete;
+            if !pcm.is_empty() {
+                let muted = muted_bytes(stem_idx, start_secs, edits.audio_mute_ranges);
+                tracks.push(ExportTrack { pcm, gain, muted });
             }
         }
         let _ = MFShutdown();
         if com_ok {
             CoUninitialize();
         }
+        if !complete {
+            return Err("Could not read all the sound of this clip".to_owned());
+        }
         let mixed = mix_segment_weighted(&tracks, 0.0, (end_secs - start_secs).max(0.05));
         let mixed = keep_intervals_pcm(mixed, kept);
-        if crate::stretch::clip_speed(edits.speed) == 1.0 {
+        Ok(if crate::stretch::clip_speed(edits.speed) == 1.0 {
             mixed
         } else {
             crate::stretch::stretch_pcm(&mixed, edits.speed)
-        }
+        })
     }
 }
 
-fn mix_segment_weighted(tracks: &[(Vec<u8>, f32)], start_secs: f32, end_secs: f32) -> Vec<u8> {
+fn mix_segment_weighted<P: Deref<Target = [u8]>>(
+    tracks: &[ExportTrack<P>],
+    start_secs: f32,
+    end_secs: f32,
+) -> Vec<u8> {
     if tracks.is_empty() {
         return Vec::new();
     }
@@ -922,7 +941,7 @@ fn mix_segment_weighted(tracks: &[(Vec<u8>, f32)], start_secs: f32, end_secs: f3
         let n = (frames - done).min(48_000);
         let acc = &mut acc_buf[..n * 2];
         acc.fill(0);
-        for (tr, tr_gain) in tracks {
+        for ExportTrack { pcm: tr, gain: tr_gain, muted } in tracks {
             let base = start_byte + done * 4;
             if base >= tr.len() {
                 continue;
@@ -930,6 +949,9 @@ fn mix_segment_weighted(tracks: &[(Vec<u8>, f32)], start_secs: f32, end_secs: f3
             let m = ((tr.len() - base) / 4).min(n);
             for i in 0..m {
                 let o = base + i * 4;
+                if muted.iter().any(|m| m.contains(&o)) {
+                    continue;
+                }
                 acc[i * 2] += (i16::from_le_bytes([tr[o], tr[o + 1]]) as f32 * *tr_gain) as i32;
                 acc[i * 2 + 1] += (i16::from_le_bytes([tr[o + 2], tr[o + 3]]) as f32 * *tr_gain) as i32;
             }
@@ -1192,7 +1214,7 @@ fn transcode_pass(
                 .max(src_coded_w);
 
             let mixed_audio = if want_audio {
-                decode_mixed_audio(src_path, &aud_indices, kept, cancel, edits)
+                decode_mixed_audio(src_path, &aud_indices, kept, cancel, edits)?
             } else {
                 Vec::new()
             };
@@ -1446,7 +1468,7 @@ fn transcode_pass(
                 };
                 let rel_ts = (rel_ts as f64 / speed) as i64;
 
-                if actual_stream == vid_idx && !vid_done {
+                if actual_stream == vid_idx && !vid_done && !crate::player::is_hidden_frame(&sample) {
                     if rel_ts + (frame_dur_100ns / 4) < next_vid_pts {
                         continue;
                     }
@@ -1940,6 +1962,25 @@ mod tests {
     }
 
     #[test]
+    fn an_export_stops_when_a_track_cannot_be_opened() {
+        let src = std::env::temp_dir().join(format!("rewind_no_sound_{}.mp4", std::process::id()));
+        fs::write(&src, b"not a video").unwrap();
+        let mixed = |cancelled| {
+            decode_mixed_audio(
+                &src,
+                &[1],
+                &[(0.0, 2.0)],
+                &AtomicBool::new(cancelled),
+                ExportEdits::default(),
+            )
+        };
+        let (unreadable, cancelled) = (mixed(false), mixed(true));
+        let _ = fs::remove_file(&src);
+        assert!(unreadable.is_err());
+        assert!(cancelled.is_ok());
+    }
+
+    #[test]
     fn preview_60s_export_prefers_hevc_at_1080p60() {
         let plan = preview_discord_export(1920, 1080, 60, 60.0, true);
         assert!(plan.prefer_hevc, "60s clips should prefer HEVC");
@@ -2084,8 +2125,9 @@ mod tests {
 
     #[test]
     fn muted_parts_are_silent_in_an_export() {
-        let mut pcm = vec![7_u8; 48_000 * 4 * 4];
-        mute_pcm_ranges(&mut pcm, 1, 2.0, &[(1, 3.0, 4.0), (0, 2.0, 6.0)]);
+        let pcm = vec![7_u8; 48_000 * 4 * 4];
+        let muted = muted_bytes(1, 2.0, &[(1, 3.0, 4.0), (0, 2.0, 6.0)]);
+        let pcm = mix_segment_weighted(&[ExportTrack { pcm, gain: 1.0, muted }], 0.0, 4.0);
         let sec = 48_000 * 4;
         assert!(pcm[..sec].iter().all(|&b| b == 7));
         assert!(pcm[sec..2 * sec].iter().all(|&b| b == 0));

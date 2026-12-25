@@ -57,16 +57,18 @@ use rewind::config::{
 };
 use rewind::game_detector::{
     detect_foreground_game, install_foreground_hook, is_window_alive, is_window_foreground,
-    take_foreground_changed,
+    take_foreground_changed, window_exe_name, window_of_exe, DetectedGame,
 };
 use rewind::ipc::{
     run_pipe_server, DaemonEvent, DaemonSnapshot, IpcRequest, IpcResponse, PIPE_NAME,
 };
 use rewind::library::{
-    import_external_clips, scan_external_clip_sources, total_disk_usage_bytes, ClipLibrary,
+    import_external_clips, markers_after_edit, scan_external_clip_sources, total_disk_usage_bytes,
+    ClipLibrary, ClipMarker, ClipMarkerKind, MAX_CLIP_MARKERS,
 };
 use rewind::recorder::{
-    leftover_recordings, read_spool_packets, spool_file_name, LeftoverRecording, RecordingSpooler,
+    leftover_recordings, read_spool_packets, recording_file_stem, spool_file_name,
+    LeftoverRecording, RecordingSpooler,
 };
 use rewind::screen_detect::live::{clip_label, ScreenCropFeed, ValorantLive};
 use rewind::screen_detect::tap::ScreenTap;
@@ -273,7 +275,6 @@ unsafe fn build_tray_nid(
 }
 const HK_ID_SAVE: i32 = 1;
 const HK_ID_MIC: i32 = 2;
-const HK_ID_BOOKMARK: i32 = 3;
 const HK_ID_TOGGLE_RECORDING: i32 = 4;
 const HK_ID_TOGGLE_REPLAY: i32 = 5;
 const HK_ID_SNIP: i32 = 6;
@@ -302,6 +303,81 @@ impl PacketSink {
     }
 }
 
+struct RecordedGame {
+    hwnd: isize,
+    exe: String,
+    name: String,
+    gone_since: Option<Instant>,
+}
+
+impl RecordedGame {
+    const WAIT_FOR_NEW_WINDOW: Duration = Duration::from_secs(8);
+
+    fn closed(&mut self, alive: bool, new_window: Option<isize>, now: Instant) -> bool {
+        if alive || new_window.is_some() {
+            self.hwnd = new_window.unwrap_or(self.hwnd);
+            self.gone_since = None;
+            return false;
+        }
+        now - *self.gone_since.get_or_insert(now) >= Self::WAIT_FOR_NEW_WINDOW
+    }
+}
+
+#[derive(Default)]
+struct KillMarks(std::collections::VecDeque<(i64, String)>);
+
+impl KillMarks {
+    const KEPT: usize = 2_000;
+    const RELABEL_100NS: i64 = 50_000_000;
+
+    fn add(&mut self, at_100ns: i64, label: String) {
+        if self.0.len() >= Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((at_100ns, label));
+    }
+
+    fn note(&mut self, ev: &AutoClipEvent, now_100ns: i64) {
+        let usual_delay_100ns = match AutoClipConfig::match_game_id(&ev.game) {
+            Some("minecraft") => return,
+            Some("cs2" | "dota2") => 1_500_000,
+            _ => 6_000_000,
+        };
+        let at_100ns = now_100ns - usual_delay_100ns;
+        match ev.kind {
+            AutoClipEventKind::Kill | AutoClipEventKind::HeadshotKill => {
+                self.add(at_100ns, ev.label.clone());
+            }
+            AutoClipEventKind::MultiKill(_) | AutoClipEventKind::ClutchOrAce => {
+                if let Some(last) = self
+                    .0
+                    .back_mut()
+                    .filter(|last| at_100ns - last.0 < Self::RELABEL_100NS)
+                {
+                    last.1 = ev.label.clone();
+                }
+            }
+            AutoClipEventKind::Victory
+            | AutoClipEventKind::AudioExcitement
+            | AutoClipEventKind::AudioKillCue => {}
+        }
+    }
+
+    fn within(&self, from_100ns: i64, to_100ns: i64) -> Vec<ClipMarker> {
+        self.0
+            .iter()
+            .rev()
+            .filter(|(at, _)| (from_100ns..to_100ns).contains(at))
+            .take(MAX_CLIP_MARKERS)
+            .map(|(at, label)| ClipMarker {
+                time_secs: ((at - from_100ns) as f64 / 10_000_000.0) as f32,
+                label: label.clone(),
+                kind: ClipMarkerKind::Kill,
+            })
+            .collect()
+    }
+}
+
 struct DaemonCore {
     config: AppConfig,
     hardware: HardwareInfo,
@@ -324,13 +400,16 @@ struct DaemonCore {
     audio_outputs: Vec<String>,
     audio_inputs: Vec<String>,
     active_audio_apps: Vec<String>,
-    voice_trigger: VoiceTriggerManager,
+    voice_trigger: Arc<Mutex<VoiceTriggerManager>>,
+    voice_status: Arc<Mutex<Option<String>>>,
     recent_events: Vec<DaemonEvent>,
     pending_undo: Option<(i64, i64)>,
     clip_flash_counter: u64,
     auto_close_ui_counter: u64,
     recording_target_name: Option<String>,
     recording_forced_desktop: bool,
+    recorded_game: Option<RecordedGame>,
+    kill_marks: KillMarks,
     pending_finalizers: Vec<thread::JoinHandle<()>>,
     disk_usage_bytes: Arc<AtomicU64>,
     disk_usage_scan_inflight: Arc<AtomicBool>,
@@ -431,6 +510,7 @@ impl DaemonCore {
         if let Some(db_warn) = db_recovery_notice {
             startup_notices.push(db_warn);
         }
+        let voice_trigger = VoiceTriggerManager::new();
         Self {
             config,
             hardware,
@@ -453,7 +533,8 @@ impl DaemonCore {
             audio_outputs,
             audio_inputs,
             active_audio_apps,
-            voice_trigger: VoiceTriggerManager::new(),
+            voice_status: voice_trigger.status_slot(),
+            voice_trigger: Arc::new(Mutex::new(voice_trigger)),
             recent_events: startup_notices
                 .into_iter()
                 .map(|message| DaemonEvent {
@@ -466,6 +547,8 @@ impl DaemonCore {
             auto_close_ui_counter: 0,
             recording_target_name: None,
             recording_forced_desktop: false,
+            recorded_game: None,
+            kill_marks: KillMarks::default(),
             pending_finalizers: Vec::new(),
             disk_usage_bytes: Arc::new(AtomicU64::new(0)),
             disk_usage_scan_inflight: Arc::new(AtomicBool::new(false)),
@@ -647,7 +730,7 @@ impl DaemonCore {
             recording_elapsed_secs: rec_elapsed,
             recording_target_name: self.recording_target_name.clone(),
             active_audio_apps: self.active_audio_apps.clone(),
-            voice_trigger_status: self.voice_trigger.status(),
+            voice_trigger_status: self.voice_status.lock().ok().and_then(|s| s.clone()),
             auto_clip_status,
             auto_clip_diag,
         }
@@ -691,13 +774,22 @@ fn sync_voice_trigger(core: &Arc<Mutex<DaemonCore>>) {
             }
         });
     });
-    if let Ok(mut g) = core.lock() {
-        let en = g.config.voice_clip_enabled;
-        let ph = g.config.voice_clip_phrase.clone();
-        let mic = g.config.mic_device.clone();
-        let lang = g.config.language;
-        g.voice_trigger.sync_with_lang(en, &ph, &mic, lang, on_trigger);
-    }
+    let Some(voice_trigger) = core.lock().ok().map(|g| g.voice_trigger.clone()) else {
+        return;
+    };
+    let Ok(mut voice_trigger) = voice_trigger.lock() else {
+        return;
+    };
+    let Ok(cfg) = core.lock().map(|g| g.config.clone()) else {
+        return;
+    };
+    voice_trigger.sync_with_lang(
+        cfg.voice_clip_enabled,
+        &cfg.voice_clip_phrase,
+        &cfg.mic_device,
+        cfg.language,
+        on_trigger,
+    );
 }
 
 fn auto_clip_now_secs() -> f64 {
@@ -1002,6 +1094,7 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 }
             }
             if let Ok(mut g) = core.lock() {
+                g.kill_marks.note(&ev, qpc_now_100ns());
                 g.auto_clip_diagnostics.events_seen += 1;
                 if allowed {
                     g.auto_clip_diagnostics.events_allowed += 1;
@@ -1166,12 +1259,16 @@ fn run_round_action(
     saved_tx: &std::sync::mpsc::Sender<(u64, bool)>,
 ) {
     match action {
-        RoundAction::KillRecorded { round_kills, game_kills, .. } => {
+        RoundAction::KillRecorded { time_secs, round_kills, game_kills, .. } => {
             rewind::log::info(
                 "screen_detect",
                 &format!("kill seen: {round_kills} this round, {game_kills} this game"),
             );
             if let Ok(mut g) = core.lock() {
+                g.kill_marks.add(
+                    (time_secs * 10_000_000.0) as i64,
+                    clip_label(round_kills, SaveReason::RoundEnd),
+                );
                 g.auto_clip_diagnostics.events_seen += 1;
                 g.auto_clip_diagnostics.events_allowed += 1;
                 g.auto_clip_diagnostics.last_event_label = Some("Kill (Screen)".to_owned());
@@ -1261,7 +1358,7 @@ fn save_round_clip(
     let title = format!("{GAME} • {label}");
     let now = unix_now_secs();
     let game_dir = PathBuf::from(&cfg.clips_folder).join(GAME);
-    let (out_path, ..) = unique_clip_path(&game_dir, GAME, "", cfg.container.ext(), now);
+    let (out_path, ..) = unique_clip_path(&game_dir, GAME, cfg.container.ext(), now);
     finalize_packets_to_library_fast(
         core,
         &packets,
@@ -1761,7 +1858,7 @@ fn save_clip_immediate_with_meta(
         let safe_game = rewind::library::sanitize_filename(&game_name);
         let game_dir = PathBuf::from(&cfg.clips_folder).join(&safe_game);
         let (out_path, ms, seq) =
-            unique_clip_path(&game_dir, &safe_game, "", cfg.container.ext(), now);
+            unique_clip_path(&game_dir, &safe_game, cfg.container.ext(), now);
         let est_bytes: u64 = packets.iter().map(|p| p.data.len() as u64).sum();
         if let Err(e) = check_free_space_for_save(Path::new(&cfg.clips_folder), est_bytes) {
             if let Some(mark) = mark {
@@ -1898,25 +1995,26 @@ fn save_clip_immediate_with_meta(
     Ok("Saving clip...".to_owned())
 }
 
-fn unique_clip_path(dir: &Path, safe_game: &str, tag: &str, ext: &str, now: i64) -> (PathBuf, u32, u64) {
+fn unique_clip_path(dir: &Path, safe_game: &str, ext: &str, now: i64) -> (PathBuf, u32, u64) {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_millis())
         .unwrap_or(0);
     let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = format!("{safe_game}{tag}_{now}_{ms:03}_{seq}.{ext}");
+    let file_name = format!("{safe_game}_{now}_{ms:03}_{seq}.{ext}");
     (dir.join(file_name), ms, seq)
 }
 
+const SAVE_RESERVE_BYTES: u64 = 500 * 1024 * 1024;
+
 fn check_free_space_for_save(folder: &Path, required_bytes: u64) -> Result<(), String> {
-    const RESERVE_BYTES: u64 = 500 * 1024 * 1024;
     let check_dir = if folder.exists() {
         folder
     } else {
         folder.parent().unwrap_or(folder)
     };
     if let Some(avail) = rewind::library::free_disk_space_bytes(check_dir) {
-        let needed = required_bytes.saturating_add(RESERVE_BYTES);
+        let needed = required_bytes.saturating_add(SAVE_RESERVE_BYTES);
         if avail < needed {
             return Err(format!(
                 "Low disk space: {} MB free, need {} MB (incl. 500 MB reserve)",
@@ -2016,7 +2114,7 @@ fn finalize_packets_to_library_inner(
     now: i64,
     auto_clip: bool,
     event_label: Option<&str>,
-    sync_thumb: bool,
+    recording: bool,
 ) -> Result<(), String> {
     const MIN_PART_100NS: i64 = 10_000_000;
     let est_bytes: u64 = packets.iter().map(|p| p.data.len() as u64).sum();
@@ -2042,7 +2140,7 @@ fn finalize_packets_to_library_inner(
                 now,
                 auto_clip,
                 event_label,
-                sync_thumb,
+                recording,
             )
         };
         save(&newest, out_path, title)?;
@@ -2061,6 +2159,9 @@ fn finalize_packets_to_library_inner(
         }
         return Ok(());
     }
+    if recording && out_path.exists() {
+        return Ok(());
+    }
     let (w, h) = stream_dimensions(packets, codec).unwrap_or((w, h));
     mux_packets_to_file(
         out_path,
@@ -2072,57 +2173,47 @@ fn finalize_packets_to_library_inner(
         container,
         sep_audio,
     )?;
-    let span_secs = match (
+    let (from_100ns, to_100ns) = match (
         packets.iter().find(|p| p.track == PacketTrack::Video),
         packets.iter().rfind(|p| p.track == PacketTrack::Video),
     ) {
         (Some(first), Some(last)) => {
-            ((last.pts_100ns + last.duration_100ns - first.pts_100ns) as f32) / 10_000_000.0
+            (first.pts_100ns, last.pts_100ns + last.duration_100ns)
         }
-        _ => 0.5,
+        _ => (0, 5_000_000),
     };
+    let span_secs = (to_100ns - from_100ns) as f32 / 10_000_000.0;
     let probed_dur = probe_mp4_metadata(out_path)
         .map(|m| m.duration_secs)
         .unwrap_or(span_secs)
         .max(0.5);
-    let mut async_thumb_job: Option<(i64, PathBuf, PathBuf, f32)> = None;
+    let mut thumb_job: Option<(i64, PathBuf, PathBuf, f32)> = None;
     if let Ok(mut g) = core_bg.lock() {
         let clips_root = PathBuf::from(&g.config.clips_folder);
-        let reg_res = if sync_thumb {
-            g.library.register_clip_with_meta(
-                out_path,
-                &clips_root,
-                title,
-                game_name,
-                probed_dur,
-                w,
-                h,
-                fps,
-                codec.short_name(),
-                now,
-                auto_clip,
-                event_label,
-            )
-        } else {
-            g.library.register_clip_with_meta_fast(
-                out_path,
-                &clips_root,
-                title,
-                game_name,
-                probed_dur,
-                w,
-                h,
-                fps,
-                codec.short_name(),
-                now,
-                auto_clip,
-                event_label,
-            )
-        };
+        let reg_res = g.library.register_clip_with_meta_fast(
+            out_path,
+            &clips_root,
+            title,
+            game_name,
+            probed_dur,
+            w,
+            h,
+            fps,
+            codec.short_name(),
+            now,
+            auto_clip,
+            event_label,
+        );
         let saved_id = match reg_res {
             Ok(rec) => {
-                if !sync_thumb && rec.thumb_path.is_empty() {
-                    async_thumb_job = Some((
+                let marks = g.kill_marks.within(from_100ns, to_100ns);
+                if !marks.is_empty() {
+                    if let Err(e) = g.library.set_clip_markers(rec.id, marks) {
+                        rewind::log::warn("daemon", &format!("kill marks not saved: {e}"));
+                    }
+                }
+                if rec.thumb_path.is_empty() {
+                    thumb_job = Some((
                         rec.id,
                         out_path.to_path_buf(),
                         clips_root.clone(),
@@ -2151,9 +2242,9 @@ fn finalize_packets_to_library_inner(
         }
         g.clips_dirty = true;
     }
-    if let Some((clip_id, file_p, clips_root, dur)) = async_thumb_job {
+    if let Some((clip_id, file_p, clips_root, dur)) = thumb_job {
         let core_thumb = core_bg.clone();
-        thread::spawn(move || {
+        let add_thumbnail = move || {
             let tp = rewind::library::thumb_path_for(&clips_root, &file_p);
             let seek = (dur * 0.15).min(0.5);
             if rewind::player::extract_mp4_thumbnail_jpg(&file_p, &tp, seek).is_ok()
@@ -2166,7 +2257,12 @@ fn finalize_packets_to_library_inner(
                 }
                 rewind::win_ffi::signal_clip_updated_event();
             }
-        });
+        };
+        if recording {
+            add_thumbnail();
+        } else {
+            thread::spawn(add_thumbnail);
+        }
     }
     Ok(())
 }
@@ -2188,6 +2284,7 @@ fn stop_recording_locked(
         .recording_target_name
         .take()
         .unwrap_or_else(|| "Desktop".to_owned());
+    g.recorded_game = None;
     if g.recording_forced_desktop {
         g.recording_forced_desktop = false;
         if g.manual_source.as_deref() == Some("Desktop") {
@@ -2211,8 +2308,9 @@ fn spawn_finalize_recording(
     let now = unix_now_secs();
     let safe_game = rewind::library::sanitize_filename(&target);
     let rec_dir = PathBuf::from(&cfg.clips_folder).join(&safe_game);
-    let (out_path, ms, seq) = unique_clip_path(&rec_dir, &safe_game, "_Rec", cfg.container.ext(), now);
-    let title = format!("{target} Recording {now}_{ms:03}_{seq}");
+    let stem = recording_file_stem(spooler.path()).unwrap_or_else(|| format!("{safe_game}_Rec_{now}"));
+    let out_path = rec_dir.join(format!("{stem}.{}", cfg.container.ext()));
+    let title = format!("{target} Recording {now}");
     let cfg_dims = cfg.resolution.dimensions().unwrap_or((1920, 1080));
     let (w, h) = if dims.0 >= 2 && dims.1 >= 2 {
         dims
@@ -2227,7 +2325,10 @@ fn spawn_finalize_recording(
 
     let handle = thread::spawn(move || {
         let dropped = spooler.dropped_packets();
-        let res = spooler.finish().and_then(|(spool_path, packets)| {
+        let mut cut_short = None;
+        let res = spooler.finish().and_then(|done| {
+            cut_short = done.cut_short;
+            let packets = done.packets;
             finalize_packets_to_library(
                 &core_bg,
                 &packets,
@@ -2245,14 +2346,22 @@ fn spawn_finalize_recording(
                 None,
             )?;
             drop(packets);
-            let _ = std::fs::remove_file(&spool_path);
+            let _ = std::fs::remove_file(&done.path);
             Ok(())
         });
+        if let Err(e) = &res {
+            show_tray_error_balloon("Recording not saved", e);
+        } else if let Some(e) = &cut_short {
+            show_tray_error_balloon("Recording ends early", e);
+        }
         if let Ok(mut g) = core_bg.lock() {
             match res {
                 Ok(()) => {
                     g.clip_flash_counter += 1;
-                    g.push_event(format!("Recording saved: {title}"));
+                    g.push_event(match cut_short {
+                        None => format!("Recording saved: {title}"),
+                        Some(e) => format!("Recording saved, but it ends early: {title} ({e})"),
+                    });
                 }
                 Err(e) => {
                     rewind::log::error("recorder", &format!("recording not saved: {e}"));
@@ -2269,6 +2378,76 @@ fn spawn_finalize_recording(
     if let Ok(mut g) = core.lock() {
         g.pending_finalizers.retain(|h| !h.is_finished());
         g.pending_finalizers.push(handle);
+    }
+}
+
+fn recording_disk_problem(failed: bool, written: u64, free: Option<u64>) -> Option<&'static str> {
+    const HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+    if failed {
+        Some("The disk stopped accepting data")
+    } else if free.is_some_and(|free| free < written + SAVE_RESERVE_BYTES + HEADROOM_BYTES) {
+        Some("The disk is almost full")
+    } else {
+        None
+    }
+}
+
+fn stop_recording_on_disk_problem(core: &Arc<Mutex<DaemonCore>>) {
+    let Some((failed, written, spool)) = core.lock().ok().and_then(|g| {
+        let sink = g.packet_sink.lock().ok()?;
+        let spooler = sink.recording_spooler.as_ref()?;
+        Some((spooler.failed(), spooler.written_bytes(), spooler.path().to_owned()))
+    }) else {
+        return;
+    };
+    let free = spool.parent().and_then(rewind::library::free_disk_space_bytes);
+    let Some(problem) = recording_disk_problem(failed, written, free) else {
+        return;
+    };
+    if stop_recording_because(core, problem) {
+        rewind::log::error("recorder", &format!("recording stopped: {problem}"));
+        show_tray_error_balloon("Recording stopped", problem);
+    }
+}
+
+fn stop_recording_because(core: &Arc<Mutex<DaemonCore>>, reason: &str) -> bool {
+    let Ok(mut g) = core.lock() else {
+        return false;
+    };
+    let Some((spooler, target, cfg, dims)) = stop_recording_locked(&mut g) else {
+        return false;
+    };
+    g.push_event(format!("Recording stopped: {reason}"));
+    drop(g);
+    play_cfg_sound(&cfg, SoundCueKind::RecordStop);
+    show_overlay_toast("Recording Stopped", Some(reason.to_owned()), DOT_STOPPED);
+    spawn_finalize_recording(core, spooler, target, cfg, dims);
+    true
+}
+
+fn stop_recording_of_closed_game(core: &Arc<Mutex<DaemonCore>>, seen: Option<&DetectedGame>) {
+    let Some((hwnd, exe, name)) = core.lock().ok().and_then(|g| {
+        let game = g.recorded_game.as_ref()?;
+        Some((game.hwnd, game.exe.clone(), game.name.clone()))
+    }) else {
+        return;
+    };
+    let alive = is_window_alive(hwnd);
+    let new_window = if alive {
+        None
+    } else {
+        seen.filter(|dg| dg.display_name == name)
+            .map(|dg| dg.hwnd)
+            .or_else(|| window_of_exe(&exe))
+    };
+    let closed = core.lock().is_ok_and(|mut g| {
+        g.recorded_game
+            .as_mut()
+            .filter(|game| game.hwnd == hwnd)
+            .is_some_and(|game| game.closed(alive, new_window, Instant::now()))
+    });
+    if closed && stop_recording_because(core, &format!("{name} was closed")) {
+        rewind::log::info("recorder", "recording stopped: the game was closed");
     }
 }
 
@@ -2297,14 +2476,10 @@ fn recover_leftover_recordings(core: &Arc<Mutex<DaemonCore>>, leftovers: Vec<Lef
         let fps = (10_000_000.0 / first_frame.duration_100ns.max(1) as f64).round() as u32;
         let (w, h) = cfg.resolution.dimensions().unwrap_or((1920, 1080));
         let rec_dir = clips_dir.join(&left.game);
-        let (out_path, ms, seq) = unique_clip_path(
-            &rec_dir,
-            &left.game,
-            "_Rec",
-            cfg.container.ext(),
-            left.started_unix,
-        );
-        let title = format!("{} Recording {}_{ms:03}_{seq}", left.game, left.started_unix);
+        let stem = recording_file_stem(&left.path)
+            .unwrap_or_else(|| format!("{}_Rec_{}", left.game, left.started_unix));
+        let out_path = rec_dir.join(format!("{stem}.{}", cfg.container.ext()));
+        let title = format!("{} Recording {}", left.game, left.started_unix);
         let res = finalize_packets_to_library(
             core,
             &packets,
@@ -2402,6 +2577,15 @@ fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
         g.manual_source = Some("Desktop".to_owned());
         g.recording_forced_desktop = true;
     }
+    g.recorded_game = g
+        .active_hwnd
+        .filter(|_| g.active_game.is_some() && g.manual_source.as_deref() != Some("Desktop"))
+        .map(|hwnd| RecordedGame {
+            hwnd,
+            exe: window_exe_name(hwnd).unwrap_or_default(),
+            name: target.clone(),
+            gone_since: None,
+        });
     g.recording_target_name = Some(target.clone());
     g.push_event(format!("Recording started: {target}"));
     show_overlay_toast("Recording Started", Some(target.clone()), DOT_RECORDING);
@@ -2532,6 +2716,7 @@ fn handle_ipc_request(
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
             };
+            new_cfg.replay_on = g.config.replay_on;
             let prev_auto = g.config.auto_start_capture;
             let prev_accent = g.config.effective_accent_color();
             let prev_start_win = g.config.start_with_windows;
@@ -2555,7 +2740,6 @@ fn handle_ipc_request(
             };
             let hotkeys_changed = g.config.hotkey_save_clip != new_cfg.hotkey_save_clip
                 || g.config.hotkey_toggle_mic != new_cfg.hotkey_toggle_mic
-                || g.config.hotkey_add_bookmark != new_cfg.hotkey_add_bookmark
                 || g.config.hotkey_toggle_recording != new_cfg.hotkey_toggle_recording
                 || g.config.hotkey_toggle_replay != new_cfg.hotkey_toggle_replay
                 || g.config.snip_enabled != new_cfg.snip_enabled
@@ -2649,7 +2833,9 @@ fn handle_ipc_request(
             if let Some((max_bytes, auto_del)) = quota {
                 enforce_library_quota(&clips_root, max_bytes, auto_del);
             }
-            let _ = new_cfg.save_to_dir(&AppConfig::app_data_dir());
+            if let Ok(g) = core.lock() {
+                let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+            }
             if prev_start_win != new_start_win {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Err(e) = set_start_with_windows(new_start_win, &exe) {
@@ -2794,6 +2980,18 @@ fn handle_ipc_request(
                 Err(e) => IpcResponse::err(e),
             }
         }
+        IpcRequest::SetClipMarkers { id, markers } => {
+            let Ok(mut g) = core.lock() else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            match g.library.set_clip_markers(id, markers) {
+                Ok(()) => {
+                    g.clips_dirty = true;
+                    IpcResponse::ok_snapshot(g.snapshot(), None)
+                }
+                Err(e) => IpcResponse::err(e),
+            }
+        }
         IpcRequest::DeleteClip { id } => {
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
@@ -2852,6 +3050,7 @@ fn handle_ipc_request(
             let has_non_trim_edits = !muted_audio_tracks.is_empty()
                 || !cut_ranges.is_empty()
                 || !audio_mute_ranges.is_empty()
+                || !track_volumes.is_empty()
                 || rewind::stretch::clip_speed(speed) != 1.0;
             let created_unix = unix_now_secs();
             let dst_path = if overwrite {
@@ -2903,8 +3102,8 @@ fn handle_ipc_request(
                 speed,
                 cancel: None,
             };
-            match rewind::remuxer::edit_mp4_lossless(&src_path, &dst_path, &spec) {
-                Ok(meta) => {
+            match rewind::remuxer::edit_mp4_lossless_parts(&src_path, &dst_path, &spec) {
+                Ok((meta, kept)) => {
                     let thumb_path = rewind::library::thumb_path_for(&clips_folder, &dst_path);
                     if let Some(parent) = thumb_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -2925,6 +3124,13 @@ fn handle_ipc_request(
                     );
                     let Ok(mut g) = core.lock() else {
                         return IpcResponse::err("Daemon lock failed");
+                    };
+                    let markers = g.library.get_by_id(id).ok().flatten().unwrap_or(src_rec.clone()).markers;
+                    let markers = markers_after_edit(&markers, &kept, speed);
+                    let move_markers = |g: &DaemonCore, clip_id: i64| {
+                        if let Err(e) = g.library.set_clip_markers(clip_id, markers) {
+                            rewind::log::warn("trim", &format!("markers not saved: {e}"));
+                        }
                     };
                     if overwrite {
                         if dst_path != src_path {
@@ -2952,6 +3158,7 @@ fn handle_ipc_request(
                         ) {
                             return IpcResponse::err(format!("Update clip metadata: {e}"));
                         }
+                        move_markers(&g, id);
                         g.clips_dirty = true;
                         g.push_event(format!("Saved edits to {}", src_rec.title));
                         IpcResponse::ok_snapshot(
@@ -2979,6 +3186,7 @@ fn handle_ipc_request(
                             created_unix,
                         ) {
                             Ok(rec) => {
+                                move_markers(&g, rec.id);
                                 g.clips_dirty = true;
                                 g.push_event(format!("Exported edited clip: {}", rec.title));
                                 IpcResponse::ok_snapshot(
@@ -3138,8 +3346,13 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
     let mut last_fg_poll = Instant::now() - Duration::from_millis(350);
     let mut switched_from_desktop = false;
     let mut last_game_exit_at: Option<Instant> = None;
+    let mut last_disk_check = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
+        if last_disk_check.elapsed() >= Duration::from_secs(1) {
+            last_disk_check = Instant::now();
+            stop_recording_on_disk_problem(&core);
+        }
         if take_foreground_changed() || last_fg_poll.elapsed() >= Duration::from_millis(350) {
             last_fg_poll = Instant::now();
             if let Some(ghwnd) = tracked_game_hwnd {
@@ -3150,10 +3363,6 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
                         g.active_game = None;
                         g.active_hwnd = None;
                         g.last_detected_game = None;
-                        if switched_from_desktop {
-                            g.manual_source = Some("Desktop".to_owned());
-                            switched_from_desktop = false;
-                        }
                     }
                     if ui_closed_for_game {
                         ui_closed_for_game = false;
@@ -3168,6 +3377,7 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
                 .map(|g| (g.config.custom_games.clone(), g.config.ignored_games.clone()))
                 .unwrap_or_default();
             let detected = detect_foreground_game(&custom_games, &ignored_games);
+            stop_recording_of_closed_game(&core, detected.as_ref());
             if let Some(dg) = detected {
                 let newly_detected = tracked_game_hwnd != Some(dg.hwnd);
                 tracked_game_hwnd = Some(dg.hwnd);
@@ -3204,6 +3414,10 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
                     g.active_game = None;
                     g.active_hwnd = None;
                     g.last_detected_game = None;
+                    if switched_from_desktop && g.recorded_game.is_none() {
+                        g.manual_source = Some("Desktop".to_owned());
+                        switched_from_desktop = false;
+                    }
                 }
             }
         }
@@ -3399,6 +3613,46 @@ fn run_packet_sink_worker(
     }
 }
 
+struct EncoderLimit<S> {
+    source: S,
+    reached: Option<u64>,
+    since: Instant,
+    wait: Duration,
+}
+
+impl<S: PartialEq> EncoderLimit<S> {
+    const FIRST_WAIT: Duration = Duration::from_secs(600);
+    const LONGEST_WAIT: Duration = Duration::from_secs(4800);
+    const RECORDING_PATIENCE_SECS: u32 = 30;
+
+    fn after(old: Option<Self>, source: S, reached: u64, now: Instant) -> Self {
+        let wait = match old {
+            Some(old) if old.source != source => Self::FIRST_WAIT,
+            Some(old) if old.reached.is_some() => old.wait,
+            Some(old) if now - old.since < Self::FIRST_WAIT => (old.wait * 2).min(Self::LONGEST_WAIT),
+            _ => Self::FIRST_WAIT,
+        };
+        Self { source, reached: Some(reached), since: now, wait }
+    }
+
+    fn reached_by(&self, source: &S) -> Option<u64> {
+        self.reached.filter(|_| self.source == *source)
+    }
+
+    fn try_full_size_again(&mut self, source: &S, recording: bool, now: Instant) -> bool {
+        let due = self.reached_by(source).is_some() && !recording && now - self.since >= self.wait;
+        if due {
+            self.reached = None;
+            self.since = now;
+        }
+        due
+    }
+
+    fn shrink_now(overload: rewind::capture::Overload, recording: bool) -> bool {
+        !recording || overload.lasted_secs >= Self::RECORDING_PATIENCE_SECS
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     unsafe {
@@ -3450,6 +3704,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         .unwrap_or_else(Instant::now);
     let mut pending_reinit_hint: Option<(u32, u32)> = None;
     let mut attempted_reinit_dims: Option<(u32, u32)> = None;
+    let mut encoder_limit = None;
 
     let mut last_cfg_refresh = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -3528,6 +3783,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 pace_origin_qpc = 0;
                 pace_frame_count = 0;
                 if !cfg.replay_on {
+                    encoder_limit = None;
                     active_video_cfg = None;
                     if let Ok(mut sink) = packet_sink.lock() {
                         sink.ring_buffer.clear();
@@ -3606,9 +3862,13 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 sink.ring_buffer.preallocate();
                 sink.sync_stats();
             }
+            let mut hw = hw.clone();
+            if let Some(rate) = encoder_limit.as_ref().and_then(|l: &EncoderLimit<_>| l.reached_by(&vid_cfg)) {
+                hw.encode_budget_pixels_per_sec = rate;
+            }
             pipeline = GpuCapturePipeline::open_with_target_hint(
                 cfg,
-                hw,
+                &hw,
                 cached_hwnd,
                 pending_reinit_hint.take(),
             );
@@ -3642,6 +3902,12 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                                 .to_owned(),
                         );
                     }
+                    if let Some((w, h)) = p.shrunk_from() {
+                        g.push_event(format!(
+                            "Recording at {}x{}: the video encoder is too slow for {w}x{h} at {} fps",
+                            dims.0, dims.1, p.fps
+                        ));
+                    }
                     if clamped {
                         g.push_event(format!(
                             "Recording at {}x{} — the capture source is smaller than {}",
@@ -3674,6 +3940,32 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             } else {
                 empty_video_ticks = empty_video_ticks.saturating_add(1);
             }
+        }
+        let overload = pipeline.as_mut().and_then(|p| p.overload.take());
+        let retry_full_size = encoder_limit
+            .as_mut()
+            .is_some_and(|l| l.try_full_size_again(&vid_cfg, cached_recording_active, Instant::now()));
+        let mut reopen = retry_full_size;
+        if reopen {
+            rewind::log::info("capture", "trying the full picture size again");
+        }
+        if let Some(rate) = overload
+            .filter(|&o| EncoderLimit::<()>::shrink_now(o, cached_recording_active))
+            .map(|o| o.reached_pixels_per_sec)
+        {
+            rewind::log::warn(
+                "capture",
+                &format!("the encoder only reaches {} Mpix/s, recording a smaller picture", rate / 1_000_000),
+            );
+            encoder_limit = Some(EncoderLimit::after(encoder_limit.take(), vid_cfg, rate, Instant::now()));
+            reopen = true;
+        }
+        if reopen {
+            pipeline = None;
+            active_video_cfg = None;
+            last_video_retry = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
         }
         if pipeline.as_ref().is_some_and(|p| p.wants_new_size())
             && last_reinit_at.elapsed() >= Duration::from_secs(2)
@@ -3753,8 +4045,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 static RAW_HOTKEY_BINDINGS: OnceLock<Mutex<Vec<(i32, u32, u32)>>> = OnceLock::new();
 static RAW_KEY_STATE: OnceLock<Mutex<RawKeyState>> = OnceLock::new();
 static HOTKEY_EPOCH: OnceLock<Instant> = OnceLock::new();
-static LAST_HOTKEY_MS: [AtomicU64; 6] = [
-    AtomicU64::new(0),
+static LAST_HOTKEY_MS: [AtomicU64; 5] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -3838,7 +4129,6 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     for id in [
         HK_ID_SAVE,
         HK_ID_MIC,
-        HK_ID_BOOKMARK,
         HK_ID_TOGGLE_RECORDING,
         HK_ID_TOGGLE_REPLAY,
         HK_ID_SNIP,
@@ -3846,13 +4136,12 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     ] {
         let _ = UnregisterHotKey(hwnd, id);
     }
-    let mut raw_list = Vec::with_capacity(7);
+    let mut raw_list = Vec::with_capacity(5);
     let mut taken_list = Vec::new();
     let mod_mask = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
     let mut pairs: Vec<(i32, &str)> = vec![
         (HK_ID_SAVE, cfg.hotkey_save_clip.as_str()),
         (HK_ID_MIC, cfg.hotkey_toggle_mic.as_str()),
-        (HK_ID_BOOKMARK, cfg.hotkey_add_bookmark.as_str()),
         (HK_ID_TOGGLE_RECORDING, cfg.hotkey_toggle_recording.as_str()),
         (HK_ID_TOGGLE_REPLAY, cfg.hotkey_toggle_replay.as_str()),
     ];
@@ -3907,6 +4196,16 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     }
 }
 
+fn hotkey_for(bindings: &[(i32, u32, u32)], mods: u32, vk: u32) -> Option<i32> {
+    let bound_to = |wanted: u32| {
+        bindings
+            .iter()
+            .find(|&&(_, req_mods, req_vk)| req_vk == vk && req_mods == wanted)
+            .map(|&(id, _, _)| id)
+    };
+    bound_to(mods).or_else(|| bound_to(0).filter(|_| mods & MOD_WIN.0 == 0))
+}
+
 fn check_key_rising_edge(down: &mut [bool; 256], vk: u32, is_down: bool) -> bool {
     if vk == 0 || vk >= 255 {
         return false;
@@ -3944,12 +4243,14 @@ unsafe fn poll_and_retry_taken_hotkeys(hwnd: HWND) {
         .is_multiple_of(100);
     let down_store = TAKEN_POLL_DOWN.get_or_init(|| Mutex::new([false; 256]));
     if let (Ok(mut taken), Ok(mut down)) = (taken_store.lock(), down_store.lock()) {
-        for &(id, req_mods, vk, _) in taken.iter() {
+        let bindings: Vec<(i32, u32, u32)> =
+            taken.iter().map(|&(id, req_mods, vk, _)| (id, req_mods, vk)).collect();
+        for &(_, _, vk) in &bindings {
             let is_down = vk > 0
                 && vk < 256
                 && (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
-            if check_key_rising_edge(&mut down, vk, is_down) && async_mods == req_mods {
-                triggered.push(id);
+            if check_key_rising_edge(&mut down, vk, is_down) {
+                triggered.extend(hotkey_for(&bindings, async_mods, vk));
             }
         }
         if do_retry {
@@ -3976,10 +4277,9 @@ fn dispatch_hotkey_action(id: i32) {
     let slot_idx = match id {
         HK_ID_SAVE => 0,
         HK_ID_MIC => 1,
-        HK_ID_BOOKMARK => 2,
-        HK_ID_TOGGLE_RECORDING => 3,
-        HK_ID_TOGGLE_REPLAY => 4,
-        HK_ID_SNIP | HK_ID_SNIP_WIN => 5,
+        HK_ID_TOGGLE_RECORDING => 2,
+        HK_ID_TOGGLE_REPLAY => 3,
+        HK_ID_SNIP | HK_ID_SNIP_WIN => 4,
         _ => return,
     };
     let epoch = HOTKEY_EPOCH.get_or_init(Instant::now);
@@ -4044,19 +4344,6 @@ fn dispatch_hotkey_action(id: i32) {
                         SoundCueKind::MicMute
                     },
                 );
-            }
-        }
-        HK_ID_BOOKMARK => {
-            if let Some(core) = TRAY_CORE.get() {
-                let mut bm_cfg = None;
-                if let Ok(mut g) = core.lock() {
-                    g.push_event("Highlight bookmark added to ring buffer");
-                    bm_cfg = Some(g.config.clone());
-                }
-                if let Some(scfg) = bm_cfg {
-                    play_cfg_sound(&scfg, SoundCueKind::Bookmark);
-                    show_overlay_toast("Bookmark Added", None, DOT_SAVED);
-                }
             }
         }
         HK_ID_TOGGLE_RECORDING => {
@@ -4198,12 +4485,7 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
                 ks.mods &= async_mods;
                 if let Some(bindings) = RAW_HOTKEY_BINDINGS.get() {
                     if let Ok(list) = bindings.lock() {
-                        for &(id, req_mods, req_vk) in list.iter() {
-                            if async_mods == req_mods && vk == req_vk {
-                                matched_id = Some(id);
-                                break;
-                            }
-                        }
+                        matched_id = hotkey_for(&list, async_mods, vk);
                     }
                 }
             }
@@ -4494,10 +4776,7 @@ fn main() {
     let stop = Arc::new(AtomicBool::new(false));
     {
         let boot_core = core.clone();
-        let leftovers = core
-            .lock()
-            .map(|g| leftover_recordings(Path::new(&g.config.clips_folder)))
-            .unwrap_or_default();
+        let daemon_started = unix_now_secs();
         thread::spawn(move || {
             let folder = match boot_core.lock() {
                 Ok(g) => PathBuf::from(&g.config.clips_folder),
@@ -4508,6 +4787,18 @@ fn main() {
                     g.clips_dirty = true;
                 }
             }
+            let folders: std::collections::BTreeSet<PathBuf> = boot_core
+                .lock()
+                .map(|g| g.library.folders_with_clips())
+                .unwrap_or_default()
+                .into_iter()
+                .chain([folder])
+                .collect();
+            let leftovers = folders
+                .iter()
+                .flat_map(|folder| leftover_recordings(folder))
+                .filter(|left| left.started_unix < daemon_started)
+                .collect();
             recover_leftover_recordings(&boot_core, leftovers);
             rewind::updater::remove_old_installers(
                 &rewind::updater::updates_dir(),
@@ -4535,7 +4826,9 @@ fn main() {
             })
             .unwrap_or((false, false));
         let _ = set_start_with_windows(start_win, &exe);
-        let _ = set_win_shift_s_disabled(snip_win_override);
+        if snip_win_override {
+            let _ = set_win_shift_s_disabled(true);
+        }
     }
 
     fn spawn_supervised<F>(
@@ -4751,7 +5044,6 @@ fn main() {
         for id in [
             HK_ID_SAVE,
             HK_ID_MIC,
-            HK_ID_BOOKMARK,
             HK_ID_TOGGLE_RECORDING,
             HK_ID_TOGGLE_REPLAY,
             HK_ID_SNIP,
@@ -4778,8 +5070,11 @@ fn main() {
     }
     let _ = cap_thread.join();
     let _ = fg_thread.join();
+    let voice_trigger = core.lock().ok().map(|g| g.voice_trigger.clone());
+    if let Some(Ok(mut voice_trigger)) = voice_trigger.as_ref().map(|v| v.lock()) {
+        voice_trigger.stop();
+    }
     if let Ok(mut g) = core.lock() {
-        g.voice_trigger.stop();
         if let Some((spooler, target, cfg, dims)) = stop_recording_locked(&mut g) {
             drop(g);
             spawn_finalize_recording(&core, spooler, target, cfg, dims);
@@ -4931,6 +5226,47 @@ mod tests {
         assert!(!should_play_save_chime(true, &Err("mux failed".to_owned())));
         assert!(!should_play_save_chime(false, &Ok(())));
         assert!(!should_play_save_chime(false, &Err("mux failed".to_owned())));
+    }
+
+    #[test]
+    fn a_short_overload_does_not_keep_the_small_picture_forever() {
+        type Limit = EncoderLimit<u32>;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut limit = Limit::after(None, 1, 100, at(0));
+        assert_eq!(limit.reached_by(&1), Some(100));
+        assert_eq!(limit.reached_by(&2), None);
+        assert!(!limit.try_full_size_again(&1, false, at(599)));
+        assert!(!limit.try_full_size_again(&1, true, at(900)));
+        assert!(!limit.try_full_size_again(&2, false, at(901)));
+        assert!(limit.try_full_size_again(&1, false, at(901)));
+        assert_eq!(limit.reached_by(&1), None);
+        assert!(!limit.try_full_size_again(&1, false, at(9_000)));
+
+        let mut again = Limit::after(Some(limit), 1, 90, at(911));
+        assert!(!again.try_full_size_again(&1, false, at(911 + 1_199)));
+        assert!(again.try_full_size_again(&1, false, at(911 + 1_200)));
+        let much_later = Limit::after(Some(again), 1, 90, at(20_000));
+        assert_eq!(much_later.wait, Limit::FIRST_WAIT);
+        assert_eq!(Limit::after(Some(much_later), 2, 90, at(20_001)).wait, Limit::FIRST_WAIT);
+    }
+
+    #[test]
+    fn a_short_overload_does_not_split_a_recording() {
+        let lasted = |lasted_secs| rewind::capture::Overload { reached_pixels_per_sec: 1, lasted_secs };
+        assert!(EncoderLimit::<()>::shrink_now(lasted(9), false));
+        assert!(!EncoderLimit::<()>::shrink_now(lasted(9), true));
+        assert!(EncoderLimit::<()>::shrink_now(lasted(30), true));
+    }
+
+    #[test]
+    fn a_recording_stops_while_there_is_still_room_to_save_it() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(recording_disk_problem(false, 5 * GB, None), None);
+        assert_eq!(recording_disk_problem(false, 5 * GB, Some(7 * GB)), None);
+        let full = recording_disk_problem(false, 5 * GB, Some(5 * GB + SAVE_RESERVE_BYTES));
+        assert!(full.is_some());
+        assert!(recording_disk_problem(true, 0, Some(100 * GB)).is_some());
     }
 
     #[test]
@@ -5094,5 +5430,81 @@ mod tests {
         assert_eq!(small, replay_budget(&cfg, (1920, 1080)).1);
         assert!(replay_budget(&cfg, (3840, 2160)).1 > small);
         assert!(secs > cfg.replay_retention_secs() + cfg.gop_secs);
+    }
+
+    #[test]
+    fn a_hotkey_works_while_game_keys_are_held() {
+        let (ctrl, shift, win) = (MOD_CONTROL.0, MOD_SHIFT.0, MOD_WIN.0);
+        let bindings = [(1, 0, 0x77), (2, ctrl, 0x77), (3, shift, 0x78)];
+        assert_eq!(hotkey_for(&bindings, 0, 0x77), Some(1));
+        assert_eq!(hotkey_for(&bindings, shift, 0x77), Some(1));
+        assert_eq!(hotkey_for(&bindings, ctrl, 0x77), Some(2));
+        assert_eq!(hotkey_for(&bindings, win, 0x77), None);
+        assert_eq!(hotkey_for(&bindings, 0, 0x78), None);
+        assert_eq!(hotkey_for(&bindings, shift | ctrl, 0x78), None);
+        assert_eq!(hotkey_for(&bindings, shift, 0x78), Some(3));
+        assert_eq!(hotkey_for(&bindings, 0, 0x79), None);
+    }
+
+    #[test]
+    fn a_recording_ends_eight_seconds_after_its_game_is_gone() {
+        let start = Instant::now();
+        let at = |secs: f32| start + Duration::from_secs_f32(secs);
+        let mut game = RecordedGame {
+            hwnd: 1,
+            exe: "game.exe".to_owned(),
+            name: "Game".to_owned(),
+            gone_since: None,
+        };
+        assert!(!game.closed(true, None, at(0.0)));
+        assert!(!game.closed(true, None, at(600.0)));
+        assert!(!game.closed(false, None, at(601.0)));
+        assert!(!game.closed(false, None, at(608.9)));
+        assert!(!game.closed(false, Some(2), at(609.0)));
+        assert_eq!(game.hwnd, 2);
+        assert!(!game.closed(false, None, at(700.0)));
+        assert!(!game.closed(false, None, at(707.9)));
+        assert!(game.closed(false, None, at(708.0)));
+    }
+
+    #[test]
+    fn only_kills_become_marks_and_a_series_renames_the_last_one() {
+        let event = |game: &str, kind, label: &str| AutoClipEvent {
+            game: game.to_owned(),
+            kind,
+            label: label.to_owned(),
+            confidence: 1.0,
+            timestamp_secs: 0.0,
+        };
+        let secs = |s: f64| (s * 10_000_000.0) as i64;
+        let mut marks = KillMarks::default();
+        marks.note(&event("Counter-Strike 2", AutoClipEventKind::Kill, "Kill"), secs(100.15));
+        marks.note(&event("Counter-Strike 2", AutoClipEventKind::HeadshotKill, "Headshot"), secs(103.15));
+        marks.note(&event("Counter-Strike 2", AutoClipEventKind::MultiKill(2), "Double Kill"), secs(103.2));
+        marks.note(&event("Counter-Strike 2", AutoClipEventKind::ClutchOrAce, "Ace"), secs(120.0));
+        marks.note(&event("Counter-Strike 2", AutoClipEventKind::AudioKillCue, "Cue"), secs(121.0));
+        marks.note(&event("Counter-Strike 2", AutoClipEventKind::Victory, "Win"), secs(122.0));
+        marks.note(&event("Minecraft", AutoClipEventKind::Kill, "Death"), secs(123.0));
+        marks.note(&event("League of Legends", AutoClipEventKind::Kill, "Kill"), secs(130.6));
+        let found = |from: f64, to: f64| {
+            let mut found: Vec<(i32, String)> = marks
+                .within(secs(from), secs(to))
+                .into_iter()
+                .map(|m| ((m.time_secs * 100.0).round() as i32, m.label))
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            found(90.0, 140.0),
+            [(1_000, "Kill".to_owned()), (1_300, "Double Kill".to_owned()), (4_000, "Kill".to_owned())]
+        );
+        assert_eq!(found(102.0, 110.0), [(100, "Double Kill".to_owned())]);
+        assert!(found(110.0, 129.0).is_empty());
+        for i in 0..3_000 {
+            marks.add(secs(200.0) + i, String::new());
+        }
+        assert_eq!(marks.0.len(), KillMarks::KEPT);
+        assert_eq!(marks.within(0, i64::MAX).len(), MAX_CLIP_MARKERS);
     }
 }

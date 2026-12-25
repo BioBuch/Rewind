@@ -55,19 +55,30 @@ pub fn stretch_pcm(pcm: &[u8], speed: f32) -> Vec<u8> {
     if speed == 1.0 {
         return pcm.to_vec();
     }
-    let wanted = ((pcm.len() / 4) as f64 / speed as f64).round() as usize * 4;
-    let mut out = Vec::with_capacity(wanted + HOP * 4);
+    let mut out = Vec::new();
+    stretch_parts(pcm.len(), speed, |r| pcm[r].to_vec(), |part| out.extend_from_slice(part));
+    out
+}
+
+pub fn stretch_parts(
+    len: usize,
+    speed: f32,
+    mut read: impl FnMut(Range<usize>) -> Vec<u8>,
+    mut write: impl FnMut(&[u8]),
+) {
+    let speed = clip_speed(speed);
+    let mut left = ((len / 4) as f64 / speed as f64).round() as usize * 4;
     let mut stretcher = Stretcher::new(0, speed);
-    while out.len() < wanted {
-        out.extend(stretcher.next(|r| {
-            let (from, to) = ((r.start * 4).min(pcm.len()), (r.end * 4).min(pcm.len()));
-            let mut part = pcm[from..to].to_vec();
+    while left > 0 {
+        let part = stretcher.next(|r| {
+            let mut part = read((r.start * 4).min(len)..(r.end * 4).min(len));
             part.resize(r.len() * 4, 0);
             part
-        }));
+        });
+        let part = &part[..part.len().min(left)];
+        write(part);
+        left -= part.len();
     }
-    out.truncate(wanted);
-    out
 }
 
 fn frames(pcm: &[u8]) -> Vec<[f32; 2]> {

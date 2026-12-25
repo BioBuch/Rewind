@@ -91,9 +91,7 @@ pub fn detect_foreground_game(
         let title = read_window_title(hwnd);
         let class_name = read_window_class(hwnd);
         let is_fullscreen = is_window_fullscreen(hwnd);
-        let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let fg_exe = resolve_pid_exe_name(pid);
+        let fg_exe = window_exe_name(hwnd.0 as isize);
         if let Some(dg) = detect_window(
             hwnd.0 as isize,
             fg_exe.as_deref(),
@@ -163,14 +161,41 @@ fn detect_window(
             });
         }
     }
-    classify_game_window(
+    if let Some(mut dg) = classify_game_window(
         hwnd,
         class_name,
         title,
         is_fullscreen,
         custom_games,
         ignored_games,
-    )
+    ) {
+        if let Some(exe) = exe {
+            dg.exe_name = exe.to_owned();
+        }
+        return Some(dg);
+    }
+    None
+}
+
+pub fn window_exe_name(hwnd: isize) -> Option<String> {
+    let hwnd = HWND(hwnd as *mut _);
+    let mut pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let exe = resolve_pid_exe_name(pid)?;
+        if exe.eq_ignore_ascii_case("applicationframehost.exe") {
+            resolve_uwp_child_exe(hwnd, pid)
+        } else {
+            Some(exe)
+        }
+    }
+}
+
+pub fn window_of_exe(exe: &str) -> Option<isize> {
+    enumerate_running_window_apps()
+        .into_iter()
+        .find(|app| app.exe_name.eq_ignore_ascii_case(exe))
+        .map(|app| app.hwnd)
 }
 
 pub fn is_window_alive(hwnd: isize) -> bool {
@@ -185,6 +210,10 @@ pub fn is_window_foreground(hwnd: isize) -> bool {
         return false;
     }
     unsafe { GetForegroundWindow().0 as isize == hwnd }
+}
+
+pub fn fills_its_monitor(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { is_window_fullscreen(HWND(hwnd as *mut _)) }
 }
 
 pub fn capture_mode_token(hwnd: Option<isize>) -> i32 {
@@ -400,7 +429,7 @@ pub fn classify_game_window(
         return None;
     }
 
-    const NON_GAME_CLASSES: [&str; 12] = [
+    const NON_GAME_CLASSES: [&str; 10] = [
         "Progman",
         "WorkerW",
         "Shell_TrayWnd",
@@ -408,17 +437,19 @@ pub fn classify_game_window(
         "CabinetWClass",
         "ConsoleWindowClass",
         "CASCADIA_HOSTING_WINDOW_CLASS",
-        "ApplicationFrameWindow",
-        "Windows.UI.Core.CoreWindow",
         "Chrome_WidgetWin_1",
         "MozillaWindowClass",
         "TaskManagerWindow",
     ];
+    let is_uwp_frame = matches!(
+        class_name,
+        "ApplicationFrameWindow" | "Windows.UI.Core.CoreWindow"
+    );
     if NON_GAME_CLASSES.contains(&class_name) && lower_title != "roblox" {
         return None;
     }
 
-    const NON_GAME_TITLES: [&str; 9] = [
+    const NON_GAME_TITLES: [&str; 10] = [
         "visual studio",
         "antigravity",
         "discord",
@@ -428,6 +459,7 @@ pub fn classify_game_window(
         "obs studio",
         "bloxstrap",
         "fishstrap",
+        "microsoft store",
     ];
     if lower_title == "steam" || NON_GAME_TITLES.iter().any(|t| lower_title.contains(t)) {
         return None;
@@ -454,6 +486,10 @@ pub fn classify_game_window(
         .iter()
         .find(|(needle, _)| lower_title.contains(needle))
         .map(|(_, name)| (*name).to_owned());
+
+    if is_uwp_frame && known.is_none() {
+        return None;
+    }
 
     const ENGINE_CLASSES: [&str; 10] = [
         "UnrealWindow",
@@ -525,9 +561,43 @@ pub fn resolve_pid_exe_name(pid: u32) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningWindowApp {
+    pub hwnd: isize,
     pub exe_name: String,
     pub window_title: String,
     pub is_fullscreen: bool,
+}
+
+struct UwpChildLookup {
+    parent_pid: u32,
+    child_exe: Option<String>,
+}
+
+unsafe extern "system" fn find_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let lookup = &mut *(lparam.0 as *mut UwpChildLookup);
+    let mut child_pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut child_pid));
+    if child_pid != 0 && child_pid != lookup.parent_pid {
+        if let Some(exe) = resolve_pid_exe_name(child_pid) {
+            if !exe.eq_ignore_ascii_case("applicationframehost.exe") {
+                lookup.child_exe = Some(exe);
+                return BOOL(0);
+            }
+        }
+    }
+    BOOL(1)
+}
+
+unsafe fn resolve_uwp_child_exe(hwnd: HWND, parent_pid: u32) -> Option<String> {
+    let mut lookup = UwpChildLookup {
+        parent_pid,
+        child_exe: None,
+    };
+    let _ = EnumChildWindows(
+        hwnd,
+        Some(find_uwp_child_proc),
+        LPARAM((&mut lookup as *mut UwpChildLookup) as isize),
+    );
+    lookup.child_exe
 }
 
 pub fn enumerate_running_window_apps() -> Vec<RunningWindowApp> {
@@ -541,26 +611,6 @@ pub fn enumerate_running_window_apps() -> Vec<RunningWindowApp> {
             pvattribute: *mut std::ffi::c_void,
             cbattribute: u32,
         ) -> i32;
-    }
-
-    struct ChildLookup {
-        parent_pid: u32,
-        child_exe: Option<String>,
-    }
-
-    unsafe extern "system" fn find_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let lookup = &mut *(lparam.0 as *mut ChildLookup);
-        let mut child_pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut child_pid));
-        if child_pid != 0 && child_pid != lookup.parent_pid {
-            if let Some(exe) = resolve_pid_exe_name(child_pid) {
-                if !exe.eq_ignore_ascii_case("applicationframehost.exe") {
-                    lookup.child_exe = Some(exe);
-                    return BOOL(0);
-                }
-            }
-        }
-        BOOL(1)
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -604,16 +654,7 @@ pub fn enumerate_running_window_apps() -> Vec<RunningWindowApp> {
             return BOOL(1);
         };
         if exe.eq_ignore_ascii_case("applicationframehost.exe") {
-            let mut lookup = ChildLookup {
-                parent_pid: pid,
-                child_exe: None,
-            };
-            let _ = EnumChildWindows(
-                hwnd,
-                Some(find_uwp_child_proc),
-                LPARAM((&mut lookup as *mut ChildLookup) as isize),
-            );
-            let Some(child_exe) = lookup.child_exe else {
+            let Some(child_exe) = resolve_uwp_child_exe(hwnd, pid) else {
                 return BOOL(1);
             };
             exe = child_exe;
@@ -666,6 +707,7 @@ pub fn enumerate_running_window_apps() -> Vec<RunningWindowApp> {
             }
         } else {
             list.push(RunningWindowApp {
+                hwnd: hwnd.0 as isize,
                 exe_name: exe,
                 window_title: title_clean,
                 is_fullscreen: is_fs,
@@ -788,5 +830,78 @@ mod tests {
         assert_eq!(snip(None), None);
         let game = detect_window(1, Some("RewindTime.exe"), "UnityWndClass", "Rewind Time", true, &[], &[]);
         assert_eq!(game.unwrap().display_name, "Rewind Time");
+    }
+
+    #[test]
+    fn uwp_games_respect_known_custom_and_ignore_rules() {
+        let bedrock = detect_window(
+            10,
+            Some("Minecraft.Windows.exe"),
+            "ApplicationFrameWindow",
+            "Minecraft",
+            true,
+            &[],
+            &[],
+        );
+        assert_eq!(bedrock.as_ref().map(|g| g.display_name.as_str()), Some("Minecraft"));
+        assert_eq!(
+            bedrock.as_ref().map(|g| g.exe_name.as_str()),
+            Some("Minecraft.Windows.exe")
+        );
+
+        let ignored = detect_window(
+            10,
+            Some("Minecraft.Windows.exe"),
+            "ApplicationFrameWindow",
+            "Minecraft",
+            true,
+            &[],
+            &["Minecraft.Windows.exe".to_owned()],
+        );
+        assert_eq!(ignored, None);
+
+        let custom = detect_window(
+            11,
+            Some("ForzaHorizon5.exe"),
+            "ApplicationFrameWindow",
+            "Forza Horizon 5",
+            true,
+            &["ForzaHorizon5.exe".to_owned()],
+            &[],
+        );
+        assert!(custom.is_some());
+
+        let calc = detect_window(
+            12,
+            Some("CalculatorApp.exe"),
+            "ApplicationFrameWindow",
+            "Calculator",
+            true,
+            &[],
+            &[],
+        );
+        assert_eq!(calc, None);
+
+        let store = detect_window(
+            13,
+            Some("WinStore.App.exe"),
+            "ApplicationFrameWindow",
+            "Minecraft - Microsoft Store",
+            true,
+            &[],
+            &[],
+        );
+        assert_eq!(store, None);
+
+        let chrome = detect_window(
+            14,
+            Some("chrome.exe"),
+            "Chrome_WidgetWin_1",
+            "Minecraft - YouTube - Google Chrome",
+            true,
+            &[],
+            &[],
+        );
+        assert_eq!(chrome, None);
     }
 }

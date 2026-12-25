@@ -7,7 +7,72 @@ use crate::player::extract_mp4_thumbnail_jpg;
 use crate::remuxer::probe_mp4_metadata;
 use crate::win_ffi::unix_now_secs;
 
-const CLIP_COLUMNS: &str = "id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix, favorite, collection, auto_clip, event_label";
+const CLIP_COLUMNS: &str = "id, file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix, favorite, collection, auto_clip, event_label, markers_json";
+
+pub const MAX_CLIP_MARKERS: usize = 200;
+const MAX_MARKER_LABEL_CHARS: usize = 80;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipMarkerKind {
+    #[default]
+    Manual,
+    Kill,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClipMarker {
+    pub time_secs: f32,
+    pub label: String,
+    #[serde(default)]
+    pub kind: ClipMarkerKind,
+}
+
+pub fn clean_markers(markers: Vec<ClipMarker>, duration_secs: f32) -> Result<Vec<ClipMarker>, String> {
+    if markers.len() > MAX_CLIP_MARKERS {
+        return Err(format!("A clip can have {MAX_CLIP_MARKERS} markers at most"));
+    }
+    if markers.iter().any(|m| !m.time_secs.is_finite()) {
+        return Err("A marker has no valid time".to_owned());
+    }
+    let end = if duration_secs > 0.0 { duration_secs } else { f32::MAX };
+    let mut markers: Vec<ClipMarker> = markers
+        .into_iter()
+        .map(|m| ClipMarker {
+            time_secs: m.time_secs.clamp(0.0, end),
+            label: m
+                .label
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_MARKER_LABEL_CHARS)
+                .collect(),
+            kind: m.kind,
+        })
+        .collect();
+    markers.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    Ok(markers)
+}
+
+pub fn markers_after_edit(markers: &[ClipMarker], kept: &[(f32, f32)], speed: f32) -> Vec<ClipMarker> {
+    let speed = crate::stretch::clip_speed(speed);
+    markers
+        .iter()
+        .filter_map(|m| {
+            let mut before = 0.0;
+            for &(from, to) in kept {
+                if (from..=to).contains(&m.time_secs) {
+                    return Some(ClipMarker {
+                        time_secs: (before + m.time_secs - from) / speed,
+                        ..m.clone()
+                    });
+                }
+                before += to - from;
+            }
+            None
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClipRecord {
@@ -29,6 +94,8 @@ pub struct ClipRecord {
     pub auto_clip: bool,
     #[serde(default)]
     pub event_label: Option<String>,
+    #[serde(default)]
+    pub markers: Vec<ClipMarker>,
 }
 
 impl ClipRecord {
@@ -104,6 +171,7 @@ impl ClipLibrary {
         for stmt in [
             "ALTER TABLE clips ADD COLUMN auto_clip INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE clips ADD COLUMN event_label TEXT",
+            "ALTER TABLE clips ADD COLUMN markers_json TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 if !e.to_string().to_ascii_lowercase().contains("duplicate column") {
@@ -294,6 +362,34 @@ impl ClipLibrary {
             )
             .map(|_| ())
             .map_err(|e| format!("update clip thumb: {e}"))
+    }
+
+    pub fn set_clip_markers(&self, clip_id: i64, markers: Vec<ClipMarker>) -> Result<(), String> {
+        let rec = self.get_by_id(clip_id)?.ok_or_else(|| "Clip not found".to_owned())?;
+        let markers = clean_markers(markers, rec.duration_secs)?;
+        let json = if markers.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&markers).map_err(|e| e.to_string())?
+        };
+        self.conn
+            .execute(
+                "UPDATE clips SET markers_json = ?1 WHERE id = ?2",
+                params![json, clip_id],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("update clip markers: {e}"))
+    }
+
+    pub fn folders_with_clips(&self) -> Vec<PathBuf> {
+        let folders: std::collections::BTreeSet<PathBuf> = self
+            .list_all_including_deleted()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|rec| Path::new(&rec.file_path).ancestors().skip(1).take(2))
+            .map(Path::to_path_buf)
+            .collect();
+        folders.into_iter().collect()
     }
 
     pub fn prune_missing_clips(&self, clips_root: &Path) -> Result<usize, String> {
@@ -630,10 +726,13 @@ impl ClipLibrary {
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&new_path.to_string_lossy());
             if !same_ci && new_path.exists() {
-                new_path = old_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(format!("{safe_stem}_{id}.{ext}"));
+                let folder = old_path.parent().unwrap_or_else(|| Path::new("."));
+                new_path = folder.join(format!("{safe_stem}_{id}.{ext}"));
+                let mut n = 2_u32;
+                while new_path != old_path && new_path.exists() {
+                    new_path = folder.join(format!("{safe_stem}_{id}_{n}.{ext}"));
+                    n += 1;
+                }
             }
             fs::rename(old_path, &new_path).map_err(|e| format!("rename file: {e}"))?;
         }
@@ -901,6 +1000,7 @@ fn row_to_clip(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
         collection: r.get(13)?,
         auto_clip: r.get::<_, i64>(14)? != 0,
         event_label: r.get(15)?,
+        markers: serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or_default(),
     })
 }
 

@@ -1817,12 +1817,16 @@ unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("open for mapping failed: {e}"))?;
+        Self::of_file(&file)
+    }
+
+    pub fn of_file(file: &std::fs::File) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::System::Memory::{
             CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
         };
 
-        let file = std::fs::File::open(path).map_err(|e| format!("open for mapping failed: {e}"))?;
         let len = file
             .metadata()
             .map_err(|e| format!("stat for mapping failed: {e}"))?
@@ -1865,6 +1869,86 @@ impl Drop for MappedFile {
     }
 }
 
+pub fn primary_monitor_scale() -> f32 {
+    let primary = unsafe {
+        windows::Win32::Graphics::Gdi::MonitorFromPoint(
+            windows::Win32::Foundation::POINT { x: 0, y: 0 },
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+        )
+    };
+    query_monitor_dpi(primary) as f32 / 96.0
+}
+
+pub(crate) fn query_monitor_dpi(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> u32 {
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+            dpi_type: i32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+    let mut dx = 96_u32;
+    let mut dy = 96_u32;
+    unsafe {
+        if GetDpiForMonitor(hmon, 0, &mut dx, &mut dy) == 0 && dx >= 72 {
+            return dx;
+        }
+    }
+    96
+}
+
+pub fn work_area_near(corner: (i32, i32), size: (i32, i32)) -> Option<(f32, f32, f32, f32)> {
+    use windows::Win32::Graphics::Gdi::MonitorFromRect;
+    let window = RECT {
+        left: corner.0,
+        top: corner.1,
+        right: corner.0.saturating_add(size.0),
+        bottom: corner.1.saturating_add(size.1),
+    };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let found = unsafe {
+        GetMonitorInfoW(MonitorFromRect(&window, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool()
+    };
+    let work = mi.rcWork;
+    found.then_some((work.left as f32, work.top as f32, work.right as f32, work.bottom as f32))
+}
+
+pub fn restored_window_size(
+    saved: Option<(i32, i32)>,
+    screen: (f32, f32),
+    scale: f32,
+) -> Option<(f32, f32)> {
+    let (w, h) = saved.filter(|&(w, h)| w > 961 || h > 601)?;
+    let (w, h) = (w as f32, h as f32);
+    if w >= screen.0 - 40.0 && h >= screen.1 - 60.0 {
+        return None;
+    }
+    let (w, h) = (w / scale, h / scale);
+    Some((w.clamp(960.0, 3840.0), h.clamp(600.0, 2160.0)))
+}
+
+pub fn restored_window_corner(
+    saved: (i32, i32),
+    size: (f32, f32),
+    area: (f32, f32, f32, f32),
+    scale: f32,
+) -> Option<[f32; 2]> {
+    let (x, y) = (saved.0 as f32 / scale, saved.1 as f32 / scale);
+    let [left, top, right, bottom] = [area.0, area.1, area.2, area.3].map(|edge| edge / scale);
+    if y < top || y + 46.0 > bottom || x + size.0 - 40.0 < left {
+        return None;
+    }
+    Some([
+        x.clamp(left, (right - size.0).max(left)),
+        y.clamp(top, (bottom - size.1).max(top)),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1875,6 +1959,63 @@ mod tests {
         assert_eq!(
             startup_command_line(path),
             "\"C:\\Users\\Test User\\AppData\\Local\\Programs\\Rewind\\rewind-daemon.exe\""
+        );
+    }
+
+    #[test]
+    fn the_window_keeps_its_size_and_place_at_every_display_scale() {
+        for (screen, scale) in [
+            ((1920.0, 1080.0), 1.0),
+            ((2560.0, 1440.0), 1.0),
+            ((2560.0, 1440.0), 1.25),
+            ((2560.0, 1440.0), 1.5),
+            ((3840.0, 2160.0), 2.0),
+        ] {
+            let area = (0.0, 0.0, screen.0, screen.1 - 48.0 * scale);
+            let first = ((1280.0 * scale) as i32, (800.0 * scale) as i32);
+            let place = (200, 40);
+            let (mut size, mut corner) = (first, place);
+            for start in 0..5 {
+                let points = restored_window_size(Some(size), screen, scale).unwrap();
+                let at = restored_window_corner(corner, points, area, scale).unwrap();
+                size = ((points.0 * scale) as i32, (points.1 * scale) as i32);
+                corner = ((at[0] * scale) as i32, (at[1] * scale) as i32);
+                assert_eq!((size, corner), (first, place), "{screen:?} at {scale}, start {start}");
+            }
+            let points = restored_window_size(Some(first), screen, scale).unwrap();
+            let far = restored_window_corner((5000, 40), points, area, scale).unwrap();
+            assert!((far[0] + points.0) * scale <= screen.0 + 1.0, "{screen:?} at {scale}: {far:?}");
+        }
+        assert_eq!(restored_window_size(None, (2560.0, 1440.0), 1.25), None);
+        assert_eq!(restored_window_size(Some((960, 600)), (2560.0, 1440.0), 1.25), None);
+        assert_eq!(restored_window_size(Some((2560, 1400)), (2560.0, 1440.0), 1.25), None);
+    }
+
+    #[test]
+    fn a_saved_window_is_put_back_on_the_monitor_it_was_on() {
+        use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
+        unsafe extern "system" fn keep(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(m, &mut mi).as_bool() {
+                (*(list.0 as *mut Vec<RECT>)).push(mi.rcWork);
+            }
+            true.into()
+        }
+        let mut monitors: Vec<RECT> = Vec::new();
+        let list = LPARAM(&mut monitors as *mut Vec<RECT> as isize);
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(keep), list) };
+        for work in monitors {
+            let area = work_area_near((work.left + 50, work.top + 50), (800, 500));
+            let wanted = (work.left as f32, work.top as f32, work.right as f32, work.bottom as f32);
+            assert_eq!(area, Some(wanted));
+        }
+        let left_monitor = (-1920.0, 0.0, 0.0, 1040.0);
+        assert_eq!(
+            restored_window_corner((-1500, 100), (1200.0, 700.0), left_monitor, 1.0),
+            Some([-1500.0, 100.0])
         );
     }
 }

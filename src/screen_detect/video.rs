@@ -1,8 +1,30 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::{self, JoinHandle};
 
 use super::PixelRect;
+
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> String {
+    let mut kept = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoInfo {
@@ -51,6 +73,7 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo, String> {
 pub struct FrameReader {
     child: Child,
     stdout: ChildStdout,
+    stderr_thread: Option<JoinHandle<String>>,
     pub width: u32,
     pub height: u32,
     frame_bytes: usize,
@@ -87,13 +110,14 @@ impl FrameReader {
             .child
             .wait()
             .map_err(|e| format!("wait for ffmpeg: {e}"))?;
+        let err = self
+            .stderr_thread
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
         if status.success() {
             Ok(())
         } else {
-            let mut err = String::new();
-            if let Some(mut stderr) = self.child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err);
-            }
             Err(format!("ffmpeg failed ({status}): {}", err.trim()))
         }
     }
@@ -104,6 +128,9 @@ impl Drop for FrameReader {
         if !self.finished {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -139,6 +166,9 @@ pub fn open_crop_stream(path: &Path, crop: PixelRect, fps: f64) -> Result<FrameR
         .stdout
         .take()
         .ok_or_else(|| "ffmpeg stdout missing".to_string())?;
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        thread::spawn(move || drain_bounded(stderr, MAX_STDERR_BYTES))
+    });
     let frame_bytes = (crop.w as usize)
         .checked_mul(crop.h as usize)
         .and_then(|v| v.checked_mul(4))
@@ -146,9 +176,24 @@ pub fn open_crop_stream(path: &Path, crop: PixelRect, fps: f64) -> Result<FrameR
     Ok(FrameReader {
         child,
         stdout,
+        stderr_thread,
         width: crop.w,
         height: crop.h,
         frame_bytes,
         finished: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_bounded_reads_all_bytes_without_exceeding_cap() {
+        let data = vec![b'e'; 200_000];
+        let mut cursor = std::io::Cursor::new(data);
+        let out = drain_bounded(&mut cursor, 1024);
+        assert_eq!(out.len(), 1024);
+        assert_eq!(cursor.position(), 200_000);
+    }
 }

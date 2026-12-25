@@ -86,7 +86,7 @@ OBS Studio                     ████████████████�
 <sub>Rewind measured on AMD Ryzen 5 5600X and Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30 s ring buffer full (`77.5 MB` working set, `83.2 MB` private, `1.10%` of one core; UI = `0 MB` when closed). Competitor figures are user-reported idle and background ranges and vary with buffer settings and plugins.</sub>
 
 <details>
-<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.0)</summary>
+<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.1)</summary>
 
 <br />
 
@@ -101,7 +101,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads), `AMD Radeon RX 580X` (8135 MB VRAM
 
 - Ring buffer budget formula: `clip_mb * 3.00` (CQP) or `1.15` (CBR) + audio + `16 MB`, clamped to `48 MB` to `4 GB`, at default 1080p60 HEVC CQP 19.
 - Encoder probe (`AMD Radeon RX 580X`): `282.0 MP/s` (`HEVC` and `H.264` supported, `AV1` unsupported; 1080p120 supported; 4K120 not verified on this machine).
-- Release binaries (`v2.0.0`): `rewind.exe` `12.5 MB` (`13,114,368` B), `rewind-daemon.exe` `7.2 MB` (`7,539,712` B), `rewind-snip.exe` `1.6 MB` (`1,672,704` B), `Rewind-Setup-x64.exe` `14.2 MB` (`14,843,904` B).
+- Release binaries (`v2.0.1`): `rewind.exe` `12.6 MB` (`13,235,200` B), `rewind-daemon.exe` `7.4 MB` (`7,733,248` B), `rewind-snip.exe` `1.6 MB` (`1,669,120` B), `Rewind-Setup-x64.exe` `14.3 MB` (`14,958,080` B).
 
 </details>
 

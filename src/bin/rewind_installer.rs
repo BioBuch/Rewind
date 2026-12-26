@@ -1290,6 +1290,7 @@ fn main() -> eframe::Result<()> {
     let icon_rgba =
         rewind::app_icon::render_icon_rgba(rewind::config::AccentColor::Blue.color(), 256);
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title("Rewind Setup")
             .with_inner_size([520.0, 500.0])

@@ -968,7 +968,9 @@ pub fn render_clip_menu(ctx: &egui::Context, state: &mut RewindUiState, now_secs
                 done |= clicked;
                 clicked
             };
-            if row(ui, pick(Icon::Edit, Icon::Scissors), "Open in Editor", ink()) {
+            if state.snapshot.config.clip_editor_enabled
+                && row(ui, pick(Icon::Edit, Icon::Scissors), "Open in Editor", ink())
+            {
                 state.open_clip_modal_with_ctx(ctx, &clip, now_secs);
                 state.modal_editor_open = true;
             }

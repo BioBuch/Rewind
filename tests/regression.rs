@@ -943,7 +943,15 @@ fn a_library_from_before_the_markers_still_opens() {
 fn markers_stay_on_the_same_picture_after_an_edit() {
     let dir = make_temp_dir("marker_edit");
     let src = build_two_second_fixture(&dir);
-    let markers = [marker(0.3, "a"), marker(0.7, "cut"), marker(0.9, "b"), marker(1.9, "c")];
+    let bookmark = |secs, label| ClipMarker { kind: ClipMarkerKind::Manual, ..marker(secs, label) };
+    let markers = [
+        bookmark(0.3, "a"),
+        marker(0.31, "Kill"),
+        bookmark(0.7, "cut"),
+        bookmark(0.9, "b"),
+        marker(1.5, "Double"),
+        bookmark(1.9, "c"),
+    ];
     for speed in [1.0, 2.0] {
         let (meta, kept) = edit_mp4_lossless_parts(
             &src,
@@ -955,7 +963,7 @@ fn markers_stay_on_the_same_picture_after_an_edit() {
         let wanted = [("a", 0.3), ("b", 0.7), ("c", 1.7)];
         assert_eq!(moved.len(), wanted.len(), "{moved:?}");
         for (got, (label, secs)) in moved.iter().zip(wanted) {
-            assert_eq!(got.label, label);
+            assert_eq!((got.label.as_str(), got.kind), (label, ClipMarkerKind::Manual));
             assert!((got.time_secs - secs / speed).abs() < 0.04, "{got:?} at {speed}x");
             assert!(got.time_secs <= meta.duration_secs);
         }
@@ -968,6 +976,8 @@ fn markers_stay_on_the_same_picture_after_an_edit() {
     .expect("trim");
     assert!((kept[0].0 - 0.5).abs() < 0.01, "a trim starts at the keyframe before it: {kept:?}");
     let moved = markers_after_edit(&markers, &kept, 1.0);
+    let labels: Vec<&str> = moved.iter().map(|m| m.label.as_str()).collect();
+    assert_eq!(labels, ["cut", "b", "c"], "a kill mark survived the trim");
     assert!((moved[1].time_secs - 0.4).abs() < 0.01, "{moved:?}");
     let _ = fs::remove_dir_all(&dir);
 }

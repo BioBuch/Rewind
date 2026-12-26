@@ -725,7 +725,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         let clip_t = if medal { 0.0 } else { v1::fly_clip(ctx, state) };
         let skip_central_for_modal = state.selected_clip_id.is_some()
             && !state.modal_fullscreen
-            && (clip_t == 1.0 || state.modal_blur_tex.is_some());
+            && (clip_t == 1.0 || state.modal_blur_tex.is_some() || state.is_eco_active());
 
         egui::CentralPanel::default()
             .frame(
@@ -882,7 +882,8 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         if quiet && std::mem::take(&mut state.memory_trim_due) {
             rewind::win_ffi::trim_working_set();
         }
-        if !state.player_zc_supported.load(std::sync::atomic::Ordering::Acquire)
+        if !crate::wgpu_nv12::is_active()
+            && !state.player_zc_supported.load(std::sync::atomic::Ordering::Acquire)
             && !crate::gl_interop::nv12_prepared()
             && (quiet || only_the_mouse_moves(ctx, now_secs))
         {
@@ -12359,60 +12360,102 @@ fn snap_secs_to_playhead(t: f32, playhead: f32, px_per_sec: f32) -> f32 {
     }
 }
 
-fn advance_ui_playhead(
-    prev_pos: f32,
-    cur_decoder_pos: f32,
-    dt: f32,
-    t_min: f32,
-    t_max: f32,
-) -> f32 {
-    let clamped_prev = prev_pos.clamp(t_min, t_max);
-    let cur = cur_decoder_pos.clamp(t_min, t_max);
-    let is_loop_wrap =
-        cur < t_min + 0.25 && clamped_prev > (t_max - 0.5).max(t_min + 0.5);
-    if is_loop_wrap {
-        return cur;
-    }
-    let next_pos = (clamped_prev + dt.max(0.0)).clamp(t_min, t_max);
-    if cur > next_pos + 0.08 || next_pos - cur > 0.5 {
-        cur
-    } else if cur < next_pos - 0.08 {
-        clamped_prev.max(cur)
-    } else {
-        next_pos.max(clamped_prev)
-    }
+fn status_playhead(status: &rewind::player::PlayerStatus, dur: f32) -> f32 {
+    let pos = match status.state {
+        rewind::player::PlayState::Opening | rewind::player::PlayState::Seeking => {
+            status.target_secs
+        }
+        _ => status.clock_secs,
+    };
+    (pos as f32).clamp(0.0, dur)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ScrubAction {
     None,
+    HoldExact(f32),
     Scrub(f32),
     Seek(f32),
 }
 
-pub(crate) fn plan_scrub(ctx: &egui::Context, to: f32, drag_flag: Id) -> ScrubAction {
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrubSession {
+    anchor_x: f32,
+    dragged: bool,
+    last_sent_t: f64,
+    last_pos: f32,
+}
+
+const SCRUB_DRAG_PX: f32 = 3.0;
+const SCRUB_INTERVAL_SECS: f64 = 0.04;
+
+pub(crate) fn plan_scrub(
+    ctx: &egui::Context,
+    to: f32,
+    pointer_x: f32,
+    drag_flag: Id,
+    force_drag: bool,
+) -> (ScrubAction, bool) {
     let now = ctx.input(|i| i.time);
-    if !ctx.input(|i| i.pointer.any_down()) {
-        ctx.data_mut(|d| d.insert_temp(drag_flag, false));
-        let same_release = ctx
-            .data(|d| d.get_temp::<(f64, f32)>(Id::new("player_scrub_released")))
-            .is_some_and(|(t_rel, pos)| t_rel == now && (pos - to).abs() <= 0.001);
-        return if same_release {
-            ScrubAction::None
+    let sess_id = Id::new("player_scrub_session");
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        ctx.data_mut(|d| {
+            d.insert_temp(drag_flag, false);
+            d.remove_temp::<ScrubSession>(sess_id);
+        });
+        let done = ctx
+            .data(|d| d.get_temp::<(f64, f32, bool)>(Id::new("player_scrub_released")))
+            .is_some_and(|(t_rel, pos, dragged)| t_rel == now && (!dragged || (pos - to).abs() <= 0.001));
+        return if done || !ctx.input(|i| i.pointer.primary_released()) {
+            (ScrubAction::None, false)
         } else {
-            ScrubAction::Seek(to)
+            (ScrubAction::Seek(to), true)
         };
     }
     let first = !ctx.data(|d| d.get_temp::<bool>(drag_flag)).unwrap_or(false);
-    let sent = Id::new("player_scrub_sent");
-    let (last, shown) = ctx.data(|d| d.get_temp::<(f64, f32)>(sent)).unwrap_or((-10.0, -1.0));
     ctx.data_mut(|d| d.insert_temp(drag_flag, true));
-    if first || (now - last >= 0.05 && (shown - to).abs() > 0.001) {
-        ctx.data_mut(|d| d.insert_temp(sent, (now, to)));
+    if first {
+        let sess = ScrubSession {
+            anchor_x: pointer_x,
+            dragged: force_drag,
+            last_sent_t: now,
+            last_pos: to,
+        };
+        ctx.data_mut(|d| d.insert_temp(sess_id, sess));
+        let action = if force_drag {
+            ScrubAction::Scrub(to)
+        } else {
+            ScrubAction::HoldExact(to)
+        };
+        return (action, true);
+    }
+    let mut sess = ctx.data(|d| d.get_temp::<ScrubSession>(sess_id)).unwrap_or(ScrubSession {
+        anchor_x: pointer_x,
+        dragged: force_drag,
+        last_sent_t: -10.0,
+        last_pos: -1.0,
+    });
+    let entered_drag = !sess.dragged && (force_drag || (pointer_x - sess.anchor_x).abs() > SCRUB_DRAG_PX);
+    if entered_drag {
+        sess.dragged = true;
+    }
+    if !sess.dragged {
+        return (ScrubAction::None, false);
+    }
+    let moved = (sess.last_pos - to).abs() > 0.001;
+    let action = if entered_drag || (now - sess.last_sent_t >= SCRUB_INTERVAL_SECS && moved) {
+        sess.last_sent_t = now;
+        sess.last_pos = to;
         ScrubAction::Scrub(to)
     } else {
+        if moved {
+            let left = sess.last_sent_t + SCRUB_INTERVAL_SECS - now;
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.max(0.0)));
+        }
         ScrubAction::None
-    }
+    };
+    ctx.data_mut(|d| d.insert_temp(sess_id, sess));
+    (action, true)
 }
 
 pub(crate) fn apply_scrub_action(
@@ -12422,8 +12465,16 @@ pub(crate) fn apply_scrub_action(
     if let Some(dec) = dec {
         match action {
             ScrubAction::None => {}
-            ScrubAction::Scrub(t) => dec.scrub(t),
-            ScrubAction::Seek(t) => dec.seek(t),
+            ScrubAction::HoldExact(t) => {
+                dec.set_playing(false);
+                dec.seek_to(t as f64, rewind::player::SeekKind::Exact);
+            }
+            ScrubAction::Scrub(t) => {
+                dec.seek_to(t as f64, rewind::player::SeekKind::Scrub);
+            }
+            ScrubAction::Seek(t) => {
+                dec.seek_to(t as f64, rewind::player::SeekKind::Exact);
+            }
         }
     }
 }
@@ -12438,21 +12489,71 @@ fn release_scrub_seek(
     let player_scrub_id = Id::new(("player_scrub_drag", clip_id));
     let was_scrubbing = ctx.data(|d| d.get_temp::<bool>(scrub_id)).unwrap_or(false)
         || ctx.data(|d| d.get_temp::<bool>(player_scrub_id)).unwrap_or(false);
-    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    let pointer_down = ctx.input(|i| i.pointer.primary_down());
     let scrubbing = was_scrubbing && pointer_down;
     let release_seek = if was_scrubbing && !scrubbing {
         let clamped = pos_secs.clamp(0.0, dur);
         let now = ctx.input(|i| i.time);
+        let sess_id = Id::new("player_scrub_session");
+        let sess = ctx.data(|d| d.get_temp::<ScrubSession>(sess_id));
+        let dragged = sess.is_none_or(|s| s.dragged);
         ctx.data_mut(|d| {
             d.insert_temp(scrub_id, false);
             d.insert_temp(player_scrub_id, false);
-            d.insert_temp(Id::new("player_scrub_released"), (now, clamped));
+            d.remove_temp::<ScrubSession>(sess_id);
+            d.insert_temp(Id::new("player_scrub_released"), (now, clamped, dragged));
         });
-        Some(clamped)
+        dragged.then_some(clamped)
     } else {
         None
     };
     (scrubbing, release_seek)
+}
+
+fn upload_player_color_image(
+    ctx: &egui::Context,
+    state: &mut RewindUiState,
+    clip_id: i64,
+    img: egui::ColorImage,
+    recycle_to_decoder: bool,
+) {
+    state.player_zero_copy = None;
+    state.player_nv12 = None;
+    if let Some(prev_arc) = state.last_player_frame.take() {
+        if recycle_to_decoder {
+            if let Ok(prev_img) = std::sync::Arc::try_unwrap(prev_arc) {
+                if let Some(d) = state.decoder.as_ref() {
+                    d.recycle_frame_pixels(prev_img.pixels);
+                }
+            }
+        }
+    }
+    let sz = img.size;
+    let arc = std::sync::Arc::new(img);
+    let img_data = egui::ImageData::Color(arc.clone());
+    let player_tex_opts = if state.player_texture_nearest {
+        TextureOptions::NEAREST
+    } else {
+        TextureOptions::LINEAR
+    };
+    if let Some(tex) = &mut state.player_texture {
+        if tex.size() == sz {
+            tex.set(img_data, player_tex_opts);
+        } else {
+            *tex = ctx.load_texture(
+                format!("player_frame_{clip_id}"),
+                img_data,
+                player_tex_opts,
+            );
+        }
+    } else {
+        state.player_texture = Some(ctx.load_texture(
+            format!("player_frame_{clip_id}"),
+            img_data,
+            player_tex_opts,
+        ));
+    }
+    state.last_player_frame = Some(arc);
 }
 
 fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
@@ -12575,16 +12676,11 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
     }
 
     let gain = if state.player_muted { 0.0 } else { state.player_volume };
-    let (preload_ready, preload_pct) = state
-        .decoder
-        .as_ref()
-        .map(|d| d.preload_progress())
-        .unwrap_or((true, 1.0));
     let scrub_id = Id::new(("trim_scrub_drag", clip_id));
     let (scrubbing, release_seek) =
         release_scrub_seek(ctx, clip_id, state.player_pos_secs, dur);
     if let (Some(dec), Some(target)) = (&state.decoder, release_seek) {
-        dec.seek(target);
+        dec.seek_to(target as f64, rewind::player::SeekKind::Exact);
     }
     if let Some(hp) = &state.hover_preview {
         if let Some((bucket, img)) = hp.take_ready() {
@@ -12600,175 +12696,84 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             state.hover_preview_cache.push_back((bucket, tex));
         }
     }
+    let mut preload_ready = true;
+    let mut preload_pct = 1.0_f32;
+    let mut pending_image: Option<(egui::ColorImage, bool)> = None;
+    let mut pending_cpu_nv12: Option<rewind::player::Nv12Frame> = None;
     if let Some(dec) = &state.decoder {
-        let medal_zooming = is_medal_theme()
-            && !state.modal_fullscreen
-            && ctx
-                .data(|d| {
-                    d.get_temp::<f64>(Id::new((
-                        "medal_modal_anim_start",
-                        clip.id,
-                        state.modal_opened_at.to_bits(),
-                    )))
-                })
-                .is_none_or(|t0| ((now_secs - t0) as f32) < 0.26);
+        let t_min = state.trim_start_secs.clamp(0.0, dur);
+        let t_max = state.trim_end_secs.clamp((t_min + 0.1).min(dur), dur);
+        let unfocused = !ctx.input(|i| i.focused);
         dec.set_audio_gain(gain);
         dec.set_speed(state.player_speed);
-        dec.set_unfocused(!ctx.input(|i| i.focused));
-        dec.set_playing(state.player_playing && !scrubbing && !medal_zooming);
-        if scrubbing {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
-        let zc_ok = state
-            .player_zc_supported
-            .load(std::sync::atomic::Ordering::Acquire);
-        let mut got_new_video_frame = false;
-        if zc_ok {
-            if !preload_ready {
-                if let Some(wzc) = dec.take_warmup_zero_copy() {
-                    state.player_warmup_zc = Some(wzc);
+        dec.set_unfocused(unfocused);
+        dec.set_trim_range(t_min as f64, t_max as f64);
+        dec.set_playing(state.player_playing && !scrubbing);
+
+        if let Some((frame, _pts, _seek_id, _shown)) = dec.take_frame() {
+            match frame {
+                rewind::player::VideoFrame::ZeroCopy(zc) => {
+                    state.player_zero_copy = Some(zc);
+                    state.player_nv12 = None;
+                    state.player_texture = None;
+                    state.last_player_frame = None;
                 }
-            }
-            if let Some(zc) = dec.take_latest_zero_copy(&mut state.player_frame_seq) {
-                state.player_zero_copy = Some(zc);
-                state.player_nv12 = None;
-                state.player_texture = None;
-                state.last_player_frame = None;
-                got_new_video_frame = true;
-            }
-        } else if state.player_zero_copy.is_some() || state.player_warmup_zc.is_some() {
-            state.player_zero_copy = None;
-            state.player_warmup_zc = None;
-            dec.set_zero_copy(false);
-            dec.seek(state.player_pos_secs);
-            ctx.request_repaint();
-        }
-        if !medal_zooming {
-            if let Some(wzc) = state.player_warmup_zc.take() {
-                let zc_flag = state.player_zc_supported.clone();
-                let warmed_flag = dec.gl_warmed_flag();
-                let ctx_cb = ctx.clone();
-                let r = Rect::from_min_size(ctx.screen_rect().left_top(), Vec2::splat(2.0));
-                ctx.layer_painter(egui::LayerId::new(
-                    Order::Background,
-                    Id::new("gl_ring_prewarm"),
-                ))
-                .add(egui::PaintCallback {
-                    rect: r,
-                    callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
-                        move |_info, painter| {
-                            if !crate::gl_interop::prewarm_ring(painter.gl(), &wzc) {
-                                zc_flag.store(false, std::sync::atomic::Ordering::Release);
-                            }
-                            warmed_flag.store(true, std::sync::atomic::Ordering::Release);
-                            ctx_cb.request_repaint();
-                        },
-                    )),
-                });
-            }
-        }
-        if !medal_zooming {
-        if let Some(nv12) = dec.take_latest_nv12(&mut state.player_frame_seq) {
-            got_new_video_frame = true;
-            state.player_zero_copy = None;
-            state.player_nv12 = Some(nv12);
-        } else if let Some(img) = dec.take_latest_frame(&mut state.player_frame_seq) {
-            got_new_video_frame = true;
-            state.player_zero_copy = None;
-            state.player_nv12 = None;
-            if let Some(prev_arc) = state.last_player_frame.take() {
-                if let Ok(prev_img) = std::sync::Arc::try_unwrap(prev_arc) {
-                    dec.recycle_frame_pixels(prev_img.pixels);
-                }
-            }
-            let sz = img.size;
-            let arc = std::sync::Arc::new(img);
-            let img_data = egui::ImageData::Color(arc.clone());
-            let player_tex_opts = if state.player_texture_nearest {
-                TextureOptions::NEAREST
-            } else {
-                TextureOptions::LINEAR
-            };
-            if let Some(tex) = &mut state.player_texture {
-                if tex.size() == sz {
-                    tex.set(img_data, player_tex_opts);
-                } else {
-                    *tex = ctx.load_texture(
-                        format!("player_frame_{clip_id}"),
-                        img_data,
-                        player_tex_opts,
-                    );
-                }
-            } else {
-                state.player_texture = Some(ctx.load_texture(
-                    format!("player_frame_{clip_id}"),
-                    img_data,
-                    player_tex_opts,
-                ));
-            }
-            state.last_player_frame = Some(arc);
-        }
-        }
-        if state.player_playing && !scrubbing && preload_ready {
-            let vfps_id = Id::new("ui_player_fps_meter");
-            let (v_start, v_cnt, v_last) = ctx.data(|d| {
-                d.get_temp::<(f64, u32, f32)>(vfps_id)
-                    .unwrap_or((now_secs, 0, 0.0))
-            });
-            let next_cnt = v_cnt + u32::from(got_new_video_frame);
-            let v_elapsed = now_secs - v_start;
-            if v_elapsed >= 1.0 {
-                let vfps = (next_cnt as f64 / v_elapsed) as f32;
-                rewind::log::info(
-                    "ui",
-                    &format!("vsync player_fps={:.1}fps", vfps),
-                );
-                ctx.data_mut(|d| d.insert_temp(vfps_id, (now_secs, 0_u32, vfps)));
-            } else {
-                ctx.data_mut(|d| d.insert_temp(vfps_id, (v_start, next_cnt, v_last)));
-            }
-        }
-        if !preload_ready {
-            state.player_last_tick = now_secs;
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else if !scrubbing && state.player_playing && dur > 0.2 {
-            let t_min = state.trim_start_secs.clamp(0.0, dur);
-            let t_max = state.trim_end_secs.clamp((t_min + 0.1).min(dur), dur);
-            let cur = dec.current_pos_secs().clamp(0.0, dur);
-            let dt = (now_secs - state.player_last_tick).clamp(0.0, 0.05) as f32;
-            state.player_last_tick = now_secs;
-            let seek_id = Id::new(("trim_loop_seek_ts", clip_id));
-            let loop_seek_pending_id = Id::new(("trim_loop_seek_t_min", clip_id));
-            if cur >= t_min - 0.08 && cur < t_max {
-                ctx.data_mut(|d| d.remove_temp::<f32>(loop_seek_pending_id));
-                state.player_pos_secs =
-                    advance_ui_playhead(state.player_pos_secs, cur, dt * state.player_speed, t_min, t_max);
-            } else {
-                let already_sought_t_min = cur < t_min - 0.08
-                    && ctx
-                        .data(|d| d.get_temp::<f32>(loop_seek_pending_id))
-                        .is_some_and(|prev| (prev - t_min).abs() < 0.05);
-                if !already_sought_t_min {
-                    let last_seek = ctx.data(|d| d.get_temp::<f64>(seek_id).unwrap_or(-10.0));
-                    if (now_secs - last_seek) > 0.35 {
-                        ctx.data_mut(|d| {
-                            d.insert_temp(seek_id, now_secs);
-                            d.insert_temp(loop_seek_pending_id, t_min);
-                        });
-                        state.player_pos_secs = t_min;
-                        dec.seek(t_min);
+                rewind::player::VideoFrame::Nv12(nv12) => {
+                    if crate::wgpu_nv12::nv12_gpu_available()
+                        && crate::wgpu_nv12::can_upload_nv12(&nv12)
+                    {
+                        state.player_zero_copy = None;
+                        state.player_nv12 = Some(nv12);
+                    } else {
+                        pending_cpu_nv12 = Some(nv12);
                     }
                 }
-            }
-            ctx.request_repaint();
-        } else {
-            state.player_last_tick = now_secs;
-            if state.player_playing && !scrubbing {
-                ctx.request_repaint();
-            } else if state.player_texture.is_none() && state.player_zero_copy.is_none() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                rewind::player::VideoFrame::Image(img) => {
+                    pending_image = Some((img, true));
+                }
             }
         }
+        let status = dec.status();
+        let opening = status.state == rewind::player::PlayState::Opening && status.landed.is_none();
+        preload_ready = !opening;
+        preload_pct = if preload_ready { 1.0 } else { 0.5 };
+        if !scrubbing {
+            state.player_pos_secs = status_playhead(&status, dur);
+        }
+        if status.state == rewind::player::PlayState::Failed {
+            if let Some(err) = status.error.as_deref() {
+                let err_id = Id::new(("player_err_shown", clip.id, state.player_open_gen));
+                let shown_seek = ctx.data(|d| d.get_temp::<u64>(err_id));
+                if shown_seek != Some(status.seek.0) {
+                    ctx.data_mut(|d| d.insert_temp(err_id, status.seek.0));
+                    state.status_banner = Some((err.to_owned(), now_secs + 4.5));
+                }
+            }
+        }
+        if status.state == rewind::player::PlayState::Playing && !scrubbing {
+            ctx.request_repaint();
+        }
+    }
+    if pending_image.is_none() && pending_cpu_nv12.is_none()
+        && state.player_nv12.as_ref().is_some_and(|f| {
+            !crate::wgpu_nv12::nv12_gpu_available() || !crate::wgpu_nv12::can_upload_nv12(f)
+        })
+    {
+        pending_cpu_nv12 = state.player_nv12.take();
+    }
+    if let Some(nv12) = pending_cpu_nv12 {
+        let reuse = state
+            .last_player_frame
+            .take()
+            .and_then(|arc| std::sync::Arc::try_unwrap(arc).ok())
+            .map(|img| img.pixels)
+            .unwrap_or_default();
+        if let Some(img) = crate::gl_interop::nv12_to_color_image_into(&nv12, reuse) {
+            pending_image = Some((img, false));
+        }
+    }
+    if let Some((img, recycle)) = pending_image {
+        upload_player_color_image(ctx, state, clip_id, img, recycle);
     }
 
     let screen = ctx.screen_rect();
@@ -12932,40 +12937,45 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                 .unwrap_or(false)
         });
 
-    let hud_id = Id::new(("player_hud_active", clip.id));
-    let mut hud_last_active =
-        ctx.data_mut(|d| d.get_temp::<f64>(hud_id).unwrap_or(state.modal_opened_at));
-    let pointer_moved = ctx.input(|i| {
-        let active = i.pointer.delta().length_sq() > 0.5
-            || i.pointer.any_pressed()
-            || i.pointer.any_released();
-        let in_player = i
-            .pointer
-            .hover_pos()
-            .or_else(|| i.pointer.interact_pos())
-            .map(|p| hud_hit_rect.contains(p))
-            .unwrap_or(false);
-        active && in_player
-    });
-    if pointer_moved {
-        hud_last_active = now_secs;
-        ctx.data_mut(|d| d.insert_temp(hud_id, hud_last_active));
-    }
-    let hud_age = (now_secs - hud_last_active).max(0.0) as f32;
-    let hud_on = hud_age < 2.0 || edge_nav_hover;
-    let hud_alpha = ctx.animate_bool_with_time(
-        Id::new(("player_hud_vis", clip.id)),
-        hud_on,
-        if hud_on { 0.14 } else { 0.30 },
-    );
-    if hud_on {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f32(
-            (2.0 - hud_age).max(0.016),
-        ));
-    }
-    if hud_alpha > 0.01 && hud_alpha < 0.99 {
-        ctx.request_repaint();
-    }
+    let hud_alpha = if is_medal_theme() || state.modal_fullscreen {
+        let hud_id = Id::new(("player_hud_active", clip.id));
+        let mut hud_last_active =
+            ctx.data_mut(|d| d.get_temp::<f64>(hud_id).unwrap_or(state.modal_opened_at));
+        let pointer_moved = ctx.input(|i| {
+            let active = i.pointer.delta().length_sq() > 0.5
+                || i.pointer.any_pressed()
+                || i.pointer.any_released();
+            let in_player = i
+                .pointer
+                .hover_pos()
+                .or_else(|| i.pointer.interact_pos())
+                .map(|p| hud_hit_rect.contains(p))
+                .unwrap_or(false);
+            active && in_player
+        });
+        if pointer_moved {
+            hud_last_active = now_secs;
+            ctx.data_mut(|d| d.insert_temp(hud_id, hud_last_active));
+        }
+        let hud_age = (now_secs - hud_last_active).max(0.0) as f32;
+        let hud_on = hud_age < 2.0 || edge_nav_hover;
+        let alpha = ctx.animate_bool_with_time(
+            Id::new(("player_hud_vis", clip.id)),
+            hud_on,
+            if hud_on { 0.14 } else { 0.30 },
+        );
+        if hud_on {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(
+                (2.0 - hud_age).max(0.016),
+            ));
+        }
+        if alpha > 0.01 && alpha < 0.99 {
+            ctx.request_repaint();
+        }
+        alpha
+    } else {
+        0.0
+    };
 
     if state.modal_fullscreen {
         let (pl, pt, pr, pb) = rewind::win_ffi::fullscreen_pad_px();
@@ -13057,14 +13067,13 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                     };
                     ui.painter().add(cb);
                 } else if let Some(nv12) = state.player_nv12.clone() {
-                    let cb = egui::PaintCallback {
-                        rect: video_rect,
-                        callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(
-                            move |info, painter| {
-                                crate::gl_interop::paint_nv12_frame(painter.gl(), &info, &nv12, want_nearest, 0.0);
-                            },
-                        )),
-                    };
+                    let cb = crate::wgpu_nv12::paint_nv12_callback(
+                        video_rect,
+                        nv12,
+                        want_nearest,
+                        0.0,
+                        ui.ctx().clone(),
+                    );
                     ui.painter().add(cb);
                 } else if let Some(tex) = state.player_texture.as_ref().or(modal_thumb.as_ref()) {
                     ui.painter().image(
@@ -13237,10 +13246,15 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         Color32::WHITE,
                     );
                 }
+                let scrim_alpha = if state.modal_blur_tex.is_none() && state.is_eco_active() {
+                    232.0
+                } else {
+                    186.0
+                };
                 ui.painter().rect_filled(
                     overlay_rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(6, 6, 8, (186.0 * modal_t) as u8),
+                    Color32::from_rgba_unmultiplied(6, 6, 8, (scrim_alpha * modal_t) as u8),
                 );
                 ui.painter().rect_filled(
                     anim_right_rect,
@@ -13360,22 +13374,13 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         ui.painter().add(cb);
                     } else if let Some(nv12) = state.player_nv12.clone() {
                         let radius_px = 6.0_f32 * ppp;
-                        let cb = egui::PaintCallback {
-                            rect: fit_rect,
-                            callback: std::sync::Arc::new(
-                                eframe::egui_glow::CallbackFn::new(
-                                    move |info, painter| {
-                                        crate::gl_interop::paint_nv12_frame(
-                                            painter.gl(),
-                                            &info,
-                                            &nv12,
-                                            want_nearest,
-                                            radius_px,
-                                        );
-                                    },
-                                ),
-                            ),
-                        };
+                        let cb = crate::wgpu_nv12::paint_nv12_callback(
+                            fit_rect,
+                            nv12,
+                            want_nearest,
+                            radius_px,
+                            ui.ctx().clone(),
+                        );
                         ui.painter().add(cb);
                     } else if let Some(tex) =
                         state.player_texture.as_ref().or(modal_thumb.as_ref())
@@ -13757,12 +13762,14 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                             let inner_right = tl_rect.right() - handle_w * 0.5;
                             let inner_w = (inner_right - inner_left).max(1.0);
 
-                            if (ruler_resp.clicked() || ruler_resp.dragged()) && ruler_resp.interact_pointer_pos().is_some() {
+                            if (ruler_resp.is_pointer_button_down_on() || ruler_resp.clicked() || ruler_resp.drag_stopped_by(egui::PointerButton::Primary)) && ruler_resp.interact_pointer_pos().is_some() {
                                 if let Some(pos) = ruler_resp.interact_pointer_pos() {
                                     let t = (((pos.x - inner_left) / inner_w).clamp(0.0, 1.0)) * dur;
                                     let clamped = t.clamp(state.trim_start_secs, state.trim_end_secs);
-                                    state.player_pos_secs = clamped;
-                                    let action = plan_scrub(ctx, clamped, scrub_id);
+                                    let (action, move_head) = plan_scrub(ctx, clamped, pos.x, scrub_id, false);
+                                    if move_head {
+                                        state.player_pos_secs = clamped;
+                                    }
                                     apply_scrub_action(state.decoder.as_ref(), action);
                                 }
                             }
@@ -13913,12 +13920,14 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 let seg_hit = seg_r.shrink2(Vec2::new(6.0, 0.0));
                                 if seg_hit.width() > 4.0 {
                                     let resp = ui.interact(seg_hit, Id::new(("medal_vid_seg", (ss * 100.0) as i32)), Sense::click_and_drag());
-                                    if resp.dragged() {
+                                    if resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary) {
                                         if let Some(pos) = resp.interact_pointer_pos() {
                                             let t = (((pos.x - inner_left) / inner_w).clamp(0.0, 1.0)) * dur;
                                             let clamped = t.clamp(state.trim_start_secs, state.trim_end_secs);
-                                            state.player_pos_secs = clamped;
-                                            let action = plan_scrub(ctx, clamped, scrub_id);
+                                            let (action, move_head) = plan_scrub(ctx, clamped, pos.x, scrub_id, true);
+                                            if move_head {
+                                                state.player_pos_secs = clamped;
+                                            }
                                             apply_scrub_action(state.decoder.as_ref(), action);
                                         }
                                     } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -13933,7 +13942,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     .clamp(inner_left, inner_right);
                                 let h_rect = Rect::from_center_size(Pos2::new(hx, tl_rect.center().y), Vec2::new(handle_w, tl_rect.height()));
                                 let h_resp = ui.interact(h_rect.expand(4.0), Id::new(("medal_ed_trim_h", is_start)), Sense::drag());
-                                if h_resp.dragged() {
+                                if h_resp.dragged_by(egui::PointerButton::Primary) {
                                     if let Some(pos) = h_resp.interact_pointer_pos() {
                                         let px_per_sec = inner_w / dur.max(0.001);
                                         let t_raw = (((pos.x - inner_left) / inner_w).clamp(0.0, 1.0)) * dur;
@@ -13950,7 +13959,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                             }
                                         }
                                         let scrub_t = if is_start { state.trim_start_secs } else { state.trim_end_secs };
-                                        let action = plan_scrub(ctx, scrub_t.max(0.0), scrub_id);
+                                        let (action, _) = plan_scrub(ctx, scrub_t.max(0.0), pos.x, scrub_id, true);
                                         apply_scrub_action(state.decoder.as_ref(), action);
                                     }
                                 }
@@ -17087,7 +17096,15 @@ fn custom_slider_ex(
         let mut changed = false;
         let span = (max - min).max(0.0001);
         let mut raw_frac = None;
-        if resp.dragged() || resp.clicked() {
+        let instant = id_salt == "player_scrub";
+        let active_press = if instant {
+            (resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()))
+                || resp.drag_stopped_by(egui::PointerButton::Primary)
+                || resp.clicked()
+        } else {
+            resp.dragged() || resp.clicked()
+        };
+        if active_press {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let t = ((pos.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0);
                 *val = min + t * span;
@@ -17096,7 +17113,7 @@ fn custom_slider_ex(
             }
         }
         let target_frac = raw_frac.unwrap_or_else(|| ((*val - min) / span).clamp(0.0, 1.0));
-        let anim_time = if resp.dragged() { 0.0 } else { 0.12 };
+        let anim_time = if instant || resp.dragged() { 0.0 } else { 0.12 };
         let vis_frac = ui
             .ctx()
             .animate_value_with_time(Id::new(("slider_vis", id_salt)), target_frac, anim_time)
@@ -17732,9 +17749,13 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 fn paint_scrub_preview(ui: &mut Ui, state: &mut RewindUiState, scrub_rect: Rect, dur: f32) {
+    let seeking = state
+        .decoder
+        .as_ref()
+        .is_some_and(|d| d.status().state == rewind::player::PlayState::Seeking);
     if let Some(ptr) = ui.input(|i| i.pointer.hover_pos()) {
         if scrub_rect.expand2(Vec2::new(0.0, 6.0)).contains(ptr) && dur > 0.2 {
-            if state.hover_preview.is_none() {
+            if !seeking && state.hover_preview.is_none() {
                 if let Some(fp) = &state.hover_preview_path {
                     state.hover_preview = rewind::player::HoverPreviewDecoder::open(
                         std::path::Path::new(fp),
@@ -17754,7 +17775,8 @@ fn paint_scrub_preview(ui: &mut Ui, state: &mut RewindUiState, scrub_rect: Rect,
                 } else {
                     0.045
                 };
-                if !state.hover_preview_cache.iter().any(|(b, _)| *b == bucket)
+                if !seeking
+                    && !state.hover_preview_cache.iter().any(|(b, _)| *b == bucket)
                     && state.hover_preview_bucket.map(|(b, _)| b) != Some(bucket)
                     && (now_t - state.hover_preview_requested_at) >= debounce
                 {
@@ -17962,14 +17984,20 @@ fn render_player_controls_overlay(
             );
             if scrubbed && !marker_handled {
                 let clamped = pos.clamp(t_min, t_max);
-                state.player_pos_secs = clamped;
-                let action = plan_scrub(
+                let px = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .map_or(track_rect.left() + (clamped / dur.max(0.001)) * track_rect.width(), |p| p.x);
+                let (action, move_head) = plan_scrub(
                     ui.ctx(),
                     clamped,
+                    px,
                     Id::new(("player_scrub_drag", c_id)),
+                    false,
                 );
+                if move_head {
+                    state.player_pos_secs = clamped;
+                }
                 apply_scrub_action(state.decoder.as_ref(), action);
-                ui.ctx().request_repaint();
             }
             for &(center, kind, hovered) in &marker_glyphs {
                 v1::paint_marker_glyph(ui.painter(), center, kind, hovered);
@@ -21476,105 +21504,114 @@ mod medal_ui_tests {
     }
 
     #[test]
-    fn ui_playhead_is_monotonic_under_decoder_lag_and_wraps_at_eof() {
-        let p1 = advance_ui_playhead(5.00, 5.01, 0.016, 0.0, 30.0);
-        assert!((p1 - 5.016).abs() < 1e-4);
-
-        let p2 = advance_ui_playhead(5.016, 4.88, 0.016, 0.0, 30.0);
-        assert!(p2 >= 5.016, "playhead jumped backward: {p2}");
-
-        let p2b = advance_ui_playhead(10.0, 9.60, 0.016, 0.0, 30.0);
-        assert!((p2b - 10.0).abs() < 1e-4, "small lag snapped early: {p2b}");
-
-        let p_far = advance_ui_playhead(12.0, 8.0, 0.016, 0.0, 30.0);
-        assert!((p_far - 8.0).abs() < 1e-4, "playhead pinned when decoder far behind: {p_far}");
-
-        let p_edge = advance_ui_playhead(10.0, 9.45, 0.016, 0.0, 30.0);
-        assert!((p_edge - 9.45).abs() < 1e-4, "playhead did not snap past 0.5s lag: {p_edge}");
-
-        let p3 = advance_ui_playhead(5.016, 8.50, 0.016, 0.0, 30.0);
-        assert!((p3 - 8.50).abs() < 1e-4);
-
-        let p_wrap = advance_ui_playhead(29.90, 0.01, 0.016, 0.0, 30.0);
-        assert!((p_wrap - 0.01).abs() < 1e-4);
+    fn status_playhead_follows_target_when_seeking_and_clock_otherwise() {
+        use rewind::player::{PlayState, PlayerStatus, SeekId};
+        let make = |state, target_secs, clock_secs| PlayerStatus {
+            state,
+            seek: SeekId(3),
+            landed: Some(SeekId(2)),
+            target_secs,
+            clock_secs,
+            frame_secs: Some(clock_secs),
+            speed: 1.0,
+            sound: true,
+            error: None,
+        };
+        assert!((status_playhead(&make(PlayState::Opening, 2.5, 0.0), 30.0) - 2.5).abs() < 1e-4);
+        assert!((status_playhead(&make(PlayState::Seeking, 9.0, 12.0), 30.0) - 9.0).abs() < 1e-4);
+        assert!((status_playhead(&make(PlayState::Playing, 9.0, 12.25), 30.0) - 12.25).abs() < 1e-4);
+        assert!((status_playhead(&make(PlayState::Paused, 9.0, 8.75), 30.0) - 8.75).abs() < 1e-4);
+        assert!((status_playhead(&make(PlayState::Failed, 9.0, 4.0), 30.0) - 4.0).abs() < 1e-4);
+        assert!((status_playhead(&make(PlayState::Seeking, 99.0, 0.0), 30.0) - 30.0).abs() < 1e-4);
+        assert!((status_playhead(&make(PlayState::Playing, 0.0, -1.0), 30.0) - 0.0).abs() < 1e-4);
     }
 
     #[test]
-    fn scrub_uses_fast_preview_during_drag_and_always_seeks_on_release() {
+    fn scrub_uses_hold_exact_on_click_and_fast_scrub_on_drag() {
         let ctx = egui::Context::default();
         let clip_id = 42_i64;
         let drag_flag = Id::new(("player_scrub_drag", clip_id));
-        let run_frame = |time: f64, down: bool, f: &mut dyn FnMut(&egui::Context)| {
-            let mut events = Vec::new();
-            if down {
-                events.push(egui::Event::PointerButton {
-                    pos: Pos2::new(100.0, 100.0),
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            } else {
-                events.push(egui::Event::PointerButton {
-                    pos: Pos2::new(100.0, 100.0),
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            }
+        let run_frame = |time: f64, x: f32, down: bool, f: &mut dyn FnMut(&egui::Context)| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
                 time: Some(time),
-                events,
+                events: vec![egui::Event::PointerButton {
+                    pos: Pos2::new(x, 100.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: down,
+                    modifiers: egui::Modifiers::NONE,
+                }],
                 ..Default::default()
             };
             let _ = ctx.run(input, |c| f(c));
         };
 
         let mut actions = Vec::new();
-        run_frame(1.00, true, &mut |c| {
+        run_frame(1.00, 100.0, true, &mut |c| {
             let (scrubbing, rel) = release_scrub_seek(c, clip_id, 12.0, 27.0);
             assert!(!scrubbing);
             assert_eq!(rel, None);
-            actions.push(plan_scrub(c, 12.0, drag_flag));
+            actions.push(plan_scrub(c, 12.0, 100.0, drag_flag, false));
         });
-        assert_eq!(actions, vec![ScrubAction::Scrub(12.0)]);
+        assert_eq!(actions, vec![(ScrubAction::HoldExact(12.0), true)]);
 
-        run_frame(1.02, false, &mut |c| {
-            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 9.0, 27.0);
+        run_frame(1.02, 101.0, true, &mut |c| {
+            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 12.0, 27.0);
+            assert!(scrubbing);
+            assert_eq!(rel, None);
+            assert_eq!(plan_scrub(c, 12.02, 101.0, drag_flag, false), (ScrubAction::None, false));
+        });
+
+        run_frame(1.05, 101.0, false, &mut |c| {
+            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 12.0, 27.0);
             assert!(!scrubbing);
-            assert_eq!(rel, Some(9.0));
-            assert_eq!(plan_scrub(c, 9.0, drag_flag), ScrubAction::None);
+            assert_eq!(rel, None);
+            assert_eq!(plan_scrub(c, 12.0, 101.0, drag_flag, false), (ScrubAction::None, false));
         });
 
         let mut drag_actions = Vec::new();
-        run_frame(2.00, true, &mut |c| {
-            drag_actions.push(plan_scrub(c, 14.0, drag_flag));
+        run_frame(2.00, 200.0, true, &mut |c| {
+            drag_actions.push(plan_scrub(c, 14.0, 200.0, drag_flag, false));
         });
-        run_frame(2.02, true, &mut |c| {
-            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 11.0, 27.0);
+        run_frame(2.02, 220.0, true, &mut |c| {
+            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 14.0, 27.0);
             assert!(scrubbing);
             assert_eq!(rel, None);
-            drag_actions.push(plan_scrub(c, 11.0, drag_flag));
+            drag_actions.push(plan_scrub(c, 11.0, 220.0, drag_flag, false));
         });
-        run_frame(2.06, true, &mut |c| {
-            drag_actions.push(plan_scrub(c, 9.5, drag_flag));
+        run_frame(2.04, 230.0, true, &mut |c| {
+            drag_actions.push(plan_scrub(c, 10.2, 230.0, drag_flag, false));
         });
-        run_frame(2.08, false, &mut |c| {
-            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 9.0, 27.0);
+        run_frame(2.07, 240.0, true, &mut |c| {
+            drag_actions.push(plan_scrub(c, 9.5, 240.0, drag_flag, false));
+        });
+        run_frame(2.09, 240.0, false, &mut |c| {
+            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 9.5, 27.0);
             assert!(!scrubbing);
-            assert_eq!(rel, Some(9.0));
+            assert_eq!(rel, Some(9.5));
+            assert_eq!(plan_scrub(c, 9.5, 240.0, drag_flag, false), (ScrubAction::None, false));
         });
         assert_eq!(
             drag_actions,
             vec![
-                ScrubAction::Scrub(14.0),
-                ScrubAction::None,
-                ScrubAction::Scrub(9.5),
+                (ScrubAction::HoldExact(14.0), true),
+                (ScrubAction::Scrub(11.0), true),
+                (ScrubAction::None, true),
+                (ScrubAction::Scrub(9.5), true),
             ]
         );
 
-        run_frame(3.00, false, &mut |c| {
-            assert_eq!(plan_scrub(c, 5.5, drag_flag), ScrubAction::Seek(5.5));
+        run_frame(3.00, 300.0, true, &mut |c| {
+            assert_eq!(plan_scrub(c, 6.0, 300.0, drag_flag, true), (ScrubAction::Scrub(6.0), true));
+        });
+        run_frame(3.03, 300.0, false, &mut |c| {
+            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 6.0, 27.0);
+            assert!(!scrubbing);
+            assert_eq!(rel, Some(6.0));
+        });
+
+        run_frame(4.00, 150.0, false, &mut |c| {
+            assert_eq!(plan_scrub(c, 5.5, 150.0, drag_flag, false), (ScrubAction::Seek(5.5), true));
         });
     }
 
@@ -21582,11 +21619,11 @@ mod medal_ui_tests {
     fn a_held_pointer_shows_its_last_spot_once() {
         let ctx = egui::Context::default();
         let flag = Id::new("held");
-        let plan = |time: f64, to: f32| {
+        let plan = |time: f64, x: f32, to: f32| {
             let input = egui::RawInput {
                 time: Some(time),
                 events: vec![egui::Event::PointerButton {
-                    pos: Pos2::new(10.0, 10.0),
+                    pos: Pos2::new(x, 10.0),
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers: egui::Modifiers::NONE,
@@ -21594,14 +21631,14 @@ mod medal_ui_tests {
                 ..Default::default()
             };
             let mut action = ScrubAction::None;
-            let _ = ctx.run(input, |c| action = plan_scrub(c, to, flag));
+            let _ = ctx.run(input, |c| action = plan_scrub(c, to, x, flag, true).0);
             action
         };
-        assert_eq!(plan(1.00, 5.0), ScrubAction::Scrub(5.0));
-        assert_eq!(plan(1.02, 6.0), ScrubAction::None);
-        assert_eq!(plan(1.06, 6.0), ScrubAction::Scrub(6.0));
-        assert_eq!(plan(1.12, 6.0), ScrubAction::None);
-        assert_eq!(plan(1.18, 6.5), ScrubAction::Scrub(6.5));
+        assert_eq!(plan(1.00, 10.0, 5.0), ScrubAction::Scrub(5.0));
+        assert_eq!(plan(1.02, 20.0, 6.0), ScrubAction::None);
+        assert_eq!(plan(1.06, 20.0, 6.0), ScrubAction::Scrub(6.0));
+        assert_eq!(plan(1.12, 20.0, 6.0), ScrubAction::None);
+        assert_eq!(plan(1.18, 25.0, 6.5), ScrubAction::Scrub(6.5));
     }
 
     fn painted(shape: &Shape, into: &mut Vec<String>) {
@@ -22498,5 +22535,224 @@ mod medal_ui_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paused_clip_modal_requests_zero_repaints_once_settled() {
+        let size = Vec2::new(1280.0, 800.0);
+        for theme in THEMES {
+            let (ctx, mut state) = marker_test_state(theme, false, false, 2);
+            state.player_playing = false;
+            state.modal_opened_at = 1.0;
+            state.player_nv12 = Some(rewind::player::Nv12Frame {
+                width: 1920,
+                height: 1080,
+                stride: 1920,
+                coded_height: 1080,
+                crop_x: 0,
+                crop_y: 0,
+                yuv_matrix_bit: 1,
+                nominal_range: 0,
+                data: std::sync::Arc::new(vec![16_u8; 1920 * 1080 * 3 / 2]),
+                seq: 1,
+            });
+            let mut t = 1.0;
+            let _ = marker_test_run(&ctx, &mut state, &mut t, size, 120, vec![]);
+            for step in 0..10 {
+                let out = marker_test_run(&ctx, &mut state, &mut t, size, 1, vec![]);
+                let delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .unwrap_or(std::time::Duration::MAX);
+                assert!(
+                    delay >= std::time::Duration::from_secs(60),
+                    "{theme:?} step {step} requested paused repaint after {delay:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_primary_buttons_never_scrub_or_drag_trim_handles() {
+        use egui::PointerButton::*;
+        let ctx = egui::Context::default();
+        let flag = Id::new(("player_scrub_drag", 99_i64));
+        for btn in [Middle, Secondary] {
+            for (step, pressed) in [(0, true), (1, true), (2, true), (3, false)] {
+                let input = egui::RawInput {
+                    time: Some(1.0 + step as f64 * 0.02),
+                    events: vec![egui::Event::PointerButton {
+                        pos: Pos2::new(200.0 + step as f32 * 10.0, 100.0),
+                        button: btn,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                    ..Default::default()
+                };
+                let mut res = (ScrubAction::Seek(0.0), true);
+                let _ = ctx.run(input, |c| {
+                    res = plan_scrub(c, 5.0 + step as f32, 200.0 + step as f32 * 10.0, flag, false);
+                });
+                assert_eq!(res, (ScrubAction::None, false), "{btn:?} step {step} triggered scrub");
+            }
+        }
+
+        let size = Vec2::new(1280.0, 800.0);
+        for theme in [UiTheme::Rewind, UiTheme::Medal] {
+            let (ctx, mut state) = marker_test_state(theme, true, false, 0);
+            state.modal_opened_at = 1.0;
+            state.player_playing = false;
+            state.player_pos_secs = 4.0;
+            let mut t = 1.0;
+            let _ = marker_test_run(&ctx, &mut state, &mut t, size, 30, vec![]);
+            let handle_id = if theme == UiTheme::Medal {
+                Id::new(("medal_ed_trim_h", true))
+            } else {
+                Id::new(("v1_trim", true))
+            };
+            let h = ctx.read_response(handle_id).expect("trim handle rect").rect.center();
+            let to = h + Vec2::new(80.0, 0.0);
+            let _ = marker_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                size,
+                1,
+                vec![
+                    egui::Event::PointerMoved(h),
+                    egui::Event::PointerButton {
+                        pos: h,
+                        button: Secondary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+            let _ = marker_test_run(&ctx, &mut state, &mut t, size, 3, vec![egui::Event::PointerMoved(to)]);
+            let _ = marker_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                size,
+                1,
+                vec![egui::Event::PointerButton {
+                    pos: to,
+                    button: Secondary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }],
+            );
+            assert!(
+                state.trim_start_secs.abs() < 1e-4,
+                "{theme:?} right-button drag moved trim_start to {}",
+                state.trim_start_secs
+            );
+            assert!(
+                (state.player_pos_secs - 4.0).abs() < 1e-4,
+                "{theme:?} right-button drag moved playhead to {}",
+                state.player_pos_secs
+            );
+        }
+    }
+
+    #[test]
+    fn shaky_click_seeks_once_and_release_frame_drag_lands_at_final_spot() {
+        let ctx = egui::Context::default();
+        let clip_id = 77_i64;
+        let drag_flag = Id::new(("player_scrub_drag", clip_id));
+        let frame = |time: f64, events: Vec<egui::Event>, f: &mut dyn FnMut(&egui::Context)| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |c| f(c))
+        };
+        let btn = |x: f32, pressed: bool| egui::Event::PointerButton {
+            pos: Pos2::new(x, 100.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+
+        let _ = frame(1.00, vec![btn(200.0, true)], &mut |c| {
+            assert_eq!(plan_scrub(c, 12.0, 200.0, drag_flag, false), (ScrubAction::HoldExact(12.0), true));
+        });
+        let _ = frame(1.05, vec![btn(202.0, false)], &mut |c| {
+            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 12.0, 30.0);
+            assert!(!scrubbing);
+            assert_eq!(rel, None);
+            assert_eq!(plan_scrub(c, 12.06, 202.0, drag_flag, false), (ScrubAction::None, false));
+        });
+
+        let _ = frame(2.00, vec![btn(200.0, true)], &mut |c| {
+            assert_eq!(plan_scrub(c, 10.0, 200.0, drag_flag, false), (ScrubAction::HoldExact(10.0), true));
+        });
+        let _ = frame(2.02, vec![egui::Event::PointerMoved(Pos2::new(240.0, 100.0))], &mut |c| {
+            assert_eq!(plan_scrub(c, 12.9, 240.0, drag_flag, false), (ScrubAction::Scrub(12.9), true));
+        });
+        let out_wait = frame(2.03, vec![egui::Event::PointerMoved(Pos2::new(250.0, 100.0))], &mut |c| {
+            assert_eq!(plan_scrub(c, 13.5, 250.0, drag_flag, false), (ScrubAction::None, true));
+        });
+        let wait_delay = out_wait
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert!(wait_delay <= std::time::Duration::from_millis(45), "missing timed repaint: {wait_delay:?}");
+
+        let _ = frame(2.065, vec![], &mut |c| {
+            assert_eq!(plan_scrub(c, 13.5, 250.0, drag_flag, false), (ScrubAction::Scrub(13.5), true));
+        });
+        let out_rest = frame(2.08, vec![], &mut |c| {
+            assert_eq!(plan_scrub(c, 13.5, 250.0, drag_flag, false), (ScrubAction::None, true));
+        });
+        let rest_delay = out_rest
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert!(rest_delay >= std::time::Duration::from_secs(60), "held pointer kept spinning: {rest_delay:?}");
+
+        let _ = frame(2.10, vec![egui::Event::PointerMoved(Pos2::new(270.0, 100.0)), btn(270.0, false)], &mut |c| {
+            let (scrubbing, rel) = release_scrub_seek(c, clip_id, 13.5, 30.0);
+            assert!(!scrubbing);
+            assert_eq!(rel, Some(13.5));
+            assert_eq!(plan_scrub(c, 14.0, 270.0, drag_flag, false), (ScrubAction::Seek(14.0), true));
+        });
+    }
+
+    #[test]
+    fn unuploadable_nv12_frame_falls_back_to_cpu_texture_without_spinning() {
+        let size = Vec2::new(1280.0, 800.0);
+        let (ctx, mut state) = marker_test_state(UiTheme::Rewind, false, false, 0);
+        state.player_playing = false;
+        state.modal_opened_at = 1.0;
+        state.player_nv12 = Some(rewind::player::Nv12Frame {
+            width: 15,
+            height: 11,
+            stride: 17,
+            coded_height: 12,
+            crop_x: 0,
+            crop_y: 0,
+            yuv_matrix_bit: 1,
+            nominal_range: 1,
+            data: std::sync::Arc::new(vec![128_u8; 17 * 12 * 3 / 2 + 17]),
+            seq: 1,
+        });
+        let mut t = 1.0;
+        let _ = marker_test_run(&ctx, &mut state, &mut t, size, 30, vec![]);
+        assert!(state.player_nv12.is_none());
+        let tex = state.player_texture.as_ref().expect("cpu rgba fallback texture");
+        assert_eq!(tex.size(), [15, 11]);
+        let out = marker_test_run(&ctx, &mut state, &mut t, size, 1, vec![]);
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(std::time::Duration::MAX);
+        assert!(delay >= std::time::Duration::from_secs(60), "fallback kept spinning: {delay:?}");
     }
 }

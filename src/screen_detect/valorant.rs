@@ -2,9 +2,11 @@ pub const LEAD_SECS: f64 = 15.0;
 pub const SETTLE_SECS: f64 = 1.0;
 pub const RETENTION_SECS: f64 = 180.0;
 pub const REMEMBER_ROW_SECS: f64 = 2.0;
+pub const ROW_LIFETIME_SECS: f64 = 5.2;
 pub const SOUND_DEDUP_SECS: f64 = 1.0;
 
 const ROW_HAMMING_MAX: u32 = 8;
+const ROW_OCCLUDED_HAMMING_MAX: u32 = 3;
 const ROW_SHIFT_MAX: u32 = 8;
 const ROW_SHIFT_GAP_SECS: f64 = 0.5;
 const KILLER_STRIP: (f32, f32) = (75.0, 155.0);
@@ -36,6 +38,7 @@ struct TrackedRow {
     y: u32,
     first_seen_secs: f64,
     last_seen_secs: f64,
+    reappeared_secs: Option<f64>,
     sightings: u32,
 }
 
@@ -88,8 +91,10 @@ impl ValorantKillTracker {
 
     pub fn process_rows(&mut self, rows: &[OwnKillRow], timestamp_secs: f64) -> Vec<KillEvent> {
         let remember_secs = self.remember_secs;
-        self.tracked
-            .retain(|row| timestamp_secs - row.last_seen_secs <= remember_secs);
+        self.tracked.retain(|row| {
+            timestamp_secs - row.last_seen_secs <= remember_secs
+                || timestamp_secs - row.first_seen_secs <= ROW_LIFETIME_SECS
+        });
 
         let mut events = Vec::new();
         let mut taken = vec![false; self.tracked.len()];
@@ -98,13 +103,20 @@ impl ValorantKillTracker {
                 .filter(|&i| !taken[i])
                 .filter_map(|i| {
                     let known = &self.tracked[i];
+                    let gap = timestamp_secs - known.last_seen_secs;
                     let distance = (known.bits ^ row.bits).count_ones();
                     let looks_different = distance > ROW_HAMMING_MAX;
-                    let same_place = timestamp_secs - known.last_seen_secs <= ROW_SHIFT_GAP_SECS
+                    let same_place = gap <= ROW_SHIFT_GAP_SECS
                         && known.x.abs_diff(row.x) <= ROW_SHIFT_MAX
                         && row.y <= known.y + ROW_SHIFT_MAX;
-                    (!looks_different || same_place)
-                        .then(|| (looks_different, known.y.abs_diff(row.y), distance, i))
+                    let matched = if gap <= remember_secs {
+                        !looks_different || same_place
+                    } else {
+                        distance <= ROW_OCCLUDED_HAMMING_MAX
+                            && known.x.abs_diff(row.x) <= ROW_SHIFT_MAX
+                            && row.y <= known.y + ROW_SHIFT_MAX
+                    };
+                    matched.then(|| (looks_different, known.y.abs_diff(row.y), distance, i))
                 })
                 .min();
             let index = match nearest {
@@ -120,6 +132,7 @@ impl ValorantKillTracker {
                         y: row.y,
                         first_seen_secs: timestamp_secs,
                         last_seen_secs: timestamp_secs,
+                        reappeared_secs: None,
                         sightings: 0,
                     });
                     self.next_id += 1;
@@ -130,7 +143,18 @@ impl ValorantKillTracker {
             tracked.bits = row.bits;
             tracked.x = row.x;
             tracked.y = row.y;
+            if timestamp_secs - tracked.last_seen_secs > remember_secs {
+                tracked.reappeared_secs = Some(timestamp_secs);
+            }
             tracked.last_seen_secs = timestamp_secs;
+            if timestamp_secs - tracked.first_seen_secs > ROW_LIFETIME_SECS {
+                if let Some(back) = tracked.reappeared_secs.take() {
+                    tracked.id = self.next_id;
+                    self.next_id += 1;
+                    tracked.first_seen_secs = back;
+                    tracked.sightings = self.required_frames - 1;
+                }
+            }
             tracked.sightings += 1;
             if tracked.sightings == self.required_frames {
                 events.push(KillEvent {
@@ -161,6 +185,10 @@ fn is_own_yellow(r: i32, g: i32, b: i32) -> bool {
     r >= 175 && g >= 175 && b <= 175 && r - b >= 45 && g - b >= 45 && (r - g).abs() <= 35
 }
 
+fn is_bright_own_yellow(r: i32, g: i32, b: i32) -> bool {
+    r >= 215 && g >= 225 && b <= 155 && r - b >= 80 && g - b >= 90 && (r - g).abs() <= 30
+}
+
 fn is_teal(r: i32, g: i32, b: i32) -> bool {
     g >= 115 && g >= r + 25 && b >= 60 && g >= b
 }
@@ -173,33 +201,144 @@ fn is_white(r: i32, g: i32, b: i32) -> bool {
     r >= 165 && g >= 165 && b >= 165
 }
 
-#[derive(Debug, Clone, Copy)]
-struct YellowPiece {
-    min_x: usize,
-    min_y: usize,
-    max_y: usize,
-    area: usize,
-}
-
-fn join_row_pieces(mut pieces: Vec<YellowPiece>, max_h: usize) -> Vec<YellowPiece> {
-    pieces.sort_by_key(|p| p.min_x);
-    let mut bands: Vec<YellowPiece> = Vec::new();
-    for piece in pieces {
-        let band = bands.iter_mut().find(|b| {
-            piece.min_y <= b.max_y
-                && b.min_y <= piece.max_y
-                && b.max_y.max(piece.max_y) - b.min_y.min(piece.min_y) < max_h
-        });
-        match band {
-            Some(band) => {
-                band.min_y = band.min_y.min(piece.min_y);
-                band.max_y = band.max_y.max(piece.max_y);
-                band.area += piece.area;
+fn collect_bar_bands(
+    teal_counts: &[u16],
+    rred_counts: &[u16],
+    min_teal: u16,
+    min_rred: u16,
+    min_h: usize,
+    max_h: usize,
+    max_bridge: usize,
+) -> Vec<(usize, usize)> {
+    let h = teal_counts.len();
+    let mut raw: Vec<(usize, usize)> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        if teal_counts[y] >= min_teal && rred_counts[y] >= min_rred {
+            let y0 = y;
+            let mut y1 = y;
+            y += 1;
+            while y < h {
+                if teal_counts[y] >= min_teal && rred_counts[y] >= min_rred {
+                    y1 = y;
+                    y += 1;
+                } else {
+                    let mut gap_end = y;
+                    while gap_end < h
+                        && gap_end - y1 <= max_bridge
+                        && teal_counts[gap_end] >= min_teal
+                        && rred_counts[gap_end] < min_rred
+                    {
+                        gap_end += 1;
+                    }
+                    if gap_end < h
+                        && gap_end - y1 <= max_bridge + 1
+                        && teal_counts[gap_end] >= min_teal
+                        && rred_counts[gap_end] >= min_rred
+                    {
+                        y1 = gap_end;
+                        y = gap_end + 1;
+                    } else {
+                        break;
+                    }
+                }
             }
-            None => bands.push(piece),
+            if y1 - y0 + 1 >= min_h {
+                raw.push((y0, y1));
+            }
+        } else {
+            y += 1;
         }
     }
-    bands
+
+    let row_score = |yy: usize| -> (u16, u32) {
+        (
+            teal_counts[yy].min(rred_counts[yy]),
+            u32::from(teal_counts[yy]) + u32::from(rred_counts[yy]),
+        )
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let mut stack = raw;
+    while let Some((mut y0, mut y1)) = stack.pop() {
+        let bh = y1 - y0 + 1;
+        if bh <= max_h {
+            if bh >= min_h {
+                out.push((y0, y1));
+            }
+            continue;
+        }
+        if bh < min_h * 2 {
+            while y1 - y0 + 1 > max_h {
+                if row_score(y0) <= row_score(y1) {
+                    y0 += 1;
+                } else {
+                    y1 -= 1;
+                }
+            }
+            out.push((y0, y1));
+            continue;
+        }
+        let split = (y0 + min_h..=y1 - min_h).min_by_key(|&yy| row_score(yy));
+        if let Some(mid) = split {
+            if mid > y0 {
+                stack.push((y0, mid - 1));
+            }
+            if mid < y1 {
+                stack.push((mid + 1, y1));
+            }
+        }
+    }
+    out.sort_by_key(|&(y0, _)| y0);
+    out
+}
+
+fn find_yellow_left_x(
+    col_counts: &[u16],
+    col_min_y: &[u16],
+    col_max_y: &[u16],
+    search_end: usize,
+    min_piece_h: u16,
+    min_h: usize,
+    min_area: usize,
+    max_cluster_span: usize,
+) -> Option<(usize, u16, u16)> {
+    let mut end = search_end.min(col_counts.len());
+    while let Some(right_col) = col_counts[..end].iter().rposition(|&c| c >= min_piece_h) {
+        let left_limit = right_col.saturating_sub(max_cluster_span);
+        let mut left_col = right_col;
+        for x in (left_limit..right_col).rev() {
+            if col_counts[x] >= min_piece_h {
+                left_col = x;
+            }
+        }
+        let mut cluster_area = 0_usize;
+        let mut span_min_y = u16::MAX;
+        let mut span_max_y = 0_u16;
+        for x in left_col..=right_col {
+            if col_counts[x] > 0 {
+                cluster_area += usize::from(col_counts[x]);
+                span_min_y = span_min_y.min(col_min_y[x]);
+                span_max_y = span_max_y.max(col_max_y[x]);
+            }
+        }
+        let span_h = if span_min_y <= span_max_y {
+            usize::from(span_max_y - span_min_y) + 1
+        } else {
+            0
+        };
+        let outline_end = (left_col + max_cluster_span)
+            .min(search_end)
+            .min(col_counts.len());
+        cluster_area += col_counts[(right_col + 1).min(outline_end)..outline_end]
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum::<usize>();
+        if cluster_area >= min_area && span_h >= min_h {
+            return Some((left_col, span_min_y, span_max_y));
+        }
+        end = left_col;
+    }
+    None
 }
 
 pub fn analyze_feed_region(
@@ -218,132 +357,198 @@ pub fn analyze_feed_region(
     let min_h = (28.0 * scale).round().max(4.0) as usize;
     let max_h = (40.0 * scale).round().max(6.0) as usize;
     let min_area = ((150.0 * scale * scale).round() as usize).max(16);
-    let min_piece_h = (12.0 * scale).round().max(3.0) as usize;
-    let min_piece_area = ((60.0 * scale * scale).round() as usize).max(8);
+    let min_piece_h = (12.0 * scale).round().max(3.0) as u16;
+    let min_row_teal = (10.0 * scale).round().max(2.0) as u16;
+    let min_row_rred = (7.0 * scale).round().max(2.0) as u16;
+    let max_bridge = (3.0 * scale).round().max(2.0) as usize;
+    let max_cluster_span = (65.0 * scale).round().max(12.0) as usize;
+    let right_half = w / 2;
 
-    let mut yellow = vec![false; w * h];
+    let mut teal_counts = vec![0_u16; h];
+    let mut rred_counts = vec![0_u16; h];
+    let mut active_lines = 0_usize;
     for y in 0..h {
-        for x in 0..w {
-            let (r, g, b) = pixel(bgra, w, x, y);
-            if is_own_yellow(r, g, b) {
-                yellow[y * w + x] = true;
+        let row_off = y * w * 4;
+        let mut t = 0_u16;
+        let mut rr = 0_u16;
+        let mut x = 0;
+        while x < w {
+            let off = row_off + x * 4;
+            let b = i32::from(bgra[off]);
+            let g = i32::from(bgra[off + 1]);
+            let r = i32::from(bgra[off + 2]);
+            if is_teal(r, g, b) {
+                t += 1;
+            } else if x >= right_half && is_red(r, g, b) {
+                rr += 1;
             }
+            x += 2;
+        }
+        teal_counts[y] = t;
+        rred_counts[y] = rr;
+        if t >= min_row_teal && rr >= min_row_rred {
+            active_lines += 1;
         }
     }
-
-    let mut visited = vec![false; w * h];
-    let mut pieces = Vec::new();
-    let mut stack = Vec::new();
-    for start_y in 0..h {
-        for start_x in 0..w {
-            let start = start_y * w + start_x;
-            if !yellow[start] || visited[start] {
-                continue;
-            }
-            visited[start] = true;
-            stack.clear();
-            stack.push((start_x, start_y));
-            let mut min_x = start_x;
-            let mut max_x = start_x;
-            let mut min_y = start_y;
-            let mut max_y = start_y;
-            let mut area = 0_usize;
-            while let Some((cx, cy)) = stack.pop() {
-                area += 1;
-                min_x = min_x.min(cx);
-                max_x = max_x.max(cx);
-                min_y = min_y.min(cy);
-                max_y = max_y.max(cy);
-                if cx > 0 {
-                    let ni = cy * w + (cx - 1);
-                    if yellow[ni] && !visited[ni] {
-                        visited[ni] = true;
-                        stack.push((cx - 1, cy));
-                    }
-                }
-                if cx + 1 < w {
-                    let ni = cy * w + (cx + 1);
-                    if yellow[ni] && !visited[ni] {
-                        visited[ni] = true;
-                        stack.push((cx + 1, cy));
-                    }
-                }
-                if cy > 0 {
-                    let ni = (cy - 1) * w + cx;
-                    if yellow[ni] && !visited[ni] {
-                        visited[ni] = true;
-                        stack.push((cx, cy - 1));
-                    }
-                }
-                if cy + 1 < h {
-                    let ni = (cy + 1) * w + cx;
-                    if yellow[ni] && !visited[ni] {
-                        visited[ni] = true;
-                        stack.push((cx, cy + 1));
-                    }
-                }
-            }
-            if max_y - min_y + 1 >= min_piece_h && area >= min_piece_area {
-                pieces.push(YellowPiece {
-                    min_x,
-                    min_y,
-                    max_y,
-                    area,
-                });
-            }
-        }
+    if active_lines < min_h.saturating_sub(max_bridge) {
+        return Vec::new();
     }
 
+    let bands = collect_bar_bands(
+        &teal_counts,
+        &rred_counts,
+        min_row_teal,
+        min_row_rred,
+        min_h,
+        max_h,
+        max_bridge,
+    );
+    if bands.is_empty() {
+        return Vec::new();
+    }
+
+    let mut col_bright_yellow = vec![0_u16; w];
+    let mut col_bright_min_y = vec![u16::MAX; w];
+    let mut col_bright_max_y = vec![0_u16; w];
+    let mut col_yellow = vec![0_u16; w];
+    let mut col_yellow_min_y = vec![u16::MAX; w];
+    let mut col_yellow_max_y = vec![0_u16; w];
+    let mut col_teal = vec![0_u16; w];
+    let mut col_red = vec![0_u16; w];
+    let mut col_strip_red = vec![0_u16; w];
+    let max_yellow_x = w.saturating_sub(((0.18 * frame_h).round() as usize).min(w * 35 / 100));
+    let pad = (3.0 * scale).round().max(1.0) as usize;
     let mut rows = Vec::new();
-    for band in join_row_pieces(pieces, max_h) {
-        let band_h = band.max_y - band.min_y + 1;
-        if band_h < min_h || band_h > max_h || band.area < min_area {
-            continue;
+
+    for (row_y0, row_y1) in bands {
+        let row_h = row_y1 - row_y0 + 1;
+        col_bright_yellow.fill(0);
+        col_bright_min_y.fill(u16::MAX);
+        col_bright_max_y.fill(0);
+        col_yellow.fill(0);
+        col_yellow_min_y.fill(u16::MAX);
+        col_yellow_max_y.fill(0);
+        col_teal.fill(0);
+        col_red.fill(0);
+        col_strip_red.fill(0);
+
+        for y in row_y0..=row_y1 {
+            let ry = (y - row_y0) as u16;
+            let row_off = y * w * 4;
+            for x in 0..w {
+                let off = row_off + x * 4;
+                let b = i32::from(bgra[off]);
+                let g = i32::from(bgra[off + 1]);
+                let r = i32::from(bgra[off + 2]);
+                if is_own_yellow(r, g, b) {
+                    col_yellow[x] += 1;
+                    col_yellow_min_y[x] = col_yellow_min_y[x].min(ry);
+                    col_yellow_max_y[x] = col_yellow_max_y[x].max(ry);
+                    if is_bright_own_yellow(r, g, b) {
+                        col_bright_yellow[x] += 1;
+                        col_bright_min_y[x] = col_bright_min_y[x].min(ry);
+                        col_bright_max_y[x] = col_bright_max_y[x].max(ry);
+                    }
+                }
+                if is_teal(r, g, b) {
+                    col_teal[x] += 1;
+                }
+                if is_red(r, g, b) {
+                    col_red[x] += 1;
+                }
+                if r > g + 40 {
+                    col_strip_red[x] += 1;
+                }
+            }
         }
 
-        let row_x0 = band.min_x.saturating_sub((2.0 * scale).round() as usize);
+        let teal_col_min = (row_h / 3).max(2) as u16;
+        let Some(teal_right_x) = col_teal.iter().rposition(|&c| c >= teal_col_min) else {
+            continue;
+        };
+        let search_end = teal_right_x.min(max_yellow_x);
+        let continues = |x: usize, min_y: u16, max_y: u16, is_yellow: fn(i32, i32, i32) -> bool| {
+            let above = (row_y0 + usize::from(min_y)).checked_sub(pad);
+            let below = Some(row_y0 + usize::from(max_y) + pad).filter(|&y| y < h);
+            above.into_iter().chain(below).any(|y| {
+                (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|x| {
+                    let (r, g, b) = pixel(bgra, w, x, y);
+                    is_yellow(r, g, b)
+                })
+            })
+        };
+        for x in 0..search_end {
+            if col_bright_yellow[x] > 0
+                && continues(x, col_bright_min_y[x], col_bright_max_y[x], is_bright_own_yellow)
+            {
+                col_bright_yellow[x] = 0;
+            }
+            if col_yellow[x] > 0
+                && continues(x, col_yellow_min_y[x], col_yellow_max_y[x], is_own_yellow)
+            {
+                col_yellow[x] = 0;
+            }
+        }
+        let Some((yellow_min_x, span_min_y, span_max_y)) = find_yellow_left_x(
+            &col_bright_yellow,
+            &col_bright_min_y,
+            &col_bright_max_y,
+            search_end,
+            min_piece_h,
+            min_h,
+            min_area,
+            max_cluster_span,
+        )
+        .or_else(|| {
+            find_yellow_left_x(
+                &col_yellow,
+                &col_yellow_min_y,
+                &col_yellow_max_y,
+                search_end,
+                min_piece_h,
+                min_h,
+                min_area,
+                max_cluster_span,
+            )
+        }) else {
+            continue;
+        };
+
+        let row_x0 = yellow_min_x.saturating_sub((2.0 * scale).round() as usize);
         let wanted_w = (0.38 * frame_h).round() as usize;
         if wanted_w < (0.20 * frame_h) as usize || row_x0 >= w {
             continue;
         }
         let row_w = wanted_w.min(w - row_x0);
-        let row_y0 = band.min_y;
-        let row_h = band_h;
         if row_y0 + row_h > h {
             continue;
         }
-        let strip_x0 = (band.min_x + (KILLER_STRIP.0 * scale) as usize).min(w);
-        let strip_x1 = (band.min_x + (KILLER_STRIP.1 * scale) as usize).min(w);
-        let strip_red = (row_y0..row_y0 + row_h)
-            .flat_map(|y| (strip_x0..strip_x1).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let (r, g, _) = pixel(bgra, w, x, y);
-                r > g + 40
-            })
-            .count();
+        let strip_x0 = (yellow_min_x + (KILLER_STRIP.0 * scale) as usize).min(w);
+        let strip_x1 = (yellow_min_x + (KILLER_STRIP.1 * scale) as usize).min(w);
+        let strip_red: usize = col_strip_red[strip_x0..strip_x1]
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum();
         if strip_red * 100 >= (strip_x1 - strip_x0) * row_h * 35 {
             continue;
         }
+
         let row_pixels = row_w * row_h;
         let right_start = row_x0 + row_w * 60 / 100;
-        let right_pixels = (row_x0 + row_w).saturating_sub(right_start) * row_h;
-        let mut teal = 0_usize;
-        let mut red = 0_usize;
-        let mut right_red = 0_usize;
-        for y in row_y0..row_y0 + row_h {
-            for x in row_x0..row_x0 + row_w {
-                let (r, g, b) = pixel(bgra, w, x, y);
-                if is_teal(r, g, b) {
-                    teal += 1;
-                }
-                if is_red(r, g, b) {
-                    red += 1;
-                    if x >= right_start {
-                        right_red += 1;
-                    }
-                }
-            }
-        }
+        let right_end = row_x0 + row_w;
+        let right_pixels = right_end.saturating_sub(right_start) * row_h;
+        let teal: usize = col_teal[row_x0..right_end]
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum();
+        let red: usize = col_red[row_x0..right_end]
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum();
+        let right_red: usize = col_red[right_start..right_end]
+            .iter()
+            .map(|&c| usize::from(c))
+            .sum();
         if row_pixels == 0
             || teal * 100 < row_pixels * 5
             || red * 100 < row_pixels * 2
@@ -353,6 +558,11 @@ pub fn analyze_feed_region(
             continue;
         }
 
+        let sig_y0 = row_y0 + usize::from(span_min_y);
+        let sig_h = usize::from(span_max_y - span_min_y) + 1;
+        if sig_y0 + sig_h > h {
+            continue;
+        }
         let sig_x0 = w.saturating_sub((SIG_LEFT * frame_h) as usize);
         let sig_x1 = w.saturating_sub((SIG_RIGHT * frame_h) as usize);
         if sig_x1 <= sig_x0 {
@@ -362,8 +572,8 @@ pub fn analyze_feed_region(
         let mut bit_index = 0_u32;
         let mut white_total = 0_u32;
         for gy in 0..SIG_CELLS_Y {
-            let cy0 = row_y0 + row_h * gy / SIG_CELLS_Y;
-            let cy1 = row_y0 + row_h * (gy + 1) / SIG_CELLS_Y;
+            let cy0 = sig_y0 + sig_h * gy / SIG_CELLS_Y;
+            let cy1 = sig_y0 + sig_h * (gy + 1) / SIG_CELLS_Y;
             for gx in 0..SIG_CELLS_X {
                 let cx0 = sig_x0 + (sig_x1 - sig_x0) * gx / SIG_CELLS_X;
                 let cx1 = sig_x0 + (sig_x1 - sig_x0) * (gx + 1) / SIG_CELLS_X;
@@ -391,7 +601,7 @@ pub fn analyze_feed_region(
         rows.push(OwnKillRow {
             bits,
             x: (row_x0 as f32 / scale).round() as u32,
-            y: (row_y0 as f32 / scale).round() as u32,
+            y: (sig_y0 as f32 / scale).round() as u32,
         });
     }
     rows.sort_by_key(|row| row.y);
@@ -1141,7 +1351,95 @@ mod tests {
     }
 
     #[test]
-    fn row_forgotten_after_two_seconds() {
+    fn yellow_scenery_touching_own_kill_row_still_detects_it() {
+        let mut img = two_rows_image(SEED_A, 80, None);
+        fill_rect(&mut img, 0, 20, 100, 180, bgra([202, 216, 115]));
+        fill_rect(&mut img, 80, 114, 140, 80, bgra([202, 216, 115]));
+        let rows = analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].x, rows[0].y), (98, 80));
+    }
+
+    #[test]
+    fn teammate_kill_over_tall_yellow_wall_is_not_counted() {
+        for wall in [[202, 216, 115], [228, 233, 120]] {
+            let mut img = vec![0_u8; CROP_W * CROP_H * 4];
+            fill_rect(&mut img, 0, 0, CROP_W, CROP_H, bgra([18, 18, 22]));
+            fill_rect(&mut img, 0, 20, 125, 220, bgra(wall));
+            fill_rect(&mut img, 125, 80, ROW_W - 25, ROW_H, bgra([100, 171, 162]));
+            fill_rect(&mut img, 400, 80, 60, ROW_H, bgra([240, 90, 90]));
+            fill_rect(&mut img, 410, 86, 40, 20, bgra([235, 235, 235]));
+            assert!(
+                analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H).is_empty(),
+                "false kill on teammate row over yellow wall {wall:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shooting_error_horizontal_line_does_not_split_kill_row() {
+        let mut img = two_rows_image(SEED_A, 80, None);
+        fill_rect(&mut img, 390, 96, 140, 2, bgra([245, 245, 245]));
+        let rows = analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].x, rows[0].y), (98, 80));
+    }
+
+    #[test]
+    fn triple_stacked_own_kills_are_all_detected() {
+        let mut img = vec![0_u8; CROP_W * CROP_H * 4];
+        fill_rect(&mut img, 0, 0, CROP_W, CROP_H, bgra([18, 18, 22]));
+        paste_row(&mut img, SEED_A, 42);
+        paste_row(&mut img, SEED_B, 80);
+        paste_row(&mut img, 0x0F0F_0F0F_0F0F_0F0F, 118);
+        let rows = analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows.len(), 3);
+        assert_eq!([rows[0].y, rows[1].y, rows[2].y], [42, 80, 118]);
+    }
+
+    #[test]
+    fn teammate_kill_over_yellow_horizon_or_short_portrait_is_not_counted() {
+        let mut horizon = vec![0_u8; CROP_W * CROP_H * 4];
+        fill_rect(&mut horizon, 0, 0, CROP_W, CROP_H, bgra([18, 18, 22]));
+        fill_rect(&mut horizon, 0, 80, 125, 160, bgra(YELLOW));
+        fill_rect(&mut horizon, 125, 80, ROW_W - 25, ROW_H, bgra([100, 171, 162]));
+        fill_rect(&mut horizon, 400, 80, 60, ROW_H, bgra([240, 90, 90]));
+        fill_rect(&mut horizon, 410, 86, 40, 20, bgra([235, 235, 235]));
+        assert!(analyze_feed_region(&horizon, CROP_W as u32, CROP_H as u32, FRAME_H).is_empty());
+
+        let mut portrait = vec![0_u8; CROP_W * CROP_H * 4];
+        fill_rect(&mut portrait, 0, 0, CROP_W, CROP_H, bgra([18, 18, 22]));
+        fill_rect(&mut portrait, 100, 80, ROW_W, ROW_H, bgra([100, 171, 162]));
+        fill_rect(&mut portrait, 120, 82, 20, 14, bgra(YELLOW));
+        fill_rect(&mut portrait, 400, 80, 60, ROW_H, bgra([240, 90, 90]));
+        fill_rect(&mut portrait, 410, 86, 40, 20, bgra([235, 235, 235]));
+        assert!(analyze_feed_region(&portrait, CROP_W as u32, CROP_H as u32, FRAME_H).is_empty());
+    }
+
+    #[test]
+    fn stray_yellow_speck_and_shooting_error_bar_do_not_hide_own_kill() {
+        let mut img = two_rows_image(SEED_A, 80, None);
+        fill_rect(&mut img, 290, 84, 4, 14, bgra(YELLOW));
+        fill_rect(&mut img, 475, 82, 20, 30, bgra(YELLOW));
+        fill_rect(&mut img, 505, 80, 20, ROW_H, bgra([100, 171, 162]));
+        let rows = analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].x, rows[0].y), (98, 80));
+    }
+
+    #[test]
+    fn teal_and_red_scenery_touching_own_kill_band_does_not_drop_it() {
+        let clean = two_rows_image(SEED_A, 80, None);
+        let clean_rows = analyze_feed_region(&clean, CROP_W as u32, CROP_H as u32, FRAME_H);
+        let mut noisy = clean.clone();
+        fill_rect(&mut noisy, 140, 114, 30, 10, bgra([100, 171, 162]));
+        fill_rect(&mut noisy, 420, 114, 24, 10, bgra([240, 90, 90]));
+        let rows = analyze_feed_region(&noisy, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows, clean_rows);
+    }
+
+    #[test]
+    fn row_survives_menu_occlusion_within_lifetime_and_expires_after() {
         let img = two_rows_image(SEED_A, 80, None);
         let mut blank = vec![0_u8; CROP_W * CROP_H * 4];
         fill_rect(&mut blank, 0, 0, CROP_W, CROP_H, bgra([18, 18, 22]));
@@ -1151,8 +1449,11 @@ mod tests {
             (&img, 0.0),
             (&img, 0.2),
             (&blank, 0.4),
-            (&img, 2.5),
-            (&img, 2.7),
+            (&img, 2.6),
+            (&img, 2.8),
+            (&blank, 3.0),
+            (&img, 5.7),
+            (&img, 5.9),
         ] {
             kills.extend(tracker.process_feed_crop(
                 img,
@@ -1163,7 +1464,74 @@ mod tests {
             ));
         }
         assert_eq!(kills.len(), 2);
-        assert!((kills[1].first_seen_secs - 2.5).abs() < 1e-9);
+        assert!((kills[0].first_seen_secs - 0.0).abs() < 1e-9);
+        assert!((kills[1].first_seen_secs - 5.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thin_highlight_with_an_outline_is_an_own_kill() {
+        let mut img = two_rows_image(SEED_A, 80, None);
+        fill_rect(&mut img, 100, 80, 22, ROW_H, bgra([60, 90, 200]));
+        fill_rect(&mut img, 100, 80, 3, ROW_H, bgra(YELLOW));
+        fill_rect(&mut img, 100, 80, 200, 1, bgra(YELLOW));
+        fill_rect(&mut img, 100, 80 + ROW_H - 1, 200, 1, bgra(YELLOW));
+        let rows = analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].x, rows[0].y), (98, 80));
+    }
+
+    #[test]
+    fn outline_above_the_teal_part_does_not_hide_the_row() {
+        let mut img = two_rows_image(SEED_A, 80, None);
+        fill_rect(&mut img, 100, 80, ROW_W, 2, bgra(YELLOW));
+        let rows = analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn grainy_yellow_wall_behind_a_teammate_kill_is_not_counted() {
+        let mut img = vec![0_u8; CROP_W * CROP_H * 4];
+        fill_rect(&mut img, 0, 0, CROP_W, CROP_H, bgra([228, 233, 120]));
+        for y in 0..CROP_H {
+            for x in 0..CROP_W {
+                let mixed = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+                if (mixed.wrapping_mul(1_274_126_177) >> 16).is_multiple_of(3) {
+                    fill_rect(&mut img, x, y, 1, 1, bgra([170, 172, 110]));
+                }
+            }
+        }
+        fill_rect(&mut img, 125, 80, ROW_W - 25, ROW_H, bgra([100, 171, 162]));
+        fill_rect(&mut img, 400, 80, 60, ROW_H, bgra([240, 90, 90]));
+        fill_rect(&mut img, 410, 86, 40, 20, bgra([235, 235, 235]));
+        assert!(analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H).is_empty());
+    }
+
+    #[test]
+    fn row_outliving_its_lifetime_after_a_gap_is_a_new_kill() {
+        let times = |spans: &[(f64, f64, u32)]| {
+            let mut tracker = ValorantKillTracker::new(2);
+            let mut kills = Vec::new();
+            for t in (0..60).map(|i| f64::from(i) / 5.0) {
+                let rows: Vec<OwnKillRow> = spans
+                    .iter()
+                    .filter(|&&(from, to, _)| (from..=to).contains(&t))
+                    .map(|&(_, _, y)| OwnKillRow { bits: 0xC010_061E_067E_0038, x: 130, y })
+                    .collect();
+                kills.extend(tracker.process_rows(&rows, t));
+            }
+            kills.iter().map(|k| k.first_seen_secs).collect::<Vec<_>>()
+        };
+        assert_eq!(times(&[(0.0, 2.0, 120), (4.4, 4.8, 42)]), [0.0]);
+        assert_eq!(times(&[(0.0, 1.4, 120), (4.6, 9.4, 42)]), [0.0, 4.6]);
+    }
+
+    #[test]
+    fn dim_own_kill_highlight_still_counts() {
+        let mut img = two_rows_image(SEED_A, 80, None);
+        fill_rect(&mut img, 100, 80, 22, ROW_H, bgra([195, 200, 120]));
+        let rows = analyze_feed_region(&img, CROP_W as u32, CROP_H as u32, FRAME_H);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].x, rows[0].y), (98, 80));
     }
 
     fn save_actions(actions: &[RoundAction]) -> Vec<(u64, f64, f64, u32, u32, SaveReason)> {

@@ -5507,4 +5507,83 @@ mod tests {
         assert_eq!(marks.0.len(), KillMarks::KEPT);
         assert_eq!(marks.within(0, i64::MAX).len(), MAX_CLIP_MARKERS);
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn saving_an_edit_drops_kill_marks_and_keeps_bookmarks_in_place() {
+        let dir = std::env::temp_dir().join(format!("rewind_test_edit_marks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        let packets: Vec<_> = (0..60_i64)
+            .map(|i| {
+                let head: &[u8] = if i % 15 == 0 {
+                    &[
+                        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x01, 0xE8, 0x80, 0, 0, 0, 1,
+                        0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0,
+                    ]
+                } else {
+                    &[0, 0, 0, 1, 0x41, 0x9A]
+                };
+                rewind::ring_buffer::EncodedPacket {
+                    track: PacketTrack::Video,
+                    pts_100ns: i * 333_333,
+                    dts_100ns: i * 333_333,
+                    duration_100ns: 333_333,
+                    is_idr_keyframe: i % 15 == 0,
+                    data: [head, &(i as u32).to_be_bytes()].concat().into(),
+                }
+            })
+            .collect();
+        rewind::remuxer::mux_packets_to_mp4(&src, &packets, 640, 360, 30, VideoCodec::H264, false).unwrap();
+
+        let mut core = DaemonCore::new();
+        core.config.clips_folder = dir.to_string_lossy().into_owned();
+        core.library = ClipLibrary::open(&dir.join("clips.db")).unwrap();
+        let id = core
+            .library
+            .register_clip(&src, &dir, "Clip", "Game", 2.0, 640, 360, 30, "H264", 100)
+            .unwrap()
+            .id;
+        let mark = |time_secs, kind| ClipMarker { time_secs, label: "mark".to_owned(), kind };
+        let before = vec![
+            mark(0.25, ClipMarkerKind::Kill),
+            mark(0.3, ClipMarkerKind::Manual),
+            mark(1.5, ClipMarkerKind::Kill),
+            mark(1.7, ClipMarkerKind::Manual),
+        ];
+        core.library.set_clip_markers(id, before.clone()).unwrap();
+        let core = Arc::new(Mutex::new(core));
+        for overwrite in [false, true] {
+            let resp = handle_ipc_request(
+                IpcRequest::TrimClip {
+                    id,
+                    start_secs: 0.0,
+                    end_secs: 2.0,
+                    vertical_9_16: false,
+                    overwrite,
+                    muted_audio_tracks: Vec::new(),
+                    cut_ranges: vec![(0.6, 0.8)],
+                    audio_mute_ranges: Vec::new(),
+                    track_volumes: Vec::new(),
+                    speed: 1.0,
+                },
+                &core,
+                &Arc::new(AtomicBool::new(false)),
+            );
+            let clips = resp.snapshot.expect("edit saved").clips;
+            assert_eq!(clips.len(), 2);
+            let of = |own: bool| clips.iter().find(|c| (c.id == id) == own).unwrap().markers.clone();
+            let edited = of(overwrite);
+            assert!(edited.iter().all(|m| m.kind == ClipMarkerKind::Manual), "overwrite={overwrite}: {edited:?}");
+            assert_eq!(edited.len(), 2, "overwrite={overwrite}: {edited:?}");
+            assert!((edited[0].time_secs - 0.3).abs() < 0.04, "{edited:?}");
+            assert!((edited[1].time_secs - 1.5).abs() < 0.04, "{edited:?}");
+            if !overwrite {
+                assert_eq!(of(true), before);
+            }
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

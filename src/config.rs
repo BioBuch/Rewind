@@ -580,8 +580,10 @@ pub struct AppConfig {
     pub mic_device: String,
     pub mic_enabled: bool,
     pub mic_volume: u32,
-    #[serde(default)]
+    #[serde(default = "default_clip_editor_enabled")]
     pub clip_editor_enabled: bool,
+    #[serde(default)]
+    pub clip_editor_v2_migrated: bool,
     #[serde(alias = "multi_track_audio")]
     pub separate_audio_tracks: bool,
     #[serde(default)]
@@ -1319,6 +1321,7 @@ impl Default for AppConfig {
             mic_enabled: true,
             mic_volume: 85,
             clip_editor_enabled: true,
+            clip_editor_v2_migrated: true,
             separate_audio_tracks: false,
             audio_tracks_v2_migrated: true,
             excluded_apps: Vec::new(),
@@ -1453,6 +1456,10 @@ fn default_voice_comms_app() -> String {
     "Discord.exe".to_owned()
 }
 
+fn default_clip_editor_enabled() -> bool {
+    true
+}
+
 fn default_voice_track_enabled() -> bool {
     true
 }
@@ -1477,6 +1484,10 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if !cfg.audio_tracks_v2_migrated {
         cfg.separate_audio_tracks = false;
         cfg.audio_tracks_v2_migrated = true;
+    }
+    if !cfg.clip_editor_v2_migrated {
+        cfg.clip_editor_enabled = true;
+        cfg.clip_editor_v2_migrated = true;
     }
     if cfg.discord_app_id.trim().is_empty() {
         cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
@@ -2457,5 +2468,28 @@ mod tests {
         let colors = ColorAdjust { hue: -30, contrast: 12, ..ColorAdjust::default() };
         let text = toml::to_string(&AppConfig { colors, ..AppConfig::default() }).expect("write");
         assert_eq!(toml::from_str::<AppConfig>(&text).expect("read").colors, colors);
+    }
+
+    #[test]
+    fn clip_editor_defaults_on_for_upgraded_configs_and_respects_explicit_off() {
+        let legacy: AppConfig = toml::from_str("cqp_qp = 21").expect("legacy");
+        assert!(legacy.clip_editor_enabled);
+        let legacy = normalize_loaded_config(legacy);
+        assert!(legacy.clip_editor_enabled);
+        assert!(legacy.clip_editor_v2_migrated);
+
+        let upgraded: AppConfig =
+            toml::from_str("cqp_qp = 21\nclip_editor_enabled = false\n").expect("v2.0.0 file");
+        let migrated = normalize_loaded_config(upgraded);
+        assert!(migrated.clip_editor_enabled);
+        assert!(migrated.clip_editor_v2_migrated);
+
+        let explicit_off: AppConfig = toml::from_str(
+            "cqp_qp = 21\nclip_editor_enabled = false\nclip_editor_v2_migrated = true\n",
+        )
+        .expect("explicit off");
+        let kept = normalize_loaded_config(explicit_off);
+        assert!(!kept.clip_editor_enabled);
+        assert!(kept.clip_editor_v2_migrated);
     }
 }

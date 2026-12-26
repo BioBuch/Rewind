@@ -1,6 +1,6 @@
 [package]
 name = "rewind"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Lightweight Windows 11 native instant-replay capture daemon and ephemeral UI host"
@@ -35,13 +35,14 @@ required-features = ["media"]
 
 [features]
 default = ["ui", "db", "media"]
-ui = ["dep:eframe", "dep:egui"]
+ui = ["dep:eframe", "dep:egui", "dep:wgpu"]
 db = ["dep:rusqlite"]
 media = []
 
 [dependencies]
-eframe = { version = "0.29", optional = true }
+eframe = { version = "0.29", features = ["wgpu"], optional = true }
 egui = { version = "0.29", optional = true }
+wgpu = { version = "22", default-features = false, features = ["dx12"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

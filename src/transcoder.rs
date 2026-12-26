@@ -22,7 +22,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
     MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_MEDIASOURCE,
     MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
@@ -1423,7 +1424,10 @@ fn transcode_pass(
                     )
                     .map_err(|e| format!("ReadSample: {e}"))?;
 
-                if (flags & 0x10) != 0 && actual_stream == vid_idx {
+                let fmt_changed = (MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
+                    | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0)
+                    as u32;
+                if (flags & fmt_changed) != 0 && actual_stream == vid_idx {
                     if let Ok(mt) = reader.GetCurrentMediaType(vid_idx) {
                         if let Ok(sub) = mt.GetGUID(&MF_MT_SUBTYPE) {
                             active_subtype = sub;
@@ -2181,5 +2185,150 @@ mod tests {
         assert_eq!(MAX_ENCODE_DURATION_SECS, 600.0);
         assert!(preset_for_kind(ExportPresetKind::Discord, 10).requires_encode());
         assert!(!preset_for_kind(ExportPresetKind::OriginalQuality, 10).requires_encode());
+    }
+
+    #[test]
+    fn non_16_aligned_h264_transcode_preserves_vertical_bars() {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        };
+        let base = std::env::temp_dir().join(format!("rewind_stride_t_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("src_1366x768.mp4");
+        let dst = base.join("dst_1366x768.mp4");
+        let (w, h) = (1366_u32, 768_u32);
+        let ok = unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+            let mut attrs: Option<IMFAttributes> = None;
+            let _ = MFCreateAttributes(&mut attrs, 1);
+            let attrs = attrs.unwrap();
+            let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+            let wide = to_wide_null(&src.to_string_lossy());
+            let res = MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs).map(|writer| {
+                let out_mt = MFCreateMediaType().unwrap();
+                let _ = out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+                let _ = out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
+                let _ = out_mt.SetUINT32(&MF_MT_AVG_BITRATE, 4_000_000);
+                let _ = out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
+                let _ = out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h));
+                let _ = out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(30, 1));
+                let _ = out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
+                let stream = writer.AddStream(&out_mt).unwrap();
+                let in_mt = MFCreateMediaType().unwrap();
+                let _ = in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+                let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+                let _ = in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
+                let _ = in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h));
+                let _ = in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(30, 1));
+                let _ = in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
+                let _ = in_mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, w);
+                writer.SetInputMediaType(stream, &in_mt, None).unwrap();
+                writer.BeginWriting().unwrap();
+                let nbytes = (w as usize) * (h as usize) * 3 / 2;
+                let mut nv12 = vec![128_u8; nbytes];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        nv12[y * w as usize + x] = if (x * 4 / w as usize).is_multiple_of(2) { 220 } else { 30 };
+                    }
+                }
+                let dur = 10_000_000_i64 / 30;
+                for i in 0..8_i64 {
+                    let buf = MFCreateMemoryBuffer(nbytes as u32).unwrap();
+                    let mut p = std::ptr::null_mut();
+                    buf.Lock(&mut p, None, None).unwrap();
+                    std::ptr::copy_nonoverlapping(nv12.as_ptr(), p, nbytes);
+                    let _ = buf.Unlock();
+                    let _ = buf.SetCurrentLength(nbytes as u32);
+                    let sample = MFCreateSample().unwrap();
+                    let _ = sample.AddBuffer(&buf);
+                    let _ = sample.SetSampleTime(i * dur);
+                    let _ = sample.SetSampleDuration(dur);
+                    writer.WriteSample(stream, &sample).unwrap();
+                }
+                writer.Finalize().is_ok()
+            });
+            if mf_ok {
+                let _ = MFShutdown();
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+            res.unwrap_or(false)
+        };
+        assert!(ok, "failed to create 1366x768 source");
+
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = AtomicBool::new(false);
+        let preset = preset_for_kind(ExportPresetKind::H264Compatibility, 20);
+        let (out_path, _) = encode_for_preset_with_mix(
+            &src,
+            &dst,
+            preset,
+            None,
+            0.3,
+            &progress,
+            &cancel,
+            ExportEdits::default(),
+        )
+        .expect("transcode 1366x768");
+
+        let delta = unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+            let wide = to_wide_null(&out_path.to_string_lossy());
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).unwrap();
+            let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            reader.SetStreamSelection(stream, true).unwrap();
+            let mt = MFCreateMediaType().unwrap();
+            let _ = mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+            let _ = mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+            reader.SetCurrentMediaType(stream, None, &mt).unwrap();
+            let mut cur = reader.GetCurrentMediaType(stream).unwrap();
+            let mut flags = 0_u32;
+            let mut sample = None;
+            reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).unwrap();
+            let chg = (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0
+                | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0) as u32;
+            if (flags & chg) != 0 {
+                cur = reader.GetCurrentMediaType(stream).unwrap();
+            }
+            let (cw, ch) = unpack_u32_pair(cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap());
+            let stride = (cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(cw) as i32)
+                .unsigned_abs()
+                .max(cw) as usize;
+            let (vw, vh, cx, cy) = read_display_aperture(&cur).unwrap_or((cw, ch, 0, 0));
+            let s = sample.unwrap();
+            let buf = s.ConvertToContiguousBuffer().unwrap();
+            let (mut ptr, mut len) = (std::ptr::null_mut(), 0_u32);
+            buf.Lock(&mut ptr, None, Some(&mut len)).unwrap();
+            let raw = std::slice::from_raw_parts(ptr, len as usize);
+            let mut sum = 0_u64;
+            let mut rows = 0_u64;
+            for y in (vh as usize / 8)..(vh as usize * 7 / 8) {
+                let mut d = 0_u64;
+                for x in 0..vw as usize {
+                    let a = raw[(y + cy as usize) * stride + x + cx as usize];
+                    let b = raw[(y + 1 + cy as usize) * stride + x + cx as usize];
+                    d += a.abs_diff(b) as u64;
+                }
+                sum += d / vw.max(1) as u64;
+                rows += 1;
+            }
+            let _ = buf.Unlock();
+            drop(reader);
+            if mf_ok {
+                let _ = MFShutdown();
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+            sum as f64 / rows.max(1) as f64
+        };
+        let _ = fs::remove_dir_all(&base);
+        assert!(delta < 2.0, "transcoded 1366x768 frame is sheared: delta={delta:.2}");
     }
 }

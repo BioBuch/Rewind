@@ -1949,6 +1949,15 @@ pub fn restored_window_corner(
     ])
 }
 
+pub fn raise_ui_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

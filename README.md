@@ -45,15 +45,15 @@ Rewind runs on **Windows 11 (x64)** with any **NVIDIA (NVENC)**, **AMD (AMF)**, 
 | Zero-copy GPU pipeline | Captures via Windows Graphics Capture (`WGC`) and DXGI Desktop Duplication with automatic alt-tab and minimize recovery. Frames stay on the GPU (`D3D11` to `Media Foundation`) with `OPTIMAL_QUALITY` color conversion, GPU HDR-to-SDR tone mapping, `Native` resolution, live-preview recording color controls (brightness, contrast, saturation, hue), optional GPU CAS sharpening (including at `Native` resolution, `Off` / `Light` / `Medium`), and `Off` / `Auto` / `On` Eco Mode. |
 | Encoders and quality | Supports `HEVC`, `AV1`, and `H.264` hardware encoding on NVENC, AMF, and QuickSync up to `4K` at `120 fps` when your encoder supports it. |
 | RAM ring buffer | Keeps `15 s` to `5 min` in RAM with an automatic budget (`48 MB` to `4 GB`, `270 MB` at the default 1080p60 HEVC 30 s setting) to avoid constant SSD writes. Optional `+5s`, `+10s`, or `+15s` post-clip reaction buffer captures reactions after you hit save. |
-| Manual recording | Start or stop continuous game and screen recording from the top bar (`Rec`), global hotkey (`F10`), or tray menu. Packets spool straight to disk so long recordings keep RAM flat. |
+| Manual recording | Start or stop continuous game and screen recording from the top bar (`Rec`), global hotkey (`F10`), or tray menu. Packets spool straight to disk so long recordings keep RAM flat, and manual game recordings stop and save automatically 8 seconds after the game closes. |
 | Hook-free game detection | Tracks active games through foreground window titles, classes, and process names (`SetWinEventHook`) only. Includes a Running apps picker (with UWP support) for Recognized and Ignored lists, Auto-Switch to Game (clearing pre-switch Desktop buffers), and full-monitor Desktop capture with multi-monitor selection. |
 | Voice and auto clipping | Optional offline voice trigger (`"Rewind, clip that"`) with adaptive noise-floor detection, speech gain, and accent-tolerant matching. Optional Auto Clipping (Alpha) reads Valorant kills and round score from already-recorded frames (no game memory reads), plus local audio excitement spikes, Valve GSI (CS2 and Dota 2), Riot Live Client API (League of Legends), and game log watchers (Rocket League and Minecraft). |
 
 ### Editing, audio, and export
 
 - Single mixed audio track (`Rewind Mix`) by default from WASAPI system loopback and microphone, plus opt-in separate stems (`Game Audio`, `Voice`, `Music`, `Microphone`) in Settings -> Audio, independent volume sliders, and global mic-mute (`Ctrl+M`).
-- Built-in 120 fps GPU video player using multi-threaded NV12 decoding and an OpenGL YUV-to-RGB shader (with `WGL_NV_DX_interop2` on same-adapter AMD), display-paced VSync, an Up Next clip strip under the video, a fixed Details sidebar, click-to-rename titles, `0.5x` to `2x` clip speed (keeping normal voice pitch during playback, save, copy, and export), timeline hover previews, Keep Original or Stretch 16:9 toggle, and progressive filmstrip thumbnails.
-- Playhead-snapping lossless IDR-keyframe MP4/MKV trim that runs in the background while instant replay keeps recording, plus an opt-in Clip Editor (Settings -> Clipping & Storage) with aligned video and multi-track audio waveforms to split, cut, or mute segments.
+- Built-in 120 fps GPU video player rendering on DirectX 12 (`wgpu`) with automatic OpenGL fallback (and CPU NV12 fallback if shaders fail), direct multi-threaded H.264/HEVC decoding with automatic GPU decode fallback on slow CPUs, event-driven WASAPI audio sync, player bookmarks (`B`) and automatic kill markers, smooth skip previews while playing, an Up Next clip strip, a fixed Details sidebar, click-to-rename titles, `0.5x` to `2x` clip speed (keeping normal voice pitch during playback, save, copy, and export), timeline hover previews, Keep Original or Stretch 16:9 toggle, and progressive filmstrip thumbnails.
+- Built-in Clip Editor (enabled by default; toggleable in Settings -> Clipping & Storage) with playhead-snapping lossless IDR-keyframe MP4/MKV trim, scrubbable timeline ruler and filmstrip, and aligned multi-track audio waveforms to split, cut, or mute segments while instant replay keeps recording. Saving an edited clip keeps manual bookmarks aligned and clears automatic kill markers.
 - One-click split export button that remembers your last preset: Discord `< 20 MB`, Custom Size Cap (`5` to `500 MB`), H.264 Compatible, Original Quality (lossless remux), and `9:16` vertical export, with live resolution/FPS previews and automatic clipboard copy.
 
 ### Overlay, snipping, and library
@@ -62,7 +62,7 @@ Rewind runs on **Windows 11 (x64)** with any **NVIDIA (NVENC)**, **AMD (AMF)**, 
 - Separate on-demand snipping tool (`rewind-snip.exe`) that stays at `0 MB` RAM until you press `Ctrl+Shift+S` (or enable `Win+Shift+S` replacement). Opens a VSync Region, Window, or Display overlay with instant lossless PNG clipboard copy and optional auto-save to `Pictures\Rewind`.
 - Split native Rust tray daemon and ephemeral `egui` interface. Closing the window shuts down the UI process completely (`0 MB` UI RAM) while the daemon stays in the tray.
 - SQLite clip library with per-game folders, auto-generated thumbnails, search, sorting, favorites, collections, bulk export/favorite/delete, an 8-second Undo Delete via the Windows Recycle Bin, and Unlimited storage by default (with an optional `50` to `500 GB` cap).
-- Three built-in themes (Rewind with translucent glass cards over your background picture, Rewind Refresh, and Medal) with 8 folding Settings pages and jump-to-setting search. Set a custom wallpaper image or looping video with blur/brightness and auto-extracted accent colors, upload custom game covers or pull official SteamGridDB covers and icons, bind layout-independent Win32 hotkeys (Add Bookmark, Toggle Instant Replay, international layouts, Numpad, media keys) with optional custom keybind sounds, switch UI language (English, Deutsch, Greek), display the running game on Discord Rich Presence (requires a free SteamGridDB API key in Settings -> Appearance), and update in one click from GitHub Releases.
+- Three built-in themes (Rewind with translucent glass cards over your background picture, Rewind Refresh, and Medal) with 8 folding Settings pages and jump-to-setting search. Set a custom wallpaper image or looping video with blur/brightness and auto-extracted accent colors, upload custom game covers or pull official SteamGridDB covers and icons, bind layout-independent Win32 hotkeys (Save Clip, Manual Recording, Toggle Instant Replay, international layouts, Numpad, media keys) with optional custom keybind sounds, switch UI language (English, Deutsch, Greek), display the running game on Discord Rich Presence (requires a free SteamGridDB API key in Settings -> Appearance), and update in one click from GitHub Releases.
 
 <p align="center">
   <img src="docs/screenshots/settings.png" alt="Rewind Settings and Info screen" width="55.5%" />
@@ -86,7 +86,7 @@ OBS Studio                     ████████████████�
 <sub>Rewind measured on AMD Ryzen 5 5600X and Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30 s ring buffer full (`77.5 MB` working set, `83.2 MB` private, `1.10%` of one core; UI = `0 MB` when closed). Competitor figures are user-reported idle and background ranges and vary with buffer settings and plugins.</sub>
 
 <details>
-<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.1)</summary>
+<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.2)</summary>
 
 <br />
 
@@ -101,7 +101,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads), `AMD Radeon RX 580X` (8135 MB VRAM
 
 - Ring buffer budget formula: `clip_mb * 3.00` (CQP) or `1.15` (CBR) + audio + `16 MB`, clamped to `48 MB` to `4 GB`, at default 1080p60 HEVC CQP 19.
 - Encoder probe (`AMD Radeon RX 580X`): `282.0 MP/s` (`HEVC` and `H.264` supported, `AV1` unsupported; 1080p120 supported; 4K120 not verified on this machine).
-- Release binaries (`v2.0.1`): `rewind.exe` `12.6 MB` (`13,235,200` B), `rewind-daemon.exe` `7.4 MB` (`7,733,248` B), `rewind-snip.exe` `1.6 MB` (`1,669,120` B), `Rewind-Setup-x64.exe` `14.3 MB` (`14,958,080` B).
+- Release binaries (`v2.0.2`): `rewind.exe` `19.0 MB` (`19,962,368` B), `rewind-daemon.exe` `7.4 MB` (`7,768,064` B), `rewind-snip.exe` `1.6 MB` (`1,671,680` B), `Rewind-Setup-x64.exe` `16.4 MB` (`17,194,496` B).
 
 </details>
 

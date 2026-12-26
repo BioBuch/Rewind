@@ -2718,6 +2718,145 @@ struct ParsedTrack {
     codec_label: String,
     handler_name: String,
     samples: Vec<MuxedSample>,
+    edit_delay: u64,
+    edit_media_time: i64,
+}
+
+pub(crate) struct Mp4Packet {
+    pub offset: u64,
+    pub size: u32,
+    pub pts: i64,
+    pub duration: i64,
+    pub is_key: bool,
+}
+
+impl Mp4Packet {
+    pub fn hidden(&self) -> bool {
+        (1..1_000).contains(&self.duration)
+    }
+}
+
+pub(crate) struct Mp4Track {
+    pub is_video: bool,
+    pub fourcc: [u8; 4],
+    pub width: u32,
+    pub height: u32,
+    pub config: Vec<u8>,
+    pub nal_len: usize,
+    pub edit_start: f64,
+    pub packets: Vec<Mp4Packet>,
+}
+
+pub(crate) fn read_mp4_tracks(path: &Path) -> Result<Vec<Mp4Track>, String> {
+    let mut file = File::open(path).map_err(|e| format!("open mp4: {e}"))?;
+    let len = file.metadata().map_err(|e| format!("stat mp4: {e}"))?.len();
+    mp4_tracks_from_moov(&read_moov_bytes(&mut file, len)?, len)
+}
+
+fn mp4_tracks_from_moov(moov: &[u8], file_len: u64) -> Result<Vec<Mp4Track>, String> {
+    let (movie_scale, _, tracks) = parse_moov_bytes(moov)?;
+    Ok(tracks
+        .into_iter()
+        .map(|t| {
+            let scale = t.timescale as f64;
+            let ticks = |n: i64| (n as f64 * 10_000_000.0 / scale).round() as i64;
+            let entries = iter_boxes(t.stsd_box.get(16..).unwrap_or(&[]));
+            let (fourcc, entry) = entries.first().copied().unwrap_or_default();
+            let extras = iter_boxes(entry.get(if t.is_video { 78 } else { 28 }..).unwrap_or(&[]));
+            let extra = |tag: &[u8; 4]| extras.iter().find(|(t, _)| t == tag).map(|(_, b)| *b);
+            let (config, nal_len) = if let Some(b) = extra(b"hvcC") {
+                hvcc_parameter_sets(b)
+            } else if let Some(b) = extra(b"avcC") {
+                avcc_parameter_sets(b)
+            } else {
+                (extra(b"esds").and_then(esds_audio_config).unwrap_or_default(), 0)
+            };
+            let mut dts = 0_i64;
+            let packets = t
+                .samples
+                .iter()
+                .map(|s| {
+                    let pts = ticks(dts.saturating_add(s.cts_offset as i64));
+                    dts = dts.saturating_add(s.duration_ticks as i64);
+                    let inside = s.offset.checked_add(s.size as u64).is_some_and(|end| end <= file_len);
+                    let (offset, size) = if inside { (s.offset, s.size) } else { (file_len, 1) };
+                    Mp4Packet {
+                        offset,
+                        size,
+                        pts,
+                        duration: ticks(s.duration_ticks as i64),
+                        is_key: s.is_sync,
+                    }
+                })
+                .collect();
+            Mp4Track {
+                is_video: t.is_video,
+                fourcc,
+                width: t.width,
+                height: t.height,
+                config,
+                nal_len,
+                edit_start: t.edit_media_time as f64 / scale - t.edit_delay as f64 / movie_scale as f64,
+                packets,
+            }
+        })
+        .collect())
+}
+
+fn push_annex_b_sets(b: &[u8], off: &mut usize, count: usize, out: &mut Vec<u8>) {
+    for _ in 0..count {
+        let len = be_u16(b, *off) as usize;
+        let Some(set) = b.get(*off + 2..*off + 2 + len) else {
+            return;
+        };
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(set);
+        *off += 2 + len;
+    }
+}
+
+fn hvcc_parameter_sets(b: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut off = 23;
+    for _ in 0..b.get(22).copied().unwrap_or(0) {
+        let count = be_u16(b, off + 1) as usize;
+        off += 3;
+        push_annex_b_sets(b, &mut off, count, &mut out);
+    }
+    (out, (b.get(21).copied().unwrap_or(3) & 3) as usize + 1)
+}
+
+fn avcc_parameter_sets(b: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut off = 6;
+    push_annex_b_sets(b, &mut off, (b.get(5).copied().unwrap_or(0) & 31) as usize, &mut out);
+    let count = b.get(off).copied().unwrap_or(0) as usize;
+    off += 1;
+    push_annex_b_sets(b, &mut off, count, &mut out);
+    (out, (b.get(4).copied().unwrap_or(3) & 3) as usize + 1)
+}
+
+fn esds_audio_config(b: &[u8]) -> Option<Vec<u8>> {
+    let mut off = 4;
+    loop {
+        let tag = *b.get(off)?;
+        off += 1;
+        let mut len = 0_usize;
+        loop {
+            let v = *b.get(off)?;
+            off += 1;
+            len = (len << 7 | (v & 127) as usize) & 0xFF_FFFF;
+            if v & 128 == 0 {
+                break;
+            }
+        }
+        match tag {
+            3 => off += 3,
+            4 => off += 13,
+            5 => return b.get(off..off + len).map(<[u8]>::to_vec),
+            _ => off += len,
+        }
+    }
 }
 
 fn begin_mdat(f: &mut BufWriter<File>) -> Result<u64, String> {
@@ -2947,11 +3086,29 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
     let mut stsz_sizes: Vec<u32> = Vec::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
     let mut sync_set: Vec<u32> = Vec::new();
+    let mut edit_delay = 0_u64;
+    let mut edit_media_time = 0_i64;
 
     for (tag, body) in iter_boxes(trak_body) {
         if &tag == b"tkhd" && body.len() >= 84 {
             width = be_u32(body, 76) >> 16;
             height = be_u32(body, 80) >> 16;
+        } else if &tag == b"edts" {
+            for (_, b) in iter_boxes(body).into_iter().filter(|(t, _)| t == b"elst") {
+                let wide = b.first() == Some(&1);
+                for e in b.get(8..).unwrap_or(&[]).chunks_exact(if wide { 20 } else { 12 }) {
+                    let (span, start) = if wide {
+                        (be_u64(e, 0), be_u64(e, 8) as i64)
+                    } else {
+                        (be_u32(e, 0) as u64, be_u32(e, 4) as i32 as i64)
+                    };
+                    if start >= 0 {
+                        edit_media_time = start;
+                        break;
+                    }
+                    edit_delay = edit_delay.saturating_add(span);
+                }
+            }
         } else if &tag == b"mdia" {
             for (mtag, mbody) in iter_boxes(body) {
                 if &mtag == b"mdhd" && mbody.len() >= 20 {
@@ -3115,15 +3272,17 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
 
     let mut samples = Vec::with_capacity(stsz_sizes.len());
     let mut sample_idx = 0_usize;
+    let mut run = 0_usize;
     let total_chunks = chunk_offsets.len();
     for (c_idx, chunk_offset) in chunk_offsets.iter().enumerate().take(total_chunks) {
         let chunk_num = (c_idx + 1) as u32;
+        while stsc_entries.get(run + 1).is_some_and(|(first, _, _)| *first <= chunk_num) {
+            run += 1;
+        }
         let samples_in_chunk = stsc_entries
-            .iter()
-            .rev()
-            .find(|(first_chunk, _, _)| *first_chunk <= chunk_num)
-            .map(|(_, spc, _)| *spc)
-            .unwrap_or(1);
+            .get(run)
+            .filter(|(first, _, _)| *first <= chunk_num)
+            .map_or(1, |(_, count, _)| *count);
 
         let mut off = *chunk_offset;
         for _ in 0..samples_in_chunk {
@@ -3155,6 +3314,8 @@ fn parse_single_trak(trak_body: &[u8]) -> Option<ParsedTrack> {
         codec_label,
         handler_name,
         samples,
+        edit_delay,
+        edit_media_time,
     })
 }
 
@@ -3850,6 +4011,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(meta.fps, 120);
         assert!((meta.duration_secs - 1.0).abs() < 0.002, "dur={}", meta.duration_secs);
+    }
+
+    fn sample(offset: u64, size: u32, ticks: u32, cts: i32, key: bool) -> MuxedSample {
+        MuxedSample { offset, size, duration_ticks: ticks, cts_offset: cts, is_sync: key }
+    }
+
+    fn trak(edits: &[(u32, i32)], mdia: Vec<u8>) -> Vec<u8> {
+        let mut elst = vec![0, 0, 0, 0];
+        elst.extend((edits.len() as u32).to_be_bytes());
+        for (span, start) in edits {
+            elst.extend(span.to_be_bytes());
+            elst.extend(start.to_be_bytes());
+            elst.extend(65_536_u32.to_be_bytes());
+        }
+        let edts = box_bytes(*b"edts", &box_bytes(*b"elst", &elst));
+        let mut body = if edits.is_empty() { Vec::new() } else { edts };
+        body.extend(mdia);
+        box_bytes(*b"trak", &body)
+    }
+
+    fn mdia(kind: [u8; 4], name: &[u8], scale: u32, stsd: &[u8], samples: &[MuxedSample]) -> Vec<u8> {
+        let mut body = build_mdhd(scale, 0);
+        body.extend(build_hdlr(kind, name));
+        body.extend(box_bytes(*b"minf", &build_stbl(stsd, samples, true)));
+        box_bytes(*b"mdia", &body)
+    }
+
+    #[test]
+    fn packets_of_an_mp4_carry_their_real_times() {
+        let mut hvcc = build_hvcc_box(&[vec![0x40, 1]], &[vec![0x42, 1]], &[vec![0x44, 1]])[8..].to_vec();
+        hvcc[22] += 1;
+        hvcc.extend([0xA2, 0, 1, 0, 2, 0x44, 2]);
+        let mut entry = vec![0_u8; 78];
+        entry[24..28].copy_from_slice(&[0x05, 0, 0x02, 0xD0]);
+        entry.extend(box_bytes(*b"hvcC", &hvcc));
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd.extend(box_bytes(*b"hvc1", &entry));
+        let video = [
+            sample(100, 10, 1, 0, true),
+            sample(110, 20, 1500, 3000, false),
+            sample(130, 30, 1500, 0, false),
+            sample(160, 40, 1500, 1500, true),
+        ];
+        let sound = [sample(200, 5, 1024, 0, true), sample(205, 6, 1024, 0, true)];
+        let mut moov = box_bytes(*b"mvhd", &{
+            let mut b = vec![0_u8; 100];
+            b[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+            b
+        });
+        moov.extend(trak(&[(5000, 3000)], mdia(*b"vide", b"v", 90_000, &box_bytes(*b"stsd", &stsd), &video)));
+        moov.extend(trak(&[(250, -1), (5000, 1024)], mdia(*b"soun", b"Mic", 48_000, &build_aac_stsd(&[0x11, 0x90]), &sound)));
+        let tracks = mp4_tracks_from_moov(&moov, 205).unwrap();
+        let v = &tracks[0];
+        assert_eq!((v.is_video, &v.fourcc, v.width, v.height, v.nal_len), (true, b"hvc1", 1280, 720, 4));
+        assert_eq!(v.config, [&[0, 0, 0, 1, 0x40, 1][..], &[0, 0, 0, 1, 0x42, 1], &[0, 0, 0, 1, 0x44, 1], &[0, 0, 0, 1, 0x44, 2]].concat());
+        assert_eq!(v.packets.iter().map(|p| p.pts).collect::<Vec<_>>(), [0, 333_444, 166_778, 500_111]);
+        assert_eq!(v.packets.iter().map(|p| p.hidden()).collect::<Vec<_>>(), [true, false, false, false]);
+        assert_eq!(v.packets.iter().map(|p| (p.offset, p.size, p.is_key)).collect::<Vec<_>>(), [(100, 10, true), (110, 20, false), (130, 30, false), (160, 40, true)]);
+        assert!((v.edit_start - 3000.0 / 90_000.0).abs() < 1e-9);
+        let a = &tracks[1];
+        assert_eq!((a.is_video, &a.config[..]), (false, &[0x11, 0x90][..]));
+        assert!((a.edit_start - (1024.0 / 48_000.0 - 0.25)).abs() < 1e-9);
+        assert_eq!(a.packets[1].pts, 213_333);
+        assert_eq!(a.packets.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>(), [(200, 5), (205, 1)]);
+    }
+
+    #[test]
+    fn a_damaged_mp4_header_never_panics() {
+        let mut moov = trak(&[(9, 9)], mdia(*b"soun", b"Mic", 48_000, &build_aac_stsd(&[0x11, 0x90]), &[sample(1, 2, 3, 4, true)]));
+        moov.extend(trak(&[], mdia(*b"vide", b"v", 1, &box_bytes(*b"stsd", &{
+            let mut entry = vec![0_u8; 78];
+            entry.extend(build_hvcc_box(&[vec![0x40, 1]], &[vec![0x42, 1]], &[vec![0x44, 1]]));
+            let mut b = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            b.extend(box_bytes(*b"hvc1", &entry));
+            b
+        }), &[sample(1, 2, 3, 4, true)])));
+        for at in 0..moov.len() {
+            let mut bad = moov.clone();
+            for v in [0, 1, 0x7F, 0xFF] {
+                bad[at] = v;
+                let _ = mp4_tracks_from_moov(&bad, 9);
+            }
+            let _ = mp4_tracks_from_moov(&moov[..at], 9);
+        }
     }
 
     fn unhex(s: &str) -> Vec<u8> {

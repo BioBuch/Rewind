@@ -1,10 +1,8 @@
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,14 +38,16 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
     IMFSourceReader, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
-    MFCreateMediaType, MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MFVideoArea,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MFVideoArea,
     MFVideoFormat_NV12, MFVideoFormat_RGB32, MFSTARTUP_NOSOCKET,
     MF_LOW_LATENCY, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
     MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_YUV_MATRIX, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_MT_YUV_MATRIX, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
+    MF_E_TOPO_CODEC_NOT_FOUND, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
@@ -58,6 +58,9 @@ const MF_MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa0
 const MF_MEDIATYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
 const MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: GUID =
     GUID::from_u128(0xa634a91c_822b_41b9_a494_4de4643612b0);
+const MF_READER_MEDIA_TYPE_CHANGED: u32 =
+    (MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0 | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0)
+        as u32;
 
 #[repr(C)]
 struct RawI64PropVariant {
@@ -72,6 +75,12 @@ struct RawI64PropVariant {
 pub(crate) fn is_hidden_frame(sample: &IMFSample) -> bool {
     unsafe { sample.GetSampleDuration() }.is_ok_and(|d| (1..1_000).contains(&d))
 }
+
+mod engine;
+mod sound;
+mod video;
+
+pub use engine::{PlayState, PlayerStatus, SeekId, SeekKind, Shown, VideoDecoder};
 
 fn unpack_u32_pair(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
@@ -149,7 +158,7 @@ pub struct Nv12Frame {
     pub seq: u64,
 }
 
-enum BlitResult {
+pub enum VideoFrame {
     Image(ColorImage),
     ZeroCopy(ZeroCopyFrame),
     Nv12(Nv12Frame),
@@ -539,7 +548,7 @@ impl DxvaVideoBlitter {
         pool: &FrameBufferPool,
         zero_copy: bool,
         flush_sync: bool,
-    ) -> Option<(f32, BlitResult)> {
+    ) -> Option<(f32, VideoFrame)> {
         let buf = sample.GetBufferByIndex(0).ok()?;
         let dxgi_buf: IMFDXGIBuffer = buf.cast().ok()?;
         let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -686,7 +695,7 @@ impl DxvaVideoBlitter {
                 _keep_dev: self.device_keep.clone(),
                 _keep_ring: rt_ring_keep,
             };
-            return Some((pts, BlitResult::ZeroCopy(zc)));
+            return Some((pts, VideoFrame::ZeroCopy(zc)));
         }
 
         self.context.CopyResource(&staging_cur, &rt_tex);
@@ -718,7 +727,7 @@ impl DxvaVideoBlitter {
         out_w: u32,
         out_h: u32,
         pool: &FrameBufferPool,
-    ) -> Option<(f32, BlitResult)> {
+    ) -> Option<(f32, VideoFrame)> {
         let p = self.pipeline.as_mut()?;
         if !p.staging_primed {
             return None;
@@ -738,7 +747,7 @@ impl DxvaVideoBlitter {
         out_h: u32,
         is_bgra: bool,
         pool: &FrameBufferPool,
-    ) -> Option<BlitResult> {
+    ) -> Option<VideoFrame> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         self.context
             .Map(map_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -766,7 +775,7 @@ impl DxvaVideoBlitter {
                 }
             }
             self.context.Unmap(map_tex, 0);
-            Some(BlitResult::Image(ColorImage {
+            Some(VideoFrame::Image(ColorImage {
                 size: [wu, hu],
                 pixels,
             }))
@@ -816,51 +825,223 @@ unsafe fn read_native_dims(reader: &IMFSourceReader, stream_idx: u32) -> Option<
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FrameLayout {
+    width: u32,
+    height: u32,
+    stride: u32,
+    coded_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    yuv_matrix_bit: u32,
+    nominal_range: u32,
+}
+
+impl FrameLayout {
+    fn nv12_shape(&self, len: usize) -> Option<(u32, u32, usize)> {
+        if self.width == 0 || self.height == 0 || self.width > 16384 || self.height > 16384 {
+            return None;
+        }
+        let stride = self.stride.max(self.width.checked_add(self.crop_x)?) as usize;
+        let visible = self.height.checked_add(self.crop_y)? as usize;
+        let coded_height = if self.coded_height as usize > visible {
+            self.coded_height as usize
+        } else {
+            (len * 2 / (3 * stride)).max(visible)
+        };
+        let need = stride.checked_mul(coded_height)?.checked_mul(3)? / 2;
+        (len >= need).then_some((stride as u32, coded_height as u32, need))
+    }
+}
+
+unsafe fn read_layout(mt: &IMFMediaType, container_dims: Option<(u32, u32)>) -> FrameLayout {
+    let (coded_w, coded_h) =
+        unpack_u32_pair(mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or((1280 << 32) | 720));
+    let fits = |n: u32, coded: u32| if n > 0 && n <= coded { n } else { coded }.max(2);
+    let (crop_x, crop_y, width, height) = match (read_display_crop_from_mt(mt), container_dims) {
+        (Some((x, y, w, h)), _) => (x, y, w.min(coded_w).max(2), h.min(coded_h).max(2)),
+        (None, Some((w, h))) => (0, 0, fits(w, coded_w), fits(h, coded_h)),
+        (None, None) => (0, 0, coded_w.max(2), coded_h.max(2)),
+    };
+    let stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(coded_w) as i32;
+    FrameLayout {
+        width,
+        height,
+        stride: stride.unsigned_abs().max(coded_w).max(width),
+        coded_height: coded_h.max(2),
+        crop_x,
+        crop_y,
+        yuv_matrix_bit: if mt.GetUINT32(&MF_MT_YUV_MATRIX) == Ok(2) { 0 } else { 1 },
+        nominal_range: if mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) == Ok(1) { 2 } else { 1 },
+    }
+}
+
+#[derive(Default)]
+struct Nv12Pool(Vec<Arc<Vec<u8>>>);
+
+impl Nv12Pool {
+    fn copy(&mut self, bytes: &[u8]) -> Arc<Vec<u8>> {
+        self.0.retain(|b| Arc::strong_count(b) > 1 || b.len() == bytes.len());
+        let free = self.0.iter().position(|b| Arc::strong_count(b) == 1);
+        let mut buf = free.map(|i| self.0.swap_remove(i)).unwrap_or_default();
+        match Arc::get_mut(&mut buf) {
+            Some(b) if b.len() == bytes.len() => b.copy_from_slice(bytes),
+            _ => buf = Arc::new(bytes.to_vec()),
+        }
+        self.0.push(buf.clone());
+        buf
+    }
+}
+
+fn nv12_frame(raw: &[u8], layout: &FrameLayout, pool: &mut Nv12Pool) -> Option<Nv12Frame> {
+    let (stride, coded_height, need) = layout.nv12_shape(raw.len())?;
+    Some(Nv12Frame {
+        width: layout.width,
+        height: layout.height,
+        stride,
+        coded_height,
+        crop_x: layout.crop_x,
+        crop_y: layout.crop_y,
+        yuv_matrix_bit: layout.yuv_matrix_bit,
+        nominal_range: layout.nominal_range,
+        data: pool.copy(&raw[..need]),
+        seq: 0,
+    })
+}
+
+fn append_sample_bytes(sample: &IMFSample, take: impl FnOnce(&[u8])) {
+    unsafe {
+        let Ok(buf) = sample.ConvertToContiguousBuffer() else {
+            return;
+        };
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0);
+        if buf.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
+            if !ptr.is_null() {
+                take(std::slice::from_raw_parts(ptr, len as usize));
+            }
+            let _ = buf.Unlock();
+        }
+    }
+}
+
+fn new_sample(bytes: &[u8], time_100ns: i64) -> windows::core::Result<IMFSample> {
+    unsafe {
+        let buf = MFCreateMemoryBuffer(bytes.len() as u32)?;
+        let mut ptr = std::ptr::null_mut();
+        buf.Lock(&mut ptr, None, None)?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        buf.Unlock()?;
+        buf.SetCurrentLength(bytes.len() as u32)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buf)?;
+        sample.SetSampleTime(time_100ns)?;
+        Ok(sample)
+    }
+}
+
+fn seek_reader(reader: &IMFSourceReader, time_100ns: i64) {
+    let pv = RawI64PropVariant { vt: 20, w1: 0, w2: 0, w3: 0, val: time_100ns, _pad: 0 };
+    unsafe {
+        let _ = reader.SetCurrentPosition(
+            &GUID::zeroed(),
+            &pv as *const _ as *const windows::core::PROPVARIANT,
+        );
+    }
+}
+
+struct MediaSession {
+    com_ok: bool,
+    mf_ok: bool,
+}
+
+impl MediaSession {
+    fn start() -> Self {
+        unsafe {
+            Self {
+                com_ok: CoInitializeEx(None, COINIT_MULTITHREADED).is_ok(),
+                mf_ok: MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok(),
+            }
+        }
+    }
+}
+
+impl Drop for MediaSession {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mf_ok {
+                let _ = MFShutdown();
+            }
+            if self.com_ok {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+static SEEKS_RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+struct SeekGate;
+
+impl SeekGate {
+    fn close() -> Self {
+        *SEEKS_RUNNING.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Self
+    }
+}
+
+impl Drop for SeekGate {
+    fn drop(&mut self) {
+        *SEEKS_RUNNING.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        SEEKS_RUNNING.1.notify_all();
+    }
+}
+
+fn wait_for_seeks(cancel: &AtomicBool) {
+    let mut running = SEEKS_RUNNING.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *running > 0 && !cancel.load(Ordering::Acquire) {
+        let waited = SEEKS_RUNNING.1.wait_timeout(running, Duration::from_millis(100));
+        running = waited.unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
 struct HwVideoReader {
     reader: ManuallyDrop<IMFSourceReader>,
     blitter: Option<DxvaVideoBlitter>,
     container_dims: Option<(u32, u32)>,
-    width: u32,
-    height: u32,
-    coded_height: u32,
-    crop_x: u32,
-    crop_y: u32,
-    stride: u32,
+    layout: FrameLayout,
     fps_num: u32,
-    yuv_matrix_bit: u32,
-    nominal_range: u32,
     is_nv12: bool,
     emit_nv12: bool,
-    nv12_seq: u64,
+    nv12_pool: Nv12Pool,
     com_ok: bool,
     target_dims: Option<(u32, u32)>,
     zero_copy: bool,
-    last_read: Option<Instant>,
 }
 
 enum ReadFrameResult {
-    Frame(f32, BlitResult),
+    Frame(f32, VideoFrame),
     Eof,
     TimedOut,
     Error,
 }
 
+fn reader_codec(reader: &IMFSourceReader) -> String {
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let subtype = unsafe { reader.GetNativeMediaType(stream, 0).and_then(|t| t.GetGUID(&MF_MT_SUBTYPE)) };
+    let fourcc = subtype.map_or([0; 4], |s| s.data1.to_le_bytes());
+    fourcc.iter().filter(|b| b.is_ascii_alphanumeric()).map(|b| b.to_ascii_lowercase() as char).collect()
+}
+
+fn no_decoder_text(codec: &str) -> String {
+    if codec.starts_with("hevc") || codec.starts_with("hvc") {
+        "Windows has no HEVC decoder. Install \"HEVC Video Extensions\" from the Microsoft Store.".to_owned()
+    } else {
+        "Windows has no decoder for this format.".to_owned()
+    }
+}
+
 impl HwVideoReader {
     fn open(path: &Path, initial_zero_copy: bool) -> Result<Self, String> {
-        Self::open_tuned(path, initial_zero_copy, false)
-    }
-
-    fn open_software(path: &Path, low_latency: bool) -> Option<Self> {
-        Self::open_tuned(path, false, low_latency)
-            .ok()
-            .filter(|r| r.blitter.is_none())
-    }
-
-    fn open_tuned(
-        path: &Path,
-        initial_zero_copy: bool,
-        low_latency: bool,
-    ) -> Result<Self, String> {
         if !path.exists() {
             return Err("Video file does not exist".to_owned());
         }
@@ -882,9 +1063,6 @@ impl HwVideoReader {
                     MFCreateAttributes(&mut attrs, 2).ok()?;
                     let attrs = attrs?;
                     let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0);
-                    if low_latency {
-                        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-                    }
 
                     let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs).ok()?;
                     let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
@@ -900,22 +1078,14 @@ impl HwVideoReader {
                         reader: ManuallyDrop::new(reader),
                         blitter: None,
                         container_dims,
-                        width: 1280,
-                        height: 720,
-                        coded_height: 720,
-                        crop_x: 0,
-                        crop_y: 0,
-                        stride: 1280,
+                        layout: FrameLayout::default(),
                         fps_num: 60,
-                        yuv_matrix_bit: 1,
-                        nominal_range: 1,
                         is_nv12: true,
                         emit_nv12: true,
-                        nv12_seq: 0,
+                    nv12_pool: Nv12Pool::default(),
                         com_ok,
                         target_dims: None,
                         zero_copy: false,
-                        last_read: None,
                     };
                     me.refresh_media_type();
                     Some(me)
@@ -951,22 +1121,14 @@ impl HwVideoReader {
                     reader: ManuallyDrop::new(reader),
                     blitter: Some(blitter),
                     container_dims,
-                    width: 1280,
-                    height: 720,
-                    coded_height: 720,
-                    crop_x: 0,
-                    crop_y: 0,
-                    stride: 1280,
+                    layout: FrameLayout::default(),
                     fps_num: 60,
-                    yuv_matrix_bit: 1,
-                    nominal_range: 1,
                     is_nv12: true,
                     emit_nv12: false,
-                    nv12_seq: 0,
+                    nv12_pool: Nv12Pool::default(),
                     com_ok,
                     target_dims: None,
                     zero_copy: initial_zero_copy,
-                    last_read: None,
                 };
                 me.refresh_media_type();
                 Some(me)
@@ -1021,27 +1183,22 @@ impl HwVideoReader {
                         .map_err(|e| e.to_string())?;
                     reader2
                         .SetCurrentMediaType(stream_idx, None, &rgb_mt)
-                        .map_err(|e| format!("SetCurrentMediaType RGB32: {e}"))?;
+                        .map_err(|e| match e.code() {
+                            MF_E_TOPO_CODEC_NOT_FOUND => no_decoder_text(&reader_codec(&reader2)),
+                            _ => format!("SetCurrentMediaType RGB32: {e}"),
+                        })?;
                     let mut me = Self {
                         reader: ManuallyDrop::new(reader2),
                         blitter: None,
                         container_dims,
-                        width: 1280,
-                        height: 720,
-                        coded_height: 720,
-                        crop_x: 0,
-                        crop_y: 0,
-                        stride: 1280,
+                        layout: FrameLayout::default(),
                         fps_num: 60,
-                        yuv_matrix_bit: 1,
-                        nominal_range: 1,
                         is_nv12: false,
                         emit_nv12: false,
-                        nv12_seq: 0,
+                    nv12_pool: Nv12Pool::default(),
                         com_ok,
                         target_dims: None,
                         zero_copy: false,
-                        last_read: None,
                     };
                     me.refresh_media_type();
                     return Ok(me);
@@ -1050,22 +1207,14 @@ impl HwVideoReader {
                     reader: ManuallyDrop::new(reader),
                     blitter: None,
                     container_dims,
-                    width: 1280,
-                    height: 720,
-                    coded_height: 720,
-                    crop_x: 0,
-                    crop_y: 0,
-                    stride: 1280,
+                    layout: FrameLayout::default(),
                     fps_num: 60,
-                    yuv_matrix_bit: 1,
-                    nominal_range: 1,
                     is_nv12: true,
                     emit_nv12: true,
-                    nv12_seq: 0,
+                    nv12_pool: Nv12Pool::default(),
                     com_ok,
                     target_dims: None,
                     zero_copy: false,
-                    last_read: None,
                 };
                 me.refresh_media_type();
                 Ok(me)
@@ -1081,34 +1230,14 @@ impl HwVideoReader {
         }
     }
 
+    fn codec(&self) -> String {
+        reader_codec(&self.reader)
+    }
+
     unsafe fn refresh_media_type(&mut self) {
         let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         if let Ok(cur_mt) = self.reader.GetCurrentMediaType(stream_idx) {
-            let packed = cur_mt
-                .GetUINT64(&MF_MT_FRAME_SIZE)
-                .unwrap_or(((1280_u64) << 32) | 720);
-            let (coded_w, coded_h) = unpack_u32_pair(packed);
-            self.coded_height = coded_h.max(2);
-            if let Some((cx, cy, aw, ah)) = read_display_crop_from_mt(&cur_mt) {
-                self.crop_x = cx;
-                self.crop_y = cy;
-                self.width = aw.min(coded_w).max(2);
-                self.height = ah.min(coded_h).max(2);
-            } else if let Some((cw, ch)) = self.container_dims {
-                self.crop_x = 0;
-                self.crop_y = 0;
-                self.width = if cw > 0 && cw <= coded_w { cw } else { coded_w }.max(2);
-                self.height = if ch > 0 && ch <= coded_h { ch } else { coded_h }.max(2);
-            } else {
-                self.crop_x = 0;
-                self.crop_y = 0;
-                self.width = coded_w.max(2);
-                self.height = coded_h.max(2);
-            }
-            let raw_stride = cur_mt
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .unwrap_or(coded_w.max(self.width)) as i32;
-            self.stride = raw_stride.unsigned_abs().max(coded_w).max(self.width).max(2);
+            self.layout = read_layout(&cur_mt, self.container_dims);
             let fps_packed = cur_mt
                 .GetUINT64(&MF_MT_FRAME_RATE)
                 .unwrap_or(((60_u64) << 32) | 1);
@@ -1116,40 +1245,32 @@ impl HwVideoReader {
             if num > 0 && den > 0 {
                 self.fps_num = (num / den).clamp(15, 1000);
             }
-            self.yuv_matrix_bit = match cur_mt.GetUINT32(&MF_MT_YUV_MATRIX) {
-                Ok(2) => 0,
-                _ => 1,
-            };
-            self.nominal_range = match cur_mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
-                Ok(1) => 2,
-                _ => 1,
-            };
         }
     }
 
     fn set_target_dims(&mut self, w: u32, h: u32) {
-        if w >= 64 && h >= 64 && self.width > 0 && self.height > 0 {
-            let cw = w.min(self.width).max(64) & !1;
-            let ch = h.min(self.height).max(64) & !1;
+        if w >= 64 && h >= 64 && self.layout.width > 0 && self.layout.height > 0 {
+            let cw = w.min(self.layout.width).max(64) & !1;
+            let ch = h.min(self.layout.height).max(64) & !1;
             self.target_dims = Some((cw, ch));
         }
     }
 
     fn effective_out_dims(&self) -> (u32, u32) {
         if self.zero_copy {
-            return (self.width, self.height);
+            return (self.layout.width, self.layout.height);
         }
         if let Some((tw, th)) = self.target_dims {
-            if tw > 0 && th > 0 && self.width > 0 && self.height > 0 {
-                let scale = (tw as f64 / self.width as f64)
-                    .min(th as f64 / self.height as f64)
+            if tw > 0 && th > 0 && self.layout.width > 0 && self.layout.height > 0 {
+                let scale = (tw as f64 / self.layout.width as f64)
+                    .min(th as f64 / self.layout.height as f64)
                     .min(1.0);
-                let ow = (((self.width as f64 * scale).round() as u32).max(64) & !1).min(self.width);
-                let oh = (((self.height as f64 * scale).round() as u32).max(64) & !1).min(self.height);
+                let ow = (((self.layout.width as f64 * scale).round() as u32).max(64) & !1).min(self.layout.width);
+                let oh = (((self.layout.height as f64 * scale).round() as u32).max(64) & !1).min(self.layout.height);
                 return (ow, oh);
             }
         }
-        (self.width, self.height)
+        (self.layout.width, self.layout.height)
     }
 
     fn seek(&mut self, secs: f32) {
@@ -1158,21 +1279,7 @@ impl HwVideoReader {
                 blitter.flush_pending();
             }
         }
-        let pos_100ns = (secs.max(0.0) * 10_000_000.0) as i64;
-        let pv = RawI64PropVariant {
-            vt: 20,
-            w1: 0,
-            w2: 0,
-            w3: 0,
-            val: pos_100ns,
-            _pad: 0,
-        };
-        unsafe {
-            let _ = self.reader.SetCurrentPosition(
-                &GUID::zeroed(),
-                &pv as *const _ as *const windows::core::PROPVARIANT,
-            );
-        }
+        seek_reader(&self.reader, (secs.max(0.0) * 10_000_000.0) as i64);
     }
 
     fn decode_sample(
@@ -1181,22 +1288,22 @@ impl HwVideoReader {
         pts: f32,
         pool: &FrameBufferPool,
         flush_sync: bool,
-    ) -> Option<(f32, BlitResult)> {
+    ) -> Option<(f32, VideoFrame)> {
         let (out_w, out_h) = self.effective_out_dims();
         unsafe {
             if let Some(blitter) = &mut self.blitter {
                 if let Some(res) = blitter.sample_to_frame(
                     sample,
                     pts,
-                    self.crop_x,
-                    self.crop_y,
-                    self.width,
-                    self.height,
+                    self.layout.crop_x,
+                    self.layout.crop_y,
+                    self.layout.width,
+                    self.layout.height,
                     out_w,
                     out_h,
                     self.fps_num,
-                    self.yuv_matrix_bit,
-                    self.nominal_range,
+                    self.layout.yuv_matrix_bit,
+                    self.layout.nominal_range,
                     pool,
                     self.zero_copy,
                     flush_sync,
@@ -1218,73 +1325,38 @@ impl HwVideoReader {
             }
             let out = if !ptr.is_null() && len > 0 {
                 let raw = std::slice::from_raw_parts(ptr, len as usize);
-                if self.is_nv12 {
-                    let stride_u = (self.stride as usize)
-                        .max(self.width.saturating_add(self.crop_x) as usize)
-                        .max(1);
-                    let vis_h = self.height.saturating_add(self.crop_y) as usize;
-                    let coded_h = if (self.coded_height as usize) > vis_h {
-                        self.coded_height as usize
-                    } else {
-                        ((raw.len() * 2) / (3 * stride_u)).max(vis_h)
-                    };
-                    let need = stride_u
-                        .checked_mul(coded_h)
-                        .and_then(|v| v.checked_mul(3))
-                        .map(|v| v / 2);
-                    if self.width <= 16384
-                        && self.height <= 16384
-                        && need.is_some_and(|n| raw.len() >= n)
-                    {
-                        if self.emit_nv12 {
-                            let need_n = need.unwrap();
-                            self.nv12_seq = self.nv12_seq.wrapping_add(1);
-                            let mut bytes = Vec::with_capacity(need_n);
-                            bytes.extend_from_slice(&raw[..need_n]);
-                            Some(BlitResult::Nv12(Nv12Frame {
-                                width: self.width,
-                                height: self.height,
-                                stride: stride_u as u32,
-                                coded_height: coded_h as u32,
-                                crop_x: self.crop_x,
-                                crop_y: self.crop_y,
-                                yuv_matrix_bit: self.yuv_matrix_bit,
-                                nominal_range: self.nominal_range,
-                                data: Arc::new(bytes),
-                                seq: self.nv12_seq,
-                            }))
-                        } else {
-                            Some(BlitResult::Image(nv12_to_full_color_image(
-                                raw,
-                                stride_u as u32,
-                                coded_h as u32,
-                                self.crop_x,
-                                self.crop_y,
-                                self.width,
-                                self.height,
-                                self.nominal_range,
-                                pool,
-                            )))
-                        }
-                    } else {
-                        None
-                    }
+                if self.emit_nv12 {
+                    nv12_frame(raw, &self.layout, &mut self.nv12_pool).map(VideoFrame::Nv12)
+                } else if self.is_nv12 {
+                    self.layout.nv12_shape(raw.len()).map(|(stride, coded_height, _)| {
+                        VideoFrame::Image(nv12_to_full_color_image(
+                            raw,
+                            stride,
+                            coded_height,
+                            self.layout.crop_x,
+                            self.layout.crop_y,
+                            self.layout.width,
+                            self.layout.height,
+                            self.layout.nominal_range,
+                            pool,
+                        ))
+                    })
                 } else {
-                    let byte_stride = (self.stride as usize)
-                        .max((self.width.saturating_add(self.crop_x) as usize).saturating_mul(4));
+                    let byte_stride = (self.layout.stride as usize)
+                        .max((self.layout.width.saturating_add(self.layout.crop_x) as usize).saturating_mul(4));
                     let expected = byte_stride
-                        .checked_mul(self.height.saturating_add(self.crop_y) as usize);
-                    if self.width <= 16384
-                        && self.height <= 16384
+                        .checked_mul(self.layout.height.saturating_add(self.layout.crop_y) as usize);
+                    if self.layout.width <= 16384
+                        && self.layout.height <= 16384
                         && expected.is_some_and(|exp| raw.len() >= exp)
                     {
                         let exp = expected.unwrap_or(0);
-                        Some(BlitResult::Image(bgra_to_full_color_image(
+                        Some(VideoFrame::Image(bgra_to_full_color_image(
                             &raw[..exp],
-                            self.crop_x,
-                            self.crop_y,
-                            self.width,
-                            self.height,
+                            self.layout.crop_x,
+                            self.layout.crop_y,
+                            self.layout.width,
+                            self.layout.height,
                             byte_stride,
                             pool,
                         )))
@@ -1324,7 +1396,6 @@ impl HwVideoReader {
                     }
                     return ReadFrameResult::TimedOut;
                 }
-                self.last_read = Some(Instant::now());
                 let mut flags = 0_u32;
                 let mut ts_100ns = 0_i64;
                 let mut sample: Option<IMFSample> = None;
@@ -1347,7 +1418,7 @@ impl HwVideoReader {
                     }
                     return ReadFrameResult::Error;
                 }
-                if (flags & 0x10) != 0 {
+                if (flags & MF_READER_MEDIA_TYPE_CHANGED) != 0 {
                     self.refresh_media_type();
                 }
                 if (flags & 0x02) != 0 {
@@ -1398,105 +1469,6 @@ impl HwVideoReader {
         ReadFrameResult::TimedOut
     }
 
-    fn seek_and_land(
-        &mut self,
-        target_secs: f32,
-        exact: bool,
-        pool: &FrameBufferPool,
-        cancel: &AtomicBool,
-        (seek_seq, seq): (&AtomicU64, u64),
-        mut preview: Option<&mut dyn FnMut(BlitResult)>,
-    ) -> Option<(f32, BlitResult)> {
-        let given_up = |can_stop: bool| {
-            cancel.load(Ordering::Acquire)
-                || (can_stop && exact && seek_seq.load(Ordering::Acquire) != seq)
-        };
-        if given_up(preview.is_none()) {
-            return None;
-        }
-        self.seek(target_secs);
-        let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let threshold = (target_secs - 0.025).max(0.0);
-        let mut last_sample: Option<(f32, IMFSample)> = None;
-
-        unsafe {
-            for _ in 0..MAX_LANDING_READS {
-                if given_up(preview.is_none()) {
-                    return None;
-                }
-                self.last_read = Some(Instant::now());
-                let mut flags = 0_u32;
-                let mut ts_100ns = 0_i64;
-                let mut sample: Option<IMFSample> = None;
-                if self
-                    .reader
-                    .ReadSample(
-                        stream_idx,
-                        0,
-                        None,
-                        Some(&mut flags),
-                        Some(&mut ts_100ns),
-                        Some(&mut sample),
-                    )
-                    .is_err()
-                {
-                    break;
-                }
-                if (flags & 0x10) != 0 {
-                    self.refresh_media_type();
-                }
-                if (flags & 0x02) != 0 {
-                    break;
-                }
-                if let Some(s) = sample.filter(|s| !is_hidden_frame(s)) {
-                    let pts = ((ts_100ns as f32) / 10_000_000.0).max(0.0);
-                    if !exact || pts >= threshold {
-                        if let Some(res) = self.decode_sample(&s, pts, pool, true) {
-                            return Some(res);
-                        }
-                    } else if let Some(show) = preview.take() {
-                        if let Some((_, frame)) = self.decode_sample(&s, pts, pool, true) {
-                            show(frame);
-                        }
-                    }
-                    last_sample = Some((pts, s));
-                }
-            }
-            if let Some((pts, s)) = last_sample {
-                return self.decode_sample(&s, pts, pool, true);
-            }
-        }
-        None
-    }
-
-    fn idle_for(&self, time: Duration) -> bool {
-        self.last_read.is_none_or(|t| t.elapsed() >= time)
-    }
-}
-
-const MAX_LANDING_READS: usize = 6_000;
-const READER_SETTLE_TIME: Duration = Duration::from_millis(200);
-const SPARE_READER_LIFE: Duration = Duration::from_secs(5);
-
-fn use_rested_reader(
-    video: &mut HwVideoReader,
-    resting: &mut Option<HwVideoReader>,
-    path: &Path,
-    given_up: impl Fn() -> bool,
-) {
-    if video.blitter.is_some() || video.idle_for(READER_SETTLE_TIME) {
-        return;
-    }
-    if resting.is_none() {
-        *resting = HwVideoReader::open_software(path, false);
-    }
-    if let Some(other) = resting {
-        other.nv12_seq = video.nv12_seq;
-        std::mem::swap(video, other);
-    }
-    while !video.idle_for(READER_SETTLE_TIME) && !given_up() {
-        thread::sleep(Duration::from_millis(2));
-    }
 }
 
 impl Drop for HwVideoReader {
@@ -1603,26 +1575,6 @@ pub(crate) fn decode_single_audio_stream_window(
     bounded_end: bool,
     cancel: &AtomicBool,
 ) -> Option<Sound> {
-    decode_single_audio_stream_window_paced(
-        path,
-        stream_idx,
-        start_secs,
-        end_secs,
-        bounded_end,
-        0,
-        cancel,
-    )
-}
-
-fn decode_single_audio_stream_window_paced(
-    path: &Path,
-    stream_idx: u32,
-    start_secs: f32,
-    end_secs: f32,
-    bounded_end: bool,
-    yield_every: u32,
-    cancel: &AtomicBool,
-) -> Option<Sound> {
     unsafe {
         let wide = to_wide_null(&path.to_string_lossy());
         let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
@@ -1657,17 +1609,10 @@ fn decode_single_audio_stream_window_paced(
         };
         let mut out = SoundWriter::new((span_hint * 48_000.0 * 4.0) as usize);
 
-        let mut read_count = 0_u32;
         let mut complete = true;
         loop {
             if cancel.load(Ordering::Acquire) {
                 break;
-            }
-            if yield_every > 0 {
-                read_count = read_count.wrapping_add(1);
-                if read_count.is_multiple_of(yield_every) {
-                    thread::sleep(Duration::from_millis(1));
-                }
             }
             let mut flags = 0_u32;
             let mut ts = 0_i64;
@@ -1730,123 +1675,38 @@ pub struct AudioTrackInfo {
     pub peaks: Vec<f32>,
 }
 
-struct PreloadedAudioTrack {
-    info: AudioTrackInfo,
-    pcm: Sound,
-}
-
-fn compute_waveform_peaks(pcm: &[u8], buckets: usize) -> Vec<f32> {
-    let n = buckets.max(1);
-    let total_frames = pcm.len() / 4;
-
-    if total_frames == 0 {
-        return vec![0.05; n];
-    }
-    let mut out = Vec::with_capacity(n);
-    for b in 0..n {
-        let f_start = (b * total_frames) / n;
-        let f_end = (((b + 1) * total_frames) / n).max(f_start + 1).min(total_frames);
-        let step = ((f_end - f_start) / 64).max(1);
-        let mut peak = 0_i32;
-        let mut fi = f_start;
-        while fi < f_end {
-            let off = fi * 4;
-            let l = i16::from_le_bytes([pcm[off], pcm[off + 1]]) as i32;
-            let r = i16::from_le_bytes([pcm[off + 2], pcm[off + 3]]) as i32;
-            peak = peak.max(l.abs()).max(r.abs());
-            fi += step;
-        }
-        out.push((peak as f32 / 32768.0).clamp(0.05, 1.0));
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn mix_tracks_slice(
-    tracks: &[PreloadedAudioTrack],
-    muted_tracks: &[usize],
-    track_volumes: &[(usize, f32)],
-    audio_mute_ranges: &[(usize, f32, f32)],
-    start_byte: usize,
-    end_byte: usize,
-    master_gain: f32,
-    accum: &mut Vec<i32>,
-) -> Vec<u8> {
-    let byte_len = end_byte.saturating_sub(start_byte) & !3;
-    if byte_len == 0 || tracks.is_empty() || master_gain <= 0.001 {
-        return vec![0_u8; byte_len];
-    }
-    let sample_count = byte_len / 2;
-    if accum.len() < sample_count {
-        accum.resize(sample_count, 0);
-    }
-    let acc = &mut accum[..sample_count];
-    acc.fill(0);
-    let chunk_start_sec = (start_byte as f32) / (48_000.0 * 4.0);
-    for tr in tracks {
-        if muted_tracks.contains(&tr.info.track_idx) || tr.pcm.is_empty() || start_byte >= tr.pcm.len() {
-            continue;
-        }
-        let tr_vol = track_volumes
-            .iter()
-            .find(|&&(idx, _)| idx == tr.info.track_idx)
-            .map(|&(_, v)| v.clamp(0.0, 2.0))
-            .unwrap_or(1.0);
-        if tr_vol <= 0.001 {
-            continue;
-        }
-        let avail = (tr.pcm.len() - start_byte).min(byte_len) & !3;
-        if avail == 0 {
-            continue;
-        }
-        let has_mute_win = audio_mute_ranges
-            .iter()
-            .any(|&(ti, _, _)| ti == tr.info.track_idx);
-        if !has_mute_win {
-            let unity = (tr_vol - 1.0).abs() < 0.001;
-            for (si, pair) in tr.pcm[start_byte..start_byte + avail]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                let raw = i16::from_le_bytes([pair[0], pair[1]]) as i32;
-                acc[si] += if unity { raw } else { (raw as f32 * tr_vol) as i32 };
-            }
-        } else {
-            let frames = avail / 4;
-            for fi in 0..frames {
-                let t = chunk_start_sec + (fi as f32 / 48_000.0);
-                if audio_mute_ranges
-                    .iter()
-                    .any(|&(ti, ms, me)| ti == tr.info.track_idx && t >= ms.min(me) && t < ms.max(me))
-                {
-                    continue;
-                }
-                let o = start_byte + fi * 4;
-                let l = i16::from_le_bytes([tr.pcm[o], tr.pcm[o + 1]]) as f32 * tr_vol;
-                let r = i16::from_le_bytes([tr.pcm[o + 2], tr.pcm[o + 3]]) as f32 * tr_vol;
-                acc[fi * 2] += l as i32;
-                acc[fi * 2 + 1] += r as i32;
-            }
-        }
-    }
-    let mut out = vec![0_u8; byte_len];
-    for (si, dst) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let s = ((acc[si] as f32) * master_gain).clamp(-32_768.0, 32_767.0) as i16;
-        let b = s.to_le_bytes();
-        dst[0] = b[0];
-        dst[1] = b[1];
-    }
-    out
+fn peaks_of_blocks(blocks: &[u16], buckets: usize) -> Vec<f32> {
+    let bucket = |i: usize| {
+        let from = i * blocks.len() / buckets;
+        let to = ((i + 1) * blocks.len() / buckets).max(from + 1).min(blocks.len());
+        let loudest = blocks.get(from..to).and_then(|b| b.iter().max()).copied();
+        (loudest.unwrap_or(0) as f32 / 32768.0).clamp(0.05, 1.0)
+    };
+    (0..buckets).map(bucket).collect()
 }
 
 pub fn decode_audio_tracks_for_export(path: &Path, dur_hint: f32) -> Vec<(String, Sound)> {
     let cancel = AtomicBool::new(false);
-    preload_audio_tracks(path, dur_hint, &cancel)
-        .into_iter()
-        .map(|t| (t.info.label, t.pcm))
-        .collect()
+    let specs = probe_audio_track_specs(path, &cancel);
+    let end_secs = dur_hint.max(1.0) + 1.0;
+    let decode = |stream: u32| {
+        let _media = MediaSession::start();
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+        decode_single_audio_stream_window(path, stream, 0.0, end_secs, false, &AtomicBool::new(false))
+    };
+    thread::scope(|scope| {
+        let decode = &decode;
+        let running: Vec<_> = specs
+            .into_iter()
+            .map(|(_, stream, label)| (label, scope.spawn(move || decode(stream))))
+            .collect();
+        running.into_iter().filter_map(|(label, t)| Some((label, t.join().ok()??))).collect()
+    })
 }
 
 fn probe_audio_track_specs(path: &Path, cancel: &AtomicBool) -> Vec<(usize, u32, String)> {
@@ -1930,120 +1790,6 @@ fn probe_audio_track_specs(path: &Path, cancel: &AtomicBool) -> Vec<(usize, u32,
     }
 }
 
-fn decode_audio_tracks_from_specs(
-    path: &Path,
-    track_specs: &[(usize, u32, String)],
-    dur_hint: f32,
-    max_secs: Option<f32>,
-    sequential_low_prio: bool,
-    cancel: &AtomicBool,
-) -> Vec<PreloadedAudioTrack> {
-    if track_specs.is_empty() || cancel.load(Ordering::Acquire) {
-        return Vec::new();
-    }
-    let (end_secs, bounded) = match max_secs {
-        Some(limit) => (limit, true),
-        None => (dur_hint.max(1.0) + 1.0, false),
-    };
-    if sequential_low_prio {
-        unsafe {
-            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
-                if com_ok {
-                    windows::Win32::System::Com::CoUninitialize();
-                }
-                return Vec::new();
-            }
-            let mut out = Vec::with_capacity(track_specs.len());
-            for &(ord, aud_idx, ref label) in track_specs {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Some(track_pcm) = decode_single_audio_stream_window_paced(
-                    path, aud_idx, 0.0, end_secs, bounded, 64, cancel,
-                ) {
-                    if cancel.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let peaks = compute_waveform_peaks(&track_pcm, 128);
-                    out.push(PreloadedAudioTrack {
-                        info: AudioTrackInfo {
-                            track_idx: ord,
-                            label: label.clone(),
-                            peaks,
-                        },
-                        pcm: track_pcm,
-                    });
-                }
-            }
-            let _ = MFShutdown();
-            if com_ok {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-            return out;
-        }
-    }
-    unsafe {
-        let mut decoded: Vec<Option<PreloadedAudioTrack>> =
-            (0..track_specs.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(track_specs.len());
-            for &(ord, aud_idx, ref label) in track_specs {
-                let lbl = label.clone();
-                handles.push(scope.spawn(move || {
-                    if cancel.load(Ordering::Acquire) {
-                        return (ord, None);
-                    }
-                    let _ = windows::Win32::System::Threading::SetThreadPriority(
-                        windows::Win32::System::Threading::GetCurrentThread(),
-                        windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                    );
-                    let t_com = windows::Win32::System::Com::CoInitializeEx(
-                        None,
-                        windows::Win32::System::Com::COINIT_MULTITHREADED,
-                    )
-                    .is_ok();
-                    let t_mf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
-                    let res = decode_single_audio_stream_window_paced(
-                        path, aud_idx, 0.0, end_secs, bounded, 0, cancel,
-                    )
-                    .map(|track_pcm| {
-                        let peaks = compute_waveform_peaks(&track_pcm, 128);
-                        PreloadedAudioTrack {
-                            info: AudioTrackInfo {
-                                track_idx: ord,
-                                label: lbl,
-                                peaks,
-                            },
-                            pcm: track_pcm,
-                        }
-                    });
-                    if t_mf {
-                        let _ = MFShutdown();
-                    }
-                    if t_com {
-                        windows::Win32::System::Com::CoUninitialize();
-                    }
-                    (ord, res)
-                }));
-            }
-            for h in handles {
-                if let Ok((ord, Some(track))) = h.join() {
-                    if let Some(slot) = decoded.get_mut(ord) {
-                        *slot = Some(track);
-                    }
-                }
-            }
-        });
-        decoded.into_iter().flatten().collect()
-    }
-}
-
-fn preload_audio_tracks(path: &Path, dur_hint: f32, cancel: &AtomicBool) -> Vec<PreloadedAudioTrack> {
-    let specs = probe_audio_track_specs(path, cancel);
-    decode_audio_tracks_from_specs(path, &specs, dur_hint, None, false, cancel)
-}
-
 struct SyncMfReader {
     reader: ManuallyDrop<IMFSourceReader>,
     container_dims: Option<(u32, u32)>,
@@ -2056,6 +1802,7 @@ struct SyncMfReader {
     nominal_range: u32,
     is_nv12: bool,
     com_ok: bool,
+    waits_for_seeks: Option<Arc<AtomicBool>>,
 }
 
 impl SyncMfReader {
@@ -2133,6 +1880,7 @@ impl SyncMfReader {
                     nominal_range,
                     is_nv12: true,
                     com_ok,
+                    waits_for_seeks: None,
                 })
             })();
 
@@ -2199,6 +1947,7 @@ impl SyncMfReader {
                     nominal_range: 1,
                     is_nv12: false,
                     com_ok,
+                    waits_for_seeks: None,
                 })
             })();
 
@@ -2213,21 +1962,7 @@ impl SyncMfReader {
     }
 
     fn seek(&mut self, secs: f32) {
-        let pos_100ns = (secs.max(0.0) * 10_000_000.0) as i64;
-        let pv = RawI64PropVariant {
-            vt: 20,
-            w1: 0,
-            w2: 0,
-            w3: 0,
-            val: pos_100ns,
-            _pad: 0,
-        };
-        unsafe {
-            let _ = self.reader.SetCurrentPosition(
-                &GUID::zeroed(),
-                &pv as *const _ as *const windows::core::PROPVARIANT,
-            );
-        }
+        seek_reader(&self.reader, (secs.max(0.0) * 10_000_000.0) as i64);
     }
 
     #[allow(clippy::type_complexity)]
@@ -2246,6 +1981,9 @@ impl SyncMfReader {
         unsafe {
             let mut steps = 0;
             while steps < max_steps {
+                if let Some(cancel) = &self.waits_for_seeks {
+                    wait_for_seeks(cancel);
+                }
                 let mut flags = 0_u32;
                 let mut ts_100ns = 0_i64;
                 let mut sample: Option<IMFSample> = None;
@@ -2263,7 +2001,7 @@ impl SyncMfReader {
                 {
                     return Err(());
                 }
-                if (flags & 0x10) != 0 {
+                if (flags & MF_READER_MEDIA_TYPE_CHANGED) != 0 {
                     if let Ok(cur_mt) = self.reader.GetCurrentMediaType(stream_idx) {
                         if let Ok(packed) = cur_mt.GetUINT64(&MF_MT_FRAME_SIZE) {
                             let (coded_w, coded_h) = unpack_u32_pair(packed);
@@ -2286,15 +2024,15 @@ impl SyncMfReader {
                             self.width = w;
                             self.height = h;
                             self.coded_height = self.coded_height.max(self.height);
-                            if let Ok(st) = cur_mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
-                                let signed = st as i32;
-                                let min_st = if self.is_nv12 {
-                                    coded_w.max(self.width)
-                                } else {
-                                    self.width.saturating_mul(4)
-                                };
-                                self.stride = signed.unsigned_abs().max(min_st);
-                            }
+                            let min_st = if self.is_nv12 {
+                                coded_w.max(self.width)
+                            } else {
+                                coded_w.max(self.width).saturating_mul(4)
+                            };
+                            let signed = cur_mt
+                                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                                .unwrap_or(min_st) as i32;
+                            self.stride = signed.unsigned_abs().max(min_st);
                             self.nominal_range = match cur_mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
                                 Ok(1) => 2,
                                 _ => 1,
@@ -2572,76 +2310,9 @@ impl Drop for BgVideoDecoder {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SeekRequest {
-    secs: f32,
-    seq: u64,
-    exact: bool,
-}
+const FREE_IMAGES: usize = 8;
 
-enum PlayerCmd {
-    SetPlaying(bool),
-    Seek(SeekRequest),
-    SetGain(f32),
-    SetTargetDims(u32, u32),
-    SetZeroCopy(bool),
-    SetTrackVolumes(Vec<(usize, f32)>),
-    SetSpeed(f32),
-    SetEditState {
-        muted_tracks: Vec<usize>,
-        audio_mute_ranges: Vec<(usize, f32, f32)>,
-        cut_ranges: Vec<(f32, f32)>,
-    },
-    Stop,
-}
-
-struct DecodedFrame {
-    pts: f32,
-    frame: BlitResult,
-}
-
-struct PlayerShared {
-    latest_frame: Option<ColorImage>,
-    latest_zc: Option<ZeroCopyFrame>,
-    latest_nv12: Option<Nv12Frame>,
-    warmup_zc: Option<ZeroCopyFrame>,
-    frame_seq: u64,
-    pos_secs: f32,
-    asked_seek: u64,
-    done_seek: u64,
-    native_dims: (u32, u32),
-    preload_ready: bool,
-    preload_progress: f32,
-    audio_tracks: Vec<AudioTrackInfo>,
-    audio_pending: bool,
-}
-
-impl PlayerShared {
-    fn set_pos(&mut self, secs: f32) {
-        if self.asked_seek == self.done_seek {
-            self.pos_secs = secs;
-        }
-    }
-
-    fn seek_here(&self) -> SeekRequest {
-        SeekRequest {
-            secs: self.pos_secs,
-            seq: self.done_seek,
-            exact: true,
-        }
-    }
-}
-
-struct FramePoolInner {
-    pixel_len: usize,
-    free: Vec<Vec<Color32>>,
-    cap: usize,
-}
-
-#[derive(Clone)]
-struct FrameBufferPool {
-    inner: Arc<Mutex<FramePoolInner>>,
-}
+struct FrameBufferPool(Mutex<Vec<Vec<Color32>>>);
 
 fn commit_color_pages(buf: &mut [Color32]) {
     if buf.is_empty() {
@@ -2664,51 +2335,14 @@ fn commit_color_pages(buf: &mut [Color32]) {
 
 impl FrameBufferPool {
     fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(FramePoolInner {
-                pixel_len: 0,
-                free: Vec::new(),
-                cap: 0,
-            })),
-        }
-    }
-
-    fn preallocate(&self, pixel_len: usize, count: usize) {
-        if pixel_len == 0 || count == 0 {
-            return;
-        }
-        let mut allocated = Vec::with_capacity(count);
-        for _ in 0..count {
-            let mut v = Vec::new();
-            if v.try_reserve_exact(pixel_len).is_ok() {
-                v.resize(pixel_len, Color32::BLACK);
-                commit_color_pages(&mut v);
-                allocated.push(v);
-            } else {
-                break;
-            }
-        }
-        if let Ok(mut g) = self.inner.lock() {
-            g.pixel_len = pixel_len;
-            g.cap = count.max(4);
-            g.free = allocated;
-        }
-    }
-
-    fn set_pixel_len(&self, pixel_len: usize, cap: usize) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.pixel_len = pixel_len;
-            g.cap = cap.max(4);
-        }
+        Self(Mutex::new(Vec::new()))
     }
 
     fn take(&self, pixel_len: usize) -> Vec<Color32> {
-        if let Ok(mut g) = self.inner.lock() {
-            while let Some(mut v) = g.free.pop() {
+        if let Ok(mut free) = self.0.lock() {
+            while let Some(mut v) = free.pop() {
                 if v.capacity() >= pixel_len {
-                    if v.len() != pixel_len {
-                        v.resize(pixel_len, Color32::BLACK);
-                    }
+                    v.resize(pixel_len, Color32::BLACK);
                     return v;
                 }
             }
@@ -2719,270 +2353,12 @@ impl FrameBufferPool {
     }
 
     fn recycle(&self, buf: Vec<Color32>) {
-        if buf.capacity() == 0 {
-            return;
-        }
-        if let Ok(mut g) = self.inner.lock() {
-            if (g.pixel_len == 0 || buf.capacity() >= g.pixel_len) && g.free.len() < g.cap {
-                g.free.push(buf);
+        if let Ok(mut free) = self.0.lock() {
+            if buf.capacity() > 0 && free.len() < FREE_IMAGES {
+                free.push(buf);
             }
         }
     }
-
-    fn recycle_image(&self, img: ColorImage) {
-        self.recycle(img.pixels);
-    }
-}
-
-pub struct VideoDecoder {
-    cmd_tx: Sender<PlayerCmd>,
-    shared: Arc<Mutex<PlayerShared>>,
-    cancel: Arc<AtomicBool>,
-    gl_warmed: Arc<AtomicBool>,
-    unfocused: Arc<AtomicBool>,
-    repaint_pending: Arc<AtomicBool>,
-    seek_seq: Arc<AtomicU64>,
-    last_playing: AtomicBool,
-    last_gain_bits: AtomicU32,
-    last_speed_bits: AtomicU32,
-    pool: FrameBufferPool,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl VideoDecoder {
-    pub fn open(path: &Path, duration_hint_secs: f32) -> Result<Self, String> {
-        Self::open_with_ctx(path, duration_hint_secs, None, false)
-    }
-
-    pub fn open_with_ctx(
-        path: &Path,
-        duration_hint_secs: f32,
-        ctx: Option<egui::Context>,
-        initial_zero_copy: bool,
-    ) -> Result<Self, String> {
-        if !path.exists() {
-            return Err("Video file does not exist".to_owned());
-        }
-        let dur_hint = if duration_hint_secs > 0.0 {
-            duration_hint_secs
-        } else {
-            30.0
-        };
-        let path_owned = path.to_path_buf();
-        let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCmd>();
-        let shared = Arc::new(Mutex::new(PlayerShared {
-            latest_frame: None,
-            latest_zc: None,
-            latest_nv12: None,
-            warmup_zc: None,
-            frame_seq: 0,
-            pos_secs: 0.0,
-            asked_seek: 0,
-            done_seek: 0,
-            native_dims: (0, 0),
-            preload_ready: false,
-            preload_progress: 0.0,
-            audio_tracks: Vec::new(),
-            audio_pending: false,
-        }));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let gl_warmed = Arc::new(AtomicBool::new(false));
-        let unfocused = Arc::new(AtomicBool::new(false));
-        let repaint_pending = Arc::new(AtomicBool::new(false));
-        let seek_seq = Arc::new(AtomicU64::new(0));
-        let pool = FrameBufferPool::new();
-        let shared_w = shared.clone();
-        let cancel_w = cancel.clone();
-        let gl_warmed_w = gl_warmed.clone();
-        let unfocused_w = unfocused.clone();
-        let repaint_pending_w = repaint_pending.clone();
-        let seek_seq_w = seek_seq.clone();
-        let pool_w = pool.clone();
-        let worker = thread::spawn(move || {
-            run_player_worker(
-                path_owned,
-                dur_hint,
-                cmd_rx,
-                shared_w,
-                cancel_w,
-                gl_warmed_w,
-                unfocused_w,
-                repaint_pending_w,
-                seek_seq_w,
-                pool_w,
-                ctx,
-                initial_zero_copy,
-            )
-        });
-        Ok(Self {
-            cmd_tx,
-            shared,
-            cancel,
-            gl_warmed,
-            unfocused,
-            repaint_pending,
-            seek_seq,
-            last_playing: AtomicBool::new(true),
-            last_gain_bits: AtomicU32::new(0.85_f32.to_bits()),
-            last_speed_bits: AtomicU32::new(1.0_f32.to_bits()),
-            pool,
-            worker: Some(worker),
-        })
-    }
-
-    pub fn gl_warmed_flag(&self) -> Arc<AtomicBool> {
-        self.gl_warmed.clone()
-    }
-
-    pub fn set_unfocused(&self, unfocused: bool) {
-        self.unfocused.store(unfocused, Ordering::Release);
-    }
-
-    pub fn take_warmup_zero_copy(&self) -> Option<ZeroCopyFrame> {
-        self.shared.lock().ok()?.warmup_zc.take()
-    }
-
-    pub fn recycle_frame_pixels(&self, pixels: Vec<Color32>) {
-        self.pool.recycle(pixels);
-    }
-
-    pub fn set_playing(&self, playing: bool) {
-        if self.last_playing.swap(playing, Ordering::AcqRel) != playing {
-            let _ = self.cmd_tx.send(PlayerCmd::SetPlaying(playing));
-        }
-    }
-
-    pub fn seek(&self, secs: f32) {
-        self.request_seek(secs, true);
-    }
-
-    pub fn scrub(&self, secs: f32) {
-        self.request_seek(secs, false);
-    }
-
-    fn request_seek(&self, secs: f32, exact: bool) {
-        let secs = secs.max(0.0);
-        let Ok(mut g) = self.shared.lock() else {
-            return;
-        };
-        g.asked_seek += 1;
-        g.pos_secs = secs;
-        let seq = g.asked_seek;
-        self.seek_seq.store(seq, Ordering::Release);
-        let _ = self.cmd_tx.send(PlayerCmd::Seek(SeekRequest { secs, seq, exact }));
-    }
-
-    pub fn set_audio_gain(&self, gain: f32) {
-        let clamped = gain.clamp(0.0, 1.0);
-        let prev = f32::from_bits(self.last_gain_bits.swap(clamped.to_bits(), Ordering::AcqRel));
-        if (prev - clamped).abs() > 0.0005 {
-            let _ = self.cmd_tx.send(PlayerCmd::SetGain(clamped));
-        }
-    }
-
-    pub fn set_speed(&self, speed: f32) {
-        let speed = crate::stretch::clip_speed(speed);
-        if self.last_speed_bits.swap(speed.to_bits(), Ordering::AcqRel) != speed.to_bits() {
-            let _ = self.cmd_tx.send(PlayerCmd::SetSpeed(speed));
-        }
-    }
-
-    pub fn set_edit_state(
-        &self,
-        muted_tracks: Vec<usize>,
-        audio_mute_ranges: Vec<(usize, f32, f32)>,
-        cut_ranges: Vec<(f32, f32)>,
-    ) {
-        let _ = self.cmd_tx.send(PlayerCmd::SetEditState {
-            muted_tracks,
-            audio_mute_ranges,
-            cut_ranges,
-        });
-    }
-
-    pub fn set_track_volumes(&self, volumes: Vec<(usize, f32)>) {
-        let _ = self.cmd_tx.send(PlayerCmd::SetTrackVolumes(volumes));
-    }
-
-    pub fn set_target_dims(&self, w: u32, h: u32) {
-        let _ = self.cmd_tx.send(PlayerCmd::SetTargetDims(w, h));
-    }
-
-    pub fn set_zero_copy(&self, enabled: bool) {
-        let _ = self.cmd_tx.send(PlayerCmd::SetZeroCopy(enabled));
-    }
-
-    pub fn take_latest_zero_copy(&self, last_seq: &mut u64) -> Option<ZeroCopyFrame> {
-        let mut guard = self.shared.lock().ok()?;
-        self.repaint_pending.store(false, Ordering::Release);
-        if guard.frame_seq > *last_seq && guard.latest_zc.is_some() {
-            *last_seq = guard.frame_seq;
-            guard.latest_frame = None;
-            guard.latest_zc.take()
-        } else {
-            None
-        }
-    }
-
-    pub fn audio_tracks(&self) -> Vec<AudioTrackInfo> {
-        self.shared
-            .lock()
-            .map(|g| g.audio_tracks.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn audio_pending(&self) -> bool {
-        self.shared.lock().is_ok_and(|g| g.audio_pending)
-    }
-
-    pub fn preload_progress(&self) -> (bool, f32) {
-        self.shared
-            .lock()
-            .map(|g| (g.preload_ready, g.preload_progress))
-            .unwrap_or((true, 1.0))
-    }
-
-    pub fn take_latest_frame(&self, last_seq: &mut u64) -> Option<ColorImage> {
-        let mut guard = self.shared.lock().ok()?;
-        self.repaint_pending.store(false, Ordering::Release);
-        if guard.frame_seq > *last_seq && guard.latest_frame.is_some() {
-            *last_seq = guard.frame_seq;
-            guard.latest_frame.take()
-        } else {
-            None
-        }
-    }
-
-    pub fn take_latest_nv12(&self, last_seq: &mut u64) -> Option<Nv12Frame> {
-        let mut guard = self.shared.lock().ok()?;
-        self.repaint_pending.store(false, Ordering::Release);
-        if guard.frame_seq > *last_seq && guard.latest_nv12.is_some() {
-            *last_seq = guard.frame_seq;
-            guard.latest_frame = None;
-            guard.latest_zc = None;
-            guard.latest_nv12.take()
-        } else {
-            None
-        }
-    }
-
-    pub fn current_pos_secs(&self) -> f32 {
-        self.shared.lock().map(|g| g.pos_secs).unwrap_or(0.0)
-    }
-}
-
-impl Drop for VideoDecoder {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(PlayerCmd::Stop);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn buffer_capacity_for_dims(w: u32, h: u32) -> usize {
-    buffer_capacity_for_mode(w, h, false)
 }
 
 fn buffer_capacity_for_mode(w: u32, h: u32, is_nv12: bool) -> usize {
@@ -3000,1253 +2376,6 @@ fn buffer_capacity_for_mode(w: u32, h: u32, is_nv12: bool) -> usize {
     (budget_bytes / bytes_per_frame).clamp(4, 8)
 }
 
-#[inline]
-fn monotonic_playback_pos(
-    raw_target: f32,
-    last_presented_pts: f32,
-    last_reported_pos: f32,
-    total_dur: f32,
-) -> f32 {
-    raw_target
-        .max(last_presented_pts)
-        .max(last_reported_pos)
-        .clamp(0.0, total_dur.max(0.0))
-}
-
-#[inline]
-fn should_catchup_seek(behind_secs: f32, since_last_catchup: Duration) -> bool {
-    behind_secs > 0.75 && since_last_catchup >= Duration::from_millis(1000)
-}
-
-fn push_frame_to_shared(
-    shared: &Arc<Mutex<PlayerShared>>,
-    frame: BlitResult,
-    pos_secs: Option<f32>,
-    pool: &FrameBufferPool,
-    ctx: Option<&egui::Context>,
-    repaint_pending: &AtomicBool,
-) {
-    let mut should_repaint = false;
-    let displaced = if let Ok(mut g) = shared.lock() {
-        let prev = match frame {
-            BlitResult::Image(img) => {
-                g.latest_zc = None;
-                g.latest_nv12 = None;
-                g.latest_frame.replace(img)
-            }
-            BlitResult::ZeroCopy(zc) => {
-                g.latest_nv12 = None;
-                g.latest_zc = Some(zc);
-                g.latest_frame.take()
-            }
-            BlitResult::Nv12(nv12) => {
-                g.latest_zc = None;
-                g.latest_nv12 = Some(nv12);
-                g.latest_frame.take()
-            }
-        };
-        g.frame_seq += 1;
-        if let Some(pos) = pos_secs {
-            g.set_pos(pos);
-        }
-        if ctx.is_some() && !repaint_pending.swap(true, Ordering::AcqRel) {
-            should_repaint = true;
-        }
-        prev
-    } else {
-        None
-    };
-    if let Some(old) = displaced {
-        pool.recycle_image(old);
-    }
-    if should_repaint {
-        if let Some(c) = ctx {
-            c.request_repaint();
-        }
-    }
-}
-
-fn drain_queue_to_pool(queue: &mut VecDeque<DecodedFrame>, pool: &FrameBufferPool) {
-    while let Some(f) = queue.pop_front() {
-        if let BlitResult::Image(img) = f.frame {
-            pool.recycle_image(img);
-        }
-    }
-}
-
-const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
-
-fn catchup_seek_target_secs(kf: f32) -> f32 {
-    (kf + 0.005).max(0.0)
-}
-
-fn should_mark_eof_on_decode_error(consecutive_errors: u32) -> bool {
-    consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_player_worker(
-    path: std::path::PathBuf,
-    dur_hint: f32,
-    cmd_rx: Receiver<PlayerCmd>,
-    shared: Arc<Mutex<PlayerShared>>,
-    cancel: Arc<AtomicBool>,
-    gl_warmed: Arc<AtomicBool>,
-    unfocused: Arc<AtomicBool>,
-    repaint_pending: Arc<AtomicBool>,
-    seek_seq: Arc<AtomicU64>,
-    pool: FrameBufferPool,
-    ctx: Option<egui::Context>,
-    initial_zero_copy: bool,
-) {
-    const AUDIO_STAGE1_SECS: f32 = 10.0;
-    const CARD_PICTURES_PER_SEC: f32 = 125.0;
-    let audio_path = path.clone();
-    let audio_cancel = cancel.clone();
-    let (stage1_tx, stage1_rx) =
-        mpsc::channel::<(Vec<PreloadedAudioTrack>, Option<PcmWaveOutPlayer>, bool)>();
-    let (stage2_tx, stage2_rx) = mpsc::channel::<Vec<PreloadedAudioTrack>>();
-    let audio_thread = thread::spawn(move || {
-        unsafe {
-            let _ = windows::Win32::System::Threading::SetThreadPriority(
-                windows::Win32::System::Threading::GetCurrentThread(),
-                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-            );
-        }
-        let specs = probe_audio_track_specs(&audio_path, &audio_cancel);
-        if specs.is_empty() || audio_cancel.load(Ordering::Acquire) {
-            let _ = stage1_tx.send((Vec::new(), None, false));
-            return;
-        }
-        let need_stage2 = dur_hint > AUDIO_STAGE1_SECS + 1.0;
-        let stage1_tracks = decode_audio_tracks_from_specs(
-            &audio_path,
-            &specs,
-            dur_hint,
-            need_stage2.then_some(AUDIO_STAGE1_SECS),
-            false,
-            &audio_cancel,
-        );
-        let wo = if !stage1_tracks.is_empty() && !audio_cancel.load(Ordering::Acquire) {
-            PcmWaveOutPlayer::open()
-        } else {
-            None
-        };
-        let has_more =
-            need_stage2 && !stage1_tracks.is_empty() && !audio_cancel.load(Ordering::Acquire);
-        let _ = stage1_tx.send((stage1_tracks, wo, has_more));
-        if !has_more {
-            return;
-        }
-        for _ in 0..8 {
-            if audio_cancel.load(Ordering::Acquire) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        unsafe {
-            let _ = windows::Win32::System::Threading::SetThreadPriority(
-                windows::Win32::System::Threading::GetCurrentThread(),
-                windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
-            );
-        }
-        let full_tracks = decode_audio_tracks_from_specs(
-            &audio_path,
-            &specs,
-            dur_hint,
-            None,
-            true,
-            &audio_cancel,
-        );
-        if !audio_cancel.load(Ordering::Acquire) && !full_tracks.is_empty() {
-            let _ = stage2_tx.send(full_tracks);
-        }
-    });
-
-    let Ok(mut video) = HwVideoReader::open(&path, initial_zero_copy) else {
-        let _ = audio_thread.join();
-        if let Ok(mut g) = shared.lock() {
-            g.preload_ready = true;
-            g.preload_progress = 1.0;
-        }
-        return;
-    };
-
-    if let Ok(mut g) = shared.lock() {
-        g.native_dims = (video.width, video.height);
-    }
-
-    let mut spare: Option<HwVideoReader> = None;
-    let mut spare_tried = false;
-    let mut playing = true;
-    let mut scrub_hold = false;
-    let mut audio_gain = 0.85_f32;
-    let mut speed = 1.0_f32;
-    let mut stretcher: Option<crate::stretch::Stretcher> = None;
-    let mut pending_seek: Option<SeekRequest> = None;
-    let mut muted_tracks: Vec<usize> = Vec::new();
-    let mut track_volumes: Vec<(usize, f32)> = Vec::new();
-    let mut audio_mute_ranges: Vec<(usize, f32, f32)> = Vec::new();
-    let mut cut_ranges: Vec<(f32, f32)> = Vec::new();
-    let mut abort_early = false;
-
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        match cmd {
-            PlayerCmd::Stop => {
-                abort_early = true;
-                break;
-            }
-            PlayerCmd::SetPlaying(p) => playing = p,
-            PlayerCmd::Seek(s) => pending_seek = Some(s),
-            PlayerCmd::SetGain(g) => audio_gain = g,
-            PlayerCmd::SetTargetDims(w, h) => video.set_target_dims(w, h),
-            PlayerCmd::SetZeroCopy(zc) => video.zero_copy = zc,
-            PlayerCmd::SetTrackVolumes(tv) => track_volumes = tv,
-            PlayerCmd::SetSpeed(s) => speed = s,
-            PlayerCmd::SetEditState {
-                muted_tracks: mt,
-                audio_mute_ranges: amr,
-                cut_ranges: cr,
-            } => {
-                muted_tracks = mt;
-                audio_mute_ranges = amr;
-                cut_ranges = cr;
-            }
-        }
-    }
-    if abort_early {
-        drop(video);
-        let _ = audio_thread.join();
-        return;
-    }
-
-    let mut buffer_cap = if video.zero_copy {
-        6
-    } else {
-        buffer_capacity_for_mode(video.width, video.height, video.emit_nv12)
-    };
-    if !video.zero_copy && !video.emit_nv12 {
-        let frame_pixels = (video.width as usize).saturating_mul(video.height as usize);
-        pool.preallocate(frame_pixels, buffer_cap);
-    }
-    let mut queue: VecDeque<DecodedFrame> = VecDeque::with_capacity(buffer_cap + 2);
-    let mut eof = false;
-    let mut max_seen_pts = 0.0_f32;
-    let mut warmup_published = false;
-    let keyframe_pts = crate::remuxer::probe_mp4_keyframe_times(&path);
-    let mut display_hz = crate::win_ffi::display_refresh_hz();
-    let mut min_blit_interval = 1.0 / ((display_hz.max(30) as f32) * 1.15);
-    let mut last_hz_check = Instant::now();
-
-    let initial_preload = if video.zero_copy { 6 } else { buffer_cap.min(6) };
-    for i in 0..initial_preload {
-        if cancel.load(Ordering::Acquire) {
-            abort_early = true;
-            break;
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                PlayerCmd::Stop => {
-                    abort_early = true;
-                    break;
-                }
-                PlayerCmd::SetPlaying(p) => playing = p,
-                PlayerCmd::Seek(s) => pending_seek = Some(s),
-                PlayerCmd::SetGain(g) => audio_gain = g,
-                PlayerCmd::SetTargetDims(w, h) => video.set_target_dims(w, h),
-                PlayerCmd::SetZeroCopy(zc) => video.zero_copy = zc,
-                PlayerCmd::SetTrackVolumes(tv) => track_volumes = tv,
-                PlayerCmd::SetSpeed(s) => speed = s,
-                PlayerCmd::SetEditState {
-                    muted_tracks: mt,
-                    audio_mute_ranges: amr,
-                    cut_ranges: cr,
-                } => {
-                    muted_tracks = mt;
-                    audio_mute_ranges = amr;
-                    cut_ranges = cr;
-                }
-            }
-        }
-        if abort_early {
-            break;
-        }
-        let preload_min_pts = queue
-            .back()
-            .map(|f| f.pts + min_blit_interval)
-            .unwrap_or(0.0);
-        match video.read_next_frame_paced(
-            &pool,
-            preload_min_pts,
-            Duration::from_millis(28),
-            &cancel,
-        ) {
-            ReadFrameResult::Frame(pts, frame) => {
-                max_seen_pts = max_seen_pts.max(pts);
-                queue.push_back(DecodedFrame { pts, frame });
-                let prog = (((i + 1) as f32 / initial_preload.max(1) as f32) * 0.75).clamp(0.0, 0.75);
-                if let Ok(mut g) = shared.lock() {
-                    g.preload_progress = prog;
-                }
-            }
-            ReadFrameResult::TimedOut => continue,
-            ReadFrameResult::Eof | ReadFrameResult::Error => {
-                eof = true;
-                break;
-            }
-        }
-    }
-
-    if abort_early {
-        drain_queue_to_pool(&mut queue, &pool);
-        drop(video);
-        let _ = audio_thread.join();
-        return;
-    }
-
-    if video.zero_copy {
-        if let Some(DecodedFrame {
-            frame: BlitResult::ZeroCopy(ref zc),
-            ..
-        }) = queue.front()
-        {
-            if let Ok(mut g) = shared.lock() {
-                g.warmup_zc = Some(zc.clone());
-            }
-            warmup_published = true;
-            if let Some(c) = &ctx {
-                c.request_repaint();
-            }
-        }
-    }
-
-    let mut track_pcms: Vec<PreloadedAudioTrack> = Vec::new();
-    let mut wave_out: Option<PcmWaveOutPlayer> = None;
-    let mut max_audio_bytes: usize = 0;
-    let mut mix_accum: Vec<i32> = vec![0_i32; 4096];
-    let mut stage1_done = false;
-    let mut stage2_pending = false;
-    let gate_start = Instant::now();
-
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            abort_early = true;
-            break;
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                PlayerCmd::Stop => {
-                    abort_early = true;
-                    break;
-                }
-                PlayerCmd::SetPlaying(p) => playing = p,
-                PlayerCmd::Seek(s) => pending_seek = Some(s),
-                PlayerCmd::SetGain(g) => audio_gain = g,
-                PlayerCmd::SetTargetDims(w, h) => video.set_target_dims(w, h),
-                PlayerCmd::SetZeroCopy(zc) => {
-                    if video.zero_copy != zc {
-                        video.zero_copy = zc;
-                        drain_queue_to_pool(&mut queue, &pool);
-                        let (ow, oh) = video.effective_out_dims();
-                        buffer_cap = if zc { 6 } else { buffer_capacity_for_dims(ow, oh) };
-                        if !zc {
-                            pool.preallocate((ow as usize).saturating_mul(oh as usize), buffer_cap);
-                            pending_seek = pending_seek.or(shared.lock().map(|g| g.seek_here()).ok());
-                        }
-                    }
-                }
-                PlayerCmd::SetTrackVolumes(tv) => track_volumes = tv,
-                PlayerCmd::SetSpeed(s) => speed = s,
-                PlayerCmd::SetEditState {
-                    muted_tracks: mt,
-                    audio_mute_ranges: amr,
-                    cut_ranges: cr,
-                } => {
-                    muted_tracks = mt;
-                    audio_mute_ranges = amr;
-                    cut_ranges = cr;
-                }
-            }
-        }
-        if abort_early {
-            break;
-        }
-        if !stage1_done {
-            match stage1_rx.try_recv() {
-                Ok((tracks, wo, has_more)) => {
-                    stage1_done = true;
-                    stage2_pending = has_more;
-                    if !tracks.is_empty() {
-                        if let Ok(mut g) = shared.lock() {
-                            g.audio_tracks = tracks.iter().map(|t| t.info.clone()).collect();
-                        }
-                        max_audio_bytes =
-                            tracks.iter().map(|t| t.pcm.len()).max().unwrap_or(0) & !3;
-                        track_pcms = tracks;
-                        wave_out = wo;
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    stage1_done = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        let gl_ok = !video.zero_copy
-            || !warmup_published
-            || gl_warmed.load(Ordering::Acquire)
-            || gate_start.elapsed() >= Duration::from_millis(250);
-        let audio_ok = stage1_done || gate_start.elapsed() >= Duration::from_millis(300);
-        if gl_ok && audio_ok {
-            break;
-        }
-        thread::sleep(Duration::from_millis(4));
-    }
-
-    if abort_early {
-        drain_queue_to_pool(&mut queue, &pool);
-        drop(video);
-        let _ = audio_thread.join();
-        return;
-    }
-
-    let mut stage1_pending = !stage1_done;
-    let audio_dur = track_pcms
-        .iter()
-        .map(|t| (t.pcm.len() as f32) / (48_000.0 * 4.0))
-        .fold(0.0_f32, f32::max);
-    let mut total_dur = dur_hint.max(max_seen_pts).max(audio_dur).max(0.1);
-
-    if pending_seek.is_some() {
-        drain_queue_to_pool(&mut queue, &pool);
-    } else if let Some(first) = queue.pop_front() {
-        push_frame_to_shared(&shared, first.frame, Some(0.0), &pool, ctx.as_ref(), &repaint_pending);
-    }
-
-    if let Ok(mut g) = shared.lock() {
-        g.warmup_zc = None;
-        g.audio_pending = stage1_pending;
-        g.preload_progress = 1.0;
-        g.preload_ready = true;
-    }
-    if let Some(c) = &ctx {
-        c.request_repaint();
-    }
-
-    let start_pos = shared.lock().map(|g| g.pos_secs).unwrap_or(0.0);
-    let mut audio_cursor = (((start_pos * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-    let mut audio_anchor_bytes: usize = audio_cursor;
-    let mut play_anchor: Option<(Instant, f32)> = if playing {
-        Some((Instant::now(), start_pos))
-    } else {
-        None
-    };
-    let mut timer_guard = if playing {
-        Some(crate::win_ffi::TimerPeriodGuard::acquire_1ms())
-    } else {
-        None
-    };
-    let wait_timer = crate::win_ffi::HighResTimer::new();
-
-    let mut last_seek_at: Option<Instant> = None;
-    let mut last_av_sync_at = Instant::now();
-    let mut last_presented_pts: f32 = start_pos;
-    let mut last_reported_pos: f32 = start_pos;
-    let mut last_video_pts: f32 = queue.back().map(|f| f.pts).unwrap_or(start_pos);
-    let mut last_catchup_seek_at = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
-    let mut last_catchup_kf: Option<f32> = None;
-    let mut decode_errors = 0_u32;
-    let mut empty_loops = 0_u32;
-    let mut resting: Option<HwVideoReader> = None;
-    let mut scrubber: Option<HwVideoReader> = None;
-
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
-        for spare_reader in [&mut resting, &mut scrubber] {
-            if spare_reader.as_ref().is_some_and(|r| r.idle_for(SPARE_READER_LIFE)) {
-                *spare_reader = None;
-            }
-        }
-
-        if stage1_pending {
-            match stage1_rx.try_recv() {
-                Ok((tracks, wo, has_more)) => {
-                    stage1_pending = false;
-                    stage2_pending = has_more;
-                    if !tracks.is_empty() {
-                        if let Ok(mut g) = shared.lock() {
-                            g.audio_tracks = tracks.iter().map(|t| t.info.clone()).collect();
-                        }
-                        let adur = tracks
-                            .iter()
-                            .map(|t| (t.pcm.len() as f32) / (48_000.0 * 4.0))
-                            .fold(0.0_f32, f32::max);
-                        total_dur = total_dur.max(adur);
-                        max_audio_bytes =
-                            tracks.iter().map(|t| t.pcm.len()).max().unwrap_or(0) & !3;
-                        track_pcms = tracks;
-                        wave_out = wo;
-                        let cur = play_anchor
-                            .map(|(inst, origin_pts)| {
-                                (origin_pts + inst.elapsed().as_secs_f32() * speed).clamp(0.0, total_dur)
-                            })
-                            .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
-                        audio_cursor = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-                        audio_anchor_bytes = audio_cursor;
-                        last_av_sync_at = Instant::now();
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    stage1_pending = false;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            if !stage1_pending {
-                if let Ok(mut g) = shared.lock() {
-                    g.audio_pending = false;
-                }
-                if let Some(c) = &ctx {
-                    c.request_repaint();
-                }
-            }
-        }
-
-        if stage2_pending {
-            match stage2_rx.try_recv() {
-                Ok(full_tracks) => {
-                    stage2_pending = false;
-                    if !full_tracks.is_empty() {
-                        let old_max_bytes = max_audio_bytes;
-                        if let Ok(mut g) = shared.lock() {
-                            g.audio_tracks = full_tracks.iter().map(|t| t.info.clone()).collect();
-                        }
-                        let adur = full_tracks
-                            .iter()
-                            .map(|t| (t.pcm.len() as f32) / (48_000.0 * 4.0))
-                            .fold(0.0_f32, f32::max);
-                        total_dur = total_dur.max(adur);
-                        max_audio_bytes =
-                            full_tracks.iter().map(|t| t.pcm.len()).max().unwrap_or(0) & !3;
-                        track_pcms = full_tracks;
-                        let cur = play_anchor
-                            .map(|(inst, origin_pts)| {
-                                (origin_pts + inst.elapsed().as_secs_f32() * speed).clamp(0.0, total_dur)
-                            })
-                            .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
-                        let cur_bytes = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-                        if cur_bytes >= old_max_bytes.saturating_sub(19_200) {
-                            if let Some(wo) = &mut wave_out {
-                                wo.reset();
-                            }
-                            audio_cursor = cur_bytes;
-                            audio_anchor_bytes = cur_bytes;
-                            last_av_sync_at = Instant::now();
-                        }
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    stage2_pending = false;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-
-        let mut seek_req: Option<SeekRequest> = pending_seek.take();
-        let mut stop = false;
-        let mut edit_dirty = false;
-
-        let mut mute_flushed = false;
-        let handle_cmd = |cmd: PlayerCmd,
-                              playing: &mut bool,
-                              scrub_hold: &mut bool,
-                              audio_gain: &mut f32,
-                              speed: &mut f32,
-                              seek_req: &mut Option<SeekRequest>,
-                              stop: &mut bool,
-                              mute_flushed: &mut bool,
-                              edit_dirty: &mut bool,
-                              muted_tracks: &mut Vec<usize>,
-                              track_volumes: &mut Vec<(usize, f32)>,
-                              audio_mute_ranges: &mut Vec<(usize, f32, f32)>,
-                              cut_ranges: &mut Vec<(f32, f32)>,
-                              wave_out: &mut Option<PcmWaveOutPlayer>,
-                              play_anchor: &mut Option<(Instant, f32)>,
-                              timer_guard: &mut Option<crate::win_ffi::TimerPeriodGuard>,
-                              video: &mut HwVideoReader,
-                              buffer_cap: &mut usize,
-                              queue: &mut VecDeque<DecodedFrame>,
-                              shared: &Arc<Mutex<PlayerShared>>,
-                              total_dur: f32| {
-            match cmd {
-                PlayerCmd::Stop => *stop = true,
-                PlayerCmd::SetPlaying(p) => {
-                    if *playing != p {
-                        *playing = p;
-                        if !p {
-                            *timer_guard = None;
-                            if let Some(wo) = wave_out {
-                                wo.reset();
-                            }
-                            if let Some((inst, origin_pts)) = *play_anchor {
-                                let cur =
-                                    (origin_pts + inst.elapsed().as_secs_f32() * *speed).clamp(0.0, total_dur);
-                                if let Ok(mut g) = shared.lock() {
-                                    g.set_pos(cur);
-                                }
-                            }
-                            *play_anchor = None;
-                        } else {
-                            *timer_guard = Some(crate::win_ffi::TimerPeriodGuard::acquire_1ms());
-                            let cur = shared.lock().map(|g| g.pos_secs).unwrap_or(0.0);
-                            *play_anchor = Some((Instant::now(), cur));
-                            *mute_flushed = true;
-                            if std::mem::take(scrub_hold) {
-                                let mut here = seek_req
-                                    .take()
-                                    .or_else(|| shared.lock().ok().map(|g| g.seek_here()));
-                                if let Some(ask) = &mut here {
-                                    ask.exact = true;
-                                }
-                                *seek_req = here;
-                            }
-                        }
-                    }
-                }
-                PlayerCmd::Seek(ask) => {
-                    *scrub_hold = !ask.exact;
-                    *seek_req = Some(ask);
-                }
-                PlayerCmd::SetTargetDims(w, h) => {
-                    video.set_target_dims(w, h);
-                    if !video.zero_copy {
-                        let (ow, oh) = video.effective_out_dims();
-                        *buffer_cap = buffer_capacity_for_dims(ow, oh);
-                        pool.set_pixel_len((ow as usize).saturating_mul(oh as usize), *buffer_cap);
-                    }
-                }
-                PlayerCmd::SetZeroCopy(zc) => {
-                    if video.zero_copy != zc {
-                        video.zero_copy = zc;
-                        drain_queue_to_pool(queue, &pool);
-                        let (ow, oh) = video.effective_out_dims();
-                        *buffer_cap = if zc { 6 } else { buffer_capacity_for_dims(ow, oh) };
-                        if !zc {
-                            pool.preallocate((ow as usize).saturating_mul(oh as usize), *buffer_cap);
-                        }
-                        if seek_req.is_none() {
-                            let cur = play_anchor
-                                .map(|(inst, origin_pts)| {
-                                    (origin_pts + inst.elapsed().as_secs_f32() * *speed).clamp(0.0, total_dur)
-                                })
-                                .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
-                            *seek_req = shared
-                                .lock()
-                                .ok()
-                                .map(|g| SeekRequest { secs: cur, exact: !*scrub_hold, ..g.seek_here() });
-                        }
-                    }
-                }
-                PlayerCmd::SetGain(g) => {
-                    if *audio_gain > 0.001 && g <= 0.001 {
-                        if let Some(wo) = wave_out {
-                            wo.reset();
-                        }
-                        *mute_flushed = true;
-                    }
-                    *audio_gain = g;
-                }
-                PlayerCmd::SetSpeed(s) => {
-                    if let Some((inst, origin_pts)) = *play_anchor {
-                        let cur = (origin_pts + inst.elapsed().as_secs_f32() * *speed).clamp(0.0, total_dur);
-                        *play_anchor = Some((Instant::now(), cur));
-                    }
-                    *speed = s;
-                    if let Some(wo) = wave_out {
-                        wo.reset();
-                    }
-                    *mute_flushed = true;
-                }
-                PlayerCmd::SetTrackVolumes(tv) => {
-                    *track_volumes = tv;
-                    if let Some(wo) = wave_out {
-                        wo.reset();
-                    }
-                    *mute_flushed = true;
-                }
-                PlayerCmd::SetEditState {
-                    muted_tracks: mt,
-                    audio_mute_ranges: amr,
-                    cut_ranges: cr,
-                } => {
-                    *muted_tracks = mt;
-                    *audio_mute_ranges = amr;
-                    *cut_ranges = cr;
-                    if let Some(wo) = wave_out {
-                        wo.reset();
-                    }
-                    *edit_dirty = true;
-                    *mute_flushed = true;
-                }
-            }
-        };
-
-        macro_rules! apply_cmd {
-            ($c:expr) => {
-                handle_cmd(
-                    $c,
-                    &mut playing,
-                    &mut scrub_hold,
-                    &mut audio_gain,
-                    &mut speed,
-                    &mut seek_req,
-                    &mut stop,
-                    &mut mute_flushed,
-                    &mut edit_dirty,
-                    &mut muted_tracks,
-                    &mut track_volumes,
-                    &mut audio_mute_ranges,
-                    &mut cut_ranges,
-                    &mut wave_out,
-                    &mut play_anchor,
-                    &mut timer_guard,
-                    &mut video,
-                    &mut buffer_cap,
-                    &mut queue,
-                    &shared,
-                    total_dur,
-                )
-            };
-        }
-
-        if (!playing || scrub_hold) && seek_req.is_none() {
-            let wants_frames = !eof && !scrub_hold && queue.len() < buffer_cap;
-            let prefill_ready = last_seek_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
-            if wants_frames && prefill_ready {
-                while let Ok(c) = cmd_rx.try_recv() {
-                    apply_cmd!(c);
-                }
-                if !stop && seek_req.is_none() && !playing && !edit_dirty {
-                    let paused_min_pts = queue
-                        .back()
-                        .map(|f| f.pts + min_blit_interval)
-                        .unwrap_or(0.0);
-                    match video.read_next_frame_paced(
-                        &pool,
-                        paused_min_pts,
-                        Duration::from_millis(40),
-                        &cancel,
-                    ) {
-                        ReadFrameResult::Frame(pts, frame) => {
-                            decode_errors = 0;
-                            total_dur = total_dur.max(pts);
-                            let ordered_pts = pts.max(last_video_pts);
-                            last_video_pts = ordered_pts;
-                            queue.push_back(DecodedFrame { pts: ordered_pts, frame });
-                        }
-                        ReadFrameResult::TimedOut => {}
-                        ReadFrameResult::Eof => eof = true,
-                        ReadFrameResult::Error => {
-                            decode_errors = decode_errors.saturating_add(1);
-                            if decode_errors == 1 {
-                                crate::log::warn("player", "transient video frame decode error; retrying");
-                            }
-                            if should_mark_eof_on_decode_error(decode_errors) {
-                                eof = true;
-                            } else {
-                                thread::sleep(Duration::from_millis(8));
-                            }
-                        }
-                    }
-                    continue;
-                }
-            } else if wants_frames {
-                match cmd_rx.recv_timeout(Duration::from_millis(80)) {
-                    Ok(c) => apply_cmd!(c),
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            } else if stage1_pending || stage2_pending || resting.is_some() || scrubber.is_some() {
-                match cmd_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(c) => apply_cmd!(c),
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match cmd_rx.recv() {
-                    Ok(c) => apply_cmd!(c),
-                    Err(_) => break,
-                }
-            }
-        }
-
-        while let Ok(c) = cmd_rx.try_recv() {
-            apply_cmd!(c);
-        }
-        if stop {
-            break;
-        }
-        let _ = edit_dirty;
-        if mute_flushed {
-            stretcher = None;
-            let cur = play_anchor
-                .map(|(inst, origin_pts)| (origin_pts + inst.elapsed().as_secs_f32() * speed).clamp(0.0, total_dur))
-                .unwrap_or_else(|| shared.lock().map(|g| g.pos_secs).unwrap_or(0.0));
-            audio_cursor = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-            audio_anchor_bytes = audio_cursor;
-            last_presented_pts = cur;
-            last_av_sync_at = Instant::now();
-        }
-
-        let on_card = video.fps_num as f32 * speed <= CARD_PICTURES_PER_SEC;
-        if on_card != video.blitter.is_some() && (!on_card || seek_req.is_some()) {
-            if !spare_tried && !on_card {
-                spare_tried = true;
-                spare = HwVideoReader::open_software(&path, false);
-            }
-            if let Some(other) = &mut spare {
-                std::mem::swap(&mut video, other);
-                drain_queue_to_pool(&mut queue, &pool);
-                buffer_cap = if on_card {
-                    6
-                } else {
-                    buffer_capacity_for_mode(video.width, video.height, video.emit_nv12)
-                };
-                seek_req = seek_req.or_else(|| {
-                    let here = shared.lock().ok()?.seek_here();
-                    let secs = play_anchor
-                        .map(|(inst, origin_pts)| origin_pts + inst.elapsed().as_secs_f32() * speed)
-                        .unwrap_or(here.secs);
-                    Some(SeekRequest { secs, exact: !scrub_hold, ..here })
-                });
-            }
-        }
-
-        if let Some(ask) = seek_req {
-            let t = ask.secs.clamp(0.0, total_dur);
-            if let Some(wo) = &mut wave_out {
-                wo.reset();
-            }
-            drain_queue_to_pool(&mut queue, &pool);
-            eof = false;
-            decode_errors = 0;
-            last_seek_at = Some(Instant::now());
-            let mut show = |frame| {
-                push_frame_to_shared(&shared, frame, None, &pool, ctx.as_ref(), &repaint_pending);
-            };
-            let ticket = (seek_seq.as_ref(), ask.seq);
-            if video.blitter.is_none() && scrubber.is_none() {
-                scrubber = HwVideoReader::open_software(&path, true);
-            }
-            let landed = if let Some(quick) = scrubber.as_mut().filter(|_| video.blitter.is_none()) {
-                quick.nv12_seq = video.nv12_seq;
-                let nearest = quick.seek_and_land(t, false, &pool, &cancel, ticket, None);
-                video.nv12_seq = quick.nv12_seq;
-                if ask.exact {
-                    if let Some((_, frame)) = nearest {
-                        show(frame);
-                    }
-                    use_rested_reader(&mut video, &mut resting, &path, || {
-                        cancel.load(Ordering::Acquire) || seek_seq.load(Ordering::Acquire) != ask.seq
-                    });
-                    video.seek_and_land(t, true, &pool, &cancel, ticket, None)
-                } else {
-                    nearest
-                }
-            } else {
-                video.seek_and_land(t, ask.exact, &pool, &cancel, ticket, Some(&mut show))
-            };
-            if let Ok(mut g) = shared.lock() {
-                g.done_seek = ask.seq;
-                g.set_pos(t);
-            }
-            let synced_t = t;
-            let vid_pts = if let Some((pts, frame)) = landed {
-                push_frame_to_shared(&shared, frame, None, &pool, ctx.as_ref(), &repaint_pending);
-                pts.clamp(0.0, total_dur)
-            } else {
-                t
-            };
-            audio_cursor = (((synced_t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-            audio_anchor_bytes = audio_cursor;
-            last_presented_pts = synced_t;
-            last_reported_pos = synced_t;
-            last_video_pts = vid_pts;
-            last_catchup_kf = None;
-            last_av_sync_at = Instant::now();
-            if playing && !scrub_hold {
-                for _ in 0..3 {
-                    if cancel.load(Ordering::Acquire) || seek_seq.load(Ordering::Acquire) != ask.seq {
-                        break;
-                    }
-                    match video.read_next_frame_paced(&pool, 0.0, Duration::from_millis(12), &cancel) {
-                        ReadFrameResult::Frame(pts, frame) => {
-                            total_dur = total_dur.max(pts);
-                            let ordered_pts = pts.max(last_video_pts);
-                            last_video_pts = ordered_pts;
-                            queue.push_back(DecodedFrame { pts: ordered_pts, frame });
-                        }
-                        ReadFrameResult::Eof => {
-                            eof = true;
-                            break;
-                        }
-                        ReadFrameResult::TimedOut | ReadFrameResult::Error => break,
-                    }
-                }
-            }
-            play_anchor = if playing && !scrub_hold {
-                Some((Instant::now(), synced_t))
-            } else {
-                None
-            };
-            continue;
-        }
-
-        if !playing || scrub_hold {
-            continue;
-        }
-
-        if play_anchor.is_none() {
-            let cur = shared.lock().map(|g| g.pos_secs).unwrap_or(0.0);
-            audio_anchor_bytes = (((cur * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-            audio_cursor = audio_anchor_bytes;
-            last_presented_pts = cur;
-            last_reported_pos = cur;
-            last_av_sync_at = Instant::now();
-            play_anchor = Some((Instant::now(), cur));
-        }
-
-        let Some((origin_inst, mut origin_pts)) = play_anchor else {
-            continue;
-        };
-        let mut target_pts = monotonic_playback_pos(
-            origin_pts + origin_inst.elapsed().as_secs_f32() * speed,
-            last_presented_pts,
-            last_reported_pos,
-            total_dur,
-        );
-        if audio_gain > 0.001
-            && max_audio_bytes > 0
-            && audio_cursor < max_audio_bytes
-            && origin_inst.elapsed() >= Duration::from_millis(500)
-            && last_av_sync_at.elapsed() >= Duration::from_millis(250)
-        {
-            last_av_sync_at = Instant::now();
-            if let Some(wo) = &wave_out {
-                if let Some(played) = wo.played_bytes() {
-                    if played > 0 {
-                        let audio_pts =
-                            (audio_anchor_bytes as f32 + played as f32 * speed) / (48_000.0 * 4.0);
-                        let drift = audio_pts - (origin_pts + origin_inst.elapsed().as_secs_f32() * speed);
-                        if drift.abs() > 0.025 && drift.abs() < 0.75 {
-                            origin_pts += (drift * 0.25).clamp(-0.010, 0.010);
-                            play_anchor = Some((origin_inst, origin_pts));
-                            target_pts = monotonic_playback_pos(
-                                origin_pts + origin_inst.elapsed().as_secs_f32() * speed,
-                                last_presented_pts,
-                                last_reported_pos,
-                                total_dur,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(&(_, ce)) = cut_ranges
-            .iter()
-            .find(|&&(cs, ce)| target_pts >= cs && target_pts < ce - 0.03)
-        {
-            let t = ce.clamp(0.0, total_dur);
-            if let Some(wo) = &mut wave_out {
-                wo.reset();
-            }
-            audio_cursor = (((t * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-            audio_anchor_bytes = audio_cursor;
-            drain_queue_to_pool(&mut queue, &pool);
-            eof = false;
-            decode_errors = 0;
-            use_rested_reader(&mut video, &mut resting, &path, || cancel.load(Ordering::Acquire));
-            let done = shared.lock().map(|g| g.done_seek).unwrap_or(0);
-            let landed =
-                video.seek_and_land(t, true, &pool, &cancel, (seek_seq.as_ref(), done), None);
-            if let Some((_pts, frame)) = landed {
-                push_frame_to_shared(&shared, frame, Some(t), &pool, ctx.as_ref(), &repaint_pending);
-            } else if let Ok(mut g) = shared.lock() {
-                g.set_pos(t);
-            }
-            last_presented_pts = t;
-            last_reported_pos = t;
-            last_video_pts = t;
-            last_catchup_kf = None;
-            last_av_sync_at = Instant::now();
-            play_anchor = Some((Instant::now(), t));
-            continue;
-        }
-        if target_pts >= total_dur || (eof && queue.is_empty()) {
-            if let Some(wo) = &mut wave_out {
-                wo.reset();
-            }
-            audio_cursor = 0;
-            audio_anchor_bytes = 0;
-            drain_queue_to_pool(&mut queue, &pool);
-            eof = false;
-            decode_errors = 0;
-            use_rested_reader(&mut video, &mut resting, &path, || cancel.load(Ordering::Acquire));
-            let done = shared.lock().map(|g| g.done_seek).unwrap_or(0);
-            let landed =
-                video.seek_and_land(0.0, true, &pool, &cancel, (seek_seq.as_ref(), done), None);
-            if let Some((_pts, frame)) = landed {
-                empty_loops = 0;
-                push_frame_to_shared(&shared, frame, Some(0.0), &pool, ctx.as_ref(), &repaint_pending);
-            } else {
-                empty_loops = empty_loops.saturating_add(1);
-                if let Ok(mut g) = shared.lock() {
-                    g.set_pos(0.0);
-                }
-                if empty_loops >= 3 {
-                    playing = false;
-                    timer_guard = None;
-                    play_anchor = None;
-                    continue;
-                }
-            }
-            last_presented_pts = 0.0;
-            last_reported_pos = 0.0;
-            last_video_pts = 0.0;
-            last_catchup_kf = None;
-            last_av_sync_at = Instant::now();
-            play_anchor = Some((Instant::now(), 0.0));
-            continue;
-        }
-
-        let present_cutoff = target_pts + 0.004;
-        let mut presented: Option<DecodedFrame> = None;
-        while let Some(front) = queue.front() {
-            if front.pts <= present_cutoff {
-                let Some(next_frame) = queue.pop_front() else {
-                    break;
-                };
-                if let Some(prev) = presented.replace(next_frame) {
-                    if let BlitResult::Image(img) = prev.frame {
-                        pool.recycle_image(img);
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        if let Some(frame) = presented {
-            last_presented_pts = target_pts;
-            last_reported_pos = target_pts;
-            push_frame_to_shared(&shared, frame.frame, Some(target_pts), &pool, ctx.as_ref(), &repaint_pending);
-        } else if let Ok(mut g) = shared.lock() {
-            last_reported_pos = target_pts;
-            g.set_pos(target_pts);
-        }
-
-        if let Some(wo) = &mut wave_out {
-            if max_audio_bytes > 0 {
-                let want_bytes =
-                    ((((target_pts + 0.120 * speed) * 48_000.0) as usize) * 4).min(max_audio_bytes) & !3;
-                let chunk_bytes: usize = 7680;
-                while speed != 1.0 && audio_cursor < want_bytes {
-                    let mut stretch = stretcher
-                        .take()
-                        .filter(|s| s.position() * 4 == audio_cursor)
-                        .unwrap_or_else(|| crate::stretch::Stretcher::new(audio_cursor / 4, speed));
-                    wo.push_pcm(stretch.next(|part| {
-                        mix_tracks_slice(
-                            &track_pcms,
-                            &muted_tracks,
-                            &track_volumes,
-                            &audio_mute_ranges,
-                            part.start * 4,
-                            part.end * 4,
-                            audio_gain,
-                            &mut mix_accum,
-                        )
-                    }));
-                    audio_cursor = stretch.position() * 4;
-                    stretcher = Some(stretch);
-                }
-                while speed == 1.0 && audio_cursor + chunk_bytes <= want_bytes {
-                    let chunk = mix_tracks_slice(
-                        &track_pcms,
-                        &muted_tracks,
-                        &track_volumes,
-                        &audio_mute_ranges,
-                        audio_cursor,
-                        audio_cursor + chunk_bytes,
-                        audio_gain,
-                        &mut mix_accum,
-                    );
-                    wo.push_pcm(chunk);
-                    audio_cursor += chunk_bytes;
-                }
-                if speed == 1.0 && want_bytes == max_audio_bytes && audio_cursor < want_bytes {
-                    let chunk = mix_tracks_slice(
-                        &track_pcms,
-                        &muted_tracks,
-                        &track_volumes,
-                        &audio_mute_ranges,
-                        audio_cursor,
-                        want_bytes,
-                        audio_gain,
-                        &mut mix_accum,
-                    );
-                    wo.push_pcm(chunk);
-                    audio_cursor = want_bytes;
-                }
-            }
-        }
-
-        if last_hz_check.elapsed() >= Duration::from_secs(2) {
-            last_hz_check = Instant::now();
-            let hz = crate::win_ffi::display_refresh_hz();
-            if hz != display_hz {
-                display_hz = hz;
-            }
-        }
-        let eff_hz = if unfocused.load(Ordering::Acquire) {
-            display_hz.min(60)
-        } else {
-            display_hz
-        };
-        min_blit_interval = if video.fps_num as f32 * speed > (eff_hz.max(30) + 5) as f32 {
-            speed / ((eff_hz.max(30) as f32) * 1.15)
-        } else {
-            0.0
-        };
-
-        if !eof && queue.len() < buffer_cap {
-            let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32() * speed;
-            let tail_pts = queue.back().map(|f| f.pts).unwrap_or(last_video_pts);
-            let behind = now_pts - tail_pts;
-            if should_catchup_seek(behind, last_catchup_seek_at.elapsed()) && !keyframe_pts.is_empty() {
-                let kf_opt = keyframe_pts
-                    .iter()
-                    .copied()
-                    .rev()
-                    .find(|&kf| kf > tail_pts + 0.35 && kf <= now_pts + 0.06);
-                if let Some(kf) = kf_opt {
-                    if last_catchup_kf.is_none_or(|prev| (prev - kf).abs() > 0.01) {
-                        drain_queue_to_pool(&mut queue, &pool);
-                        use_rested_reader(&mut video, &mut resting, &path, || cancel.load(Ordering::Acquire));
-                        video.seek(catchup_seek_target_secs(kf));
-                        last_video_pts = (kf - min_blit_interval).max(0.0);
-                        last_catchup_kf = Some(kf);
-                        last_catchup_seek_at = Instant::now();
-                    }
-                }
-            }
-            let low_water = (buffer_cap / 2).max(2);
-            let burst = if queue.len() < low_water {
-                (buffer_cap - queue.len()).min(4)
-            } else {
-                1
-            };
-            let refill_deadline = Instant::now() + Duration::from_millis(12);
-            for step in 0..burst {
-                if cancel.load(Ordering::Acquire) || (step > 0 && Instant::now() >= refill_deadline) {
-                    break;
-                }
-                let prev_pts = queue.back().map(|f| f.pts).unwrap_or(last_video_pts);
-                let min_pts = if min_blit_interval > 0.0 && (prev_pts > 0.0 || !queue.is_empty()) {
-                    prev_pts + min_blit_interval
-                } else {
-                    0.0
-                };
-                match video.read_next_frame_paced(
-                    &pool,
-                    min_pts,
-                    Duration::from_millis(10),
-                    &cancel,
-                ) {
-                    ReadFrameResult::Frame(pts, frame) => {
-                        decode_errors = 0;
-                        empty_loops = 0;
-                        total_dur = total_dur.max(pts);
-                        let ordered_pts = pts.max(last_video_pts);
-                        last_video_pts = ordered_pts;
-                        queue.push_back(DecodedFrame { pts: ordered_pts, frame });
-                    }
-                    ReadFrameResult::TimedOut => break,
-                    ReadFrameResult::Eof => {
-                        eof = true;
-                        break;
-                    }
-                    ReadFrameResult::Error => {
-                        decode_errors = decode_errors.saturating_add(1);
-                        if decode_errors == 1 {
-                            crate::log::warn("player", "transient video frame decode error; retrying");
-                        }
-                        if should_mark_eof_on_decode_error(decode_errors) {
-                            eof = true;
-                        } else {
-                            thread::sleep(Duration::from_millis(8));
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(front) = queue.front() {
-            let now_pts = monotonic_playback_pos(
-                origin_pts + origin_inst.elapsed().as_secs_f32() * speed,
-                last_presented_pts,
-                last_reported_pos,
-                total_dur,
-            );
-            if front.pts <= now_pts + 0.004 {
-                let mut popped: Option<DecodedFrame> = None;
-                while let Some(f) = queue.front() {
-                    if f.pts <= now_pts + 0.004 {
-                        let Some(next_frame) = queue.pop_front() else {
-                            break;
-                        };
-                        if let Some(prev) = popped.replace(next_frame) {
-                            if let BlitResult::Image(img) = prev.frame {
-                                pool.recycle_image(img);
-                            }
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(frame) = popped {
-                    last_presented_pts = now_pts;
-                    last_reported_pos = now_pts;
-                    push_frame_to_shared(&shared, frame.frame, Some(now_pts), &pool, ctx.as_ref(), &repaint_pending);
-                }
-                continue;
-            }
-        }
-
-        if queue.len() >= buffer_cap || eof {
-            let wait_100ns = queue
-                .front()
-                .map(|f| {
-                    let now_pts = origin_pts + origin_inst.elapsed().as_secs_f32() * speed;
-                    (((f.pts - now_pts) / speed * 10_000_000.0).clamp(5_000.0, 40_000.0)) as i64
-                })
-                .unwrap_or(20_000);
-            if let Some(t) = &wait_timer {
-                t.wait_100ns(wait_100ns);
-            } else {
-                thread::sleep(Duration::from_micros((wait_100ns / 10) as u64));
-            }
-        }
-    }
-
-    drop(video);
-    let _ = audio_thread.join();
-}
-
-#[inline]
 fn nv12_sample_uv_bilinear(
     uv_plane: &[u8],
     stride_u: usize,
@@ -4581,9 +2710,11 @@ impl HoverPreviewDecoder {
                     windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
                 );
             }
+            wait_for_seeks(&cancel_w);
             let Ok(mut reader) = SyncMfReader::open_tuned(&path_owned, true) else {
                 return;
             };
+            reader.waits_for_seeks = Some(cancel_w.clone());
             loop {
                 let target = {
                     let (lk, cv) = &*req_w;
@@ -4766,9 +2897,11 @@ pub fn extract_filmstrip_stream(
         return;
     }
     let count = count.clamp(1, 24);
+    wait_for_seeks(&AtomicBool::new(false));
     let Ok(mut reader) = SyncMfReader::open(path) else {
         return;
     };
+    reader.waits_for_seeks = Some(Arc::default());
     if duration_secs <= 12.0 {
         reader.seek(0.0);
         for i in 0..count {
@@ -4988,6 +3121,13 @@ impl Drop for PreviewAudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_missing_decoder_is_explained() {
+        assert!(no_decoder_text("hevc").contains("HEVC Video Extensions"));
+        assert_eq!(no_decoder_text("apcn"), "Windows has no decoder for this format.");
+    }
 
     #[test]
     fn long_sound_moves_to_a_file_that_goes_away_with_it() {
@@ -5009,18 +3149,6 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(&mine))
             .count();
         assert_eq!(left, 0);
-    }
-
-    #[test]
-    fn player_recovery_helpers_behave_as_expected() {
-        assert!((catchup_seek_target_secs(0.0) - 0.005).abs() < 1e-6);
-        assert!((catchup_seek_target_secs(2.0) - 2.005).abs() < 1e-6);
-        assert!((catchup_seek_target_secs(-1.0) - 0.0).abs() < 1e-6);
-        for n in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
-            assert!(!should_mark_eof_on_decode_error(n));
-        }
-        assert!(should_mark_eof_on_decode_error(MAX_CONSECUTIVE_DECODE_ERRORS));
-        assert!(should_mark_eof_on_decode_error(MAX_CONSECUTIVE_DECODE_ERRORS + 3));
     }
 
     #[test]
@@ -5134,7 +3262,7 @@ mod tests {
         dec.set_playing(true);
 
         let preload_start = Instant::now();
-        while !dec.preload_progress().0 {
+        while dec.status().landed.is_none() {
             assert!(
                 preload_start.elapsed() < Duration::from_secs(5),
                 "decoder preload timed out"
@@ -5142,15 +3270,12 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        let mut seq = 0_u64;
         let mut frames = 0_usize;
         let mut last_frame_at = Instant::now();
         let mut max_gap_ms = 0_u128;
         let play_start = Instant::now();
         while play_start.elapsed() < Duration::from_secs(3) {
-            let got_zc = dec.take_latest_zero_copy(&mut seq).is_some();
-            let got_img = dec.take_latest_frame(&mut seq).is_some();
-            if got_zc || got_img {
+            if dec.take_frame().is_some() {
                 frames += 1;
                 let gap = last_frame_at.elapsed().as_millis();
                 if gap > max_gap_ms {
@@ -5160,7 +3285,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(4));
         }
-        let pos_secs = dec.current_pos_secs();
+        let pos_secs = dec.status().clock_secs;
         drop(dec);
 
         cap_stop.store(true, Ordering::Release);
@@ -5254,59 +3379,143 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_playback_pos_never_jitters_backward() {
-        let mut last_reported = 1.0_f32;
-        let last_presented = 0.98_f32;
-        let p1 = monotonic_playback_pos(0.992, last_presented, last_reported, 30.0);
-        assert!(p1 >= last_reported, "p1={p1} < last_reported={last_reported}");
-        last_reported = p1;
-
-        let p2 = monotonic_playback_pos(1.033, last_presented, last_reported, 30.0);
-        assert!(p2 > last_reported);
-        last_reported = p2;
-
-        let p3 = monotonic_playback_pos(1.020, last_presented, last_reported, 30.0);
-        assert_eq!(p3, last_reported);
-
-        let p_end = monotonic_playback_pos(31.5, 29.9, last_reported, 30.0);
-        assert_eq!(p_end, 30.0);
-    }
-
-    #[test]
-    fn frame_queue_headroom_and_catchup_hysteresis() {
+    fn frame_queue_headroom() {
         for &(w, h) in &[(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let cap_nv12 = buffer_capacity_for_mode(w, h, true);
             let cap_rgba = buffer_capacity_for_mode(w, h, false);
             assert!((4..=8).contains(&cap_nv12), "{w}x{h} nv12 cap={cap_nv12}");
             assert!((4..=8).contains(&cap_rgba), "{w}x{h} rgba cap={cap_rgba}");
         }
-        assert!(!should_catchup_seek(0.25, Duration::from_secs(5)));
-        assert!(!should_catchup_seek(0.90, Duration::from_millis(500)));
-        assert!(should_catchup_seek(0.90, Duration::from_millis(1000)));
     }
 
     #[test]
-    fn an_older_seek_never_moves_the_position() {
-        let mut shared = PlayerShared {
-            latest_frame: None,
-            latest_zc: None,
-            latest_nv12: None,
-            warmup_zc: None,
-            frame_seq: 0,
-            pos_secs: 9.0,
-            asked_seek: 2,
-            done_seek: 1,
-            native_dims: (0, 0),
-            preload_ready: true,
-            preload_progress: 1.0,
-            audio_tracks: Vec::new(),
-            audio_pending: false,
+    fn non_16_aligned_h264_readers_apply_decoder_stride() {
+        use windows::Win32::Media::MediaFoundation::{
+            MFCreateSinkWriterFromURL, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+            MF_MT_AVG_BITRATE, MF_MT_INTERLACE_MODE, MF_MT_PIXEL_ASPECT_RATIO,
+            MF_TRANSCODE_CONTAINERTYPE,
         };
-        shared.set_pos(12.008);
-        assert_eq!(shared.pos_secs, 9.0);
-        shared.done_seek = 2;
-        shared.set_pos(9.5);
-        assert_eq!(shared.pos_secs, 9.5);
+        let base = std::env::temp_dir().join(format!("rewind_stride_p_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mp4 = base.join("bars_1366x768.mp4");
+        let (w, h) = (1366_u32, 768_u32);
+        let written = unsafe {
+            let _session = MediaSession::start();
+            let mut attrs: Option<IMFAttributes> = None;
+            let _ = MFCreateAttributes(&mut attrs, 1);
+            let attrs = attrs.unwrap();
+            let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+            let wide = to_wide_null(&mp4.to_string_lossy());
+            let writer = MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs);
+            let Ok(writer) = writer else {
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            };
+            let out_mt = MFCreateMediaType().unwrap();
+            let _ = out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+            let _ = out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
+            let _ = out_mt.SetUINT32(&MF_MT_AVG_BITRATE, 4_000_000);
+            let _ = out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
+            let _ = out_mt.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64);
+            let _ = out_mt.SetUINT64(&MF_MT_FRAME_RATE, (30_u64 << 32) | 1);
+            let _ = out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1_u64 << 32) | 1);
+            let stream = writer.AddStream(&out_mt).unwrap();
+            let in_mt = MFCreateMediaType().unwrap();
+            let _ = in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MF_MEDIATYPE_VIDEO);
+            let _ = in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+            let _ = in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2);
+            let _ = in_mt.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64);
+            let _ = in_mt.SetUINT64(&MF_MT_FRAME_RATE, (30_u64 << 32) | 1);
+            let _ = in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1_u64 << 32) | 1);
+            let _ = in_mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, w);
+            writer.SetInputMediaType(stream, &in_mt, None).unwrap();
+            writer.BeginWriting().unwrap();
+            let nbytes = (w as usize) * (h as usize) * 3 / 2;
+            let mut nv12 = vec![128_u8; nbytes];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    nv12[y * w as usize + x] = if (x * 4 / w as usize).is_multiple_of(2) { 220 } else { 30 };
+                }
+            }
+            let dur = 10_000_000_i64 / 30;
+            for i in 0..4_i64 {
+                let sample = new_sample(&nv12, i * dur).unwrap();
+                let _ = sample.SetSampleDuration(dur);
+                writer.WriteSample(stream, &sample).unwrap();
+            }
+            writer.Finalize().is_ok()
+        };
+        assert!(written, "failed to write synthetic 1366x768 H.264 clip");
+
+        let row_delta_rgba = |dw: u32, dh: u32, rgba: &[u8]| -> f64 {
+            let (wu, hu) = (dw as usize, dh as usize);
+            let mut sum = 0_u64;
+            let mut rows = 0_u64;
+            for y in (hu / 8)..(hu * 7 / 8) {
+                let mut d = 0_u64;
+                for x in 0..wu {
+                    let a = (y * wu + x) * 4;
+                    let b = ((y + 1) * wu + x) * 4;
+                    d += rgba[a].abs_diff(rgba[b]) as u64
+                        + rgba[a + 1].abs_diff(rgba[b + 1]) as u64
+                        + rgba[a + 2].abs_diff(rgba[b + 2]) as u64;
+                }
+                sum += d / wu.max(1) as u64;
+                rows += 1;
+            }
+            sum as f64 / rows.max(1) as f64
+        };
+
+        let mut sync_r = SyncMfReader::open(&mp4).expect("open SyncMfReader");
+        sync_r.seek(0.05);
+        let (sw, sh, srgba, _) = sync_r
+            .read_video_frame_rgba(1280)
+            .expect("read sync")
+            .expect("sync frame");
+        let sync_delta = row_delta_rgba(sw, sh, &srgba);
+        assert!(sync_delta < 2.0, "SyncMfReader sheared 1366x768 frame: delta={sync_delta:.2}");
+
+        let thumb = base.join("thumb.jpg");
+        extract_mp4_thumbnail_jpg(&mp4, &thumb, 0.1).expect("extract thumb");
+        let thumb_rgba = image::open(&thumb).expect("open thumb").to_rgba8();
+        let thumb_delta = row_delta_rgba(thumb_rgba.width(), thumb_rgba.height(), thumb_rgba.as_raw());
+        assert!(thumb_delta < 2.0, "thumbnail sheared 1366x768 frame: delta={thumb_delta:.2}");
+
+        let mut hw_r = HwVideoReader::open(&mp4, false).expect("open HwVideoReader");
+        let pool = FrameBufferPool::new();
+        let cancel = AtomicBool::new(false);
+        let frame = match hw_r.read_next_frame_paced(&pool, 0.0, Duration::from_secs(2), &cancel) {
+            ReadFrameResult::Frame(_, f) => f,
+            _ => panic!("HwVideoReader returned no frame"),
+        };
+        match frame {
+            VideoFrame::Nv12(nf) => {
+                assert_eq!((nf.width, nf.height), (w, h));
+                let mut sum = 0_u64;
+                let mut rows = 0_u64;
+                for y in (h as usize / 8)..(h as usize * 7 / 8) {
+                    let mut d = 0_u64;
+                    for x in 0..w as usize {
+                        let a = nf.data[(y + nf.crop_y as usize) * nf.stride as usize + x + nf.crop_x as usize];
+                        let b = nf.data[(y + 1 + nf.crop_y as usize) * nf.stride as usize + x + nf.crop_x as usize];
+                        d += a.abs_diff(b) as u64;
+                    }
+                    sum += d / w as u64;
+                    rows += 1;
+                }
+                let hw_delta = sum as f64 / rows.max(1) as f64;
+                assert!(hw_delta < 2.0, "HwVideoReader sheared 1366x768 frame: stride={} delta={hw_delta:.2}", nf.stride);
+            }
+            VideoFrame::Image(img) => {
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b(), c.a()]).collect();
+                let hw_delta = row_delta_rgba(img.size[0] as u32, img.size[1] as u32, &bytes);
+                assert!(hw_delta < 5.0, "HwVideoReader sheared 1366x768 image: delta={hw_delta:.2}");
+            }
+            VideoFrame::ZeroCopy(_) => panic!("unexpected ZeroCopy"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -5315,48 +3524,85 @@ mod tests {
         let clip = std::env::var("REWIND_TEST_CLIP").expect("REWIND_TEST_CLIP unset");
         let dec = VideoDecoder::open(Path::new(&clip), 12.0).expect("open clip");
         dec.set_audio_gain(0.0);
-        let mut seq = 0_u64;
-        let mut new_picture = || {
-            dec.take_latest_nv12(&mut seq).is_some() || dec.take_latest_frame(&mut seq).is_some()
+        let pos = || match dec.status() {
+            s if s.state == PlayState::Seeking => s.target_secs,
+            s => s.clock_secs,
         };
-        let starts_after = |t: f32| {
+        let starts_after = |t: f64| {
             let from = Instant::now();
-            while dec.current_pos_secs() <= t {
+            while pos() <= t {
                 assert!(from.elapsed() < Duration::from_secs(4), "no playback after {t}");
                 thread::sleep(Duration::from_millis(2));
             }
-            assert!(dec.current_pos_secs() < t + 0.2);
+            assert!(pos() < t + 0.2);
         };
         thread::sleep(Duration::from_millis(1500));
         for round in 0..3 {
             let mut last = Instant::now();
             for i in 0..60 {
-                let t = 5.0 + 4.0 * (i as f32 * 0.35 + round as f32).sin();
-                dec.scrub(t);
+                let t = 5.0 + 4.0 * (i as f64 * 0.35 + round as f64).sin();
+                dec.seek_to(t, SeekKind::Scrub);
                 dec.set_playing(round != 1);
                 let from = Instant::now();
                 while from.elapsed() < Duration::from_millis(50) {
-                    if new_picture() {
+                    if dec.take_frame().is_some() {
                         last = Instant::now();
                     }
-                    assert_eq!(dec.current_pos_secs(), t);
+                    assert_eq!(pos(), t);
                     assert!(last.elapsed() < Duration::from_millis(700), "scrubbing froze");
                     thread::sleep(Duration::from_millis(1));
                 }
             }
-            let held = dec.current_pos_secs();
+            let held = pos();
             thread::sleep(Duration::from_millis(400));
-            assert_eq!(dec.current_pos_secs(), held);
+            assert_eq!(pos(), held);
             if round == 2 {
                 dec.set_playing(false);
                 dec.set_playing(true);
                 starts_after(held);
             } else {
-                dec.seek(3.7);
+                dec.seek_to(3.7, SeekKind::Exact);
                 dec.set_playing(true);
                 starts_after(3.7);
             }
             thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn a_click_moves_the_picture_to_the_new_place_only_while_playing() {
+        let clip = std::env::var("REWIND_TEST_CLIP").expect("REWIND_TEST_CLIP: a video with sound, 12 s or longer");
+        let dec = VideoDecoder::open(Path::new(&clip), 12.0).expect("open clip");
+        dec.set_audio_gain(0.0);
+        let index = video::Index::new(Arc::new(crate::remuxer::read_mp4_tracks(Path::new(&clip)).unwrap())).unwrap();
+        let key = (0..).filter_map(|k| Some((index.key_pts(k)?, index.key_pts(k + 1)?))).find(|k| k.1 - k.0 > 9_000_000);
+        let (_, next) = key.expect("a second between two key pictures");
+        let to = (next - 1_000_000) as f64 / 10_000_000.0;
+        for playing in [true, false] {
+            dec.seek_to(0.0, SeekKind::Exact);
+            let started = Instant::now();
+            while dec.status().state == PlayState::Seeking || started.elapsed() < Duration::from_millis(500) {
+                dec.take_frame();
+                thread::sleep(Duration::from_millis(2));
+            }
+            dec.set_playing(playing);
+            let id = dec.seek_to(to, SeekKind::Exact);
+            let mut on_the_way = Vec::new();
+            loop {
+                if let Some((_, at, seek, shown)) = dec.take_frame() {
+                    assert_eq!(seek, id);
+                    if shown == Shown::Exact {
+                        assert!((at - to).abs() < 0.1, "landed on {at}, not {to}");
+                        break;
+                    }
+                    on_the_way.push(at);
+                }
+                assert!(started.elapsed() < Duration::from_secs(10), "the seek never landed");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(on_the_way.is_sorted() && on_the_way.iter().all(|at| *at < to), "{on_the_way:?}");
+            assert_eq!(on_the_way.len() > 2, playing, "playing={playing}: {on_the_way:?}");
         }
     }
 }

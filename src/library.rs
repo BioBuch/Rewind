@@ -58,6 +58,7 @@ pub fn markers_after_edit(markers: &[ClipMarker], kept: &[(f32, f32)], speed: f3
     let speed = crate::stretch::clip_speed(speed);
     markers
         .iter()
+        .filter(|m| m.kind == ClipMarkerKind::Manual)
         .filter_map(|m| {
             let mut before = 0.0;
             for &(from, to) in kept {
@@ -178,6 +179,9 @@ impl ClipLibrary {
                     return Err(format!("migrate schema: {e}"));
                 }
             }
+        }
+        if let Err(e) = clear_sheared_thumbs(&conn) {
+            crate::log::warn("library", &format!("old thumbnails kept for now: {e}"));
         }
         Ok(Self { conn })
     }
@@ -1154,6 +1158,29 @@ fn infer_game_from_path(file: &Path, root: &Path) -> String {
     "Desktop".to_owned()
 }
 
+fn clear_sheared_thumbs(conn: &Connection) -> rusqlite::Result<()> {
+    let version = || conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if version()? >= 1 {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if version()? >= 1 {
+        return Ok(());
+    }
+    let stale: Vec<String> = tx
+        .prepare("SELECT thumb_path FROM clips WHERE (width % 16 != 0 OR width = 0) AND thumb_path != ''")?
+        .query_map([], |r| r.get(0))?
+        .flatten()
+        .collect();
+    tx.execute("UPDATE clips SET thumb_path = '' WHERE width % 16 != 0 OR width = 0", [])?;
+    tx.pragma_update(None, "user_version", 1)?;
+    tx.commit()?;
+    for thumb in stale {
+        let _ = fs::remove_file(thumb);
+    }
+    Ok(())
+}
+
 pub fn thumb_path_for(clips_root: &Path, video_path: &Path) -> PathBuf {
     let stem = video_path
         .file_stem()
@@ -1800,6 +1827,100 @@ mod tests {
         assert_eq!(fs::read(out.join("Clip.mp4")).unwrap(), b"mine");
         assert_eq!(fs::read(out.join("Clip (2).mp4")).unwrap(), b"first");
         assert_eq!(fs::read(out.join("Clip (3).mp4")).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_thumbnail_migration_still_opens_the_library() {
+        let base = std::env::temp_dir().join(format!("rewind_thumb_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("clips.db");
+        drop(ClipLibrary::open(&db_path).unwrap());
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO clips (file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix)
+             VALUES ('C:\\a.mp4', 'C:\\none\\a.jpg', 't', 'g', 30.0, 1366, 768, 60, 'H.264', 1000, 100),
+                    ('C:\\b.mkv', 'C:\\none\\b.jpg', 't', 'g', 0.0, 0, 0, 0, 'MKV', 1000, 101);
+             CREATE TRIGGER full BEFORE UPDATE ON clips BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+        let thumbs = |lib: &ClipLibrary| {
+            lib.list_active_clips().unwrap().iter().filter(|c| !c.thumb_path.is_empty()).count()
+        };
+        let lib = ClipLibrary::open(&db_path).expect("a full disk must not cost the library");
+        assert_eq!(thumbs(&lib), 2);
+        assert!(lib.conn.is_autocommit());
+        drop(lib);
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        assert_eq!(thumbs(&ClipLibrary::open(&db_path).unwrap()), 0);
+        drop(conn);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migration_clears_stale_non_16_aligned_thumbnails_once() {
+        let base = std::env::temp_dir().join(format!("rewind_thumb_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("library.db");
+        let bad_thumb = base.join("bad_1366.jpg");
+        let good_thumb = base.join("good_1920.jpg");
+        fs::write(&bad_thumb, b"sheared").unwrap();
+        fs::write(&good_thumb, b"clean").unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT NOT NULL UNIQUE,
+                    thumb_path TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    game TEXT NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    fps INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    created_at_unix INTEGER NOT NULL,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    collection TEXT,
+                    deleted_at_unix INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix)
+                 VALUES (?1, ?2, 'Laptop', 'Fortnite', 30.0, 1366, 768, 60, 'H.264', 1000, 100)",
+                params!["C:\\laptop.mp4", bad_thumb.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (file_path, thumb_path, title, game, duration_secs, width, height, fps, codec, size_bytes, created_at_unix)
+                 VALUES (?1, ?2, 'Desktop', 'Fortnite', 30.0, 1920, 1080, 60, 'H.264', 1000, 101)",
+                params!["C:\\desktop.mp4", good_thumb.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+
+        let lib = ClipLibrary::open(&db_path).unwrap();
+        let bad = lib.get_by_path("C:\\laptop.mp4").unwrap().unwrap();
+        let good = lib.get_by_path("C:\\desktop.mp4").unwrap().unwrap();
+        assert!(bad.thumb_path.is_empty());
+        assert!(!bad_thumb.exists());
+        assert_eq!(good.thumb_path, good_thumb.to_string_lossy());
+        assert!(good_thumb.exists());
+
+        fs::write(&bad_thumb, b"regenerated").unwrap();
+        lib.set_clip_thumb_path(bad.id, &bad_thumb.to_string_lossy()).unwrap();
+        drop(lib);
+
+        let lib2 = ClipLibrary::open(&db_path).unwrap();
+        let bad2 = lib2.get_by_path("C:\\laptop.mp4").unwrap().unwrap();
+        assert_eq!(bad2.thumb_path, bad_thumb.to_string_lossy());
+        assert!(bad_thumb.exists());
         let _ = fs::remove_dir_all(&base);
     }
 

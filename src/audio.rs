@@ -101,7 +101,7 @@ pub fn enumerate_input_devices() -> Vec<String> {
     out
 }
 
-fn pcm_48k_format(channels: u16) -> WAVEFORMATEX {
+pub(crate) fn pcm_48k_format(channels: u16) -> WAVEFORMATEX {
     let ch = channels.max(1);
     let block_align = ch * 2;
     WAVEFORMATEX {

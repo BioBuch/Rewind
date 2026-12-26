@@ -486,11 +486,10 @@ pub struct RewindUiState {
     pub player_texture: Option<TextureHandle>,
     pub player_zero_copy: Option<rewind::player::ZeroCopyFrame>,
     pub player_nv12: Option<rewind::player::Nv12Frame>,
-    pub player_warmup_zc: Option<rewind::player::ZeroCopyFrame>,
     pub player_zc_supported: Arc<AtomicBool>,
     pub player_last_target_dims: (u32, u32),
     pub player_texture_nearest: bool,
-    pub player_frame_seq: u64,
+    pub player_open_gen: u64,
     pub player_ambient_tex: Option<TextureHandle>,
     pub player_ambient_seq: u64,
     pub last_player_frame: Option<Arc<ColorImage>>,
@@ -515,7 +514,6 @@ pub struct RewindUiState {
     pub player_speed: f32,
     pub player_volume: f32,
     pub player_muted: bool,
-    pub player_last_tick: f64,
     pub trim_start_secs: f32,
     pub trim_end_secs: f32,
     pub trim_vertical_9_16: bool,
@@ -768,11 +766,10 @@ impl RewindUiState {
             player_texture: None,
             player_zero_copy: None,
             player_nv12: None,
-            player_warmup_zc: None,
             player_zc_supported: Arc::new(AtomicBool::new(true)),
             player_last_target_dims: (0, 0),
             player_texture_nearest: false,
-            player_frame_seq: 0,
+            player_open_gen: 0,
             player_ambient_tex: None,
             player_ambient_seq: 0,
             last_player_frame: None,
@@ -797,7 +794,6 @@ impl RewindUiState {
             player_speed: 1.0,
             player_volume: 0.85,
             player_muted: false,
-            player_last_tick: 0.0,
             trim_start_secs: 0.0,
             trim_end_secs: 1.0,
             trim_vertical_9_16: false,
@@ -1878,7 +1874,6 @@ impl RewindUiState {
         self.player_pos_secs = 0.0;
         self.player_playing = true;
         self.player_speed = 1.0;
-        self.player_last_tick = now_secs;
         self.trim_start_secs = 0.0;
         self.trim_end_secs = clip.duration_secs.max(0.5);
         self.trim_vertical_9_16 = false;
@@ -1900,10 +1895,9 @@ impl RewindUiState {
         self.player_texture = None;
         self.player_zero_copy = None;
         self.player_nv12 = None;
-        self.player_warmup_zc = None;
         self.player_last_target_dims = (0, 0);
         self.player_texture_nearest = false;
-        self.player_frame_seq = 0;
+        self.player_open_gen = self.player_open_gen.wrapping_add(1);
         self.player_ambient_tex = None;
         self.player_ambient_seq = 0;
         self.last_player_frame = None;
@@ -1944,7 +1938,6 @@ impl RewindUiState {
         self.last_player_frame = None;
         self.player_zero_copy = None;
         self.player_nv12 = None;
-        self.player_warmup_zc = None;
         self.player_last_target_dims = (0, 0);
         self.hover_preview_cache.clear();
         self.hover_preview_cache.shrink_to_fit();
@@ -1964,7 +1957,6 @@ impl RewindUiState {
             std::thread::spawn(move || drop(old));
         }
         self.player_texture = None;
-        self.player_frame_seq = 0;
         self.player_playing = false;
         self.modal_editor_open = false;
         self.modal_fullscreen = false;
@@ -2593,7 +2585,7 @@ impl RewindUiState {
         let target = at_secs.clamp(start, end);
         self.player_pos_secs = target;
         if let Some(dec) = &self.decoder {
-            dec.seek(target);
+            dec.seek_to(target as f64, rewind::player::SeekKind::Exact);
         }
     }
 

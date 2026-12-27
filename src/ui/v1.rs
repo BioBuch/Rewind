@@ -3,7 +3,7 @@ mod home;
 mod icons;
 mod library;
 mod motion;
-mod panels;
+pub mod panels;
 mod settings;
 mod shell;
 mod skin;
@@ -34,7 +34,7 @@ const GAP: f32 = 20.0;
 
 pub(super) use motion::{fold, fold_open, fold_turn, follow_id, turn_fold, Follow};
 pub(super) use widgets::arrow;
-pub(super) use settings::{advanced_fold, audio_app_choices, color_sliders, color_value, custom_track_conflict, finish_jump, fit_frame_rate, found, jump_to, land_section, land_setting, mark_top, note_search, keystroke_preview_size, keystroke_sliders, keystroke_wait, sanitize_custom_track_name, Fold, COLOR_FOLD, COLOR_PREVIEW, KEYSTROKES, KEYSTROKE_FOLD, KEYSTROKE_DESKTOP, KEYSTROKE_MOUSE, KEYSTROKE_PREVIEW, KEYSTROKE_WAIT, PAGES, SHARPEN_HINT, SNIP_FOLD, SOUND_FOLD, SOUND_VOLUME, TAKE_SNIP};
+pub(super) use settings::{advanced_fold, audio_app_choices, color_sliders, color_value, custom_track_conflict, finish_jump, fit_frame_rate, found, jump_to, land_section, land_setting, mark_top, note_search, keystroke_preview_size, keystroke_sliders, keystroke_wait, push_to_talk_hint, sanitize_custom_track_name, Fold, COLOR_FOLD, COLOR_PREVIEW, KEYSTROKES, KEYSTROKE_FOLD, KEYSTROKE_DESKTOP, KEYSTROKE_MOUSE, KEYSTROKE_PREVIEW, KEYSTROKE_WAIT, PAGES, SHARPEN_HINT, SNIP_FOLD, SOUND_FOLD, SOUND_VOLUME, TAKE_SNIP};
 
 pub(super) fn settings_page(category: SettingsCategory) -> &'static settings::Page {
     &PAGES[settings::page_of(category)]
@@ -47,7 +47,7 @@ pub(super) fn settings_found(category: SettingsCategory, query: &str) -> bool {
 #[cfg(test)]
 pub(super) use motion::{open_fold, set_reduced};
 #[cfg(test)]
-pub(super) use settings::render as render_v1_settings;
+pub(super) use settings::{push_to_talk_shared_with, push_to_talk_unbound, render as render_v1_settings};
 
 #[cfg(test)]
 pub(super) fn last_settings_page() -> SettingsCategory {
@@ -431,11 +431,15 @@ fn clip_age(clip: &ClipRecord) -> String {
     translated_age(&clip.relative_time(rewind::win_ffi::unix_now_secs()))
 }
 
-fn translated_age(age: &str) -> String {
+pub fn translated_age(age: &str) -> String {
     match age.find(|c: char| !c.is_ascii_digit()) {
         Some(at) if at > 0 => tr_ui(&format!("{{}}{}", &age[at..])).replace("{}", &age[..at]),
         _ => tr_ui(age).to_owned(),
     }
+}
+
+pub fn quality_label(cfg: &rewind::config::AppConfig) -> String {
+    format!("{} {}", tr_ui(cfg.resolution.label()), cfg.fps.compact_label())
 }
 
 fn go_to(ctx: &egui::Context, state: &mut RewindUiState, tab: NavTab) {

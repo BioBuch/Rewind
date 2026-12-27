@@ -187,6 +187,7 @@ pub enum RebindTarget {
     None,
     SaveClip,
     ToggleMic,
+    PushToTalk,
     ToggleRecording,
     ToggleReplay,
     Snip,
@@ -1212,11 +1213,12 @@ impl RewindUiState {
             Some(Ok((ok, fail))) => {
                 self.bulk_export_rx = None;
                 ctx.request_repaint();
+                let lang = self.snapshot.config.language;
                 self.status_banner = Some((
                     if fail == 0 {
-                        format!("Copied {ok} clips to folder")
+                        rewind::i18n::tr_fill(lang, "Copied {} clips to folder", &[&ok.to_string()])
                     } else {
-                        format!("Copied {ok} clips, {fail} failed")
+                        rewind::i18n::tr_fill(lang, "Copied {} clips, {} failed", &[&ok.to_string(), &fail.to_string()])
                     },
                     now_secs,
                 ));
@@ -1348,6 +1350,7 @@ impl RewindUiState {
                 self.export_rx = None;
                 self.export_progress = None;
                 self.export_cancel = None;
+                let lang = self.snapshot.config.language;
                 match res {
                     Ok((path, bytes)) => {
                         let copied =
@@ -1355,14 +1358,24 @@ impl RewindUiState {
                         let mb = (bytes as f64) / 1_000_000.0;
                         let msg = if copied {
                             if kind == ExportPresetKind::Discord {
-                                format!(
-                                    "Discord clip ready ({mb:.2} MB) — press Ctrl+V in Discord"
+                                rewind::i18n::tr_fill(
+                                    lang,
+                                    "Discord clip ready ({} MB) — press Ctrl+V in Discord",
+                                    &[&format!("{mb:.2}")],
                                 )
                             } else {
-                                format!("Export ready ({mb:.2} MB) — press Ctrl+V")
+                                rewind::i18n::tr_fill(
+                                    lang,
+                                    "Export ready ({} MB) — press Ctrl+V",
+                                    &[&format!("{mb:.2}")],
+                                )
                             }
                         } else {
-                            format!("Export saved ({mb:.2} MB): {}", path.display())
+                            rewind::i18n::tr_fill(
+                                lang,
+                                "Export saved ({} MB): {}",
+                                &[&format!("{mb:.2}"), &path.display().to_string()],
+                            )
                         };
                         self.status_banner = Some((msg, now_secs + 2.5));
                     }
@@ -1370,7 +1383,7 @@ impl RewindUiState {
                         let msg = if e == "Cancelled" {
                             "Export cancelled".to_owned()
                         } else {
-                            format!("Export failed: {e}")
+                            rewind::i18n::tr_fill(lang, "Export failed: {}", &[&e])
                         };
                         self.status_banner = Some((msg, now_secs + 2.0));
                     }
@@ -1404,11 +1417,14 @@ impl RewindUiState {
         }
         let focused = ctx.input(|i| i.focused);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let push_to_talk = self.snapshot.config.mic_enabled
+            && self.snapshot.config.mic_input_mode == rewind::config::MicInputMode::PushToTalk;
         let poll_interval = if !self.daemon_connected || self.restarting_from_pid.is_some() {
             0.25
         } else if minimized || !focused {
             1.5
         } else if self.snapshot.recording_active
+            || push_to_talk
             || self.export_rx.is_some()
             || self.copy_video_rx.is_some()
         {
@@ -1445,7 +1461,7 @@ impl RewindUiState {
             120
         } else if minimized || !focused {
             1500
-        } else if self.snapshot.recording_active {
+        } else if self.snapshot.recording_active || push_to_talk {
             150
         } else {
             1000
@@ -1608,6 +1624,7 @@ impl RewindUiState {
         self.export_rx = Some(rx);
         self.export_active_kind = Some(preset.kind);
         self.export_preset_menu_clip = None;
+        let lang = self.snapshot.config.language;
         let banner = if !preset.requires_encode() {
             "Saving original quality export...".to_owned()
         } else if let Some(limit) = preset.target_bytes {
@@ -1622,17 +1639,16 @@ impl RewindUiState {
             let reduced = (clip.height > 0 && plan.height < clip.height)
                 || (clip.fps > 0 && plan.fps < clip.fps);
             if seg_dur > 60.5 && reduced {
-                format!(
+                rewind::i18n::tr_fill(
+                    lang,
                     "Exporting under {} MB at {}p{} — longer clip, quality reduced",
-                    limit / 1_000_000,
-                    plan.height,
-                    plan.fps
+                    &[&(limit / 1_000_000).to_string(), &plan.height.to_string(), &plan.fps.to_string()],
                 )
             } else {
-                format!("Encoding for {}...", preset.kind.label())
+                rewind::i18n::tr_fill(lang, "Encoding for {}...", &[rewind::i18n::tr_dyn(lang, preset.kind.label())])
             }
         } else {
-            format!("Encoding for {}...", preset.kind.label())
+            rewind::i18n::tr_fill(lang, "Encoding for {}...", &[rewind::i18n::tr_dyn(lang, preset.kind.label())])
         };
         self.status_banner = Some((banner, now_secs));
 
@@ -2583,6 +2599,7 @@ impl RewindUiState {
         match self.rebind_target {
             RebindTarget::SaveClip => self.snapshot.config.hotkey_save_clip = combo,
             RebindTarget::ToggleMic => self.snapshot.config.hotkey_toggle_mic = combo,
+            RebindTarget::PushToTalk => self.snapshot.config.hotkey_push_to_talk = combo,
             RebindTarget::ToggleRecording => self.snapshot.config.hotkey_toggle_recording = combo,
             RebindTarget::ToggleReplay => self.snapshot.config.hotkey_toggle_replay = combo,
             RebindTarget::Snip => self.snapshot.config.snip_hotkey = combo,
@@ -2800,6 +2817,7 @@ fn empty_snapshot() -> DaemonSnapshot {
         auto_clip_status: None,
         auto_clip_diag: None,
         encoder_fps_advice: None,
+        mic_ptt_active: false,
     }
 }
 

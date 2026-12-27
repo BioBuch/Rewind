@@ -1,5 +1,6 @@
 #[cfg(feature = "ui")]
 pub mod app_icon;
+pub mod arabic;
 pub mod audio;
 #[cfg(feature = "media")]
 pub mod auto_clip;
@@ -13,7 +14,6 @@ pub mod enhance;
 pub mod game_detector;
 #[cfg(feature = "media")]
 pub mod game_icons;
-#[cfg(feature = "ui")]
 pub mod i18n;
 #[cfg(feature = "media")]
 pub mod ipc;
@@ -29,6 +29,7 @@ pub mod overlay;
 pub mod player;
 #[cfg(all(feature = "media", feature = "db"))]
 pub mod problem_report;
+pub mod push_to_talk;
 #[cfg(feature = "media")]
 pub mod recorder;
 #[cfg(feature = "media")]

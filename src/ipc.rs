@@ -94,6 +94,8 @@ pub struct DaemonSnapshot {
     pub auto_clip_diag: Option<String>,
     #[serde(default)]
     pub encoder_fps_advice: Option<EncoderFpsAdvice>,
+    #[serde(default)]
+    pub mic_ptt_active: bool,
 }
 
 #[allow(clippy::large_enum_variant)]

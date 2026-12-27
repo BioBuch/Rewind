@@ -338,16 +338,18 @@ fn header(ui: &mut Ui, state: &mut RewindUiState, page: &Page, area: Rect, now_s
 fn name_field(ui: &mut Ui, state: &mut RewindUiState, clip: &ClipRecord, rect: Rect, size: f32, now_secs: f64) {
     ui.painter()
         .rect(rect, Rounding::same(pick(20.0, 10.0)), canvas(), Stroke::new(1.0_f32, ink_muted()));
-    let resp = ui.put(
-        rect.shrink2(Vec2::new(NAME_PAD, 0.0))
-            .translate(Vec2::new(0.0, pick(-NAME_LIFT, 0.0))),
-        TextEdit::singleline(&mut state.rename_buf)
-            .frame(false)
-            .margin(Margin::ZERO)
-            .vertical_align(Align::Center)
-            .font(font(size, Weight::SemiBold))
-            .text_color(ink()),
-    );
+    let place = rect
+        .shrink2(Vec2::new(NAME_PAD, 0.0))
+        .translate(Vec2::new(0.0, pick(-NAME_LIFT, 0.0)));
+    let mut layouter = rtl::layouter(font(size, Weight::SemiBold), Some(ink()));
+    let edit = TextEdit::singleline(&mut state.rename_buf)
+        .frame(false)
+        .margin(Margin::ZERO)
+        .vertical_align(Align::Center)
+        .font(font(size, Weight::SemiBold))
+        .text_color(ink())
+        .layouter(&mut layouter);
+    let resp = rtl::field(ui, |ui| ui.put(place, edit));
     if state.editor_rename_just_opened {
         resp.request_focus();
         state.editor_rename_just_opened = false;
@@ -450,6 +452,7 @@ fn refreshed(ui: &mut Ui, state: &mut RewindUiState, page: &Page, panel: Rect, n
         area
     });
     let place = middle.shrink2(Vec2::new(beside, 0.0));
+    let player = rtl::begin_ltr(ui, inner.x_range());
     let video = paint_video(ui, state, page, place);
     ui.multiply_opacity(mode_opacity(ui, state));
     shade(ui, video, video_round());
@@ -478,6 +481,7 @@ fn refreshed(ui: &mut Ui, state: &mut RewindUiState, page: &Page, panel: Rect, n
     if let Some(area) = board {
         timeline(ui, state, page, area, rows, 0.0, now_secs);
     }
+    rtl::end_ltr(ui, player, Rect::from_x_y_ranges(inner.x_range(), middle.top()..=footer.top()));
     refresh_footer(ui, state, page, footer, now_secs);
 }
 
@@ -616,6 +620,7 @@ fn stage(ui: &mut Ui, state: &mut RewindUiState, page: &Page, body: Rect, left: 
 
     ui.painter().rect_filled(card, Rounding::same(20.0), glass(surface_1()));
     ui.painter().rect_filled(panel, Rounding::same(20.0), glass(surface_1()));
+    let player = rtl::begin_ltr(ui, card.x_range());
     let video = paint_video(ui, state, page, place);
     let video = motion::glide(ui, Id::new("v1_video_place"), editing, video);
     let gap = (video.left() - card.left()).max(card.bottom() - video.bottom());
@@ -632,6 +637,7 @@ fn stage(ui: &mut Ui, state: &mut RewindUiState, page: &Page, body: Rect, left: 
             controls(ui, state, x, video.bottom() - 21.0, page.dur(), now_secs);
         });
     }
+    rtl::end_ltr(ui, player, card);
 
     let coming = ((slid.left() - board.left()) / (away.left() - board.left())).clamp(0.0, 1.0);
     let row = Rect::from_min_max(Pos2::new(left.left(), wide + 16.0), left.max);
@@ -651,10 +657,12 @@ fn stage(ui: &mut Ui, state: &mut RewindUiState, page: &Page, body: Rect, left: 
         if motion::reduced() {
             lane.multiply_opacity(mode_opacity(ui, state));
         }
+        let editor = rtl::begin_ltr(&lane, board.x_range());
         timeline(&mut lane, state, page, slid, rows, coming, now_secs);
         if !editing {
             lane.interact(slid, Id::new("v1_timeline_leaving"), Sense::click_and_drag());
         }
+        rtl::end_ltr(&lane, editor, board);
     }
     side_panel(ui, state, page, panel, now_secs);
 }
@@ -845,7 +853,7 @@ fn paint_video(ui: &mut Ui, state: &mut RewindUiState, page: &Page, area: Rect) 
     let (place, nearest) = preview_fit_and_filter(area, size[0], size[1], ppp, stretch);
     let gap = (place.left() - area.left()).max(place.top() - area.top());
     let radius = pick((20.0 - gap).max(0.0), video_round());
-    let flown = motion::flown(ui.ctx(), Some(place));
+    let flown = motion::flown(ui.ctx(), Some(rtl::swap_side(place, area.x_range())));
     let (rect, radius, painter) = match &flown {
         Some(f) => (f.rect, flight_radius(f, radius), flight_painter(ui.ctx())),
         None => {
@@ -1046,7 +1054,7 @@ fn interact_timeline_markers(
     cy: f32,
     dur: f32,
     now_secs: f64,
-    salt: &str,
+    id_prefix: &str,
 ) -> (bool, Vec<(Pos2, rewind::library::ClipMarkerKind, bool)>) {
     let markers = state
         .snapshot
@@ -1067,7 +1075,7 @@ fn interact_timeline_markers(
         let center = Pos2::new(rect.left() + rect.width() * frac, cy);
         let hit_rect = Rect::from_center_size(center, Vec2::splat(16.0));
         let resp = ui
-            .interact(hit_rect, Id::new((salt, clip_id, idx)), Sense::click())
+            .interact(hit_rect, Id::new((id_prefix, clip_id, idx)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let hovered = resp.hovered();
         if resp.clicked() {

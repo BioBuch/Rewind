@@ -2016,15 +2016,28 @@ mod tests {
 
     #[test]
     fn preview_longer_export_drops_resolution_instead_of_being_blocked() {
-        let plan_2m = preview_discord_export(1920, 1080, 60, 120.0, true);
-        assert_eq!(plan_2m.height, 720);
-        assert_eq!(plan_2m.fps, 60);
-        assert!(plan_2m.video_bps >= 900_000);
-
-        let plan_4m = preview_discord_export(1920, 1080, 60, 240.0, true);
-        assert_eq!(plan_4m.height, 720);
-        assert_eq!(plan_4m.fps, 30);
-        assert!(plan_4m.video_bps > 100_000);
+        let plan = |secs, hevc| {
+            compute_encode_plan(1920, 1080, 60, secs, true, discord_preset().playable_with(hevc))
+        };
+        for (secs, hevc, fps, least_bps) in [
+            (120.0, true, 60, 900_000),
+            (120.0, false, 30, 900_000),
+            (240.0, true, 30, 100_000),
+            (240.0, false, 30, 100_000),
+        ] {
+            let plan = plan(secs, hevc);
+            assert_eq!((plan.out_h, plan.target_fps), (720, fps), "{secs} s, HEVC {hevc}");
+            assert_eq!(plan.prefer_hevc, hevc);
+            assert!(plan.video_bps >= least_bps, "{secs} s, HEVC {hevc}: {}", plan.video_bps);
+        }
+        for secs in [120.0, 240.0] {
+            let shown = preview_discord_export(1920, 1080, 60, secs, true);
+            let wanted = plan(secs, crate::capture::has_hevc_decoder());
+            assert_eq!(
+                (shown.height, shown.fps, shown.prefer_hevc, shown.video_bps),
+                (wanted.out_h, wanted.target_fps, wanted.prefer_hevc, wanted.video_bps)
+            );
+        }
     }
 
     #[test]

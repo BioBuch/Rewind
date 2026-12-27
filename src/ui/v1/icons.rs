@@ -58,6 +58,15 @@ struct Glyph {
 }
 
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    match icon {
+        Icon::ChevronLeft | Icon::ChevronRight | Icon::Back | Icon::Forward => {
+            draw(painter, rect, icon, color)
+        }
+        _ => crate::ui::rtl::upright(painter, rect, || draw(painter, rect, icon, color)),
+    }
+}
+
+fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let scale = rect.width().min(rect.height()) / 24.0;
     let origin = rect.center() - egui::Vec2::splat(12.0 * scale);
     let at = |p: &[f32; 2]| Pos2::new(origin.x + p[0] * scale, origin.y + p[1] * scale);

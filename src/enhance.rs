@@ -12,7 +12,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_IMMUTABLE,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
+    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_SAMPLE_DESC,
 };
 
 use crate::config::ColorAdjust;
@@ -307,6 +309,111 @@ pub(crate) fn compile_shader(device: &ID3D11Device, hlsl: &str) -> Option<ID3D11
     let mut cs = None;
     unsafe { device.CreateComputeShader(&bytecode, None, Some(&mut cs)) }.ok()?;
     cs
+}
+
+const TURN_HLSL: &str = r#"
+Texture2D<float4> SrcTex : register(t0);
+RWTexture2D<float4> DstTex : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint2 size;
+    DstTex.GetDimensions(size.x, size.y);
+    uint2 p = id.xy;
+    if (p.x >= size.x || p.y >= size.y)
+        return;
+    uint2 last = size - 1;
+    DstTex[p] = SrcTex.Load(int3(SCANOUT_XY, 0));
+}
+"#;
+
+fn scanout_xy(rotation: DXGI_MODE_ROTATION) -> Option<&'static str> {
+    match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => Some("p.y, last.x - p.x"),
+        DXGI_MODE_ROTATION_ROTATE180 => Some("last.x - p.x, last.y - p.y"),
+        DXGI_MODE_ROTATION_ROTATE270 => Some("last.y - p.y, p.x"),
+        _ => None,
+    }
+}
+
+pub struct GpuUprightTurner {
+    made_for: (u32, u32, DXGI_FORMAT, DXGI_MODE_ROTATION),
+    size: (u32, u32),
+    cs: ID3D11ComputeShader,
+    out_tex: ID3D11Texture2D,
+    out_uav: ID3D11UnorderedAccessView,
+}
+
+impl GpuUprightTurner {
+    fn new(
+        device: &ID3D11Device,
+        made_for: (u32, u32, DXGI_FORMAT, DXGI_MODE_ROTATION),
+        scanout_xy: &str,
+    ) -> Option<Self> {
+        let (width, height, format, rotation) = made_for;
+        let size = if rotation == DXGI_MODE_ROTATION_ROTATE180 { (width, height) } else { (height, width) };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let (mut out_tex, mut out_uav) = (None, None);
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut out_tex)).ok()?;
+            device
+                .CreateUnorderedAccessView(out_tex.as_ref()?, None, Some(&mut out_uav))
+                .ok()?;
+        }
+        Some(Self {
+            made_for,
+            size,
+            cs: compile_shader(device, &TURN_HLSL.replace("SCANOUT_XY", scanout_xy))?,
+            out_tex: out_tex?,
+            out_uav: out_uav?,
+        })
+    }
+
+    pub fn turn(
+        turner: &mut Option<Self>,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        scanout: &ID3D11Texture2D,
+        rotation: DXGI_MODE_ROTATION,
+    ) -> Option<ID3D11Texture2D> {
+        let Some(scanout_xy) = scanout_xy(rotation) else {
+            *turner = None;
+            return None;
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { scanout.GetDesc(&mut desc) };
+        let wanted = (desc.Width, desc.Height, desc.Format, rotation);
+        if turner.as_ref().is_none_or(|t| t.made_for != wanted) {
+            *turner = Self::new(device, wanted, scanout_xy);
+        }
+        let turner = turner.as_ref()?;
+        let mut view: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            device.CreateShaderResourceView(scanout, None, Some(&mut view)).ok()?;
+            context.CSSetShader(&turner.cs, None);
+            context.CSSetShaderResources(0, Some(&[view]));
+            let uavs = [Some(turner.out_uav.clone())];
+            context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            context.Dispatch(turner.size.0.div_ceil(16), turner.size.1.div_ceil(16), 1);
+
+            let null_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            context.CSSetShaderResources(0, Some(&[None]));
+            context.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+        }
+        Some(turner.out_tex.clone())
+    }
 }
 
 pub struct GpuColorAdjuster {

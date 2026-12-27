@@ -31,6 +31,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleO
 
 use crate::config::{AppConfig, CustomAudioTrack, MAX_CUSTOM_AUDIO_TRACKS};
 use crate::game_detector::build_process_tree_roots;
+use crate::push_to_talk::PUSH_TO_TALK;
 
 #[link(name = "winmm")]
 extern "system" {
@@ -466,6 +467,164 @@ struct StreamResampler {
     lp_state: [f32; 2],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MicMirrorMode {
+    #[default]
+    Stereo,
+    LeftToRight,
+    RightToLeft,
+}
+
+#[derive(Default)]
+struct MicChannelMirror {
+    mode: MicMirrorMode,
+    pending_mode: MicMirrorMode,
+    pending_streak: u8,
+    blend_l_to_r: f32,
+    blend_r_to_l: f32,
+}
+
+impl MicChannelMirror {
+    fn step_toward(cur: f32, target: f32, step: f32) -> f32 {
+        if cur < target {
+            (cur + step).min(target)
+        } else if cur > target {
+            (cur - step).max(target)
+        } else {
+            cur
+        }
+    }
+
+    fn note_candidate(&mut self, want: MicMirrorMode, threshold: u8) {
+        if self.pending_mode == want {
+            self.pending_streak = self.pending_streak.saturating_add(1);
+        } else {
+            self.pending_mode = want;
+            self.pending_streak = 1;
+        }
+        if self.pending_streak >= threshold {
+            self.mode = want;
+            self.pending_streak = 0;
+        }
+    }
+
+    fn update_mode(&mut self, peak_l: i32, peak_r: i32) {
+        const ACTIVE_PEAK: i32 = 320;
+        const ONE_SIDED_RATIO: i32 = 16;
+        const STEREO_RETURN_RATIO: i32 = 8;
+        const ENTER_STREAK: u8 = 3;
+        const EXIT_STREAK: u8 = 5;
+
+        if peak_l < ACTIVE_PEAK && peak_r < ACTIVE_PEAK {
+            self.pending_streak = 0;
+            return;
+        }
+
+        if peak_l >= ACTIVE_PEAK && peak_r.saturating_mul(ONE_SIDED_RATIO) <= peak_l {
+            if self.mode == MicMirrorMode::LeftToRight {
+                self.pending_streak = 0;
+            } else if peak_r == 0 && self.mode == MicMirrorMode::Stereo {
+                self.mode = MicMirrorMode::LeftToRight;
+                self.pending_streak = 0;
+            } else {
+                self.note_candidate(MicMirrorMode::LeftToRight, ENTER_STREAK);
+            }
+            return;
+        }
+
+        if peak_r >= ACTIVE_PEAK && peak_l.saturating_mul(ONE_SIDED_RATIO) <= peak_r {
+            if self.mode == MicMirrorMode::RightToLeft {
+                self.pending_streak = 0;
+            } else if peak_l == 0 && self.mode == MicMirrorMode::Stereo {
+                self.mode = MicMirrorMode::RightToLeft;
+                self.pending_streak = 0;
+            } else {
+                self.note_candidate(MicMirrorMode::RightToLeft, ENTER_STREAK);
+            }
+            return;
+        }
+
+        match self.mode {
+            MicMirrorMode::Stereo => {
+                self.pending_streak = 0;
+            }
+            MicMirrorMode::LeftToRight => {
+                if peak_r >= ACTIVE_PEAK && peak_r.saturating_mul(STEREO_RETURN_RATIO) > peak_l {
+                    self.note_candidate(MicMirrorMode::Stereo, EXIT_STREAK);
+                } else {
+                    self.pending_streak = 0;
+                }
+            }
+            MicMirrorMode::RightToLeft => {
+                if peak_l >= ACTIVE_PEAK && peak_l.saturating_mul(STEREO_RETURN_RATIO) > peak_r {
+                    self.note_candidate(MicMirrorMode::Stereo, EXIT_STREAK);
+                } else {
+                    self.pending_streak = 0;
+                }
+            }
+        }
+    }
+
+    fn process(&mut self, out: &mut [u8]) {
+        const WINDOW_BYTES: usize = 480 * 4;
+        const RAMP_STEP: f32 = 1.0 / 1920.0;
+
+        for chunk in out.chunks_mut(WINDOW_BYTES) {
+            let mut peak_l = 0_i32;
+            let mut peak_r = 0_i32;
+            for stereo in chunk.as_chunks::<4>().0 {
+                peak_l = peak_l.max(i32::from(i16::from_le_bytes([stereo[0], stereo[1]])).abs());
+                peak_r = peak_r.max(i32::from(i16::from_le_bytes([stereo[2], stereo[3]])).abs());
+            }
+            self.update_mode(peak_l, peak_r);
+
+            let target_lr = if self.mode == MicMirrorMode::LeftToRight { 1.0 } else { 0.0 };
+            let target_rl = if self.mode == MicMirrorMode::RightToLeft { 1.0 } else { 0.0 };
+
+            if self.blend_l_to_r == 0.0
+                && target_lr == 0.0
+                && self.blend_r_to_l == 0.0
+                && target_rl == 0.0
+            {
+                continue;
+            }
+            if self.blend_l_to_r == 1.0 && target_lr == 1.0 && self.blend_r_to_l == 0.0 {
+                for stereo in chunk.as_chunks_mut::<4>().0 {
+                    stereo[2] = stereo[0];
+                    stereo[3] = stereo[1];
+                }
+                continue;
+            }
+            if self.blend_r_to_l == 1.0 && target_rl == 1.0 && self.blend_l_to_r == 0.0 {
+                for stereo in chunk.as_chunks_mut::<4>().0 {
+                    stereo[0] = stereo[2];
+                    stereo[1] = stereo[3];
+                }
+                continue;
+            }
+
+            for stereo in chunk.as_chunks_mut::<4>().0 {
+                self.blend_l_to_r = Self::step_toward(self.blend_l_to_r, target_lr, RAMP_STEP);
+                self.blend_r_to_l = Self::step_toward(self.blend_r_to_l, target_rl, RAMP_STEP);
+                let l = f32::from(i16::from_le_bytes([stereo[0], stereo[1]]));
+                let r = f32::from(i16::from_le_bytes([stereo[2], stereo[3]]));
+                let out_l = (l * (1.0 - self.blend_r_to_l) + r * self.blend_r_to_l)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let out_r = (r * (1.0 - self.blend_l_to_r) + l * self.blend_l_to_r)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let lb = out_l.to_le_bytes();
+                let rb = out_r.to_le_bytes();
+                stereo[0] = lb[0];
+                stereo[1] = lb[1];
+                stereo[2] = rb[0];
+                stereo[3] = rb[1];
+            }
+        }
+    }
+}
+
 pub struct WasapiTrackStream {
     audio_client: std::mem::ManuallyDrop<IAudioClient>,
     capture_client: std::mem::ManuallyDrop<IAudioCaptureClient>,
@@ -478,6 +637,7 @@ pub struct WasapiTrackStream {
     scratch_pcm: Vec<u8>,
     pending_pcm: Vec<u8>,
     resampler: StreamResampler,
+    mic_mirror: MicChannelMirror,
     diag_frames_total: u64,
     diag_frames_silent: u64,
     diag_peak_pcm: i32,
@@ -614,6 +774,7 @@ impl WasapiTrackStream {
                 scratch_pcm: Vec::with_capacity(65_536),
                 pending_pcm: Vec::with_capacity(65_536),
                 resampler: StreamResampler::default(),
+                mic_mirror: MicChannelMirror::default(),
                 diag_frames_total: 0,
                 diag_frames_silent: 0,
                 diag_peak_pcm: 0,
@@ -668,6 +829,7 @@ impl WasapiTrackStream {
                                     scratch_pcm: Vec::with_capacity(65_536),
                                     pending_pcm: Vec::with_capacity(65_536),
                 resampler: StreamResampler::default(),
+                                    mic_mirror: MicChannelMirror::default(),
                                     diag_frames_total: 0,
                                     diag_frames_silent: 0,
                                     diag_peak_pcm: 0,
@@ -705,6 +867,7 @@ impl WasapiTrackStream {
             scratch_pcm: Vec::with_capacity(65_536),
             pending_pcm: Vec::with_capacity(65_536),
             resampler: StreamResampler::default(),
+            mic_mirror: MicChannelMirror::default(),
             diag_frames_total: 0,
             diag_frames_silent: 0,
             diag_peak_pcm: 0,
@@ -838,6 +1001,7 @@ impl WasapiTrackStream {
                 scratch_pcm: Vec::with_capacity(65_536),
                 pending_pcm: Vec::with_capacity(65_536),
                 resampler: StreamResampler::default(),
+                mic_mirror: MicChannelMirror::default(),
                 diag_frames_total: 0,
                 diag_frames_silent: 0,
                 diag_peak_pcm: 0,
@@ -923,20 +1087,16 @@ impl WasapiTrackStream {
                     } else {
                         let src_bytes = std::slice::from_raw_parts(data_ptr, frames * 4);
                         let mut out = Vec::with_capacity(frames * 4);
-                        let mut peak_l = 0_i32;
-                        let mut peak_r = 0_i32;
                         for frame in src_bytes.as_chunks::<4>().0 {
                             let l_raw = i16::from_le_bytes([frame[0], frame[1]]);
                             let r_raw = i16::from_le_bytes([frame[2], frame[3]]);
                             let l = ((l_raw as f32) * gain).clamp(-32768.0, 32767.0) as i16;
                             let r = ((r_raw as f32) * gain).clamp(-32768.0, 32767.0) as i16;
-                            peak_l = peak_l.max((l as i32).abs());
-                            peak_r = peak_r.max((r as i32).abs());
                             out.extend_from_slice(&l.to_le_bytes());
                             out.extend_from_slice(&r.to_le_bytes());
                         }
                         if self.track == PacketTrack::MicAudio {
-                            mirror_silent_mic_channel(&mut out, peak_l, peak_r);
+                            self.mic_mirror.process(&mut out);
                         }
                         out
                     };
@@ -949,21 +1109,18 @@ impl WasapiTrackStream {
                     let src_bytes =
                         std::slice::from_raw_parts(data_ptr, frames * 4 * ch);
                     let mut out = convert_48k_float_stereo_i16(src_bytes, ch, gain);
-                    if self.track == PacketTrack::MicAudio {
-                        let mut peak_l = 0_i32;
-                        let mut peak_r = 0_i32;
-                        for stereo in out.as_chunks::<4>().0 {
-                            peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
-                            peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
-                        }
-                        mirror_silent_mic_channel(&mut out, peak_l, peak_r);
+                    if self.track == PacketTrack::MicAudio && ch == 2 {
+                        self.mic_mirror.process(&mut out);
                     }
                     (out, frames)
                 } else {
                     let bytes_per_sample = (fmt.bits_per_sample as usize / 8).max(1);
                     let frame_bytes = ch * bytes_per_sample;
                     let src_bytes = std::slice::from_raw_parts(data_ptr, frames * frame_bytes);
-                    let out = convert_raw_to_48k_stereo_i16(src_bytes, fmt, gain, &mut self.resampler);
+                    let mut out = convert_raw_to_48k_stereo_i16(src_bytes, fmt, gain, &mut self.resampler);
+                    if self.track == PacketTrack::MicAudio && ch >= 2 {
+                        self.mic_mirror.process(&mut out);
+                    }
                     let out_f = out.len() / 4;
                     (out, out_f)
                 };
@@ -1104,15 +1261,9 @@ impl WasapiTrackStream {
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
             }
         }
-        if self.track == PacketTrack::MicAudio && self.scratch_pcm.len() > start_len {
+        if self.track == PacketTrack::MicAudio && ch >= 2 && self.scratch_pcm.len() > start_len {
             let slice = &mut self.scratch_pcm[start_len..];
-            let mut peak_l = 0_i32;
-            let mut peak_r = 0_i32;
-            for stereo in slice.as_chunks::<4>().0 {
-                peak_l = peak_l.max((i16::from_le_bytes([stereo[0], stereo[1]]) as i32).abs());
-                peak_r = peak_r.max((i16::from_le_bytes([stereo[2], stereo[3]]) as i32).abs());
-            }
-            mirror_silent_mic_channel(slice, peak_l, peak_r);
+            self.mic_mirror.process(slice);
         }
         &self.scratch_pcm
     }
@@ -1131,20 +1282,6 @@ fn read_sample_norm(bytes: &[u8], bits: u16, is_float: bool) -> f32 {
         (i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32) / 2_147_483_648.0
     } else {
         0.0
-    }
-}
-
-fn mirror_silent_mic_channel(out: &mut [u8], peak_l: i32, peak_r: i32) {
-    if peak_l > 64 && peak_r == 0 {
-        for stereo in out.as_chunks_mut::<4>().0 {
-            stereo[2] = stereo[0];
-            stereo[3] = stereo[1];
-        }
-    } else if peak_r > 64 && peak_l == 0 {
-        for stereo in out.as_chunks_mut::<4>().0 {
-            stereo[0] = stereo[2];
-            stereo[1] = stereo[3];
-        }
     }
 }
 
@@ -1883,7 +2020,8 @@ impl AudioCaptureManager {
             }
         }
         if let Some(ma) = &mut self.mic_stream {
-            let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled);
+            let volume = PUSH_TO_TALK.mic_volume(cfg, now_qpc);
+            let pcm = ma.drain_pcm_raw(volume, !cfg.mic_enabled);
             if !cfg.mic_enabled {
                 self.mic_qpc = 0;
             } else {
@@ -2279,6 +2417,40 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_push_to_talk_gate_records_silence_of_the_same_length() {
+        let talk = AppConfig {
+            mic_volume: 80,
+            mic_input_mode: crate::config::MicInputMode::PushToTalk,
+            hotkey_push_to_talk: "None".to_owned(),
+            ..AppConfig::default()
+        };
+        let voice: Vec<u8> = (0..960).flat_map(|i| ((i as f32 * 0.1).sin() * 0.5).to_le_bytes()).collect();
+        let record = |cfg: &AppConfig| {
+            let gain = PUSH_TO_TALK.mic_volume(cfg, qpc_now_100ns()) as f32 / 100.0;
+            let slow = CaptureFormat { sample_rate: 44_100, channels: 1, bits_per_sample: 32, is_float: true };
+            let resampled = convert_raw_to_48k_stereo_i16(&voice, slow, gain, &mut StreamResampler::default());
+            (convert_48k_float_stereo_i16(&voice, 1, gain), resampled)
+        };
+        let closed = record(&talk);
+        let open = record(&AppConfig { mic_input_mode: crate::config::MicInputMode::OpenMic, ..talk.clone() });
+        assert_eq!((closed.0.len(), closed.1.len()), (open.0.len(), open.1.len()));
+        assert!(closed.0.iter().chain(&closed.1).all(|b| *b == 0));
+        assert!(open.0.iter().any(|b| *b != 0) && open.1.iter().any(|b| *b != 0));
+
+        let mut packets = Vec::new();
+        let mut cursor = 0;
+        for (i, pcm) in [&open.0, &closed.0, &open.0].into_iter().enumerate() {
+            let now = 100_000_000 + i as i64 * 200_000;
+            AudioCaptureManager::push_paced_pcm(PacketTrack::MicAudio, pcm, &mut cursor, now, &mut packets);
+        }
+        assert_eq!(packets.len(), 3, "the microphone track has no hole while the gate is closed");
+        assert!(packets.windows(2).all(|p| p[1].pts_100ns == p[0].pts_100ns + p[0].duration_100ns));
+
+        let sig = AudioCaptureManager::routing_cfg_sig(&talk);
+        assert_eq!(sig, AudioCaptureManager::routing_cfg_sig(&AppConfig { hotkey_push_to_talk: "V".to_owned(), ..talk }));
+    }
+
+    #[test]
     fn decode_custom_sound_wav_returns_none_for_missing_file() {
         assert!(decode_custom_sound_wav("C:\\__missing_rewind_sound__.wav", 80).is_none());
     }
@@ -2386,5 +2558,85 @@ mod tests {
         assert_ne!(base, sig(&[CustomAudioTrack { enabled: false, ..custom("a.exe") }]));
         assert_ne!(base, sig(&[]));
         assert_ne!(base, sig(&[custom("a.exe"), custom("")]));
+    }
+
+    fn make_stereo_packet(phase_start: usize, frames: usize, amp_l: f32, amp_r: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let t = (phase_start + i) as f32 * 2.0 * std::f32::consts::PI * 220.0 / 48_000.0;
+            let l = (t.sin() * amp_l).round().clamp(-32768.0, 32767.0) as i16;
+            let r = ((t * 1.5).cos() * amp_r).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn mic_mirror_does_not_click_when_noise_suppression_gates_empty_channel() {
+        let mut mirror = MicChannelMirror::default();
+        let mut all_r = Vec::new();
+        let mut all_l = Vec::new();
+        for pkt in 0..40 {
+            let residual_r = if pkt % 2 == 0 { 0.0 } else { 40.0 };
+            let mut pcm = make_stereo_packet(pkt * 480, 480, 12_000.0, residual_r);
+            mirror.process(&mut pcm);
+            for stereo in pcm.as_chunks::<4>().0 {
+                all_l.push(i16::from_le_bytes([stereo[0], stereo[1]]));
+                all_r.push(i16::from_le_bytes([stereo[2], stereo[3]]));
+            }
+        }
+        assert_eq!(mirror.mode, MicMirrorMode::LeftToRight);
+        let max_step_r = all_r
+            .windows(2)
+            .map(|w| (i32::from(w[1]) - i32::from(w[0])).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_step_r < 500, "unexpected click step on mirrored R: {max_step_r}");
+        let tail_start = 10 * 480;
+        assert_eq!(&all_l[tail_start..], &all_r[tail_start..]);
+    }
+
+    #[test]
+    fn mic_mirror_centers_one_sided_mic_with_analog_noise_floor() {
+        let mut mirror = MicChannelMirror::default();
+        let mut last = Vec::new();
+        for pkt in 0..15 {
+            let mut pcm = make_stereo_packet(pkt * 480, 480, 11_000.0, 12.0);
+            mirror.process(&mut pcm);
+            last = pcm;
+        }
+        assert_eq!(mirror.mode, MicMirrorMode::LeftToRight);
+        for stereo in last.as_chunks::<4>().0 {
+            assert_eq!(stereo[0..2], stereo[2..4]);
+        }
+    }
+
+    #[test]
+    fn mic_mirror_keeps_true_stereo_untouched_and_crossfades_on_stereo_return() {
+        let mut stereo_mirror = MicChannelMirror::default();
+        let mut pcm = make_stereo_packet(0, 480 * 10, 10_000.0, 6_000.0);
+        let orig = pcm.clone();
+        stereo_mirror.process(&mut pcm);
+        assert_eq!(stereo_mirror.mode, MicMirrorMode::Stereo);
+        assert_eq!(pcm, orig);
+
+        let mut transition = MicChannelMirror::default();
+        let mut prev_r = 0_i16;
+        let mut max_step = 0_i32;
+        for pkt in 0..30 {
+            let amp_r = if pkt < 10 { 0.0 } else { 8_000.0 };
+            let mut buf = make_stereo_packet(pkt * 480, 480, 10_000.0, amp_r);
+            transition.process(&mut buf);
+            for stereo in buf.as_chunks::<4>().0 {
+                let r = i16::from_le_bytes([stereo[2], stereo[3]]);
+                if pkt > 0 {
+                    max_step = max_step.max((i32::from(r) - i32::from(prev_r)).abs());
+                }
+                prev_r = r;
+            }
+        }
+        assert_eq!(transition.mode, MicMirrorMode::Stereo);
+        assert!(max_step < 700, "unexpected transition click: {max_step}");
     }
 }

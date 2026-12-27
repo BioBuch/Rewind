@@ -5,6 +5,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::arabic::has_arabic;
 use crate::config::{OverlayConfig, OverlayPosition};
 use crate::overlay::{OverlayCommand, WM_APP_OVERLAY_CMD};
 use crate::win_ffi::{query_monitor_dpi, to_wide_null, TimerPeriodGuard};
@@ -14,8 +15,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, SelectObject, SetBkMode, SetTextColor,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CLEARTYPE_NATURAL_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
+    BLENDFUNCTION, CLEARTYPE_NATURAL_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER,
+    DRAW_TEXT_FORMAT, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -43,6 +44,8 @@ const PILL_GAP: f32 = 10.0;
 const PILL_END: f32 = 18.0;
 const LOGICAL_MEDAL_W: i32 = 236;
 const LOGICAL_MEDAL_H: i32 = 46;
+const MEDAL_TEXT_LEFT: i32 = 40;
+const MEDAL_TEXT_RIGHT: i32 = 36;
 const LOGICAL_SHADOW_PAD: i32 = 10;
 const LOGICAL_MARGIN: i32 = 24;
 
@@ -204,7 +207,7 @@ impl OverlayState {
         let margin = (LOGICAL_MARGIN as f32 * scale).round() as i32;
         let (card_w, card_h) = if self.config.medal_style {
             (
-                (LOGICAL_MEDAL_W as f32 * scale).round() as i32,
+                medal_pill_width(scale, title, self.title_font),
                 (LOGICAL_MEDAL_H as f32 * scale).round() as i32,
             )
         } else {
@@ -643,6 +646,20 @@ fn pill_width(
         .min(px(LOGICAL_PILL_MAX_W as f32))
 }
 
+fn medal_pill_width(scale: f32, title: &str, title_font: HFONT) -> i32 {
+    let px = |v: i32| (v as f32 * scale).round() as i32;
+    (px(MEDAL_TEXT_LEFT + MEDAL_TEXT_RIGHT) + text_width(title_font, title))
+        .clamp(px(LOGICAL_MEDAL_W), px(LOGICAL_PILL_MAX_W))
+}
+
+fn reading_order(text: &str) -> DRAW_TEXT_FORMAT {
+    if has_arabic(text) {
+        DT_RTLREADING
+    } else {
+        DT_LEFT
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_pill_dib(
     card_w: i32,
@@ -669,7 +686,9 @@ fn render_pill_dib(
     let card_cx = pad as f32 + half_cw;
     let card_cy = pad as f32 + half_ch;
     let shadow_falloff = (3.8 * scale).max(1.0);
+    let rtl = has_arabic(title) || subtitle.is_some_and(has_arabic);
     let dot_x = pad as f32 + 20.0 * scale;
+    let dot_x = if rtl { w as f32 - dot_x } else { dot_x };
 
     for y in 0..h {
         let fy = y as f32 + 0.5;
@@ -723,6 +742,11 @@ fn render_pill_dib(
                     let old = SelectObject(text_dib.dc, HGDIOBJ(font.0));
                     let mut wide = to_wide_null(text);
                     let len = wide.len().saturating_sub(1);
+                    let (left, right, align) = if rtl {
+                        (w - right, w - left, DT_RIGHT)
+                    } else {
+                        (left, right, DT_LEFT)
+                    };
                     let mut r = RECT {
                         left,
                         top: pad,
@@ -733,7 +757,7 @@ fn render_pill_dib(
                         text_dib.dc,
                         &mut wide[..len],
                         &mut r,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        align | reading_order(text) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                     let _ = SelectObject(text_dib.dc, old);
                 };
@@ -742,7 +766,8 @@ fn render_pill_dib(
                     line(sub_font, sub, sub_left, end);
                 }
             }
-            composite_text_mask(buf, tbuf, w, h, sub_left, [255.0; 3]);
+            let title_x = if rtl { w - sub_left..w } else { 0..sub_left };
+            composite_text_mask(buf, tbuf, w, h, title_x, [255.0; 3]);
         }
     }
     Some(dib)
@@ -753,14 +778,14 @@ fn composite_text_mask(
     mask_bgra: &[u8],
     w: i32,
     h: i32,
-    split_x: i32,
+    title_x: std::ops::Range<i32>,
     title_rgb: [f32; 3],
 ) {
     let w_us = w as usize;
     for y in 0..h {
         let row_off = (y as usize) * w_us * 4;
         for x in 0..w_us {
-            let [tr, tg, tb] = if (x as i32) < split_x {
+            let [tr, tg, tb] = if title_x.contains(&(x as i32)) {
                 title_rgb
             } else {
                 [153.0; 3]
@@ -907,9 +932,9 @@ fn render_medal_pill_dib(
                 let _ = SetTextColor(text_dib.dc, COLORREF(0x00FFFFFF));
                 let old_f = SelectObject(text_dib.dc, HGDIOBJ(title_font.0));
                 let mut tr = RECT {
-                    left: pad + (40.0 * scale).round() as i32,
+                    left: pad + (MEDAL_TEXT_LEFT as f32 * scale).round() as i32,
                     top: pad,
-                    right: pad + card_w - (36.0 * scale).round() as i32,
+                    right: pad + card_w - (MEDAL_TEXT_RIGHT as f32 * scale).round() as i32,
                     bottom: pad + card_h,
                 };
                 let mut tw = to_wide_null(title);
@@ -918,10 +943,10 @@ fn render_medal_pill_dib(
                     text_dib.dc,
                     &mut tw[..tlen],
                     &mut tr,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    DT_CENTER | reading_order(title) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
                 let _ = SelectObject(text_dib.dc, old_f);
-                composite_text_mask(buf, tbuf, w, h, w, [244.0, 244.0, 246.0]);
+                composite_text_mask(buf, tbuf, w, h, 0..w, [244.0, 244.0, 246.0]);
             }
         }
     }
@@ -1005,6 +1030,26 @@ mod tests {
     fn pixel(dib: &RaiiDib, x: i32, y: i32) -> [u8; 3] {
         let c = unsafe { GetPixel(dib.dc, x, y) }.0;
         [c as u8, (c >> 8) as u8, (c >> 16) as u8]
+    }
+
+    #[test]
+    fn arabic_pill_is_mirrored_and_long_medal_titles_fit() {
+        let (tf, sf) = create_toast_fonts(96);
+        let (title, sub, dot) = ("تم حفظ المقطع", "Valorant", crate::overlay::DOT_SAVED);
+        let w = pill_width(1.0, title, Some(sub), tf, sf);
+        let dib = render_pill_dib(w, 40, 10, 1.0, title, Some(sub), dot, tf, sf)
+            .expect("render_pill_dib");
+        assert_eq!(pixel(&dib, w + 20 - 31, 30), dot);
+        assert_ne!(pixel(&dib, 30, 30), dot);
+
+        assert_eq!(medal_pill_width(1.0, "Saved the last 30s", tf), LOGICAL_MEDAL_W);
+        let long = "Αποθηκεύτηκαν τα τελευταία 30 δ.";
+        let w = medal_pill_width(1.0, long, tf);
+        assert!(text_width(tf, long) + 76 <= w && w <= LOGICAL_PILL_MAX_W, "{w}");
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(tf.0));
+            let _ = DeleteObject(HGDIOBJ(sf.0));
+        }
     }
 
     #[test]

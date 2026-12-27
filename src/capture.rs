@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::enhance::{GpuColorAdjuster, GpuHdrToneMapper, GpuSharpener};
+use crate::enhance::{GpuColorAdjuster, GpuHdrToneMapper, GpuSharpener, GpuUprightTurner};
 
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Graphics::Capture::{
@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_MODE_ROTATION, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
@@ -855,7 +855,8 @@ pub struct GpuCapturePipeline {
     context: ID3D11DeviceContext,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     wgc: Option<WgcCapture>,
-    duplication: Option<IDXGIOutputDuplication>,
+    duplication: Option<(IDXGIOutputDuplication, DXGI_MODE_ROTATION)>,
+    upright_turner: Option<GpuUprightTurner>,
     has_encoder: bool,
     encoder_uses_nv12: bool,
     encoder_full_range: bool,
@@ -911,6 +912,14 @@ fn size_after_refusal(wanted: (u32, u32), refused: Option<RefusedSize>) -> (u32,
         Some((asked, got)) if same_video_size(asked, wanted) => got,
         _ => wanted,
     }
+}
+
+fn is_portrait((w, h): (u32, u32)) -> bool {
+    h > w
+}
+
+fn turned_like(preset: (u32, u32), source: (u32, u32)) -> (u32, u32) {
+    if is_portrait(preset) == is_portrait(source) { preset } else { (preset.1, preset.0) }
 }
 
 fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (u32, u32) {
@@ -1208,7 +1217,7 @@ impl GpuCapturePipeline {
                 } else {
                     fallback_dims
                 }
-            } else if let Some(dup) = &duplication {
+            } else if let Some((dup, _)) = &duplication {
                 let desc = dup.GetDesc();
                 let w = desc.ModeDesc.Width;
                 let h = desc.ModeDesc.Height;
@@ -1230,7 +1239,8 @@ impl GpuCapturePipeline {
             } else if allow_upscale {
                 preset_dims
             } else {
-                clamp_output_to_source(preset_dims.0, preset_dims.1, in_w, in_h)
+                let (want_w, want_h) = turned_like(preset_dims, (in_w, in_h));
+                clamp_output_to_source(want_w, want_h, in_w, in_h)
             };
             crate::log::info(
                 "capture",
@@ -1445,6 +1455,7 @@ impl GpuCapturePipeline {
                 _dxgi_manager: Some(dxgi_manager),
                 wgc,
                 duplication,
+                upright_turner: None,
                 has_encoder,
                 encoder_uses_nv12,
                 encoder_full_range: full_range,
@@ -1850,7 +1861,7 @@ impl GpuCapturePipeline {
                 } else {
                     0
                 };
-                if let Some(dup) = self.duplication.clone() {
+                if let Some((dup, rotation)) = self.duplication.clone() {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut desktop_res = None;
                     match dup.AcquireNextFrame(wait_ms, &mut frame_info, &mut desktop_res) {
@@ -1860,7 +1871,15 @@ impl GpuCapturePipeline {
                                 || (!self.has_valid_nv12 && self.last_bgra_tex.is_none());
                             if updated {
                                 if let Some(res) = desktop_res {
-                                    if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
+                                    if let Ok(scanout) = res.cast::<ID3D11Texture2D>() {
+                                        let tex = GpuUprightTurner::turn(
+                                            &mut self.upright_turner,
+                                            &self.device,
+                                            &self.context,
+                                            &scanout,
+                                            rotation,
+                                        )
+                                        .unwrap_or(scanout);
                                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                                         tex.GetDesc(&mut desc);
                                         observed_dims = Some((desc.Width, desc.Height));
@@ -2115,6 +2134,9 @@ impl GpuCapturePipeline {
                 self.reinit_pending = false;
                 self.reinit_dims = None;
             }
+        } else if is_portrait((in_w, in_h)) != is_portrait((self.width, self.height)) {
+            self.reinit_pending = true;
+            self.reinit_dims = Some((in_w, in_h));
         }
         if !self.has_encoder {
             return;
@@ -2635,7 +2657,7 @@ unsafe fn create_desktop_duplication_for_monitor(
     target_hmon: Option<HMONITOR>,
     hdr_active: bool,
     allow_primary_fallback: bool,
-) -> windows::core::Result<IDXGIOutputDuplication> {
+) -> windows::core::Result<(IDXGIOutputDuplication, DXGI_MODE_ROTATION)> {
     let dxgi_dev: IDXGIDevice = device.cast()?;
     let adapter = dxgi_dev.GetAdapter()?;
     let try_dup = |output: &windows::Win32::Graphics::Dxgi::IDXGIOutput| -> windows::core::Result<IDXGIOutputDuplication> {
@@ -2649,6 +2671,14 @@ unsafe fn create_desktop_duplication_for_monitor(
         }
         let output1: IDXGIOutput1 = output.cast()?;
         output1.DuplicateOutput(device)
+    };
+    let with_rotation = |dup: IDXGIOutputDuplication| {
+        let rotation = dup.GetDesc().Rotation;
+        if rotation.0 > 1 {
+            let degrees = (rotation.0 - 1) * 90;
+            crate::log::info("capture", &format!("monitor is rotated {degrees} degrees, turning the picture upright"));
+        }
+        (dup, rotation)
     };
     if let Some(hmon) = target_hmon {
         for idx in 0..8_u32 {
@@ -2666,7 +2696,7 @@ unsafe fn create_desktop_duplication_for_monitor(
                                 desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top
                             ),
                         );
-                        return Ok(dup);
+                        return Ok(with_rotation(dup));
                     }
                 }
             }
@@ -2694,7 +2724,7 @@ unsafe fn create_desktop_duplication_for_monitor(
             ),
         );
     }
-    try_dup(&output)
+    try_dup(&output).map(with_rotation)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3803,6 +3833,7 @@ fn extract_param_set_prefix(data: &[u8], codec: VideoCodec) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
     #[test]
     fn cfr_slot_snaps_jitter_to_exact_120fps_and_preserves_sync_on_stall() {
@@ -4175,12 +4206,16 @@ mod tests {
         }
 
         fn texture(&self, height: u32, pixels: &[u8]) -> ID3D11Texture2D {
+            self.texture_of((self.size, height), DXGI_FORMAT_B8G8R8A8_UNORM, pixels)
+        }
+
+        fn texture_of(&self, (width, height): (u32, u32), format: DXGI_FORMAT, pixels: &[u8]) -> ID3D11Texture2D {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.size,
+                Width: width,
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
@@ -4189,7 +4224,7 @@ mod tests {
             };
             let data = windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA {
                 pSysMem: pixels.as_ptr().cast(),
-                SysMemPitch: self.size * 4,
+                SysMemPitch: pixels.len() as u32 / height,
                 SysMemSlicePitch: 0,
             };
             let mut texture = None;
@@ -4223,32 +4258,35 @@ mod tests {
         }
 
         fn read(&self, spots: &[(usize, usize)]) -> Vec<[u8; 3]> {
+            self.mapped(&self.pool[0].0, |at| {
+                let yuv = |&(x, y): &(usize, usize)| {
+                    let chroma = self.size as usize + y / 2;
+                    [at(x, y), at(x & !1, chroma), at((x & !1) + 1, chroma)]
+                };
+                spots.iter().map(yuv).collect()
+            })
+        }
+
+        fn mapped<T>(&self, texture: &ID3D11Texture2D, read: impl FnOnce(&dyn Fn(usize, usize) -> u8) -> T) -> T {
             use windows::Win32::Graphics::Direct3D11::{
                 D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
             };
             unsafe {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
-                self.pool[0].0.GetDesc(&mut desc);
+                texture.GetDesc(&mut desc);
                 desc.Usage = D3D11_USAGE_STAGING;
                 desc.BindFlags = 0;
                 desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                 let mut staging: Option<ID3D11Texture2D> = None;
                 self.device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
                 let staging = staging.unwrap();
-                self.context.CopyResource(&staging, &self.pool[0].0);
+                self.context.CopyResource(&staging, texture);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
                 let pitch = mapped.RowPitch as usize;
-                let at = |x: usize, y: usize| *(mapped.pData as *const u8).add(y * pitch + x);
-                let yuv = spots
-                    .iter()
-                    .map(|&(x, y)| {
-                        let chroma = self.size as usize + y / 2;
-                        [at(x, y), at(x & !1, chroma), at((x & !1) + 1, chroma)]
-                    })
-                    .collect();
+                let out = read(&|x, y| *(mapped.pData as *const u8).add(y * pitch + x));
                 self.context.Unmap(&staging, 0);
-                yuv
+                out
             }
         }
     }
@@ -4557,6 +4595,149 @@ mod tests {
             }
             assert!(worst.iter().all(|w| *w <= 2), "{worst:?}");
         }
+    }
+
+    fn scanout_of(upright: &[u8], (w, h): (usize, usize), texel: usize, turns: i32) -> Vec<u8> {
+        let (raw_w, raw_h) = if turns % 2 == 0 { (w, h) } else { (h, w) };
+        let mut raw = Vec::with_capacity(upright.len());
+        for y in 0..raw_h {
+            for x in 0..raw_w {
+                let (to_x, to_y) = match turns {
+                    0 => (x, y),
+                    1 => (raw_h - 1 - y, x),
+                    2 => (raw_w - 1 - x, raw_h - 1 - y),
+                    _ => (y, raw_w - 1 - x),
+                };
+                let at = (to_y * w + to_x) * texel;
+                raw.extend_from_slice(&upright[at..at + texel]);
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn a_rotated_monitor_is_turned_upright_pixel_for_pixel() {
+        let Some(b) = Bench::new(64) else {
+            return;
+        };
+        let (w, h) = (70_usize, 38_usize);
+        let bgra: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, 200, 255]).collect();
+        let half: Vec<u8> = (0..w * h)
+            .flat_map(|i| [0x3000 + (i % w) as u16, 0x4400 + (i / w) as u16, 0x3C00, 0x3C00])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut turner = None;
+        for (format, texel, upright) in
+            [(DXGI_FORMAT_B8G8R8A8_UNORM, 4, &bgra), (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &half)]
+        {
+            for turns in [1, 2, 3] {
+                let raw_size = if turns == 2 { (w, h) } else { (h, w) };
+                let raw = scanout_of(upright, (w, h), texel, turns);
+                let scanout = b.texture_of((raw_size.0 as u32, raw_size.1 as u32), format, &raw);
+                let rotation = DXGI_MODE_ROTATION(turns + 1);
+                let mut turn = || GpuUprightTurner::turn(&mut turner, &b.device, &b.context, &scanout, rotation);
+                let (turned, again) = (turn().unwrap(), turn().unwrap());
+                assert_eq!(turned, again, "the same picture size keeps its texture");
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { turned.GetDesc(&mut desc) };
+                assert_eq!((desc.Width as usize, desc.Height as usize, desc.Format), (w, h, format));
+                let seen: Vec<u8> = b.mapped(&turned, |at| {
+                    (0..h).flat_map(|y| (0..w * texel).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect()
+                });
+                assert!(seen == *upright, "{} degrees, {format:?}", turns * 90);
+            }
+        }
+    }
+
+    #[test]
+    fn the_corners_of_a_rotated_monitor_match_the_microsoft_sample() {
+        let Some(b) = Bench::new(64) else {
+            return;
+        };
+        let mut scanout = vec![0_u8; 48 * 20 * 4];
+        for (corner, at) in [(1, 0), (2, 47), (3, 19 * 48), (4, 19 * 48 + 47)] {
+            scanout[at * 4] = corner;
+        }
+        let scanout = b.texture_of((48, 20), DXGI_FORMAT_B8G8R8A8_UNORM, &scanout);
+        for (rotation, (w, h), corners) in [
+            (2, (20, 48), [3, 1, 4, 2]),
+            (3, (48, 20), [4, 3, 2, 1]),
+            (4, (20, 48), [2, 4, 1, 3]),
+        ] {
+            let rotation = DXGI_MODE_ROTATION(rotation);
+            let turned = GpuUprightTurner::turn(&mut None, &b.device, &b.context, &scanout, rotation).unwrap();
+            let seen = b.mapped(&turned, |at| {
+                [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)].map(|(x, y): (usize, usize)| at(x * 4, y))
+            });
+            assert_eq!(seen, corners, "{rotation:?}");
+        }
+    }
+
+    #[test]
+    fn a_monitor_that_is_not_rotated_costs_nothing() {
+        let Some(b) = Bench::new(64) else {
+            return;
+        };
+        let src = b.solid([10, 20, 30, 255]);
+        let mut turner = None;
+        let turn = |turner: &mut Option<GpuUprightTurner>, rotation| {
+            GpuUprightTurner::turn(turner, &b.device, &b.context, &src, DXGI_MODE_ROTATION(rotation))
+        };
+        for upright in [0, 1] {
+            assert!(turn(&mut turner, upright).is_none() && turner.is_none());
+            assert!(turn(&mut turner, 3).is_some() && turner.is_some());
+            assert!(turn(&mut turner, upright).is_none() && turner.is_none(), "turned back frees its texture");
+        }
+    }
+
+    #[test]
+    fn a_turned_picture_goes_through_every_later_step() {
+        let Some(b) = Bench::new(256) else {
+            return;
+        };
+        let pixels: Vec<u8> = (0..256 * 256_u32)
+            .flat_map(|i| if i % 256 < 100 && i / 256 < 60 { [30, 40, 220, 255] } else { [210, 200, 40, 255] })
+            .collect();
+        let half: Vec<u8> = (0..256 * 256_u32)
+            .flat_map(|i| if i % 256 < 100 && i / 256 < 60 { [0x4400_u16, 0, 0, 0x3C00] } else { [0, 0, 0x3C00, 0x3C00] })
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let spots = [(20, 20), (230, 20), (20, 230), (230, 230)];
+        let whole = Area { from: (0, 0), to: (0, 0), size: (256, 256) };
+        let mut painter = VideoFramePainter::new(&b.device, &b.context, false).unwrap();
+        for (format, texel, upright) in
+            [(DXGI_FORMAT_B8G8R8A8_UNORM, 4, &pixels), (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &half)]
+        {
+            for turns in [1, 2, 3] {
+                let mut look = |texture: &ID3D11Texture2D| {
+                    let mapper = GpuHdrToneMapper::new(&b.device, 256, 256).unwrap();
+                    let sdr = mapper.apply(&b.device, &b.context, texture);
+                    let processed = b.convert_at(sdr, &spots);
+                    assert!(painter.draw_frame(sdr, &b.pool[0].0, whole, true, (ColorAdjust::default(), 0.72)));
+                    (processed, b.read(&spots))
+                };
+                let raw = b.texture_of((256, 256), format, &scanout_of(upright, (256, 256), texel, turns));
+                let rotation = DXGI_MODE_ROTATION(turns + 1);
+                let turned = GpuUprightTurner::turn(&mut None, &b.device, &b.context, &raw, rotation).unwrap();
+                let wanted = look(&b.texture_of((256, 256), format, upright));
+                assert_ne!(wanted.0[0], wanted.0[1]);
+                assert_eq!(look(&turned), wanted);
+                assert_ne!(look(&raw), wanted);
+            }
+        }
+    }
+
+    #[test]
+    fn a_portrait_monitor_records_a_portrait_video() {
+        let out = |preset, source| {
+            let (w, h) = turned_like(preset, source);
+            clamp_output_to_source(w, h, source.0, source.1)
+        };
+        assert_eq!(out((1920, 1080), (1920, 1080)), (1920, 1080));
+        assert_eq!(out((1920, 1080), (1080, 1920)), (1080, 1920));
+        assert_eq!(out((1280, 720), (1440, 2560)), (720, 1280));
+        assert_eq!(out((3840, 2160), (1440, 2560)), (1440, 2560));
+        assert_eq!(out((1920, 1080), (3440, 1440)), (1920, 1080));
     }
 
     #[test]

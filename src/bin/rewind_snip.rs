@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use rewind::audio::{play_sound_cue, SoundCueKind};
 use rewind::config::AppConfig;
+use rewind::i18n::{native, native_is_rtl, set_native_lang};
 use rewind::snip::{bgra_to_dib_bytes, encode_bgra_to_png_lossless, save_lossless_png, SnipRect};
 use rewind::win_ffi::{copy_lossless_image_to_clipboard, enable_per_monitor_dpi_awareness, to_wide_null};
 use windows::core::PCWSTR;
@@ -17,7 +18,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     EnumDisplayMonitors, GetDC, InvalidateRect, LineTo, MoveToEx, ReleaseDC, RoundRect,
     SelectObject, SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBITMAP,
+    BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT,
+    DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, HBITMAP,
     HDC, HFONT, HGDIOBJ, MONITORINFO, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -64,6 +66,47 @@ enum BtnAction {
     ModeWindow,
     ModeDisplay,
     Close,
+}
+
+const TOOLBAR: [(&str, i32, BtnAction, i32); 4] = [
+    ("Region", 72, BtnAction::ModeRegion, 4),
+    ("Window", 74, BtnAction::ModeWindow, 4),
+    ("Display", 72, BtnAction::ModeDisplay, 8),
+    ("X", 34, BtnAction::Close, 0),
+];
+
+fn toolbar_layout(font: HFONT, rtl: bool) -> (i32, [(i32, i32); 4]) {
+    let mut at = 6;
+    let mut places = TOOLBAR.map(|(label, min_w, _, gap)| {
+        let w = min_w.max(label_width(font, native(label)) + 20);
+        let x = at;
+        at += w + gap;
+        (x, w)
+    });
+    let bar_w = at + 2;
+    if rtl {
+        places = places.map(|(x, w)| (bar_w - x - w, w));
+    }
+    (bar_w, places)
+}
+
+fn label_width(font: HFONT, label: &str) -> i32 {
+    let mut wide = to_wide_null(label);
+    let len = wide.len().saturating_sub(1);
+    let mut r = RECT::default();
+    unsafe {
+        let dc = CreateCompatibleDC(HDC::default());
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        let _ = DrawTextW(dc, &mut wide[..len], &mut r, DT_CALCRECT | DT_SINGLELINE);
+        let _ = SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+    }
+    r.right
+}
+
+fn toolbar_font() -> HFONT {
+    let font_name = to_wide_null("Segoe UI");
+    unsafe { CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0, PCWSTR(font_name.as_ptr())) }
 }
 
 struct ToolbarBtn {
@@ -149,7 +192,8 @@ impl SnipApp {
                 h: vh as i32,
             });
 
-        let bar_w = 276_i32;
+        let font = toolbar_font();
+        let (bar_w, _) = toolbar_layout(font, native_is_rtl());
         let bar_h = 40_i32;
         let toolbar_rect = SnipRect {
             x: active_mon.x + (active_mon.w - bar_w) / 2,
@@ -160,25 +204,6 @@ impl SnipApp {
 
         let [r, g, b] = cfg.effective_accent_rgb();
         let accent_bgr = ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
-        let font_name = to_wide_null("Segoe UI");
-        let font = unsafe {
-            CreateFontW(
-                -13,
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                5,
-                0,
-                PCWSTR(font_name.as_ptr()),
-            )
-        };
 
         let mut app = Self {
             cfg,
@@ -216,26 +241,24 @@ impl SnipApp {
     }
 
     fn rebuild_toolbar(&mut self) {
-        let mut btns = Vec::with_capacity(4);
-        let mut x = self.toolbar_rect.x + 6;
         let y = self.toolbar_rect.y + 5;
         let h = self.toolbar_rect.h - 10;
-        let items = [
-            ("Region", 72, BtnAction::ModeRegion, self.mode == SnipMode::Region, 4),
-            ("Window", 74, BtnAction::ModeWindow, self.mode == SnipMode::Window, 4),
-            ("Display", 72, BtnAction::ModeDisplay, self.mode == SnipMode::Display, 8),
-            ("X", 34, BtnAction::Close, false, 0),
-        ];
-        for (label, w, action, active, gap) in items {
-            btns.push(ToolbarBtn {
-                rect: SnipRect { x, y, w, h },
-                label,
+        let active = match self.mode {
+            SnipMode::Region => BtnAction::ModeRegion,
+            SnipMode::Window => BtnAction::ModeWindow,
+            SnipMode::Display => BtnAction::ModeDisplay,
+        };
+        let (_, places) = toolbar_layout(self.font, native_is_rtl());
+        self.buttons = TOOLBAR
+            .into_iter()
+            .zip(places)
+            .map(|((label, _, action, _), (x, w))| ToolbarBtn {
+                rect: SnipRect { x: self.toolbar_rect.x + x, y, w, h },
+                label: native(label),
                 action,
-                active,
-            });
-            x += w + gap;
-        }
-        self.buttons = btns;
+                active: action == active,
+            })
+            .collect();
     }
 
     fn commit(&self, hwnd: HWND, sel: SnipRect) {
@@ -492,6 +515,7 @@ impl SnipApp {
 
             let _ = SetBkMode(self.back_dc, TRANSPARENT);
             let old_f = SelectObject(self.back_dc, HGDIOBJ(self.font.0));
+            let reading_order = if native_is_rtl() { DT_RTLREADING } else { DT_LEFT };
             for b in &self.buttons {
                 let fill_col = if b.active {
                     self.accent_bgr
@@ -532,7 +556,7 @@ impl SnipApp {
                     self.back_dc,
                     &mut wide[..wlen],
                     &mut br,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    DT_CENTER | reading_order | DT_VCENTER | DT_SINGLELINE,
                 );
             }
             let _ = SelectObject(self.back_dc, old_f);
@@ -1141,6 +1165,7 @@ fn main() {
     };
 
     let cfg = AppConfig::load_from_dir(&AppConfig::app_data_dir());
+    set_native_lang(cfg.language);
     let Some(app) = SnipApp::new(cfg) else {
         rewind::log::error("snip", "SnipApp::new failed; aborting overlay startup");
         if let Some(h) = mutex_h {
@@ -1249,6 +1274,33 @@ fn main() {
     if let Some(h) = mutex_h {
         unsafe {
             let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rewind::config::AppLanguage;
+
+    #[test]
+    fn toolbar_buttons_fit_their_labels_in_every_language() {
+        let font = toolbar_font();
+        let english = toolbar_layout(font, false);
+        assert_eq!(english, (276, [(6, 72), (82, 74), (160, 72), (240, 34)]));
+        for lang in AppLanguage::ALL {
+            set_native_lang(lang);
+            let (bar_w, mut places) = toolbar_layout(font, native_is_rtl());
+            for ((label, ..), (_, w)) in TOOLBAR.iter().zip(places) {
+                assert!(label_width(font, native(label)) + 20 <= w, "{lang:?} {label}");
+            }
+            places.sort();
+            assert_eq!(places[0].0 + bar_w - places[3].0 - places[3].1, 8, "{lang:?}");
+            assert!(places.windows(2).all(|p| p[0].0 + p[0].1 < p[1].0), "{lang:?}");
+        }
+        set_native_lang(AppLanguage::English);
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(font.0));
         }
     }
 }

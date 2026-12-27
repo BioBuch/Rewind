@@ -90,6 +90,10 @@ impl RewindApp {
 }
 
 impl eframe::App for RewindApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ui::rtl::mirror_input(ctx, raw_input);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(rs) = &self.wgpu_render_state {
             if !self.dropped_textures.is_empty() {
@@ -202,6 +206,11 @@ fn setup_fonts(ctx: &egui::Context) {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "segoe_ui".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("segoe_ui".to_owned());
         }
         if let Ok(sym) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
             fonts

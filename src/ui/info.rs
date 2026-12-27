@@ -26,7 +26,7 @@ pub const PROJECT: [Entry; 3] = [
     },
 ];
 
-pub const CREDITS: [Entry; 2] = [
+pub const CREDITS: [Entry; 4] = [
     Entry {
         name: "Louss",
         text: "Created the new UI, the refreshed UI design and the website",
@@ -38,6 +38,18 @@ pub const CREDITS: [Entry; 2] = [
         text: "Special thank you for their contribution",
         action: "Open GitHub",
         url: "https://github.com/redivonaut",
+    },
+    Entry {
+        name: "Ash",
+        text: "Egyptian Arabic translation",
+        action: "Open GitHub",
+        url: "https://github.com/pyes6855",
+    },
+    Entry {
+        name: "mousEHEHE",
+        text: "Russian translation",
+        action: "Open GitHub",
+        url: "https://github.com/mousEHEHE",
     },
 ];
 
@@ -63,6 +75,8 @@ mod tests {
                 ("Discord", "https://discord.gg/HfXe7dwFXV"),
                 ("Louss", "https://www.instagram.com/louss.work"),
                 ("redivonaut", "https://github.com/redivonaut"),
+                ("Ash", "https://github.com/pyes6855"),
+                ("mousEHEHE", "https://github.com/mousEHEHE"),
             ]
         );
     }

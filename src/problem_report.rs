@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
 
-use crate::config::{AppConfig, RateControl};
+use crate::config::{AppConfig, MicInputMode, RateControl};
 use crate::ipc::DaemonSnapshot;
 use crate::library::ClipMarkerKind;
 
@@ -111,13 +111,14 @@ pub fn build(
     );
     let _ = writeln!(
         out,
-        "Clips: {} s, after {} s, overlapping {}, separate sound {}, custom tracks {}, microphone {}",
+        "Clips: {} s, after {} s, overlapping {}, separate sound {}, custom tracks {}, microphone {}{}",
         cfg.clip_length.seconds(),
         cfg.clip_post_buffer_secs,
         on(cfg.allow_overlapping_clips),
         on(cfg.separate_audio_tracks),
         cfg.recorded_custom_tracks(),
-        on(cfg.mic_enabled)
+        on(cfg.mic_enabled),
+        if cfg.mic_input_mode == MicInputMode::PushToTalk { ", push to talk" } else { "" }
     );
     let _ = writeln!(
         out,
@@ -491,6 +492,7 @@ mod tests {
             auto_clip_status: None,
             auto_clip_diag: None,
             encoder_fps_advice: None,
+            mic_ptt_active: false,
         }
     }
 
@@ -564,7 +566,11 @@ mod tests {
             audio: many("[1] failed"),
             ui_panic: many(&"x".repeat(2_000)),
         };
-        let report = build(&snapshot(), "", &[], &logs, &names());
+        let mut snapshot = snapshot();
+        assert!(!build(&snapshot, "", &[], &logs, &names()).contains("push to talk"));
+        snapshot.config.mic_input_mode = MicInputMode::PushToTalk;
+        let report = build(&snapshot, "", &[], &logs, &names());
+        assert!(report.contains("microphone on, push to talk\n"));
         assert!(report.lines().count() < 60, "{}", report.lines().count());
         assert!(report.contains("frames missing 499") && !report.contains("frames missing 400"));
         assert!(report.lines().all(|l| l.chars().count() <= MAX_LINE_CHARS));

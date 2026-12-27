@@ -687,22 +687,25 @@ pub fn volume(ui: &mut Ui, id: &str, label: &str, value: &mut u32) -> bool {
     changed
 }
 
-fn edit_text(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, password: bool) -> Response {
-    ui.new_child(egui::UiBuilder::new().max_rect(rect)).put(
-        rect,
-        TextEdit::singleline(text)
-            .id(id)
-            .frame(false)
-            .margin(Margin::ZERO)
-            .password(password)
-            .vertical_align(Align::Center)
-            .font(label_font())
-            .text_color(ink())
-            .hint_text(RichText::new(hint).font(label_font()).color(ink_muted())),
-    )
+fn edit_text(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, hint: &str, masked: bool) -> Response {
+    let mut layouter = rtl::layouter(label_font(), Some(ink()));
+    let mut edit = TextEdit::singleline(text)
+        .id(id)
+        .frame(false)
+        .margin(Margin::ZERO)
+        .password(masked)
+        .vertical_align(Align::Center)
+        .font(label_font())
+        .text_color(ink())
+        .hint_text(RichText::new(hint).font(label_font()).color(ink_muted()));
+    if !masked {
+        edit = edit.layouter(&mut layouter);
+    }
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    rtl::field(&mut ui, |ui| ui.put(rect, edit))
 }
 
-pub fn text_field(ui: &mut Ui, id: Id, w: f32, text: &mut String, hint: &str, password: bool) -> Response {
+pub fn text_field(ui: &mut Ui, id: Id, w: f32, text: &mut String, hint: &str, masked: bool) -> Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, pick(roomy(44.0, 34.0), 34.0)), Sense::hover());
     let focused = ui.memory(|m| m.has_focus(id));
     ui.painter().rect(
@@ -711,7 +714,7 @@ pub fn text_field(ui: &mut Ui, id: Id, w: f32, text: &mut String, hint: &str, pa
         canvas(),
         Stroke::new(1.0_f32, if focused { ink_muted() } else { hairline() }),
     );
-    edit_text(ui, rect.shrink2(Vec2::new(14.0, pick(roomy(8.0, 6.0), 6.0))), id, text, hint, password)
+    edit_text(ui, rect.shrink2(Vec2::new(14.0, pick(roomy(8.0, 6.0), 6.0))), id, text, hint, masked)
 }
 
 pub fn search_field(

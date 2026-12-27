@@ -43,6 +43,17 @@ enum SetupPhase {
     Error(String),
 }
 
+type InstallJob = (Arc<AtomicU32>, Arc<Mutex<Option<Result<String, String>>>>);
+
+static RUNNING_INSTALL: Mutex<Option<InstallJob>> = Mutex::new(None);
+
+fn opening_phase() -> SetupPhase {
+    match RUNNING_INSTALL.lock().ok().and_then(|job| job.clone()) {
+        Some((progress, result)) => SetupPhase::Installing { progress, result },
+        None => SetupPhase::Ready,
+    }
+}
+
 struct InstallerApp {
     install_dir: String,
     portable: bool,
@@ -133,7 +144,7 @@ impl InstallerApp {
             install_dir: default_dir,
             portable,
             fresh_install: false,
-            phase: SetupPhase::Ready,
+            phase: opening_phase(),
             pending_self_cleanup,
             corners_applied: false,
             opened_at: None,
@@ -158,6 +169,9 @@ impl InstallerApp {
                 *guard = Some(res);
             }
         });
+        if let Ok(mut job) = RUNNING_INSTALL.lock() {
+            *job = Some((Arc::clone(&progress), Arc::clone(&result)));
+        }
         self.phase = SetupPhase::Installing { progress, result };
     }
 }
@@ -586,6 +600,9 @@ impl eframe::App for InstallerApp {
             _ => None,
         };
         if let Some(res) = finished {
+            if let Ok(mut job) = RUNNING_INSTALL.lock() {
+                *job = None;
+            }
             match res {
                 Ok(_) => self.phase = SetupPhase::Done { done_at: now },
                 Err(e) => self.phase = SetupPhase::Error(short_error(&e)),
@@ -1922,8 +1939,93 @@ fn run_uninstall() {
     }
 }
 
+fn may_try_dx12(marker: &Path) -> bool {
+    if fs::remove_file(marker).is_ok() {
+        return false;
+    }
+    let _ = fs::write(marker, "");
+    true
+}
+
+fn run_setup_window(
+    viewport: egui::ViewportBuilder,
+    pending_self_cleanup: Arc<Mutex<Option<(PathBuf, Vec<PathBuf>)>>>,
+) -> eframe::Result<()> {
+    let force_glow = std::env::var("REWIND_RENDERER")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("glow") || v.eq_ignore_ascii_case("opengl"));
+    let marker = std::env::temp_dir().join("rewind_setup_dx12_running");
+    if !force_glow && may_try_dx12(&marker) {
+        let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: eframe::wgpu::Backends::DX12,
+            present_mode: eframe::wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: Some(2),
+            power_preference: eframe::wgpu::PowerPreference::LowPower,
+            on_surface_error: Arc::new(|err| match err {
+                eframe::wgpu::SurfaceError::Outdated | eframe::wgpu::SurfaceError::Lost => {
+                    eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+                }
+                _ => eframe::egui_wgpu::SurfaceErrorAction::SkipFrame,
+            }),
+            ..Default::default()
+        };
+        wgpu_options.device_descriptor = Arc::new(|adapter| {
+            let max_tex = adapter.limits().max_texture_dimension_2d.min(8192);
+            eframe::wgpu::DeviceDescriptor {
+                label: Some("rewind_setup_wgpu_device"),
+                required_features: eframe::wgpu::Features::default(),
+                required_limits: eframe::wgpu::Limits {
+                    max_texture_dimension_2d: max_tex,
+                    ..eframe::wgpu::Limits::default()
+                },
+                memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            }
+        });
+        let options = eframe::NativeOptions {
+            renderer: eframe::Renderer::Wgpu,
+            viewport: viewport.clone(),
+            wgpu_options,
+            ..Default::default()
+        };
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_cb = Arc::clone(&started);
+        let cleanup_dx12 = Arc::clone(&pending_self_cleanup);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            eframe::run_native(
+                "Rewind",
+                options,
+                Box::new(move |cc| {
+                    if cc.wgpu_render_state.as_ref().is_some_and(|rs| {
+                        rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu
+                    }) {
+                        return Err("software wgpu adapter rejected".into());
+                    }
+                    let app = InstallerApp::new(cc, Arc::clone(&cleanup_dx12));
+                    started_cb.store(true, Ordering::Release);
+                    Ok(Box::new(app))
+                }),
+            )
+        }));
+        let _ = fs::remove_file(&marker);
+        match res {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) if started.load(Ordering::Acquire) => return Err(err),
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Rewind",
+        options,
+        Box::new(move |cc| Ok(Box::new(InstallerApp::new(cc, Arc::clone(&pending_self_cleanup))))),
+    )
+}
+
 fn main() -> eframe::Result<()> {
-    rewind::win_ffi::harden_dll_search_order();
+    rewind::win_ffi::harden_dll_search_order_gpu_safe();
     if std::env::args().any(|a| a == "--uninstall") {
         run_uninstall();
         return Ok(());
@@ -1940,26 +2042,18 @@ fn main() -> eframe::Result<()> {
     }
     let icon_rgba =
         rewind::app_icon::render_icon_rgba(rewind::config::AccentColor::Blue.color(), 256);
-    let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Rewind Setup")
-            .with_inner_size([520.0, 500.0])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_icon(std::sync::Arc::new(egui::IconData {
-                rgba: icon_rgba,
-                width: 256,
-                height: 256,
-            })),
-        ..Default::default()
-    };
-    let cleanup_for_app = Arc::clone(&pending_self_cleanup);
-    let res = eframe::run_native(
-        "Rewind",
-        options,
-        Box::new(move |cc| Ok(Box::new(InstallerApp::new(cc, Arc::clone(&cleanup_for_app))))),
-    );
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Rewind Setup")
+        .with_inner_size([520.0, 500.0])
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_transparent(false)
+        .with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: icon_rgba,
+            width: 256,
+            height: 256,
+        }));
+    let res = run_setup_window(viewport, Arc::clone(&pending_self_cleanup));
     if let Ok(mut guard) = pending_self_cleanup.lock() {
         if let Some((exe, dirs)) = guard.take() {
             schedule_self_cleanup(&exe, &dirs);
@@ -1984,6 +2078,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_dx12_crash_makes_the_next_start_use_opengl_once() {
+        let dir = fresh_temp_dir("dx12_marker");
+        let marker = dir.join("running");
+        assert!(may_try_dx12(&marker));
+        assert!(!may_try_dx12(&marker), "the marker of a crashed start was ignored");
+        assert!(may_try_dx12(&marker), "OpenGL must not become permanent");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_window_shows_the_install_that_is_still_running() {
+        assert!(matches!(opening_phase(), SetupPhase::Ready));
+        let progress = Arc::new(AtomicU32::new(40));
+        *RUNNING_INSTALL.lock().unwrap() = Some((Arc::clone(&progress), Arc::new(Mutex::new(None))));
+        let SetupPhase::Installing { progress: shown, .. } = opening_phase() else {
+            panic!("the second window offered to install again");
+        };
+        assert!(Arc::ptr_eq(&shown, &progress));
+        *RUNNING_INSTALL.lock().unwrap() = None;
     }
 
     #[test]
@@ -2520,6 +2636,7 @@ mod tests {
     #[test]
     fn programs_of_this_session_are_recognised() {
         assert!(process_session(std::process::id()).is_some());
-        assert_ne!(process_session(std::process::id()), process_session(4));
+        assert_eq!(process_session(4), Some(0));
+        assert_eq!(process_session(u32::MAX), None);
     }
 }

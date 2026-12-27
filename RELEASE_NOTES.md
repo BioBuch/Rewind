@@ -1,31 +1,25 @@
-# Rewind v2.0.3
+# Rewind v2.0.4
 
-This update adds custom isolated audio tracks, frame-exact lossless trim starts, 90 fps with steady frame pacing, safer Clean Install and Uninstall, H.264 defaults on PCs without Microsoft's HEVC extension, and fixes for Auto app-size flickering and 4:3 Valorant kills.
+This update adds Push to Talk and mouse side-button hotkeys, Egyptian Arabic with right-to-left layout, Russian, rotated monitor capture, and fixes for mic crackling with noise suppression and black installer windows.
 
 ## New
-- **Custom audio tracks**: add up to 4 extra isolated app tracks in Settings -> Audio (with inline rename, app picker, volume, toggle, and duplicate-app warning). All tracks appear in the clip editor and MP4 stems (MKV keeps them in Rewind Mix). Each active extra track uses about 11 MB of RAM per minute of replay.
-- **90 fps and steady frame rate fallback**: added 90 fps. If an encoder falls behind, Rewind holds a steady half rate instead of bouncing up and down, and shows quick actions to lower FPS or switch codec.
-- **Mark kills only**: new toggle in Settings -> Auto Clip adds kill markers to clips and manual recordings without auto-saving separate clips.
-- **Allow overlapping clips**: new toggle in Settings -> Clipping & Storage lets back-to-back clips include footage from the previous clip.
-- **Copy Problem Report**: button in Settings -> System copies a diagnostic summary (hardware, settings, renderer, recent warnings) with paths, usernames, clip names, and API keys removed.
-
-## Changed
-- **Safer Clean Install and Uninstall**: keeps your clips in `Videos\Rewind`, custom clip folders, exports (`exports` and `discord_exports`), and screenshots. Only Rewind's own app files, settings, logs, caches, and database are removed, and the installer waits up to 30 seconds for active saves before stopping the daemon.
-- **H.264 default without HEVC Video Extensions**: fresh installs and exports default to H.264 (720p60 for Discord 20 MB) on PCs without Microsoft's HEVC decoder. Picking HEVC without a decoder shows a one-click switch to H.264.
-- **Frame-exact lossless trim starts**: MP4 trims start on the exact frame where you drop the handle instead of snapping to an earlier keyframe, while staying lossless.
-- **1-second keyframes above 60 fps**: recordings above 60 fps place a keyframe every second for faster exact seeking on 120 fps clips (60 fps and below stay at 2 seconds).
+- **Push to Talk**: switch between Open Mic and Push to Talk in Settings -> Audio (default key: Mouse 4). Keeps your mic stream open with a 200 ms release tail so words do not cut off, shows a live PTT indicator in Audio settings and the recorder menu, and warns if your key clashes with another hotkey.
+- **Mouse 3, 4, and 5 hotkeys**: bind middle click and mouse side buttons to any hotkey via Windows Raw Input (only active when a mouse button is bound).
+- **Egyptian Arabic with full RTL layout**: added `ar-EG` with right-to-left mirroring across all three themes while keeping the video player and timeline left to right. Translated by [Ash](https://github.com/pyes6855).
+- **Russian**: added Russian across all three themes. Translated by [mousEHEHE](https://github.com/mousEHEHE).
+- **Full app translation coverage**: overlays, tray menu, snipping toolbar, file dialogs, status messages, and previously hardcoded UI labels can now be translated. Community translation template added in `translations/en_template.txt`.
 
 ## Fixed
-- **App Size Auto flickering and 4K windows**: fixed Auto size looping between 100%, 125%, and 150% on 1440p (100%) and 4K (150%) screens. 4K at 100% opens wider on first launch, and Auto zoom caps itself in narrow windows so the search bar does not cover Settings.
-- **4:3 Valorant kill detection**: fixed the kill-feed crop offset on 4:3 stretched displays.
-- **H.264 120 fps probe persistence**: saved results from the H.264 120 fps encoder test are no longer dropped on startup.
-- **Medal clip editor layout**: audio tracks now scroll past 3, track names show full-name tooltips across all themes, and the time range and Reset wrap cleanly at 960 px instead of overlapping Mute Segment.
-- **Imported MKV clips and duplicate keyframes**: fixed remuxing of imported MKV clips with small frames and prevented back-to-back duplicate keyframes.
+- **Upside-down and rotated monitors**: DXGI capture now rotates 90, 180, and 270 degree displays upright on the GPU with zero extra work on normal 0 degree monitors. Portrait screens record at proper portrait dimensions instead of squashing.
+- **Mic crackling with noise suppression**: replaced the per-packet silent-channel check with a stateful channel mirror and 40 ms smooth crossfade, fixing crackling and distortion when using Equalizer APO or SteelSeries Sonar noise suppression on 2-channel audio interfaces and centering one-sided mics cleanly.
+- **Black Rewind-Setup window**: the installer now uses DX12 with automatic OpenGL fallback and a startup crash guard, fixing solid black installer windows on affected GPU drivers.
+- **UI and translation layout**: dynamic slider value widths, dropdown width measurement in the drawn font, Medal mic-mode button padding, and responsive Medal library game tabs so tabs never overlap `Filter by:` in narrow windows.
+- **CI and security scans**: fixed Windows CI tests on machines without HEVC Video Extensions and cleared false-positive CodeQL alerts.
 
 ## Good to know
 - Windows may show a SmartScreen warning because Rewind is unsigned.
-- Clip hotkeys do not work while a game runs as administrator.
-- Saving `90 fps` in v2.0.3 and downgrading to v2.0.2 resets `config.toml` to defaults because v2.0.2 does not support 90 fps.
+- Keyboard and mouse hotkeys (including Push to Talk) do not fire while a game running as administrator is in front.
+- Saving Arabic or Russian in v2.0.4 and downgrading to an older version resets `config.toml` to defaults because older versions do not know those languages.
 - Set `REWIND_RENDERER=opengl` to force OpenGL if DX12 has driver issues.
 
 ## Install

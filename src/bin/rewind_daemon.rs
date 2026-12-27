@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rewind::discord_rpc::{build_activity_strings, DiscordRpcClient};
+use rewind::i18n::{native, native_is_rtl, native_message, set_native_lang};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -17,12 +18,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-    RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
+    RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
-    MOD_WIN, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
@@ -33,7 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT,
+    RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
+    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT,
     WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -50,10 +53,11 @@ use rewind::auto_clip::{
     AutoClipDiagnostics, AutoClipEvent, AutoClipEventKind, BurstResult, KillCueFeed, LogTailState,
 };
 use rewind::overlay::{keystrokes, DOT_RECORDING, DOT_SAVED, DOT_STOPPED};
+use rewind::push_to_talk::PUSH_TO_TALK;
 use rewind::voice_trigger::VoiceTriggerManager;
 use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo, SharedFpsDrops};
 use rewind::config::{
-    AppConfig, AutoClipConfig, BufferMode, EncoderPreference, VideoCodec,
+    AppConfig, AutoClipConfig, BufferMode, EncoderPreference, MicInputMode, VideoCodec,
 };
 use rewind::game_detector::{
     detect_foreground_game, install_foreground_hook, is_window_alive, is_window_foreground,
@@ -259,7 +263,7 @@ fn apply_encode_budget(
 
 use rewind::ring_buffer::{CompressedRingBuffer, EncodedPacket, PacketTrack};
 use rewind::win_ffi::{
-    create_hicon_from_rgba, current_process_ram_mb, destroy_hicon, is_rewind_ui_open,
+    create_hicon_from_rgba, current_process_ram_mb, destroy_hicon, is_mouse_vk, is_rewind_ui_open,
     is_start_with_windows_enabled, parse_hotkey_combo, pick_folder_dialog, qpc_now_100ns,
     set_start_with_windows, set_win_shift_s_disabled, to_wide_null, unix_now_secs, HighResTimer,
 };
@@ -282,7 +286,7 @@ unsafe fn build_tray_nid(
         hIcon: hicon,
         ..Default::default()
     };
-    let tip = "Rewind Instant Replay (Running in Tray)";
+    let tip = native("Rewind Instant Replay (Running in Tray)");
     for (i, ch) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = ch;
     }
@@ -763,6 +767,7 @@ impl DaemonCore {
             encoder_fps_advice: self.encoder_fps_advice.clone().filter(|a| {
                 (self.config.replay_on || rec_active) && a.configured_fps == self.config.fps.as_u32()
             }),
+            mic_ptt_active: PUSH_TO_TALK.mic_active(&self.config, qpc_now_100ns()),
         }
     }
 }
@@ -1595,6 +1600,7 @@ fn show_tray_error_balloon(title: &str, body: &str) {
         dwInfoFlags: NIIF_ERROR,
         ..Default::default()
     };
+    let (title, body) = (native(title), native_message(body));
     for (i, ch) in title.encode_utf16().take(63).enumerate() {
         nid.szInfoTitle[i] = ch;
     }
@@ -1717,7 +1723,7 @@ fn trigger_save_clip_with_source(
     if post_secs > 0 {
         if has_idr {
             show_overlay_toast(
-                &format!("Capturing {post_secs}s post-clip..."),
+                &native("Capturing {}s post-clip...").replace("{}", &post_secs.to_string()),
                 Some(game_label),
                 DOT_RECORDING,
             );
@@ -1904,7 +1910,8 @@ fn save_clip_immediate_with_meta(
                     live_pkts.extend(ga.drain_packets(cfg.game_audio_volume, false));
                 }
                 if let Some(ma) = &mut temp_ma {
-                    live_pkts.extend(ma.drain_packets(cfg.mic_volume, !cfg.mic_enabled));
+                    let volume = PUSH_TO_TALK.mic_volume(&cfg, qpc_now_100ns());
+                    live_pkts.extend(ma.drain_packets(volume, !cfg.mic_enabled));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -2021,7 +2028,7 @@ fn save_clip_immediate_with_meta(
                             .map(|m| m.len() as f64 / (1024.0 * 1024.0))
                             .unwrap_or(0.0);
                         let sub = if clip_dur_secs > 0 && size_mb > 0.0 {
-                            format!("{clip_dur_secs}s · {size_mb:.1} MB")
+                            clip_saved_details(clip_dur_secs, size_mb)
                         } else {
                             game_name.clone()
                         };
@@ -2720,6 +2727,9 @@ fn handle_ipc_request(
                 return IpcResponse::err("Daemon lock failed");
             };
             g.config.mic_enabled = enabled;
+            if !enabled {
+                PUSH_TO_TALK.close();
+            }
             let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
             let sound_cfg = g.config.clone();
             let snap = g.snapshot();
@@ -2799,6 +2809,8 @@ fn handle_ipc_request(
             let prev_auto = g.config.auto_start_capture;
             let prev_accent = g.config.effective_accent_color();
             let prev_start_win = g.config.start_with_windows;
+            let prev_language = g.config.language;
+            set_native_lang(new_cfg.language);
             new_cfg.encode_budget_pixels_per_sec = g.config.encode_budget_pixels_per_sec;
             new_cfg.encode_budget_gpu = g.config.encode_budget_gpu.clone();
             new_cfg.h264_120fps_ok = g.config.h264_120fps_ok;
@@ -2821,6 +2833,8 @@ fn handle_ipc_request(
                 || g.config.hotkey_toggle_mic != new_cfg.hotkey_toggle_mic
                 || g.config.hotkey_toggle_recording != new_cfg.hotkey_toggle_recording
                 || g.config.hotkey_toggle_replay != new_cfg.hotkey_toggle_replay
+                || g.config.mic_input_mode != new_cfg.mic_input_mode
+                || g.config.hotkey_push_to_talk != new_cfg.hotkey_push_to_talk
                 || g.config.snip_enabled != new_cfg.snip_enabled
                 || g.config.snip_hotkey != new_cfg.snip_hotkey
                 || g.config.snip_replace_win_shift_s != new_cfg.snip_replace_win_shift_s;
@@ -2868,6 +2882,9 @@ fn handle_ipc_request(
                 || g.config.mic_device != new_cfg.mic_device
                 || g.config.language != new_cfg.language;
             g.config = new_cfg.clone();
+            if !new_cfg.mic_enabled {
+                PUSH_TO_TALK.close();
+            }
             g.clips_dirty = true;
             let clips_root = PathBuf::from(&new_cfg.clips_folder);
             let quota = if quota_changed {
@@ -2879,7 +2896,7 @@ fn handle_ipc_request(
                 None
             };
 
-            if new_accent != prev_accent {
+            if new_accent != prev_accent || g.config.language != prev_language {
                 let hwnd_val = TRAY_HWND.load(Ordering::Acquire);
                 if hwnd_val != 0 {
                     unsafe {
@@ -2978,9 +2995,9 @@ fn handle_ipc_request(
                 .lock()
                 .is_ok_and(|g| g.config.ui_theme == rewind::config::UiTheme::Medal);
             if is_medal {
-                show_overlay_toast("Saved the last 30s", None, DOT_SAVED);
+                show_overlay_toast(&format_medal_saved_title(30), None, DOT_SAVED);
             } else {
-                show_overlay_toast("Clip Saved", Some("30s · 18.4 MB".to_owned()), DOT_SAVED);
+                show_overlay_toast("Clip Saved", Some(clip_saved_details(30, 18.4)), DOT_SAVED);
             }
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
@@ -4254,17 +4271,67 @@ impl Default for RawKeyState {
     }
 }
 
-unsafe fn register_raw_keyboard_input(hwnd: HWND) {
+const RAW_MOUSE: u16 = 0x02;
+const RAW_KEYBOARD: u16 = 0x06;
+
+unsafe fn listen_to_raw_input(hwnd: HWND, usage: u16, wanted: bool) -> bool {
+    let (flags, target) = if wanted { (RIDEV_INPUTSINK, hwnd) } else { (RIDEV_REMOVE, HWND::default()) };
     let rid = [RAWINPUTDEVICE {
         usUsagePage: 0x01,
-        usUsage: 0x06,
-        dwFlags: RIDEV_INPUTSINK,
-        hwndTarget: hwnd,
+        usUsage: usage,
+        dwFlags: flags,
+        hwndTarget: target,
     }];
-    let _ = RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+}
+
+const MOUSE_BUTTONS: [(u32, u32, u32); 3] = [
+    (VK_MBUTTON.0 as u32, RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP),
+    (VK_XBUTTON1.0 as u32, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP),
+    (VK_XBUTTON2.0 as u32, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP),
+];
+
+fn mouse_buttons_in(flags: u16) -> impl Iterator<Item = (u32, bool)> {
+    MOUSE_BUTTONS
+        .into_iter()
+        .flat_map(|(vk, down, up)| [(vk, true, down), (vk, false, up)])
+        .filter(move |&(_, _, bit)| flags as u32 & bit != 0)
+        .map(|(vk, down, _)| (vk, down))
+}
+
+unsafe fn held_mods() -> u32 {
+    let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+    let mut mods = 0;
+    if held(VK_SHIFT.0) {
+        mods |= MOD_SHIFT.0;
+    }
+    if held(VK_CONTROL.0) {
+        mods |= MOD_CONTROL.0;
+    }
+    if held(VK_MENU.0) {
+        mods |= MOD_ALT.0;
+    }
+    if held(VK_LWIN.0) || held(VK_RWIN.0) {
+        mods |= MOD_WIN.0;
+    }
+    mods
+}
+
+fn push_to_talk_bind(cfg: &AppConfig) -> Option<(u32, u32)> {
+    match cfg.mic_input_mode {
+        MicInputMode::PushToTalk => parse_hotkey_combo(&cfg.hotkey_push_to_talk),
+        MicInputMode::OpenMic => None,
+    }
+}
+
+unsafe fn note_push_to_talk(hwnd: HWND, vk: u32, down: bool) {
+    if PUSH_TO_TALK.key(vk, down, qpc_now_100ns(), || held_mods()) {
+        let _ = SetTimer(hwnd, TIMER_PUSH_TO_TALK, 100, None);
+    }
 }
 
 const TIMER_HOTKEY_POLL: usize = 101;
+const TIMER_PUSH_TO_TALK: usize = 102;
 static TAKEN_HOTKEYS: OnceLock<Mutex<Vec<(i32, u32, u32, String)>>> = OnceLock::new();
 static TAKEN_POLL_DOWN: OnceLock<Mutex<[bool; 256]>> = OnceLock::new();
 static TAKEN_RETRY_TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -4303,6 +4370,9 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
             }
             let clean_mods = mods & mod_mask;
             raw_list.push((id, clean_mods, vk));
+            if is_mouse_vk(vk) {
+                continue;
+            }
             if let Err(e) = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk) {
                 rewind::log::warn(
                     "hotkeys",
@@ -4311,6 +4381,12 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
                 taken_list.push((id, clean_mods, vk, combo.to_owned()));
             }
         }
+    }
+    let talk = push_to_talk_bind(cfg);
+    PUSH_TO_TALK.bind(talk);
+    let mouse = raw_list.iter().any(|&(_, _, vk)| is_mouse_vk(vk)) || talk.is_some_and(|(_, vk)| is_mouse_vk(vk));
+    if !listen_to_raw_input(hwnd, RAW_MOUSE, mouse) && mouse {
+        rewind::log::warn("hotkeys", "mouse buttons cannot be used as hotkeys: raw input was refused");
     }
     let store = RAW_HOTKEY_BINDINGS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut guard) = store.lock() {
@@ -4360,27 +4436,11 @@ fn check_key_rising_edge(down: &mut [bool; 256], vk: u32, is_down: bool) -> bool
 }
 
 unsafe fn poll_and_retry_taken_hotkeys(hwnd: HWND) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     let Some(taken_store) = TAKEN_HOTKEYS.get() else {
         let _ = KillTimer(hwnd, TIMER_HOTKEY_POLL);
         return;
     };
-    let mut async_mods = 0_u32;
-    if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-        async_mods |= MOD_SHIFT.0;
-    }
-    if (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
-        async_mods |= MOD_CONTROL.0;
-    }
-    if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-        async_mods |= MOD_ALT.0;
-    }
-    if ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 | GetAsyncKeyState(VK_RWIN.0 as i32) as u16)
-        & 0x8000)
-        != 0
-    {
-        async_mods |= MOD_WIN.0;
-    }
+    let async_mods = held_mods();
     let mut triggered = Vec::new();
     let do_retry = TAKEN_RETRY_TICKS
         .fetch_add(1, Ordering::Relaxed)
@@ -4473,6 +4533,9 @@ fn dispatch_hotkey_action(id: i32) {
                 if let Ok(mut g) = core.lock() {
                     g.config.mic_enabled = !g.config.mic_enabled;
                     let enabled = g.config.mic_enabled;
+                    if !enabled {
+                        PUSH_TO_TALK.close();
+                    }
                     let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
                     let state_str = if enabled { "unmuted" } else { "muted" };
                     g.push_event(format!("Microphone {state_str}"));
@@ -4537,7 +4600,23 @@ fn dispatch_hotkey_action(id: i32) {
     }
 }
 
-unsafe fn handle_raw_input(lparam: LPARAM) {
+unsafe fn handle_mouse_buttons(hwnd: HWND, flags: u16) {
+    for (vk, down) in mouse_buttons_in(flags) {
+        note_push_to_talk(hwnd, vk, down);
+        if !down {
+            continue;
+        }
+        let matched_id = RAW_HOTKEY_BINDINGS
+            .get()
+            .and_then(|bindings| bindings.lock().ok())
+            .and_then(|list| hotkey_for(&list, held_mods(), vk));
+        if let Some(id) = matched_id {
+            dispatch_hotkey_action(id);
+        }
+    }
+}
+
+unsafe fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
     // One RAWINPUT holds any keyboard packet, so a single fixed-size read is
     // enough and avoids the usual two-call size negotiation.
     let mut raw: RAWINPUT = std::mem::zeroed();
@@ -4550,7 +4629,17 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         &mut size,
         hdr_sz,
     );
-    if copied == u32::MAX || copied < hdr_sz || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+    if copied == u32::MAX || copied < hdr_sz {
+        return;
+    }
+    if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
+        if flags != 0 {
+            handle_mouse_buttons(hwnd, flags);
+        }
+        return;
+    }
+    if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
         return;
     }
     let kb = raw.data.keyboard;
@@ -4560,6 +4649,7 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     }
     let is_up = (kb.Flags as u32 & RI_KEY_BREAK) != 0;
     keystrokes::note_key(vk, kb.MakeCode, !is_up);
+    note_push_to_talk(hwnd, vk, !is_up);
     let mod_bit = if vk == VK_SHIFT.0 as u32 || vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32 {
         Some(MOD_SHIFT.0)
     } else if vk == VK_CONTROL.0 as u32 || vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32 {
@@ -4606,26 +4696,7 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
             let was_down = ks.down[vk as usize];
             ks.down[vk as usize] = true;
             if !was_down {
-                let mut async_mods = 0_u32;
-                unsafe {
-                    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-                    if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-                        async_mods |= MOD_SHIFT.0;
-                    }
-                    if (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
-                        async_mods |= MOD_CONTROL.0;
-                    }
-                    if (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-                        async_mods |= MOD_ALT.0;
-                    }
-                    if ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16
-                        | GetAsyncKeyState(VK_RWIN.0 as i32) as u16)
-                        & 0x8000)
-                        != 0
-                    {
-                        async_mods |= MOD_WIN.0;
-                    }
-                }
+                let async_mods = held_mods();
                 ks.mods &= async_mods;
                 if let Some(bindings) = RAW_HOTKEY_BINDINGS.get() {
                     if let Ok(list) = bindings.lock() {
@@ -4669,18 +4740,25 @@ fn show_tray_info_balloon(title: &str, body: &str) {
 
 fn format_medal_saved_title(secs: u64) -> String {
     let s = secs.max(1);
-    if s >= 60 && s.is_multiple_of(60) {
-        format!("Saved the last {}m", s / 60)
+    let (text, count) = if s >= 60 && s.is_multiple_of(60) {
+        ("Saved the last {}m", s / 60)
     } else {
-        format!("Saved the last {s}s")
-    }
+        ("Saved the last {}s", s)
+    };
+    native(text).replace("{}", &count.to_string())
+}
+
+fn clip_saved_details(secs: u64, size_mb: f64) -> String {
+    native("{}s · {} MB")
+        .replacen("{}", &secs.to_string(), 1)
+        .replacen("{}", &format!("{size_mb:.1}"), 1)
 }
 
 fn show_overlay_toast(title: &str, subtitle: Option<String>, dot_rgb: [u8; 3]) {
     if let Some(m) = OVERLAY_HANDLE.get() {
         if let Ok(g) = m.lock() {
             if let Some(h) = g.as_ref() {
-                h.show(title, subtitle, dot_rgb);
+                h.show(native(title), subtitle.map(|s| native_message(&s)), dot_rgb);
             }
         }
     }
@@ -4718,15 +4796,15 @@ unsafe extern "system" fn tray_wnd_proc(
                     .get()
                     .and_then(|c| c.try_lock().ok())
                     .is_some_and(|g| g.recording_active.load(Ordering::Relaxed));
-                let open_w = to_wide_null("Open Rewind");
-                let save_w = to_wide_null("Save Clip Now");
-                let rec_w = to_wide_null(if is_rec {
+                let open_w = to_wide_null(native("Open Rewind"));
+                let save_w = to_wide_null(native("Save Clip Now"));
+                let rec_w = to_wide_null(native(if is_rec {
                     "Stop Recording"
                 } else {
                     "Start Recording"
-                });
-                let toggle_w = to_wide_null("Toggle Replay On/Off");
-                let exit_w = to_wide_null("Exit Rewind Daemon");
+                }));
+                let toggle_w = to_wide_null(native("Toggle Replay On/Off"));
+                let exit_w = to_wide_null(native("Exit Rewind Daemon"));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_UI, PCWSTR(open_w.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_SAVE_CLIP, PCWSTR(save_w.as_ptr()));
                 let _ = AppendMenuW(
@@ -4739,9 +4817,14 @@ unsafe extern "system" fn tray_wnd_proc(
                 let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT_DAEMON, PCWSTR(exit_w.as_ptr()));
 
                 let _ = SetForegroundWindow(hwnd);
+                let direction = if native_is_rtl() {
+                    windows::Win32::UI::WindowsAndMessaging::TPM_LAYOUTRTL
+                } else {
+                    TPM_LEFTALIGN
+                };
                 let cmd = TrackPopupMenu(
                     menu,
-                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD,
+                    direction | TPM_BOTTOMALIGN | windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD,
                     pt.x,
                     pt.y,
                     0,
@@ -4829,14 +4912,7 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(accent) = accent {
                 let rgba = render_icon_rgba(accent, 64);
                 if let Some(hicon) = create_hicon_from_rgba(&rgba, 64, 64) {
-                    let nid = NOTIFYICONDATAW {
-                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                        hWnd: hwnd,
-                        uID: 1,
-                        uFlags: NIF_ICON,
-                        hIcon: hicon,
-                        ..Default::default()
-                    };
+                    let nid = build_tray_nid(hwnd, hicon);
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                     let prev = TRAY_HICON.swap(hicon.0 as isize, Ordering::AcqRel);
                     if prev != 0 {
@@ -4851,11 +4927,16 @@ unsafe extern "system" fn tray_wnd_proc(
     } else if msg == WM_TIMER && wparam.0 == TIMER_HOTKEY_POLL {
         poll_and_retry_taken_hotkeys(hwnd);
         return LRESULT(0);
+    } else if msg == WM_TIMER && wparam.0 == TIMER_PUSH_TO_TALK {
+        if !PUSH_TO_TALK.still_held(qpc_now_100ns(), |vk| GetAsyncKeyState(vk as i32) < 0) {
+            let _ = KillTimer(hwnd, TIMER_PUSH_TO_TALK);
+        }
+        return LRESULT(0);
     } else if msg == WM_HOTKEY {
         dispatch_hotkey_action(wparam.0 as i32);
         return LRESULT(0);
     } else if msg == WM_INPUT {
-        handle_raw_input(lparam);
+        handle_raw_input(hwnd, lparam);
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     } else if msg == WM_REBIND_HOTKEYS {
         if let Some(core) = TRAY_CORE.get() {
@@ -4911,6 +4992,7 @@ fn main() {
 
     let core = Arc::new(Mutex::new(DaemonCore::new()));
     if let Ok(g) = core.lock() {
+        set_native_lang(g.config.language);
         let ov = rewind::overlay::OverlayHandle::spawn(
             g.config.effective_overlay_config(),
             Some(std::sync::Arc::new(show_tray_info_balloon)),
@@ -5157,7 +5239,7 @@ fn main() {
         if let Some(cfg) = &init_cfg {
             register_all_hotkeys(hwnd, cfg);
         }
-        register_raw_keyboard_input(hwnd);
+        listen_to_raw_input(hwnd, RAW_KEYBOARD, true);
         sync_voice_trigger(&core);
         let init_accent = init_cfg
             .as_ref()
@@ -5578,6 +5660,72 @@ mod tests {
         assert_eq!(small, replay_budget(&cfg, (1920, 1080)).1);
         assert!(replay_budget(&cfg, (3840, 2160)).1 > small);
         assert!(secs > cfg.replay_retention_secs() + cfg.gop_secs);
+    }
+
+    #[test]
+    fn every_button_in_a_mouse_packet_counts() {
+        let seen = |flags: u16| mouse_buttons_in(flags).collect::<Vec<_>>();
+        assert_eq!(seen(0x0010), [(4, true)]);
+        assert_eq!(seen(0x0020), [(4, false)]);
+        assert_eq!(seen(0x0040), [(5, true)]);
+        assert_eq!(seen(0x0080), [(5, false)]);
+        assert_eq!(seen(0x0100), [(6, true)]);
+        assert_eq!(seen(0x0200), [(6, false)]);
+        assert_eq!(seen(0x0040 | 0x0200 | 0x0400), [(5, true), (6, false)]);
+        assert_eq!(seen(0x0040 | 0x0080), [(5, true), (5, false)]);
+        assert!(seen(0).is_empty());
+        assert!(seen(0x000F | 0x0400 | 0x0800).is_empty(), "left, right and the wheel are never used");
+    }
+
+    #[test]
+    fn mouse_input_is_only_listened_to_while_a_mouse_button_is_bound() {
+        use windows::Win32::UI::Input::GetRegisteredRawInputDevices;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE, WINDOW_STYLE};
+        let listening = || unsafe {
+            let mut devices = [RAWINPUTDEVICE::default(); 8];
+            let mut room = devices.len() as u32;
+            let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+            let found = GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut room, size) as usize;
+            devices[..found].iter().map(|d| (d.usUsagePage, d.usUsage)).collect::<Vec<_>>()
+        };
+        let cfg = AppConfig {
+            hotkey_save_clip: "None".to_owned(),
+            hotkey_toggle_mic: "None".to_owned(),
+            hotkey_toggle_recording: "None".to_owned(),
+            hotkey_toggle_replay: "None".to_owned(),
+            ..AppConfig::default()
+        };
+        let save = AppConfig { hotkey_save_clip: "Ctrl+Mouse 5".to_owned(), ..cfg.clone() };
+        let talk = AppConfig { mic_input_mode: MicInputMode::PushToTalk, ..cfg.clone() };
+        let talk_key = AppConfig { hotkey_push_to_talk: "V".to_owned(), ..talk.clone() };
+        unsafe {
+            let class = to_wide_null("STATIC");
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            for (cfg, mouse) in [(&cfg, false), (&save, true), (&talk_key, false), (&talk, true), (&cfg, false)] {
+                register_all_hotkeys(hwnd, cfg);
+                assert_eq!(listening().contains(&(1, RAW_MOUSE)), mouse);
+                let taken = TAKEN_HOTKEYS.get().unwrap().lock().unwrap().len();
+                assert_eq!(taken, 0, "a mouse button is never reported as taken by another app");
+            }
+            register_all_hotkeys(hwnd, &save);
+            assert_eq!(*RAW_HOTKEY_BINDINGS.get().unwrap().lock().unwrap(), [(HK_ID_SAVE, MOD_CONTROL.0, 6)]);
+            register_all_hotkeys(hwnd, &cfg);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]

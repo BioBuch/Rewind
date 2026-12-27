@@ -566,6 +566,24 @@ impl SharpenLevel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MicInputMode {
+    #[default]
+    OpenMic,
+    PushToTalk,
+}
+
+impl MicInputMode {
+    pub const ALL: [Self; 2] = [Self::OpenMic, Self::PushToTalk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenMic => "Open Mic",
+            Self::PushToTalk => "Push to Talk",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EcoMode {
     #[default]
     Auto,
@@ -635,6 +653,8 @@ pub struct AppConfig {
     pub game_audio_volume: u32,
     pub mic_device: String,
     pub mic_enabled: bool,
+    #[serde(default)]
+    pub mic_input_mode: MicInputMode,
     pub mic_volume: u32,
     #[serde(default = "default_clip_editor_enabled")]
     pub clip_editor_enabled: bool,
@@ -672,6 +692,8 @@ pub struct AppConfig {
     pub hotkey_toggle_recording: String,
     #[serde(default = "default_hotkey_toggle_replay")]
     pub hotkey_toggle_replay: String,
+    #[serde(default = "default_hotkey_push_to_talk")]
+    pub hotkey_push_to_talk: String,
     #[serde(default)]
     pub allow_overlapping_clips: bool,
 
@@ -1350,20 +1372,32 @@ pub enum AppLanguage {
     English,
     Deutsch,
     Greek,
+    #[serde(alias = "ar-EG", alias = "Arabic")]
+    ArabicEgypt,
+    #[serde(alias = "ru")]
+    Russian,
 }
 
 impl AppLanguage {
-    pub const ALL: [AppLanguage; 3] = [
+    pub const ALL: [AppLanguage; 5] = [
         AppLanguage::English,
         AppLanguage::Deutsch,
         AppLanguage::Greek,
+        AppLanguage::ArabicEgypt,
+        AppLanguage::Russian,
     ];
+
+    pub fn is_rtl(self) -> bool {
+        self == AppLanguage::ArabicEgypt
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             AppLanguage::English => "English",
             AppLanguage::Deutsch => "Deutsch",
             AppLanguage::Greek => "Ελληνικά",
+            AppLanguage::ArabicEgypt => "العربية (مصري)",
+            AppLanguage::Russian => "Русский",
         }
     }
 }
@@ -1386,6 +1420,7 @@ impl Default for AppConfig {
             game_audio_volume: 100,
             mic_device: "Default Input Device".to_owned(),
             mic_enabled: true,
+            mic_input_mode: MicInputMode::default(),
             mic_volume: 85,
             clip_editor_enabled: true,
             clip_editor_v2_migrated: true,
@@ -1406,6 +1441,7 @@ impl Default for AppConfig {
             hotkey_add_bookmark: "F9".to_owned(),
             hotkey_toggle_recording: default_hotkey_toggle_recording(),
             hotkey_toggle_replay: default_hotkey_toggle_replay(),
+            hotkey_push_to_talk: default_hotkey_push_to_talk(),
             allow_overlapping_clips: false,
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
             max_storage_gb: 0,
@@ -1507,6 +1543,10 @@ fn default_hotkey_toggle_recording() -> String {
 
 fn default_hotkey_toggle_replay() -> String {
     "None".to_owned()
+}
+
+fn default_hotkey_push_to_talk() -> String {
+    "Mouse 4".to_owned()
 }
 
 fn default_snip_hotkey() -> String {
@@ -1649,11 +1689,12 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     cfg.custom_sound_bookmark_volume = cfg.custom_sound_bookmark_volume.min(100);
     cfg.custom_sound_replay = cfg.custom_sound_replay.trim().to_owned();
     cfg.custom_sound_replay_volume = cfg.custom_sound_replay_volume.min(100);
-    cfg.snip_hotkey = if cfg.snip_hotkey.trim().is_empty() {
-        "None".to_owned()
-    } else {
-        cfg.snip_hotkey.trim().to_owned()
-    };
+    for hotkey in [&mut cfg.snip_hotkey, &mut cfg.hotkey_push_to_talk] {
+        *hotkey = match hotkey.trim() {
+            "" => "None".to_owned(),
+            combo => combo.to_owned(),
+        };
+    }
     cfg.snip_folder = cfg.snip_folder.trim().to_owned();
     cfg.overlay = cfg.overlay.normalized();
     cfg
@@ -1889,10 +1930,6 @@ impl AppConfig {
         };
         let with_headroom = (clip_mb.saturating_mul(headroom_pct) / 100) + audio_mb + 16;
         with_headroom.clamp(48, 4096) as usize * 1024 * 1024
-    }
-
-    pub fn top_bar_quality_label(&self) -> String {
-        format!("{} {}", self.resolution.label(), self.fps.compact_label())
     }
 
     pub fn fits_encode_budget(&self, budget_pixels_per_sec: u64) -> bool {
@@ -2530,6 +2567,28 @@ mod tests {
         assert_eq!(norm.custom_sound_mic_mute_volume, 100);
         assert_eq!(norm.custom_sound_bookmark, "C:\\Sounds\\bm.wav");
         assert_eq!(norm.custom_sound_bookmark_volume, 65);
+    }
+
+    #[test]
+    fn a_config_without_push_to_talk_keeps_an_open_microphone() {
+        let old: String = toml::to_string(&AppConfig { mic_volume: 61, ..AppConfig::default() })
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("mic_input_mode") && !l.starts_with("hotkey_push_to_talk"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let mut cfg = normalize_loaded_config(toml::from_str(&old).unwrap());
+        assert_eq!((cfg.mic_input_mode, cfg.mic_volume), (MicInputMode::OpenMic, 61));
+        assert_eq!(cfg.hotkey_push_to_talk, "Mouse 4");
+
+        cfg.mic_input_mode = MicInputMode::PushToTalk;
+        for (typed, kept) in [("None", "None"), ("  ", "None"), (" Ctrl+Mouse 5 ", "Ctrl+Mouse 5")] {
+            cfg.hotkey_push_to_talk = typed.to_owned();
+            let raw = toml::to_string(&cfg).unwrap();
+            let loaded = normalize_loaded_config(toml::from_str(&raw).unwrap());
+            assert_eq!(loaded.mic_input_mode, MicInputMode::PushToTalk);
+            assert_eq!(loaded.hotkey_push_to_talk, kept);
+        }
     }
 
     #[test]

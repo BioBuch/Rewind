@@ -36,11 +36,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F13,
     VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23,
     VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT,
-    VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3,
+    VK_MBUTTON, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3,
     VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_102,
     VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_COMMA,
     VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SCROLL,
-    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP, VK_XBUTTON1,
+    VK_XBUTTON2,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -182,6 +183,7 @@ fn pick_path_dialog(
     title_str: &str,
     filter: DialogFilter,
 ) -> Option<String> {
+    use crate::i18n::native;
     unsafe {
         let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let did_init = init_hr.is_ok();
@@ -195,14 +197,14 @@ fn pick_path_dialog(
             dialog.SetOptions(opts)?;
             if !pick_folder {
                 let pair = match filter {
-                    DialogFilter::Exe => Some(("Executable Files (*.exe)", "*.exe")),
-                    DialogFilter::Audio => Some(("Audio Files (*.wav;*.mp3;*.ogg;*.flac)", "*.wav;*.mp3;*.ogg;*.flac")),
+                    DialogFilter::Exe => Some((native("Executable Files (*.exe)"), "*.exe")),
+                    DialogFilter::Audio => Some((native("Audio Files (*.wav;*.mp3;*.ogg;*.flac)"), "*.wav;*.mp3;*.ogg;*.flac")),
                     DialogFilter::None => None,
                 };
                 if let Some((label, pat)) = pair {
                     let n1 = to_wide_null(label);
                     let p1 = to_wide_null(pat);
-                    let n2 = to_wide_null("All Files (*.*)");
+                    let n2 = to_wide_null(native("All Files (*.*)"));
                     let p2 = to_wide_null("*.*");
                     let specs = [
                         COMDLG_FILTERSPEC {
@@ -218,7 +220,7 @@ fn pick_path_dialog(
                     let _ = dialog.SetFileTypeIndex(1);
                 }
             }
-            let title = to_wide_null(title_str);
+            let title = to_wide_null(native(title_str));
             dialog.SetTitle(PCWSTR(title.as_ptr()))?;
             dialog.Show(HWND(std::ptr::null_mut()))?;
             let item = dialog.GetResult()?;
@@ -548,6 +550,10 @@ pub fn parse_hotkey_combo(combo: &str) -> Option<(u32, u32)> {
     main_vk.map(|vk| (mods, vk as u32))
 }
 
+pub fn is_mouse_vk(vk: u32) -> bool {
+    [VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].iter().any(|button| button.0 as u32 == vk)
+}
+
 pub fn is_rewind_ui_open() -> bool {
     unsafe {
         let name = to_wide_null("Local\\RewindUiSingleInstance");
@@ -670,6 +676,13 @@ pub fn harden_dll_search_order() {
         let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(
             windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
+    }
+}
+
+pub fn harden_dll_search_order_gpu_safe() {
+    unsafe {
+        let empty = [0_u16];
+        let _ = windows::Win32::System::LibraryLoader::SetDllDirectoryW(PCWSTR(empty.as_ptr()));
     }
 }
 
@@ -1200,6 +1213,9 @@ fn vk_from_layout_char(ch: char, fallback: u16) -> u16 {
 
 fn vk_to_token(vk: u16) -> Option<String> {
     let s = match vk {
+        x if x == VK_MBUTTON.0 => "Mouse 3",
+        x if x == VK_XBUTTON1.0 => "Mouse 4",
+        x if x == VK_XBUTTON2.0 => "Mouse 5",
         x if x == VK_F1.0 => "F1",
         x if x == VK_F2.0 => "F2",
         x if x == VK_F3.0 => "F3",
@@ -1294,7 +1310,10 @@ pub fn poll_pressed_hotkey_combo() -> Option<String> {
         {
             return Some("None".to_owned());
         }
-        for vk in 0x08_u16..=0xFE {
+        for vk in [VK_MBUTTON.0, VK_XBUTTON1.0, VK_XBUTTON2.0]
+            .into_iter()
+            .chain(0x08_u16..=0xFE)
+        {
             if matches!(
                 vk,
                 0x0A..=0x0B
@@ -1422,6 +1441,9 @@ fn parse_vk(name: &str) -> Option<u16> {
         "F22" => Some(VK_F22.0),
         "F23" => Some(VK_F23.0),
         "F24" => Some(VK_F24.0),
+        "MOUSE 3" | "MOUSE3" | "MBUTTON" | "MIDDLE" | "MB3" | "M3" => Some(VK_MBUTTON.0),
+        "MOUSE 4" | "MOUSE4" | "XBUTTON1" | "MB4" | "M4" => Some(VK_XBUTTON1.0),
+        "MOUSE 5" | "MOUSE5" | "XBUTTON2" | "MB5" | "M5" => Some(VK_XBUTTON2.0),
         "SPACE" => Some(VK_SPACE.0),
         "TAB" => Some(VK_TAB.0),
         "ENTER" | "RETURN" => Some(VK_RETURN.0),
@@ -2014,6 +2036,36 @@ mod tests {
             startup_command_line(path),
             "\"C:\\Users\\Test User\\AppData\\Local\\Programs\\Rewind\\rewind-daemon.exe\""
         );
+    }
+
+    #[test]
+    fn mouse_buttons_can_be_hotkeys_but_never_left_or_right_click() {
+        let names = [
+            (0x04, ["Mouse 3", "Mouse3", "MButton", "Middle", "MB3", "m3"]),
+            (0x05, ["Mouse 4", "Mouse4", "XButton1", "xbutton1", "MB4", "M4"]),
+            (0x06, ["Mouse 5", "Mouse5", "XButton2", "mouse 5", "MB5", "M5"]),
+        ];
+        for (vk, names) in names {
+            assert!(is_mouse_vk(vk));
+            for name in names {
+                assert_eq!(parse_hotkey_combo(name), Some((MOD_NOREPEAT.0, vk)), "{name}");
+                let mods = MOD_NOREPEAT.0 | MOD_CONTROL.0 | MOD_SHIFT.0;
+                assert_eq!(parse_hotkey_combo(&format!("Ctrl+Shift+{name}")), Some((mods, vk)), "{name}");
+            }
+        }
+        for name in [
+            "Mouse 1", "Mouse1", "MB1", "M1", "LButton", "VK_0x01", "Mouse 2", "Mouse2", "MB2", "M2", "RButton",
+            "VK_0x02", "Ctrl+Mouse 1", "Mouse", "Mouse 6",
+        ] {
+            assert_eq!(parse_hotkey_combo(name), None, "{name}");
+        }
+        assert!([0, 1, 2, 3, 7, 0x77].iter().all(|vk| !is_mouse_vk(*vk)));
+        assert_eq!(hotkey_display_label("Ctrl+Mouse 4"), "Ctrl+Mouse 4");
+        for (vk, want) in [(0x04_u16, "Mouse 3"), (0x05, "Mouse 4"), (0x06, "Mouse 5")] {
+            let tok = vk_to_token(vk).unwrap();
+            assert_eq!(tok, want);
+            assert_eq!(parse_hotkey_combo(&tok), Some((MOD_NOREPEAT.0, vk as u32)));
+        }
     }
 
     #[test]

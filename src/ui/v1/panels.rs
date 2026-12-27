@@ -233,16 +233,26 @@ fn recorder_panel(ui: &mut Ui, state: &mut RewindUiState, id: Id, now_secs: f64)
         state.dispatch_ipc(IpcRequest::SetCaptureSource(next), now_secs);
     }
     let cfg = &state.snapshot.config;
-    let quality = format!("{} {} FPS", cfg.resolution.label(), cfg.fps.as_u32());
+    let quality = format!("{} {} FPS", tr_ui(cfg.resolution.label()), cfg.fps.as_u32());
     let audio = cfg.game_audio_device.clone();
     let mic = cfg.mic_device.clone();
+    let mic_shown = if cfg.mic_enabled
+        && cfg.mic_input_mode == rewind::config::MicInputMode::PushToTalk
+    {
+        format!(
+            "{} · {mic}",
+            tr_ui(if state.snapshot.mic_ptt_active { "PTT Live" } else { "Mic PTT" })
+        )
+    } else {
+        mic.clone()
+    };
     let mut target = None;
     if link_row(ui, id, Icon::Capture, "Quality", &quality) {
         target = Some(SettingsCategory::Capture);
     }
     let mic_id = id.with("mic");
     let (rect, hit) = panel_row(ui, id, Icon::Mic, "Microphone Source");
-    row_value(ui, rect, "Microphone Source", &mic);
+    row_value(ui, rect, "Microphone Source", &mic_shown);
     let open = popup_open(&ctx, mic_id);
     chevron(ui, Pos2::new(rect.right() - 7.0, rect.center().y), mic_id);
     if hit.clicked() {
@@ -468,12 +478,12 @@ pub fn updates_button(ui: &mut Ui, state: &mut RewindUiState, rect: Rect) {
             let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
             let cy = row.center().y;
             let time = RewindUiState::format_relative_unix(event.unix_secs);
-            let time = text_right(ui, row.right(), cy, tr_ui(&time), caption_font(), ink_muted());
+            let time = text_right(ui, row.right(), cy, &translated_age(&time), caption_font(), ink_muted());
             text_fit(
                 ui,
                 row.left(),
                 cy,
-                tr_ui(&event.message),
+                &tr_message(&event.message),
                 label_font(),
                 ink(),
                 time.left() - row.left() - 12.0,

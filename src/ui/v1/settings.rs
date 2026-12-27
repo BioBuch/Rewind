@@ -3,7 +3,8 @@ use rewind::audio::{exe_matches_entry, SoundCueKind};
 use rewind::ipc::DaemonSnapshot;
 use rewind::config::{
     AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, CustomAudioTrack, EcoMode,
-    KeystrokeConfig, OverlayMode, OverlayPosition, SharpenLevel, MAX_CUSTOM_AUDIO_TRACKS,
+    KeystrokeConfig, MicInputMode, OverlayMode, OverlayPosition, SharpenLevel,
+    MAX_CUSTOM_AUDIO_TRACKS,
 };
 
 pub struct Page {
@@ -54,6 +55,8 @@ pub static PAGES: [Page; 8] = [
             "Recording",
             "Game Audio (System Loopback)",
             "Microphone Device",
+            "Microphone Mode",
+            "Push to Talk",
             "Tracks",
             "Separate Audio Tracks",
             "Voice / Comms Track",
@@ -136,6 +139,7 @@ pub static PAGES: [Page; 8] = [
             "Toggle Recording",
             "Toggle Instant Replay",
             "Toggle Microphone",
+            "Push to Talk",
             "Snipping Tool",
             "Popup",
             "Overlay Mode",
@@ -219,6 +223,8 @@ pub static PAGES: [Page; 8] = [
             "Biobuch",
             "Louss",
             "redivonaut",
+            "Ash",
+            "mousEHEHE",
         ],
         advanced: &[],
     },
@@ -268,7 +274,8 @@ fn row_icon(title: &str) -> Option<Icon> {
         | "Combine Nearby Moments"
         | "Wait Between Clips"
         | "Display Duration" => Icon::Clock,
-        "Voice Clip Trigger (\"Rewind, clip that\")" | "Microphone Device" | "Voice / Comms Track" => Icon::Mic,
+        "Voice Clip Trigger (\"Rewind, clip that\")" | "Microphone Device" | "Microphone Mode"
+        | "Voice / Comms Track" => Icon::Mic,
         "Auto-Switch to Game Capture"
         | "Counter-Strike 2 & Dota 2"
         | "League of Legends"
@@ -317,7 +324,7 @@ fn row_icon(title: &str) -> Option<Icon> {
 pub fn found(text: &str, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     let hit = |s: &str| s.to_lowercase().contains(&query);
-    !query.is_empty() && (hit(text) || hit(tr_ui(text)))
+    !query.is_empty() && (hit(text) || hit(rewind::i18n::tr_search(ui_lang(), text)))
 }
 
 fn page_matches(page: &Page, query: &str) -> bool {
@@ -791,6 +798,17 @@ fn row_if<R>(
     hint: &str,
     controls: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    row_with_icon(ui, enabled, row_icon(title), title, hint, controls)
+}
+
+fn row_with_icon<R>(
+    ui: &mut Ui,
+    enabled: bool,
+    icon: Option<Icon>,
+    title: &str,
+    hint: &str,
+    controls: impl FnOnce(&mut Ui) -> R,
+) -> R {
     if ui.min_rect().height() > 1.0 {
         if refresh() {
             ui.add_space(18.0);
@@ -798,7 +816,7 @@ fn row_if<R>(
             line(ui, 11.0);
         }
     }
-    let icon = if refresh() { row_icon(title) } else { None };
+    let icon = icon.filter(|_| refresh());
     let inset = if icon.is_some() { 45.0 } else { 0.0 };
     let id = Id::new(("v1_row", title));
     let size = ui.data(|d| d.get_temp::<Vec2>(id)).unwrap_or(Vec2::new(44.0, 0.0));
@@ -888,7 +906,11 @@ fn slider_row(
     step: f32,
     text: impl Fn(f32) -> String,
 ) -> bool {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 20.0), Sense::hover());
+    let width = [*range.start(), *range.end()]
+        .into_iter()
+        .map(|v| text_w(ui, &text(v), label_font()) + 8.0)
+        .fold(56.0, f32::max);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
     let before = *value;
     ui.add_space(2.0);
     slider(ui, title, tr_ui(title), value, range, step);
@@ -1076,11 +1098,11 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                         } else {
                             None
                         };
-                        opt(codec.label(), detail, ok)
+                        opt(tr_ui(codec.label()), detail, ok)
                     })
                     .collect()
             };
-            if let Some(i) = select(ui, "codec", current.label(), None, list, |i| {
+            if let Some(i) = select(ui, "codec", tr_ui(current.label()), None, list, |i| {
                 VideoCodec::ALL[i] == current
             }) {
                 cfg.codec = VideoCodec::ALL[i];
@@ -1125,7 +1147,7 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                     .iter()
                     .map(|enc| {
                         if *enc == EncoderPreference::Auto {
-                            return Opt::from(enc.label());
+                            return Opt::from(tr_ui(enc.label()));
                         }
                         let ok = hw.is_encoder_supported(*enc);
                         let detail = if ok {
@@ -1137,7 +1159,7 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                     })
                     .collect()
             };
-            if let Some(i) = select(ui, "encoder", current.label(), None, list, |i| {
+            if let Some(i) = select(ui, "encoder", tr_ui(current.label()), None, list, |i| {
                 EncoderPreference::ALL[i] == current
             }) {
                 cfg.encoder_preference = EncoderPreference::ALL[i];
@@ -1145,8 +1167,8 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             }
             const ALL: [RateControl; 2] = [RateControl::Cqp, RateControl::Cbr];
             let current = cfg.rate_control;
-            let list = || ALL.iter().map(|c| Opt::from(c.label())).collect();
-            if let Some(i) = select(ui, "rate", current.label(), None, list, |i| ALL[i] == current) {
+            let list = || ALL.iter().map(|c| Opt::from(tr_ui(c.label()))).collect();
+            if let Some(i) = select(ui, "rate", tr_ui(current.label()), None, list, |i| ALL[i] == current) {
                 cfg.rate_control = ALL[i];
                 changed = true;
             }
@@ -1451,9 +1473,65 @@ fn shown_app(name: &str) -> String {
     }
 }
 
+pub(crate) fn push_to_talk_unbound(cfg: &AppConfig) -> bool {
+    cfg.mic_input_mode == MicInputMode::PushToTalk
+        && rewind::win_ffi::parse_hotkey_combo(&cfg.hotkey_push_to_talk).is_none()
+}
+
+pub(crate) fn push_to_talk_shared_with(cfg: &AppConfig) -> Option<&'static str> {
+    if cfg.mic_input_mode != MicInputMode::PushToTalk {
+        return None;
+    }
+    let ptt = rewind::win_ffi::parse_hotkey_combo(&cfg.hotkey_push_to_talk)?;
+    let snip_active = cfg.snip_enabled && !cfg.snip_replace_win_shift_s;
+    let others = [
+        ("Save Clip", cfg.hotkey_save_clip.as_str(), true),
+        ("Toggle Microphone", cfg.hotkey_toggle_mic.as_str(), true),
+        ("Toggle Recording", cfg.hotkey_toggle_recording.as_str(), true),
+        ("Toggle Instant Replay", cfg.hotkey_toggle_replay.as_str(), true),
+        ("Snipping Tool", cfg.snip_hotkey.as_str(), snip_active),
+    ];
+    let plain_mouse_button = |mods: u32, vk: u32| mods & 0xF == 0 && (0x04..=0x06).contains(&vk);
+    others
+        .into_iter()
+        .filter(|&(_, _, active)| active)
+        .find(|(_, combo, _)| {
+            rewind::win_ffi::parse_hotkey_combo(combo).is_some_and(|(mods, vk)| {
+                (mods, vk) == ptt || (vk == ptt.1 && plain_mouse_button(mods, vk))
+            })
+        })
+        .map(|(name, _, _)| name)
+}
+
+pub(crate) fn push_to_talk_hint(cfg: &AppConfig) -> (String, bool) {
+    if cfg.mic_input_mode != MicInputMode::PushToTalk {
+        return (
+            tr_ui("Only works while Microphone Mode is set to Push to Talk").to_owned(),
+            false,
+        );
+    }
+    if push_to_talk_unbound(cfg) {
+        return (
+            tr_ui("No key set. Microphone stays silent while Push to Talk is on.").to_owned(),
+            true,
+        );
+    }
+    if let Some(other) = push_to_talk_shared_with(cfg) {
+        return (
+            format!("{} {}", tr_ui("Also bound to"), tr_ui(other)),
+            true,
+        );
+    }
+    (
+        tr_ui("Hold this key or Mouse 3/4/5 to record your microphone").to_owned(),
+        false,
+    )
+}
+
 fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut changed = false;
     let mut mic_toggled = None;
+    let mut rebind_ptt = false;
     let outputs = state.snapshot.audio_outputs.clone();
     let inputs = state.snapshot.audio_inputs.clone();
     let active_apps = state.snapshot.active_audio_apps.clone();
@@ -1488,7 +1566,50 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
         }
         changed |= cfg.mic_volume != vol_before || picked.is_some();
         cfg.mic_device = picked.unwrap_or(current);
+        let mic_on = cfg.mic_enabled;
+        let mode = cfg.mic_input_mode;
+        row_if(
+            ui,
+            mic_on,
+            "Microphone Mode",
+            "Record microphone continuously or only while holding a key",
+            |ui| {
+                let list = || {
+                    MicInputMode::ALL
+                        .iter()
+                        .map(|m| opt(tr_ui(m.label()), None, true))
+                        .collect()
+                };
+                if let Some(i) = select(
+                    ui,
+                    "mic_input_mode",
+                    tr_ui(mode.label()),
+                    None,
+                    list,
+                    |i| MicInputMode::ALL[i] == mode,
+                ) {
+                    cfg.mic_input_mode = MicInputMode::ALL[i];
+                    changed = true;
+                }
+            },
+        );
+        let ptt_on = mic_on && cfg.mic_input_mode == MicInputMode::PushToTalk;
+        let (ptt_hint, _) = push_to_talk_hint(cfg);
+        row_with_icon(ui, mic_on, Some(Icon::Hotkeys), "Push to Talk", &ptt_hint, |ui| {
+            rebind_ptt = hotkey_button_id(ui, "audio_ptt", "Push to Talk", &cfg.hotkey_push_to_talk);
+            if ptt_on && state.snapshot.mic_ptt_active {
+                let live = tr_ui("PTT Live");
+                let lw = text_w(ui, live, label_font()) + 16.0;
+                let (lr, _) = ui.allocate_exact_size(Vec2::new(lw, 24.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(lr, Rounding::same(6.0), success().gamma_multiply(0.18));
+                text_left(ui, lr.left() + 8.0, lr.center().y, live, label_font(), success());
+            }
+        });
     });
+    if rebind_ptt {
+        state.rebind_target = RebindTarget::PushToTalk;
+    }
     if let Some(on) = mic_toggled {
         state.dispatch_ipc(IpcRequest::SetMicEnabled(on), now_secs);
     }
@@ -2183,7 +2304,7 @@ fn auto_clip(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                 || g.name.to_lowercase().contains(&query)
                 || g.events
                     .iter()
-                    .any(|e| tr_ui(e.label).to_lowercase().contains(&query))
+                    .any(|e| rewind::i18n::tr_search(ui_lang(), e.label).to_lowercase().contains(&query))
         })
         .collect();
     games.sort_by_key(|g| g.coming_soon());
@@ -2340,6 +2461,10 @@ fn game_rules(ui: &mut Ui, state: &mut RewindUiState, rect: Rect, game: &AutoCli
 }
 
 fn hotkey_button(ui: &mut Ui, title: &str, combo: &str) -> bool {
+    hotkey_button_id(ui, title, title, combo)
+}
+
+fn hotkey_button_id(ui: &mut Ui, id_key: &str, title: &str, combo: &str) -> bool {
     let keys = key_labels(combo);
     let text = if keys.is_empty() {
         tr_ui("None").to_owned()
@@ -2350,7 +2475,7 @@ fn hotkey_button(ui: &mut Ui, title: &str, combo: &str) -> bool {
     let size = Vec2::new(pick(w, w.max(100.0)), 32.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let name = format!("{}: {text}", tr_ui(title));
-    let hit = click(ui, rect, Id::new(("v1_hotkey", title)), &name, true);
+    let hit = click(ui, rect, Id::new(("v1_hotkey", id_key)), &name, true);
     ui.painter().rect(
         rect,
         Rounding::same(pick(10.0, 9.0)),
@@ -2372,6 +2497,7 @@ fn hotkeys_and_overlay(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) ->
 
 fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) {
     let cfg = &state.snapshot.config;
+    let (ptt_hint, _) = push_to_talk_hint(cfg);
     let rows = [
         (
             "Save Clip",
@@ -2396,6 +2522,12 @@ fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) {
             "Mute or unmute microphone recording globally",
             &cfg.hotkey_toggle_mic,
             RebindTarget::ToggleMic,
+        ),
+        (
+            "Push to Talk",
+            ptt_hint.as_str(),
+            &cfg.hotkey_push_to_talk,
+            RebindTarget::PushToTalk,
         ),
         (
             "Snipping Tool",
@@ -2975,7 +3107,7 @@ fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
         let cfg = &mut state.snapshot.config;
         row(ui, "Language", "Choose display language for Rewind", |ui| {
             let current = cfg.language;
-            let list = || AppLanguage::ALL.iter().map(|l| Opt::from(l.label())).collect();
+            let list = || AppLanguage::ALL.map(|l| Opt::from(rtl::language_label(l))).into();
             if let Some(i) = select(ui, "language", current.label(), None, list, |i| {
                 AppLanguage::ALL[i] == current
             }) {
@@ -3020,6 +3152,7 @@ fn target_hotkey(cfg: &AppConfig, target: RebindTarget) -> (&'static str, &str) 
     match target {
         RebindTarget::SaveClip => ("Save Clip", &cfg.hotkey_save_clip),
         RebindTarget::ToggleMic => ("Toggle Microphone", &cfg.hotkey_toggle_mic),
+        RebindTarget::PushToTalk => ("Push to Talk", &cfg.hotkey_push_to_talk),
         RebindTarget::ToggleRecording => ("Toggle Recording", &cfg.hotkey_toggle_recording),
         RebindTarget::ToggleReplay => ("Toggle Instant Replay", &cfg.hotkey_toggle_replay),
         RebindTarget::Snip => ("Snipping Tool", &cfg.snip_hotkey),
@@ -3058,7 +3191,7 @@ pub fn render_hotkey_screen(ctx: &egui::Context, state: &mut RewindUiState, now_
         };
         (shown, "Saved")
     } else if held.is_empty() {
-        (tr_ui("Press a key").to_owned(), "Press Esc for no hotkey")
+        (tr_ui("Press a key").to_owned(), "Keyboard or Mouse 3/4/5 · Esc for no hotkey")
     } else {
         (format!("{} +", held.join(" + ")), "Now press another key")
     };
@@ -3101,6 +3234,23 @@ mod tests {
         assert_eq!(shown("keystroke"), "Hotkeys & Overlay");
         assert_eq!(shown("steamgrid"), "Appearance");
         assert_eq!(shown("zzz"), "Video");
+    }
+
+    #[test]
+    fn push_to_talk_warns_about_a_mouse_hotkey_that_fires_with_it() {
+        let shared = |ptt: &str, save: &str| {
+            push_to_talk_shared_with(&AppConfig {
+                mic_input_mode: MicInputMode::PushToTalk,
+                hotkey_push_to_talk: ptt.to_owned(),
+                hotkey_save_clip: save.to_owned(),
+                ..AppConfig::default()
+            })
+        };
+        assert_eq!(shared("Mouse 4", "Mouse 4"), Some("Save Clip"));
+        assert_eq!(shared("Ctrl+Mouse 4", "Mouse 4"), Some("Save Clip"));
+        assert_eq!(shared("Ctrl+Mouse 4", "Mouse 5"), None);
+        assert_eq!(shared("Ctrl+Mouse 4", "Alt+Mouse 4"), None);
+        assert_eq!(shared("Ctrl+V", "V"), None);
     }
 
     #[test]

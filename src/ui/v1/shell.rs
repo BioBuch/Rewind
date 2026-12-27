@@ -452,7 +452,12 @@ fn clip_chip(
 fn source_menu(ctx: &egui::Context, state: &mut RewindUiState, id: Id, anchor: Rect, now_secs: f64) {
     let shown = popup(ctx, id, anchor, 300.0, false, false, |ui| {
         for s in switches(state) {
-            let row = switch_row(ui, id.with(s.name), Some(s.icon), tr_ui(s.name), None, s.on);
+            let push_to_talk = s.name == "Mic"
+                && s.on
+                && state.snapshot.config.mic_input_mode == rewind::config::MicInputMode::PushToTalk;
+            let live = if state.snapshot.mic_ptt_active { "PTT Live" } else { "Mic PTT" };
+            let detail = push_to_talk.then(|| tr_ui(live));
+            let row = switch_row(ui, id.with(s.name), Some(s.icon), tr_ui(s.name), detail, s.on);
             if row {
                 flip(state, s.name, s.on, now_secs);
             }
@@ -527,7 +532,7 @@ fn switch_row(ui: &mut Ui, id: Id, icon: Option<Icon>, label: &str, hint: Option
 fn quality_rows(ui: &mut Ui, ctx: &egui::Context, state: &mut RewindUiState, id: Id, now_secs: f64) {
     let open_id = id.with("quality_open");
     let mut open = popup_open(ctx, open_id);
-    let quality = state.snapshot.config.top_bar_quality_label();
+    let quality = quality_label(&state.snapshot.config);
     let label = tr_ui("Quality");
     let (rect, hit) = menu_row(ui, id.with("quality"), &format!("{label}: {quality}"), true, 38.0, false);
     let cy = rect.center().y;
@@ -626,7 +631,7 @@ fn events_button(ui: &Ui, ctx: &egui::Context, state: &mut RewindUiState, rect: 
             icon_at(ui, mark.center(), 15.0, Icon::Scissors, ink_muted());
             let x = mark.right() + 11.0;
             let room = row.right() - 12.0 - x;
-            text_fit(ui, x, cy - 8.5, tr_ui(&event.message), label_font(), ink(), room);
+            text_fit(ui, x, cy - 8.5, &tr_message(&event.message), label_font(), ink(), room);
             let age = RewindUiState::format_relative_unix(event.unix_secs);
             text_fit(ui, x, cy + 9.0, &translated_age(&age), caption_font(), ink_muted(), room);
         }

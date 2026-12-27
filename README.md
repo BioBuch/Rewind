@@ -86,7 +86,7 @@ OBS Studio                     ████████████████�
 <sub>Rewind measured on AMD Ryzen 5 5600X and Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30 s ring buffer full (`77.5 MB` working set, `83.2 MB` private, `1.10%` of one core; UI = `0 MB` when closed). Competitor figures are user-reported idle and background ranges and vary with buffer settings and plugins.</sub>
 
 <details>
-<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.3)</summary>
+<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.4)</summary>
 
 <br />
 
@@ -101,7 +101,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads), `AMD Radeon RX 580X` (8135 MB VRAM
 
 - Ring buffer budget formula: `clip_mb * 3.00` (CQP) or `1.15` (CBR) + audio + `16 MB`, clamped to `48 MB` to `4 GB`, at default 1080p60 HEVC CQP 19.
 - Encoder probe (`AMD Radeon RX 580X`): `282.0 MP/s` (`HEVC` and `H.264` supported, `AV1` unsupported; 1080p120 supported; 4K120 not verified on this machine).
-- Release binaries (`v2.0.3`): `rewind.exe` `19.3 MB` (`20,258,816` B), `rewind-daemon.exe` `7.6 MB` (`7,950,848` B), `rewind-snip.exe` `1.6 MB` (`1,726,976` B), `Rewind-Setup-x64.exe` `16.1 MB` (`16,916,992` B).
+- Release binaries (`v2.0.4`): `rewind.exe` `19.8 MB` (`20,744,704` B), `rewind-daemon.exe` `8.0 MB` (`8,437,760` B), `rewind-snip.exe` `2.1 MB` (`2,160,640` B), `Rewind-Setup-x64.exe` `22.8 MB` (`23,894,016` B).
 
 </details>
 
@@ -174,6 +174,6 @@ AI coding tools were used to assist with development. All AI-assisted code and c
 
 ## Credits, support, and license
 
-- Created by [BioBuch](https://github.com/BioBuch). New UI design and website by [Louss](https://www.instagram.com/louss.work). Special thanks to [redivonaut](https://github.com/redivonaut) for contributing.
+- Created by [BioBuch](https://github.com/BioBuch). New UI design and website by [Louss](https://www.instagram.com/louss.work). Special thanks to [redivonaut](https://github.com/redivonaut) for contributing. Egyptian Arabic translation by [Ash](https://github.com/pyes6855). Russian translation by [mousEHEHE](https://github.com/mousEHEHE).
 - Support development on [Ko-fi](https://ko-fi.com/rewindapp) or join the community on [Discord](https://discord.gg/HfXe7dwFXV).
 - Licensed under the [GNU General Public License v3.0](LICENSE).

@@ -45,13 +45,13 @@ use rewind::audio::{
 };
 use rewind::auto_clip::{
     auto_clip_audio_wanted, auto_clip_cues_wanted, auto_clip_event_allowed, auto_clip_sources,
-    ensure_gsi_cfgs, game_log_path_for, poll_game_logs_for_game, start_cs2_gsi_listener,
+    ensure_gsi_cfgs, game_log_path_for, kill_marks_possible, poll_game_logs_for_game, start_cs2_gsi_listener,
     start_lol_poller, AudioLevelFeed, AudioSpikeDetector, AutoClipBurstEngine,
     AutoClipDiagnostics, AutoClipEvent, AutoClipEventKind, BurstResult, KillCueFeed, LogTailState,
 };
 use rewind::overlay::{keystrokes, DOT_RECORDING, DOT_SAVED, DOT_STOPPED};
 use rewind::voice_trigger::VoiceTriggerManager;
-use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo};
+use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo, SharedFpsDrops};
 use rewind::config::{
     AppConfig, AutoClipConfig, BufferMode, EncoderPreference, VideoCodec,
 };
@@ -60,7 +60,7 @@ use rewind::game_detector::{
     take_foreground_changed, window_exe_name, window_of_exe, DetectedGame,
 };
 use rewind::ipc::{
-    run_pipe_server, DaemonEvent, DaemonSnapshot, IpcRequest, IpcResponse, PIPE_NAME,
+    run_pipe_server, DaemonEvent, DaemonSnapshot, EncoderFpsAdvice, IpcRequest, IpcResponse, PIPE_NAME,
 };
 use rewind::library::{
     import_external_clips, markers_after_edit, scan_external_clip_sources, total_disk_usage_bytes,
@@ -131,12 +131,25 @@ fn has_video_idr(packets: &[rewind::ring_buffer::EncodedPacket]) -> bool {
         .any(|p| p.track == PacketTrack::Video && p.is_idr_keyframe)
 }
 
+fn apply_first_run_codec_default(cfg: &mut AppConfig, hw: &HardwareInfo, is_first_run: bool) {
+    if is_first_run
+        && cfg.codec == VideoCodec::Hevc
+        && !hw.has_hevc_decoder
+        && hw.supports_h264
+    {
+        cfg.codec = VideoCodec::H264;
+        if cfg.fps == rewind::config::FrameRate::Fps120 && !cfg.h264_120fps_ok {
+            cfg.fps = rewind::config::FrameRate::Fps90;
+        }
+    }
+}
+
 fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
     if !hw.is_encoder_supported(cfg.encoder_preference) {
         cfg.encoder_preference = EncoderPreference::Auto;
     }
     if !hw.is_codec_supported(cfg.codec) {
-        cfg.codec = if hw.supports_hevc {
+        cfg.codec = if hw.can_play_hevc() {
             VideoCodec::Hevc
         } else {
             VideoCodec::H264
@@ -203,9 +216,11 @@ fn replay_budget(cfg: &AppConfig, capture_dims: (u32, u32)) -> (u32, usize) {
 fn apply_encode_budget(
     g: &mut DaemonCore,
     hardware: HardwareInfo,
+    h264_120fps_ok: bool,
 ) -> Option<(RecordingSpooler, String, AppConfig, (u32, u32))> {
     g.hardware = hardware;
     let mut new_cfg = g.config.clone();
+    new_cfg.h264_120fps_ok = h264_120fps_ok;
     new_cfg.encode_budget_pixels_per_sec = g.hardware.encode_budget_pixels_per_sec;
     new_cfg.encode_budget_gpu = g.hardware.gpu_name.clone();
     let hw = g.hardware.clone();
@@ -410,6 +425,7 @@ struct DaemonCore {
     recording_forced_desktop: bool,
     recorded_game: Option<RecordedGame>,
     kill_marks: KillMarks,
+    encoder_fps_advice: Option<EncoderFpsAdvice>,
     pending_finalizers: Vec<thread::JoinHandle<()>>,
     disk_usage_bytes: Arc<AtomicU64>,
     disk_usage_scan_inflight: Arc<AtomicBool>,
@@ -434,6 +450,8 @@ impl DaemonCore {
         }
         let mut hardware = detect_hardware();
         apply_cached_encode_budget(&mut hardware, &mut config);
+        let is_first_run = !had_cfg || !config.onboarding_completed;
+        apply_first_run_codec_default(&mut config, &hardware, is_first_run);
         sanitize_config_for_hardware(&mut config, &hardware);
         let db_path = app_dir.join("clips.db");
         let mut db_recovery_notice: Option<String> = None;
@@ -549,6 +567,7 @@ impl DaemonCore {
             recording_forced_desktop: false,
             recorded_game: None,
             kill_marks: KillMarks::default(),
+            encoder_fps_advice: None,
             pending_finalizers: Vec::new(),
             disk_usage_bytes: Arc::new(AtomicU64::new(0)),
             disk_usage_scan_inflight: Arc::new(AtomicBool::new(false)),
@@ -625,7 +644,17 @@ impl DaemonCore {
         } else {
             0
         };
-        let auto_clip_status = if self.config.auto_clip.enabled && self.config.replay_on {
+        let auto_clip_status = if !self.config.auto_clip.watching(self.config.replay_on, rec_active) {
+            None
+        } else if self.config.auto_clip.mark_only {
+            let lol_reachable = self.lol_api_reachable.load(Ordering::Relaxed);
+            let note = match self.active_game.as_deref().and_then(AutoClipConfig::match_game_id) {
+                Some("cs2" | "dota2") => self.cs2_gsi_note.as_deref(),
+                Some("lol") if !lol_reachable => Some("LoL Live Client API not reachable"),
+                _ => None,
+            };
+            Some(kill_marking_status(&self.config.auto_clip, self.active_game.as_deref(), note))
+        } else {
             let triggered = self
                 .auto_clip_last_trigger
                 .as_ref()
@@ -699,8 +728,6 @@ impl DaemonCore {
             } else {
                 Some("Waiting for game".to_owned())
             }
-        } else {
-            None
         };
         let auto_clip_diag = if self.config.auto_clip.enabled {
             Some(self.auto_clip_diagnostics.summary(now))
@@ -733,7 +760,28 @@ impl DaemonCore {
             voice_trigger_status: self.voice_status.lock().ok().and_then(|s| s.clone()),
             auto_clip_status,
             auto_clip_diag,
+            encoder_fps_advice: self.encoder_fps_advice.clone().filter(|a| {
+                (self.config.replay_on || rec_active) && a.configured_fps == self.config.fps.as_u32()
+            }),
         }
+    }
+}
+
+fn kill_marking_status(ac_cfg: &AutoClipConfig, game: Option<&str>, note: Option<&str>) -> String {
+    let Some(game) = game else {
+        return "Waiting for game".to_owned();
+    };
+    let game_id = AutoClipConfig::match_game_id(game);
+    if game_id.and_then(rewind::config::auto_clip_game_spec).is_some_and(|spec| spec.coming_soon()) {
+        return format!("Coming soon for {game}");
+    }
+    if game_id.is_some_and(|id| !ac_cfg.rule_for_game(id).enabled) {
+        return format!("Paused for {game}");
+    }
+    match note {
+        _ if !kill_marks_possible(ac_cfg, game) => format!("No kill marks for {game}"),
+        Some(note) => format!("Marking kills ({game}) - {note}"),
+        None => format!("Marking kills ({game})"),
     }
 }
 
@@ -799,6 +847,11 @@ fn auto_clip_now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn watching_for_kills(core: &DaemonCore) -> bool {
+    let recording = core.recording_active.load(Ordering::Relaxed);
+    core.config.auto_clip.watching(core.config.replay_on, recording)
+}
+
 fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let (tx, rx) = std::sync::mpsc::channel::<AutoClipEvent>();
     let mut cs2_handle: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
@@ -837,7 +890,7 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         let mut loop_enabled = false;
         let mut post_buffer_secs = 5;
         let lock_ok = if let Ok(g) = core.lock() {
-            loop_enabled = g.config.replay_on && g.config.auto_clip.enabled;
+            loop_enabled = watching_for_kills(&g);
             if loop_enabled {
                 if cached_cfg.as_ref() != Some(&g.config.auto_clip) {
                     cached_cfg = Some(g.config.auto_clip.clone());
@@ -1026,10 +1079,13 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 
         let kills_from_screen =
             active_gid == Some("valorant") && ac_cfg.screen_kills_on("valorant");
-        let want_audio =
-            !kills_from_screen && auto_clip_audio_wanted(&ac_cfg, active_game.as_deref());
+        let use_audio = !kills_from_screen && !ac_cfg.mark_only;
+        let want_audio = use_audio && auto_clip_audio_wanted(&ac_cfg, active_game.as_deref());
         if let Ok(mut eng) = engine.lock() {
             eng.allow_standalone_audio = want_audio;
+            if ac_cfg.mark_only {
+                eng.active_session = None;
+            }
         }
         audio_detector.cooldown_secs = ac_cfg.cooldown_secs as f64;
         audio_detector.set_sensitivity(ac_cfg.sensitivity);
@@ -1052,7 +1108,7 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         }
         if let Some(cues) = &audio_cues {
             cues.set_sensitivity(ac_cfg.sensitivity);
-            if !kills_from_screen && auto_clip_cues_wanted(&ac_cfg, active_game.as_deref()) {
+            if use_audio && auto_clip_cues_wanted(&ac_cfg, active_game.as_deref()) {
                 let (count, newest) = cues.drain_since(cue_last_seq);
                 cue_last_seq = newest;
                 if count > 0 {
@@ -1082,7 +1138,7 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             } else {
                 ev.label.clone()
             };
-            if allowed {
+            if allowed && !ac_cfg.mark_only {
                 if let Ok(mut eng) = engine.lock() {
                     eng.push_event(
                         ev.clone(),
@@ -1206,7 +1262,7 @@ fn run_screen_detect_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 .and_then(AutoClipConfig::match_game_id)
                 == Some("valorant");
             (
-                g.config.replay_on && g.config.auto_clip.screen_kills_on("valorant"),
+                watching_for_kills(&g) && g.config.auto_clip.screen_kills_on("valorant"),
                 g.active_hwnd.filter(|_| in_valorant),
             )
         }) else {
@@ -1287,6 +1343,10 @@ fn run_round_action(
             reason,
             ..
         } => {
+            if core.lock().is_ok_and(|g| g.config.auto_clip.mark_only) {
+                let _ = saved_tx.send((request_id, true));
+                return;
+            }
             let core_bg = core.clone();
             let saved_tx = saved_tx.clone();
             let handle = thread::spawn(move || {
@@ -1349,7 +1409,7 @@ fn save_round_clip(
         if !has_video_idr(&packets) {
             return Err("The replay buffer has no video of this round".to_owned());
         }
-        let mark = ClippedMark::set(&mut sink.ring_buffer, &packets);
+        let mark = ClippedMark::set(&mut sink.ring_buffer, &packets, cfg.allow_overlapping_clips);
         (packets, mark)
     };
 
@@ -1371,6 +1431,7 @@ fn save_round_clip(
         mux_codec(pipeline_codec, cfg.codec),
         cfg.container,
         cfg.separate_audio_tracks,
+        &cfg.custom_audio_track_names(),
         now,
         true,
         Some(label),
@@ -1396,8 +1457,11 @@ struct ClippedMark {
 }
 
 impl ClippedMark {
-    fn set(buffer: &mut CompressedRingBuffer, packets: &[EncodedPacket]) -> Self {
+    fn set(buffer: &mut CompressedRingBuffer, packets: &[EncodedPacket], overlap: bool) -> Self {
         let previous_100ns = buffer.fresh_from();
+        if overlap {
+            return Self { until_100ns: previous_100ns, previous_100ns };
+        }
         let until_100ns = packets
             .iter()
             .filter(|p| p.track == PacketTrack::Video)
@@ -1476,6 +1540,9 @@ fn check_trigger_source_allowed(
         ClipTriggerSource::AutoClip => {
             if !cfg.auto_clip.enabled {
                 return Err("Auto-Clip is disabled".to_owned());
+            }
+            if cfg.auto_clip.mark_only {
+                return Err("Auto-Clip only marks kills".to_owned());
             }
         }
         ClipTriggerSource::ManualUi | ClipTriggerSource::Ipc => {}
@@ -1729,7 +1796,7 @@ fn save_clip_immediate_with_meta(
             .ring_buffer
             .snapshot_from_nearest_idr(window_secs, CLIP_KEEP_SECS);
         let idr_ok = has_video_idr(&packets);
-        let mark = idr_ok.then(|| ClippedMark::set(&mut sink.ring_buffer, &packets));
+        let mark = idr_ok.then(|| ClippedMark::set(&mut sink.ring_buffer, &packets, cfg.allow_overlapping_clips));
         (packets, idr_ok, mark)
     };
     let snapshot_ms = trigger_at.elapsed().as_secs_f64() * 1000.0;
@@ -1925,6 +1992,7 @@ fn save_clip_immediate_with_meta(
             codec,
             container,
             sep_audio,
+            &cfg.custom_audio_track_names(),
             now,
             auto_clip,
             event_label_owned.as_deref(),
@@ -2039,6 +2107,7 @@ fn finalize_packets_to_library_fast(
     codec: VideoCodec,
     container: rewind::config::ContainerFormat,
     sep_audio: bool,
+    custom_track_names: &[String],
     now: i64,
     auto_clip: bool,
     event_label: Option<&str>,
@@ -2055,6 +2124,7 @@ fn finalize_packets_to_library_fast(
         codec,
         container,
         sep_audio,
+        custom_track_names,
         now,
         auto_clip,
         event_label,
@@ -2075,6 +2145,7 @@ fn finalize_packets_to_library(
     codec: VideoCodec,
     container: rewind::config::ContainerFormat,
     sep_audio: bool,
+    custom_track_names: &[String],
     now: i64,
     auto_clip: bool,
     event_label: Option<&str>,
@@ -2091,6 +2162,7 @@ fn finalize_packets_to_library(
         codec,
         container,
         sep_audio,
+        custom_track_names,
         now,
         auto_clip,
         event_label,
@@ -2111,6 +2183,7 @@ fn finalize_packets_to_library_inner(
     codec: VideoCodec,
     container: rewind::config::ContainerFormat,
     sep_audio: bool,
+    custom_track_names: &[String],
     now: i64,
     auto_clip: bool,
     event_label: Option<&str>,
@@ -2137,6 +2210,7 @@ fn finalize_packets_to_library_inner(
                 codec,
                 container,
                 sep_audio,
+                custom_track_names,
                 now,
                 auto_clip,
                 event_label,
@@ -2172,6 +2246,7 @@ fn finalize_packets_to_library_inner(
         codec,
         container,
         sep_audio,
+        custom_track_names,
     )?;
     let (from_100ns, to_100ns) = match (
         packets.iter().find(|p| p.track == PacketTrack::Video),
@@ -2321,6 +2396,7 @@ fn spawn_finalize_recording(
     let codec = cfg.codec;
     let container = cfg.container;
     let sep_audio = cfg.separate_audio_tracks;
+    let custom_track_names = cfg.custom_audio_track_names();
     let core_bg = core.clone();
 
     let handle = thread::spawn(move || {
@@ -2341,6 +2417,7 @@ fn spawn_finalize_recording(
                 codec,
                 container,
                 sep_audio,
+                &custom_track_names,
                 now,
                 false,
                 None,
@@ -2492,6 +2569,7 @@ fn recover_leftover_recordings(core: &Arc<Mutex<DaemonCore>>, leftovers: Vec<Lef
             codec,
             cfg.container,
             cfg.separate_audio_tracks,
+            &cfg.custom_audio_track_names(),
             left.started_unix,
             false,
             None,
@@ -2686,6 +2764,7 @@ fn handle_ipc_request(
             snapshot: None,
             restarting: false,
             external_sources: None,
+            problem_report: None,
         },
         IpcRequest::SaveClipNow => {
             match trigger_save_clip_with_source(
@@ -2921,7 +3000,7 @@ fn handle_ipc_request(
                     return IpcResponse::err("Daemon lock failed");
                 };
                 let stop = if measured {
-                    apply_encode_budget(&mut g, hardware)
+                    apply_encode_budget(&mut g, hardware, config.h264_120fps_ok)
                 } else {
                     None
                 };
@@ -3315,6 +3394,14 @@ fn handle_ipc_request(
                 Err(e) => IpcResponse::err(e),
             }
         }
+        IpcRequest::GetProblemReport => {
+            let Ok(mut g) = core.lock() else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            let snapshot = g.snapshot();
+            drop(g);
+            IpcResponse::ok_problem_report(rewind::problem_report::collect(&snapshot))
+        }
         IpcRequest::ShutdownDaemon => {
             if let Ok(g) = core.lock() {
                 if g.recording_active.load(Ordering::Acquire) {
@@ -3335,6 +3422,7 @@ fn handle_ipc_request(
                 snapshot: None,
                 restarting: false,
                 external_sources: None,
+                problem_report: None,
             }
         }
     }
@@ -3613,6 +3701,53 @@ fn run_packet_sink_worker(
     }
 }
 
+type VideoSettings = (
+    rewind::config::Resolution,
+    rewind::config::FrameRate,
+    VideoCodec,
+    rewind::config::RateControl,
+    [u32; 3],
+    EncoderPreference,
+    rewind::config::SharpenLevel,
+);
+
+#[derive(Default)]
+struct SteadyFps {
+    drops: SharedFpsDrops,
+    video: Option<VideoSettings>,
+    game_window: Option<isize>,
+}
+
+impl SteadyFps {
+    fn follow(&mut self, cfg: &AppConfig, game_window: Option<isize>) {
+        let video = Some((
+            cfg.resolution,
+            cfg.fps,
+            cfg.codec,
+            cfg.rate_control,
+            [cfg.cqp_qp, cfg.bitrate_mbps, cfg.gop_secs],
+            cfg.encoder_preference,
+            cfg.capture_sharpen,
+        ));
+        let game_window = game_window.or(self.game_window);
+        if (video, game_window) != (self.video, self.game_window) {
+            *self = Self { drops: SharedFpsDrops::default(), video, game_window };
+        }
+    }
+
+    fn advice(&self, cfg: &AppConfig, codec: VideoCodec, hw: &HardwareInfo) -> Option<EncoderFpsAdvice> {
+        let drops_count = self.drops.lock().ok()?.steady_after()?;
+        let configured_fps = cfg.fps.as_u32();
+        Some(EncoderFpsAdvice {
+            configured_fps,
+            steady_fps: configured_fps / 2,
+            drops_count,
+            codec,
+            can_try_h264: codec != VideoCodec::H264 && hw.supports_h264,
+        })
+    }
+}
+
 struct EncoderLimit<S> {
     source: S,
     reached: Option<u64>,
@@ -3705,6 +3840,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut pending_reinit_hint: Option<(u32, u32)> = None;
     let mut attempted_reinit_dims: Option<(u32, u32)> = None;
     let mut encoder_limit = None;
+    let mut steady_fps = SteadyFps::default();
 
     let mut last_cfg_refresh = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -3758,6 +3894,13 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 } else {
                     g.active_hwnd
                 };
+                if g.config.replay_on || rec_now {
+                    steady_fps.follow(&g.config, cached_hwnd);
+                } else {
+                    steady_fps = SteadyFps::default();
+                }
+                let codec = pipeline.as_ref().map_or(g.config.codec, |p| p.active_codec);
+                g.encoder_fps_advice = steady_fps.advice(&g.config, codec, &g.hardware);
                 last_cfg_refresh = Instant::now();
             } else if cached_cfg.is_none() {
                 thread::sleep(Duration::from_millis(50));
@@ -3877,6 +4020,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             }
             if let Some(p) = &mut pipeline {
                 p.screen_tap = Some(ScreenTap::new(screen_crops.clone()));
+                p.share_fps_drops(steady_fps.drops.clone());
                 let dims = (p.width, p.height);
                 if dims != budgeted_src {
                     if let Ok(mut sink) = packet_sink.lock() {
@@ -4940,7 +5084,7 @@ fn main() {
                     let Ok(mut g) = probe_core.lock() else {
                         return;
                     };
-                    apply_encode_budget(&mut g, hardware)
+                    apply_encode_budget(&mut g, hardware, config.h264_120fps_ok)
                 };
                 if let Some((spooler, target, cfg, dims)) = stop_rec {
                     play_cfg_sound(&cfg, SoundCueKind::RecordStop);
@@ -5340,6 +5484,10 @@ mod tests {
         assert!(check_trigger_source_allowed(ClipTriggerSource::VoiceTrigger, &cfg, true).is_ok());
         assert!(check_trigger_source_allowed(ClipTriggerSource::AutoClip, &cfg, true).is_ok());
 
+        cfg.auto_clip.mark_only = true;
+        assert!(check_trigger_source_allowed(ClipTriggerSource::AutoClip, &cfg, true).is_err());
+        assert!(check_trigger_source_allowed(ClipTriggerSource::Hotkey, &cfg, true).is_ok());
+
         cfg.replay_on = false;
         assert!(check_trigger_source_allowed(ClipTriggerSource::Hotkey, &cfg, true).is_err());
         assert!(check_trigger_source_allowed(ClipTriggerSource::Ipc, &cfg, true).is_err());
@@ -5468,6 +5616,135 @@ mod tests {
     }
 
     #[test]
+    fn kill_marking_says_what_it_does_for_every_game() {
+        let mut cfg = AutoClipConfig { enabled: true, mark_only: true, screen_detection_enabled: true, ..Default::default() };
+        let mut valorant = cfg.rule_for_game("valorant");
+        valorant.screen_detection = true;
+        cfg.set_rule_for_game(valorant);
+        let status = |cfg: &AutoClipConfig, game, note| kill_marking_status(cfg, game, note);
+        assert_eq!(status(&cfg, None, None), "Waiting for game");
+        assert_eq!(status(&cfg, Some("Valorant"), None), "Marking kills (Valorant)");
+        assert_eq!(status(&cfg, Some("Counter-Strike 2"), None), "Marking kills (Counter-Strike 2)");
+        assert_eq!(
+            status(&cfg, Some("Counter-Strike 2"), Some("CS2 GSI port busy")),
+            "Marking kills (Counter-Strike 2) - CS2 GSI port busy"
+        );
+        assert_eq!(status(&cfg, Some("Minecraft"), None), "No kill marks for Minecraft");
+        assert_eq!(status(&cfg, Some("Celeste"), None), "No kill marks for Celeste");
+        cfg.screen_detection_enabled = false;
+        assert_eq!(status(&cfg, Some("Valorant"), None), "No kill marks for Valorant");
+        let mut paused = cfg.rule_for_game("cs2");
+        paused.enabled = false;
+        cfg.set_rule_for_game(paused);
+        assert_eq!(status(&cfg, Some("Counter-Strike 2"), None), "Paused for Counter-Strike 2");
+    }
+
+    #[test]
+    fn overlapping_clips_can_reach_into_the_last_one_only_when_allowed() {
+        let filled = || {
+            let mut buffer = CompressedRingBuffer::new(60, 64 << 20);
+            for i in 0..60_i64 {
+                buffer.push(EncodedPacket {
+                    track: PacketTrack::Video,
+                    pts_100ns: i * 10_000_000,
+                    dts_100ns: i * 10_000_000,
+                    duration_100ns: 10_000_000,
+                    is_idr_keyframe: true,
+                    data: vec![0; 8].into(),
+                });
+            }
+            buffer
+        };
+        for (overlap, second_len) in [(false, 1), (true, 30)] {
+            let mut buffer = filled();
+            let first = buffer.snapshot_from_nearest_idr(30, 0);
+            assert!((29..=31).contains(&first.len()), "{}", first.len());
+            ClippedMark::set(&mut buffer, &first, overlap);
+            let second = buffer.snapshot_from_nearest_idr(30, 0);
+            assert!(second.len().abs_diff(second_len) <= 1, "overlap={overlap}: {}", second.len());
+        }
+        let mut new_game = filled();
+        new_game.set_fresh_from(500_000_000);
+        ClippedMark::set(&mut new_game, &[], true);
+        assert_eq!(new_game.fresh_from(), 500_000_000);
+    }
+
+    #[test]
+    fn the_fps_advice_ends_with_the_settings_it_was_about() {
+        let hw = HardwareInfo { supports_hevc: true, supports_h264: true, ..Default::default() };
+        let mut cfg = AppConfig { fps: rewind::config::FrameRate::Fps120, ..Default::default() };
+        let mut steady = SteadyFps::default();
+        steady.follow(&cfg, Some(7));
+        assert_eq!(steady.advice(&cfg, VideoCodec::Hevc, &hw), None);
+        let drop_three_times = |steady: &SteadyFps| {
+            let mut drops = steady.drops.lock().unwrap();
+            for n in 1..=3 {
+                drops.add(n * 600_000_000);
+            }
+        };
+        drop_three_times(&steady);
+        let advice = steady.advice(&cfg, VideoCodec::Hevc, &hw).unwrap();
+        assert_eq!((advice.configured_fps, advice.steady_fps, advice.drops_count), (120, 60, 3));
+        assert!(advice.can_try_h264);
+        assert!(!steady.advice(&cfg, VideoCodec::H264, &hw).unwrap().can_try_h264);
+        steady.follow(&cfg, None);
+        steady.follow(&cfg, Some(7));
+        assert!(steady.advice(&cfg, VideoCodec::Hevc, &hw).is_some());
+        steady.follow(&cfg, Some(8));
+        assert_eq!(steady.advice(&cfg, VideoCodec::Hevc, &hw), None);
+        drop_three_times(&steady);
+        cfg.fps = rewind::config::FrameRate::Fps90;
+        steady.follow(&cfg, Some(8));
+        assert_eq!(steady.advice(&cfg, VideoCodec::Hevc, &hw), None);
+    }
+
+    #[test]
+    fn missing_hevc_decoder_defaults_first_run_to_h264_without_overriding_existing_choice() {
+        let no_dec = HardwareInfo {
+            supports_hevc: true,
+            has_hevc_decoder: false,
+            supports_h264: true,
+            ..Default::default()
+        };
+        let mut fresh = AppConfig {
+            codec: VideoCodec::Hevc,
+            fps: rewind::config::FrameRate::Fps120,
+            ..Default::default()
+        };
+        apply_first_run_codec_default(&mut fresh, &no_dec, true);
+        sanitize_config_for_hardware(&mut fresh, &no_dec);
+        assert_eq!(fresh.codec, VideoCodec::H264);
+        assert_eq!(fresh.fps, rewind::config::FrameRate::Fps90);
+
+        let mut deliberate = AppConfig {
+            codec: VideoCodec::Hevc,
+            fps: rewind::config::FrameRate::Fps120,
+            onboarding_completed: true,
+            ..Default::default()
+        };
+        apply_first_run_codec_default(&mut deliberate, &no_dec, false);
+        sanitize_config_for_hardware(&mut deliberate, &no_dec);
+        assert_eq!(deliberate.codec, VideoCodec::Hevc);
+
+        let mut unsupported_av1 = AppConfig {
+            codec: VideoCodec::Av1,
+            ..Default::default()
+        };
+        sanitize_config_for_hardware(&mut unsupported_av1, &no_dec);
+        assert_eq!(unsupported_av1.codec, VideoCodec::H264);
+
+        let with_dec = HardwareInfo { has_hevc_decoder: true, ..no_dec };
+        let mut fresh_with_dec = AppConfig {
+            codec: VideoCodec::Hevc,
+            fps: rewind::config::FrameRate::Fps120,
+            ..Default::default()
+        };
+        apply_first_run_codec_default(&mut fresh_with_dec, &with_dec, true);
+        assert_eq!(fresh_with_dec.codec, VideoCodec::Hevc);
+        assert_eq!(fresh_with_dec.fps, rewind::config::FrameRate::Fps120);
+    }
+
+    #[test]
     fn only_kills_become_marks_and_a_series_renames_the_last_one() {
         let event = |game: &str, kind, label: &str| AutoClipEvent {
             game: game.to_owned(),
@@ -5535,7 +5812,7 @@ mod tests {
                 }
             })
             .collect();
-        rewind::remuxer::mux_packets_to_mp4(&src, &packets, 640, 360, 30, VideoCodec::H264, false).unwrap();
+        rewind::remuxer::mux_packets_to_mp4(&src, &packets, 640, 360, 30, VideoCodec::H264, false, &[]).unwrap();
 
         let mut core = DaemonCore::new();
         core.config.clips_folder = dir.to_string_lossy().into_owned();

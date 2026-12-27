@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::enhance::{GpuColorAdjuster, GpuHdrToneMapper, GpuSharpener};
@@ -54,8 +54,9 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEventGenerator, IMFSample, IMFShutdown, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFStartup, MFTEnumEx, METransformHaveOutput, METransformNeedInput,
-    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_ENUM_FLAG,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM,
@@ -102,6 +103,10 @@ const CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE: GUID =
 const MF_MEDIATYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
 const MF_VIDEO_FORMAT_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HardwareInfo {
     pub gpu_name: String,
@@ -111,6 +116,8 @@ pub struct HardwareInfo {
     pub vendor: String,
     pub vram_mb: u32,
     pub supports_hevc: bool,
+    #[serde(default = "default_true")]
+    pub has_hevc_decoder: bool,
     pub supports_av1: bool,
     pub supports_h264: bool,
     #[serde(default)]
@@ -126,6 +133,7 @@ impl Default for HardwareInfo {
             vendor: "Unknown".to_owned(),
             vram_mb: 0,
             supports_hevc: false,
+            has_hevc_decoder: true,
             supports_av1: false,
             supports_h264: true,
             encode_budget_pixels_per_sec: 0,
@@ -158,6 +166,10 @@ impl HardwareInfo {
             VideoCodec::Av1 => self.supports_av1,
             VideoCodec::H264 => self.supports_h264,
         }
+    }
+
+    pub fn can_play_hevc(&self) -> bool {
+        self.supports_hevc && self.has_hevc_decoder
     }
 
     pub fn fits_pixel_rate(&self, pixels_per_sec: u64) -> bool {
@@ -291,11 +303,34 @@ pub fn detect_hardware() -> HardwareInfo {
         }
 
         info.supports_hevc = has_hardware_encoder(MFVideoFormat_HEVC);
+        info.has_hevc_decoder = has_video_decoder(MFVideoFormat_HEVC);
         info.supports_av1 = has_hardware_encoder(MF_VIDEO_FORMAT_AV1);
         info.supports_h264 = has_hardware_encoder(MFVideoFormat_H264);
     }
 
     info
+}
+
+pub fn has_hevc_decoder() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| unsafe {
+        let _com = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        ensure_mf_started();
+        has_video_decoder(MFVideoFormat_HEVC)
+    })
+}
+
+unsafe fn has_video_decoder(subtype: GUID) -> bool {
+    let in_type = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MF_MEDIATYPE_VIDEO,
+        guidSubtype: subtype,
+    };
+    has_mft(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        Some(&in_type),
+        None,
+    )
 }
 
 unsafe fn has_hardware_encoder(subtype: GUID) -> bool {
@@ -450,8 +485,68 @@ impl Behind {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct FpsDrops {
+    at: VecDeque<i64>,
+    steady: bool,
+}
+
+impl FpsDrops {
+    const WINDOW: i64 = 6_000_000_000;
+    const LIMIT: usize = 3;
+
+    pub fn add(&mut self, now: i64) -> bool {
+        self.at.push_back(now);
+        self.at.retain(|at| now - at <= Self::WINDOW);
+        self.steady |= self.at.len() >= Self::LIMIT;
+        self.steady
+    }
+
+    pub fn steady_after(&self) -> Option<u32> {
+        self.steady.then_some(self.at.len() as u32)
+    }
+}
+
+pub type SharedFpsDrops = Arc<Mutex<FpsDrops>>;
+
+struct KeyTimer {
+    gop: u32,
+    every: i64,
+    last: i64,
+    fed: u32,
+}
+
+impl KeyTimer {
+    const LATE: u32 = 8;
+
+    fn new(gop: u32, fps: u32, now: i64) -> Self {
+        let every = gop as i64 * 10_000_000 / fps.max(1) as i64;
+        Self { gop, every, last: now - every, fed: 0 }
+    }
+
+    fn force(&mut self, now: i64, asked: bool) -> bool {
+        let missing = self.fed > self.gop + Self::LATE;
+        let far_from_own = self.fed < self.gop - self.gop / 4;
+        let force = asked || missing || (now - self.last >= self.every && far_from_own);
+        if force {
+            (self.last, self.fed) = (now, 0);
+        }
+        force
+    }
+
+    fn key_came_out(&mut self, now: i64, fed_since: usize) {
+        (self.last, self.fed) = (now, fed_since as u32);
+    }
+}
+
+fn gop_frames_for(fps: u32, gop_secs: u32) -> u32 {
+    fps.min(60).saturating_mul(gop_secs.max(1)).max(15)
+}
+
 #[derive(Default)]
 struct Relief {
+    drops: SharedFpsDrops,
+    steady: bool,
     second: i64,
     busy: u32,
     half_until: i64,
@@ -464,7 +559,7 @@ impl Relief {
     const LONGEST_REST: i64 = 8 * Self::REST;
 
     fn active(&self, now: i64) -> bool {
-        now < self.half_until
+        self.steady || now < self.half_until
     }
 
     fn feeds(&mut self, now: i64) -> bool {
@@ -484,6 +579,7 @@ impl Relief {
         if !already {
             let again = self.rest > 0 && now - self.half_until < 100_000_000;
             self.rest = if again { (self.rest * 2).min(Self::LONGEST_REST) } else { Self::REST };
+            self.steady = self.drops.lock().is_ok_and(|mut d| d.add(now));
         }
         self.half_until = now + self.rest;
         !already
@@ -841,7 +937,7 @@ pub fn probe_encode_budget_and_h264_120(hw: &HardwareInfo) -> (u64, bool) {
     let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
     let timer = crate::win_ffi::HighResTimer::new();
     let mut best = 0_u64;
-    let primary_codec = if hw.supports_hevc {
+    let primary_codec = if hw.can_play_hevc() {
         VideoCodec::Hevc
     } else {
         VideoCodec::H264
@@ -1301,7 +1397,7 @@ impl GpuCapturePipeline {
                 let epoch_ref = pool_epoch.clone();
                 let stop_ref = encode_stop.clone();
                 let idr_ref = force_idr.clone();
-                let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);
+                let gop_frames = gop_frames_for(fps, cfg.gop_secs);
                 let base_qp = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
                 let is_cqp = cfg.rate_control == RateControl::Cqp;
                 let cap_bps = scaled_cqp_cap_bps(out_w, out_h, fps, cfg.bitrate_mbps);
@@ -1410,6 +1506,13 @@ impl GpuCapturePipeline {
 
     pub fn has_hardware_encoder(&self) -> bool {
         self.has_encoder
+    }
+
+    pub fn share_fps_drops(&mut self, drops: SharedFpsDrops) {
+        if let Some(relief) = &mut self.relief {
+            relief.steady = drops.lock().is_ok_and(|d| d.steady);
+            relief.drops = drops;
+        }
     }
 
     pub fn request_force_idr(&self) {
@@ -1931,7 +2034,8 @@ impl GpuCapturePipeline {
             let fps = self.fps;
             if self.relief.as_mut().is_some_and(|r| r.note(now, busy, fps)) {
                 let half = fps / 2;
-                crate::log::warn("capture", &format!("video encoder is too busy, recording an even {half} fps for a while"));
+                let how_long = if self.relief.as_ref().is_some_and(|r| r.steady) { "from now on" } else { "for a while" };
+                crate::log::warn("capture", &format!("video encoder is too busy, recording an even {half} fps {how_long}"));
             }
             if let Some(line) = self.behind.note(now, now - began, skipped, busy, self.fps) {
                 crate::log::warn("capture", &line);
@@ -2124,9 +2228,7 @@ fn run_encode_worker(
         let mut start_qpc = initial_qpc;
         let mut started = false;
         let mut ema_pkt_bytes: f64 = 0.0;
-        let mut last_idr_at = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(2))
-            .unwrap_or_else(std::time::Instant::now);
+        let mut key_timer = KeyTimer::new(gop_frames, fps, qpc_now_100ns());
         let mut cur_qp = base_qp;
         let mut last_qp_adjust = std::time::Instant::now();
         let mut window_bytes: u64 = 0;
@@ -2166,7 +2268,7 @@ fn run_encode_worker(
                                  have_out: Option<&mut usize>,
                                  pkt_tx: &mpsc::Sender<EncodedPacket>,
                                  ema_pkt_bytes: &mut f64,
-                                 last_idr_at: &mut std::time::Instant,
+                                 key_timer: &mut KeyTimer,
                                  _force_idr: &Arc<AtomicBool>,
                                  window_bytes: &mut u64,
                                  window_frames: &mut u32,
@@ -2192,7 +2294,7 @@ fn run_encode_worker(
                 *window_bytes = window_bytes.saturating_add(sz);
                 *window_frames = window_frames.saturating_add(1);
                 if pkt.is_idr_keyframe {
-                    *last_idr_at = std::time::Instant::now();
+                    key_timer.key_came_out(qpc_now_100ns(), in_flight_slots.len());
                 } else {
                     let sz_f = sz as f64;
                     *ema_pkt_bytes = if *ema_pkt_bytes <= 0.0 {
@@ -2213,8 +2315,6 @@ fn run_encode_worker(
         };
 
         let last_nominal_dur = 10_000_000_i64 / (fps.max(1) as i64);
-        let max_idr_interval =
-            std::time::Duration::from_secs(((gop_frames / fps.max(1)).max(1)) as u64);
         while !stop.load(Ordering::Acquire) {
             let job = if send_mft.is_async && !in_flight_slots.is_empty() {
                 loop {
@@ -2237,7 +2337,7 @@ fn run_encode_worker(
                             Some(&mut have_output_count),
                             &pkt_tx,
                             &mut ema_pkt_bytes,
-                            &mut last_idr_at,
+                            &mut key_timer,
                             &force_idr,
                             &mut window_bytes,
                             &mut window_frames,
@@ -2284,7 +2384,7 @@ fn run_encode_worker(
                         Some(&mut have_output_count),
                         &pkt_tx,
                         &mut ema_pkt_bytes,
-                        &mut last_idr_at,
+                        &mut key_timer,
                         &force_idr,
                         &mut window_bytes,
                         &mut window_frames,
@@ -2313,7 +2413,7 @@ fn run_encode_worker(
                                 Some(&mut have_output_count),
                                 &pkt_tx,
                                 &mut ema_pkt_bytes,
-                                &mut last_idr_at,
+                                &mut key_timer,
                                 &force_idr,
                                 &mut window_bytes,
                                 &mut window_frames,
@@ -2340,13 +2440,11 @@ fn run_encode_worker(
 
             let mut submitted = false;
             if !send_mft.is_async || need_input_count > 0 {
-                if force_idr.swap(false, Ordering::AcqRel)
-                    || last_idr_at.elapsed() >= max_idr_interval
-                {
+                let asked = force_idr.swap(false, Ordering::AcqRel);
+                if key_timer.force(qpc_now_100ns(), asked) {
                     if let Some(api) = &codec_api {
                         let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1_u32));
                     }
-                    last_idr_at = std::time::Instant::now();
                 }
                 if is_cqp && last_qp_adjust.elapsed() >= std::time::Duration::from_millis(500) {
                     let elapsed_s = last_qp_adjust.elapsed().as_secs_f64().max(0.1);
@@ -2395,6 +2493,7 @@ fn run_encode_worker(
                         let _ = sample.SetSampleDuration(job.nominal_dur);
                         if send_mft.mft.ProcessInput(0, &sample, 0).is_ok() {
                             submitted = true;
+                            key_timer.fed += 1;
                             if !started {
                                 start_qpc = job.abs_pts.saturating_sub(job.cfr_rel_pts);
                                 started = true;
@@ -2437,7 +2536,7 @@ fn run_encode_worker(
                     },
                     &pkt_tx,
                     &mut ema_pkt_bytes,
-                    &mut last_idr_at,
+                    &mut key_timer,
                     &force_idr,
                     &mut window_bytes,
                     &mut window_frames,
@@ -2459,7 +2558,7 @@ fn run_encode_worker(
 fn codec_fallback_chain(primary: VideoCodec, hw: &HardwareInfo) -> Vec<VideoCodec> {
     let mut chain = Vec::with_capacity(3);
     chain.push(primary);
-    if primary == VideoCodec::Av1 && hw.supports_hevc {
+    if primary == VideoCodec::Av1 && hw.can_play_hevc() {
         chain.push(VideoCodec::Hevc);
     }
     if primary != VideoCodec::H264 {
@@ -2492,7 +2591,7 @@ unsafe fn find_adapter_for_monitor(target_hmon: Option<HMONITOR>) -> Option<IDXG
 fn choose_supported_codec(requested: VideoCodec, hw: &HardwareInfo) -> VideoCodec {
     match requested {
         VideoCodec::Av1 if hw.supports_av1 => VideoCodec::Av1,
-        VideoCodec::Av1 if hw.supports_hevc => VideoCodec::Hevc,
+        VideoCodec::Av1 if hw.can_play_hevc() => VideoCodec::Hevc,
         VideoCodec::Hevc if hw.supports_hevc => VideoCodec::Hevc,
         VideoCodec::H264 => VideoCodec::H264,
         _ if hw.supports_h264 => VideoCodec::H264,
@@ -3368,7 +3467,7 @@ unsafe fn apply_codec_api_settings(
                 let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(bps));
             }
         }
-        let gop_frames = fps.saturating_mul(cfg.gop_secs.max(1)).max(15);
+        let gop_frames = gop_frames_for(fps, cfg.gop_secs);
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
         if !minimal_tuning {
             let tuning = tuning_for(vendor, cfg, full_range_output, fps);
@@ -4311,6 +4410,76 @@ mod tests {
         assert_eq!(uses.free() & 1, 0);
     }
 
+    fn key_frames_of(fps: u32, gop_secs: u32, every_nth: i64, own_gop: bool, secs: i64) -> Vec<i64> {
+        let gop = gop_frames_for(fps, gop_secs);
+        let mut timer = KeyTimer::new(gop, fps, 0);
+        let mut inside: VecDeque<(i64, bool)> = VecDeque::new();
+        let (mut since_key, mut keys) = (0, Vec::new());
+        for n in (0..secs * fps as i64).filter(|n| n % every_nth == 0) {
+            let now = n * 10_000_000 / fps as i64 + (n * 7919 % 13) * 9_000;
+            let waiting = 2 + (n / 97 % 4) as usize;
+            while inside.len() > waiting {
+                if inside.pop_front().is_some_and(|f| f.1) {
+                    timer.key_came_out(now, inside.len());
+                }
+            }
+            let is_key = timer.force(now, false) || (own_gop && since_key >= gop);
+            since_key = if is_key { 1 } else { since_key + 1 };
+            timer.fed += 1;
+            inside.push_back((n, is_key));
+            if is_key {
+                keys.push(n);
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn key_frames_come_once_and_never_in_pairs() {
+        for (fps, gop) in [(30, 60), (60, 120), (90, 120), (120, 120)] {
+            assert_eq!(gop_frames_for(fps, 2), gop);
+            let keys = key_frames_of(fps, 2, 1, true, 60);
+            assert_eq!(keys[0], 0);
+            assert!(keys.windows(2).all(|k| k[1] - k[0] == gop as i64), "{fps} fps: {keys:?}");
+            let forced = key_frames_of(fps, 2, 1, false, 60);
+            assert!(
+                forced.windows(2).all(|k| (gop as i64..gop as i64 + 16).contains(&(k[1] - k[0]))),
+                "{fps} fps without its own key frames: {forced:?}"
+            );
+        }
+        let halved = key_frames_of(120, 2, 2, true, 60);
+        assert!(halved.windows(2).all(|k| (115..=135).contains(&(k[1] - k[0]))), "{halved:?}");
+        let mut timer = KeyTimer::new(120, 120, 0);
+        assert!(timer.force(0, false) && !timer.force(1, false) && timer.force(2, true));
+    }
+
+    #[test]
+    fn an_encoder_that_keeps_falling_behind_stays_at_the_even_rate() {
+        let secs = |s: i64| s * 10_000_000;
+        let drops = SharedFpsDrops::default();
+        let mut relief = Relief { drops: drops.clone(), ..Relief::default() };
+        let overload = |relief: &mut Relief, at: i64| {
+            let started = (0..20).filter(|n| relief.note(secs(at) + n, true, 120)).count();
+            assert_eq!(started, 1, "at {at} s");
+        };
+        overload(&mut relief, 100);
+        assert!(relief.active(secs(101)) && !relief.active(secs(140)));
+        overload(&mut relief, 200);
+        assert_eq!(drops.lock().unwrap().steady_after(), None);
+        overload(&mut relief, 400);
+        assert_eq!(drops.lock().unwrap().steady_after(), Some(3));
+        assert!(relief.active(secs(100_000)));
+        assert!(!relief.note(secs(100_001), true, 120));
+
+        let seldom = SharedFpsDrops::default();
+        let mut relief = Relief { drops: seldom.clone(), ..Relief::default() };
+        for at in [1_000, 1_400, 1_800, 2_200] {
+            overload(&mut relief, at);
+        }
+        assert_eq!(seldom.lock().unwrap().steady_after(), None);
+        assert!(!relief.active(secs(9_000)));
+    }
+
     #[test]
     fn a_busy_encoder_gets_an_even_half_rate_and_then_another_try() {
         let secs = |s: f64| (s * 1e7) as i64;
@@ -4455,5 +4624,27 @@ mod tests {
         assert_eq!(run(Some((no_mouse, Some(0))), &[left_mouse]), vec![clean[0]]);
         assert_ne!(run(Some((big, Some(0))), &[(470, 1000)]), vec![clean[0]]);
         assert_eq!(run(None, &[w_key]), vec![clean[0]]);
+    }
+
+    #[test]
+    fn hardware_info_tracks_hevc_playback_and_defaults_old_json_to_true() {
+        let old = serde_json::json!({
+            "gpu_name": "RX 580",
+            "vendor_id": 4098,
+            "encoder_backend": "AMD AMF",
+            "vram_mb": 8192,
+            "supports_hevc": true,
+            "supports_av1": false,
+            "supports_h264": true
+        });
+        let parsed: HardwareInfo = serde_json::from_value(old).unwrap();
+        assert!(parsed.has_hevc_decoder);
+        assert!(parsed.can_play_hevc());
+        let no_dec = HardwareInfo { supports_hevc: true, has_hevc_decoder: false, ..Default::default() };
+        assert!(no_dec.is_codec_supported(VideoCodec::Hevc));
+        assert!(!no_dec.can_play_hevc());
+        assert_eq!(codec_fallback_chain(VideoCodec::Av1, &no_dec), vec![VideoCodec::Av1, VideoCodec::H264]);
+        assert_eq!(choose_supported_codec(VideoCodec::Av1, &no_dec), VideoCodec::H264);
+        assert_eq!(choose_supported_codec(VideoCodec::Hevc, &no_dec), VideoCodec::Hevc);
     }
 }

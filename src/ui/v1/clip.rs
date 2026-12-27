@@ -2126,7 +2126,9 @@ fn sound_layer(ui: &mut Ui, state: &mut RewindUiState, info: &AudioTrackInfo, ro
     tip(hit.resp, label, tr_ui("Hear only this layer"));
 
     let color = if silent { ink_muted() } else { ink() };
-    text_fit(ui, names.left() + 64.0, cy, tr_ui(&info.label), caption_font(), color, 80.0);
+    let name = text_fit(ui, names.left() + 64.0, cy, tr_ui(&info.label), caption_font(), color, 80.0);
+    let hit = ui.interact(name, Id::new(("v1_layer_name", track_idx)), Sense::hover());
+    tip(hit, tr_ui(&info.label), "");
     let volume = Rect::from_center_size(Pos2::new(names.right() - 30.0, cy), Vec2::new(44.0, 12.0));
     let mut pct = state.edit_track_volumes.get(&track_idx).copied().unwrap_or(1.0) * 100.0;
     let id = Id::new(("v1_layer_volume", track_idx));

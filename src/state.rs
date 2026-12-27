@@ -139,12 +139,47 @@ pub enum ActivePopup {
     SettingsMicDevice,
     SettingsVoiceApp,
     SettingsMusicApp,
+    SettingsCustomAudioApp(usize),
     SettingsCustomGameApp,
     SettingsIgnoredGameApp,
     SettingsLanguage,
     SettingsOverlayMode,
     SettingsOverlayPosition,
     SettingsKeystrokeCorner,
+}
+
+impl ActivePopup {
+    pub fn anim_key(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Recorder => 1,
+            Self::CaptureSource => 2,
+            Self::ClipLength => 3,
+            Self::VideoQuality => 4,
+            Self::Notifications => 5,
+            Self::Profile => 6,
+            Self::SortMenu => 7,
+            Self::SettingsClipLength => 8,
+            Self::SettingsPostClipTail => 9,
+            Self::SettingsResolution => 10,
+            Self::SettingsFps => 11,
+            Self::SettingsCodec => 12,
+            Self::SettingsEncoder => 13,
+            Self::SettingsRateControl => 14,
+            Self::SettingsContainer => 15,
+            Self::SettingsGameAudio => 16,
+            Self::SettingsMicDevice => 17,
+            Self::SettingsVoiceApp => 18,
+            Self::SettingsMusicApp => 19,
+            Self::SettingsCustomGameApp => 20,
+            Self::SettingsIgnoredGameApp => 21,
+            Self::SettingsLanguage => 22,
+            Self::SettingsOverlayMode => 23,
+            Self::SettingsOverlayPosition => 24,
+            Self::SettingsKeystrokeCorner => 25,
+            Self::SettingsCustomAudioApp(slot) => 100 + slot as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,6 +643,8 @@ pub struct RewindUiState {
     pub external_scan_done: bool,
     pub show_import_modal: bool,
     pub external_preview_idx: Option<usize>,
+    pub ui_renderer: &'static str,
+    pub dismissed_fps_advice: Option<rewind::ipc::EncoderFpsAdvice>,
 
     ipc_tx: Sender<IpcRequest>,
     ipc_rx: Receiver<Result<IpcResponse, String>>,
@@ -634,6 +671,21 @@ impl RewindUiState {
     #[cfg(test)]
     pub fn for_tests() -> Self {
         Self::from_initial_snapshot(true, empty_snapshot(), false)
+    }
+
+    #[cfg(test)]
+    pub fn for_tests_with_ipc() -> (
+        Self,
+        Receiver<IpcRequest>,
+        Sender<Result<IpcResponse, String>>,
+    ) {
+        let mut state = Self::from_initial_snapshot(true, empty_snapshot(), false);
+        state.snapshot_loaded = true;
+        let (req_tx, req_rx) = mpsc::channel::<IpcRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<Result<IpcResponse, String>>();
+        state.ipc_tx = req_tx;
+        state.ipc_rx = res_rx;
+        (state, req_rx, res_tx)
     }
 
     fn from_initial_snapshot(
@@ -693,6 +745,7 @@ impl RewindUiState {
                             send_request_with_timeout(&req, 15_000)
                         }
                         IpcRequest::PickFolder => send_request_with_timeout(&req, 120_000),
+                        IpcRequest::GetProblemReport => send_request_with_timeout(&req, 5_000),
                         _ => send_request(&req),
                     };
                     guard.armed = false;
@@ -887,6 +940,8 @@ impl RewindUiState {
             external_scan_done: false,
             show_import_modal: false,
             external_preview_idx: None,
+            ui_renderer: "OpenGL",
+            dismissed_fps_advice: None,
             ipc_tx: req_tx,
             ipc_rx: res_rx,
         }
@@ -914,6 +969,12 @@ impl RewindUiState {
             None
         };
         self.snapshot = snap;
+        if !self.snapshot.hardware.has_hevc_decoder {
+            self.snapshot.hardware.has_hevc_decoder = rewind::capture::has_hevc_decoder();
+        }
+        if self.snapshot.encoder_fps_advice.is_none() {
+            self.dismissed_fps_advice = None;
+        }
         if let Some(cfg) = local_cfg {
             self.snapshot.config = cfg;
         } else if !self.voice_phrase_editing {
@@ -993,6 +1054,29 @@ impl RewindUiState {
 
     pub fn should_show_bulk_action_bar(&self, modal_blocking: bool) -> bool {
         !self.selected_clips.is_empty() && !modal_blocking
+    }
+
+    pub fn format_problem_report(report: &str, renderer: &str) -> String {
+        let mut out = String::with_capacity(report.len() + 32);
+        let mut inserted = false;
+        for line in report.lines() {
+            out.push_str(line);
+            out.push('\n');
+            if !inserted && line.starts_with("Window:") {
+                out.push_str(&format!("Renderer: {renderer}\n"));
+                inserted = true;
+            }
+        }
+        if !inserted {
+            out.push_str(&format!("Renderer: {renderer}\n"));
+        }
+        out
+    }
+
+    pub fn copy_problem_report_text(&mut self, ctx: &egui::Context, report: &str, now_secs: f64) {
+        let full = Self::format_problem_report(report, self.ui_renderer);
+        ctx.copy_text(full);
+        self.status_banner = Some(("Problem report copied to clipboard".to_owned(), now_secs));
     }
 
     pub fn clear_clip_selection(&mut self) {
@@ -1172,6 +1256,9 @@ impl RewindUiState {
                         self.external_sources = sources;
                         self.external_scan_done = true;
                         self.external_preview_idx = None;
+                    }
+                    if let Some(report) = resp.problem_report {
+                        self.copy_problem_report_text(ctx, &report, now_secs);
                     }
                     if let Some(msg) = resp.message {
                         if msg.contains("Trimmed")
@@ -2712,6 +2799,7 @@ fn empty_snapshot() -> DaemonSnapshot {
         voice_trigger_status: None,
         auto_clip_status: None,
         auto_clip_diag: None,
+        encoder_fps_advice: None,
     }
 }
 

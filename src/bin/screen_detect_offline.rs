@@ -8,7 +8,7 @@ use rewind::screen_detect::valorant::{
     KillEvent, KillSource, RoundAction, SaveReason, ValorantKillTracker, ValorantRoundTracker,
 };
 use rewind::screen_detect::{
-    even_crop, scale_region, video, VALORANT_KILL_FEED, VALORANT_SCORE,
+    even_crop, scale_region, valorant_kill_feed_rect, video, VALORANT_SCORE,
 };
 
 const FEED_FPS: f64 = 5.0;
@@ -90,7 +90,7 @@ fn collect_kills(
     info: video::VideoInfo,
 ) -> Result<(Vec<KillEvent>, f64), String> {
     let crop = even_crop(
-        scale_region(VALORANT_KILL_FEED, info.width, info.height)
+        valorant_kill_feed_rect(info.width, info.height)
             .ok_or_else(|| "kill feed region is empty for this video size".to_string())?,
     )
     .ok_or_else(|| "kill feed crop is too small".to_string())?;

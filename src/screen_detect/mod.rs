@@ -34,6 +34,27 @@ pub const VALORANT_SCORE: NormalizedRect = NormalizedRect {
     h: 0.065,
 };
 
+pub fn valorant_kill_feed_rect(frame_w: u32, frame_h: u32) -> Option<PixelRect> {
+    if frame_w < 2 || frame_h < 2 {
+        return None;
+    }
+    let w_from_h = (frame_h as f32 * (VALORANT_KILL_FEED.w * 16.0 / 9.0)).round() as u32;
+    let w = w_from_h.min(frame_w);
+    let x = frame_w.saturating_sub(w);
+    let y0 = (VALORANT_KILL_FEED.y.max(0.0) * frame_h as f32).floor() as u32;
+    let y1 = ((VALORANT_KILL_FEED.y + VALORANT_KILL_FEED.h).min(1.0) * frame_h as f32).floor() as u32;
+    if w > 0 && y1 > y0 {
+        Some(PixelRect {
+            x,
+            y: y0,
+            w,
+            h: y1 - y0,
+        })
+    } else {
+        None
+    }
+}
+
 pub fn scale_region(rect: NormalizedRect, frame_w: u32, frame_h: u32) -> Option<PixelRect> {
     if frame_w < 2 || frame_h < 2 || rect.w <= 0.0 || rect.h <= 0.0 {
         return None;
@@ -104,11 +125,26 @@ mod tests {
 
     #[test]
     fn valorant_regions_are_even_crops_at_1080p() {
-        let feed = scale_region(VALORANT_KILL_FEED, 1920, 1080).unwrap();
+        let feed = valorant_kill_feed_rect(1920, 1080).unwrap();
         let score = scale_region(VALORANT_SCORE, 1920, 1080).unwrap();
         assert_eq!(feed, PixelRect { x: 1382, y: 54, w: 538, h: 378 });
         assert_eq!(score, PixelRect { x: 691, y: 16, w: 537, h: 70 });
         assert_eq!(even_crop(score), Some(PixelRect { x: 691, y: 16, w: 536, h: 70 }));
         assert_eq!(even_crop(PixelRect { x: 0, y: 0, w: 1, h: 2 }), None);
+    }
+
+    #[test]
+    fn valorant_kill_feed_scales_width_from_height_across_aspect_ratios() {
+        let r43 = valorant_kill_feed_rect(1440, 1080).unwrap();
+        assert_eq!(r43, PixelRect { x: 902, y: 54, w: 538, h: 378 });
+        let r960 = valorant_kill_feed_rect(1280, 960).unwrap();
+        assert_eq!(r960, PixelRect { x: 802, y: 48, w: 478, h: 336 });
+        let r54 = valorant_kill_feed_rect(1280, 1024).unwrap();
+        assert_eq!(r54, PixelRect { x: 770, y: 51, w: 510, h: 358 });
+        let r219 = valorant_kill_feed_rect(2560, 1080).unwrap();
+        assert_eq!(r219, PixelRect { x: 2022, y: 54, w: 538, h: 378 });
+        let narrow = valorant_kill_feed_rect(400, 1000).unwrap();
+        assert_eq!(narrow, PixelRect { x: 0, y: 50, w: 400, h: 350 });
+        assert_eq!(valorant_kill_feed_rect(1, 1080), None);
     }
 }

@@ -7,13 +7,16 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use crate::config::MAX_CUSTOM_AUDIO_TRACKS;
 use crate::ring_buffer::{EncodedPacket, PacketData, PacketTrack};
 use crate::win_ffi::MappedFile;
 
 const SPOOL_CHANNEL_CAPACITY: usize = 1024;
 const SPOOL_HEADER_BYTES: usize = 30;
 const MAX_SPOOL_PACKET_BYTES: usize = 64 * 1024 * 1024;
-const PRE_IDR_AUDIO_CAP: usize = 256;
+const PRE_IDR_AUDIO_CAP: usize = 512;
+const FIRST_CUSTOM_TRACK_BYTE: u8 = 5;
+const LAST_CUSTOM_TRACK_BYTE: u8 = FIRST_CUSTOM_TRACK_BYTE + MAX_CUSTOM_AUDIO_TRACKS as u8 - 1;
 const SPOOL_FLUSH_INTERVAL: u64 = 128;
 
 pub struct RecordingSpooler {
@@ -203,6 +206,7 @@ fn write_packet(w: &mut impl Write, pkt: &EncodedPacket) -> Result<(), String> {
         PacketTrack::MicAudio => 2,
         PacketTrack::VoiceAudio => 3,
         PacketTrack::MusicAudio => 4,
+        PacketTrack::CustomAudio(slot) => FIRST_CUSTOM_TRACK_BYTE + slot,
     };
     let len_u32 = u32::try_from(pkt.data.len()).map_err(|_| "Packet too large".to_owned())?;
     let mut hdr = [0_u8; SPOOL_HEADER_BYTES];
@@ -228,6 +232,9 @@ pub fn read_spool_packets(path: &Path) -> Result<Vec<EncodedPacket>, String> {
             2 => PacketTrack::MicAudio,
             3 => PacketTrack::VoiceAudio,
             4 => PacketTrack::MusicAudio,
+            b @ FIRST_CUSTOM_TRACK_BYTE..=LAST_CUSTOM_TRACK_BYTE => {
+                PacketTrack::CustomAudio(b - FIRST_CUSTOM_TRACK_BYTE)
+            }
             other => {
                 crate::log::warn(
                     "recorder",
@@ -460,5 +467,34 @@ mod tests {
         assert_eq!(name(&spool_file_name(170, 4, "My_Game")).as_deref(), Some("My_Game_Rec_170_4"));
         assert_eq!(name(".recording_170.spool").as_deref(), Some("Desktop_Rec_170_0"));
         assert_eq!(name("clip.mp4"), None);
+    }
+
+    #[test]
+    fn every_track_keeps_its_byte_in_the_spool() {
+        let dir = temp_dir("tracks");
+        let spool = dir.join("all.spool");
+        let mut tracks = vec![
+            PacketTrack::Video,
+            PacketTrack::GameAudio,
+            PacketTrack::MicAudio,
+            PacketTrack::VoiceAudio,
+            PacketTrack::MusicAudio,
+        ];
+        tracks.extend((0..MAX_CUSTOM_AUDIO_TRACKS as u8).map(PacketTrack::CustomAudio));
+        let mut bytes = Vec::new();
+        for (byte, &track) in tracks.iter().enumerate() {
+            let at = bytes.len();
+            write_packet(&mut bytes, &packet(track, byte as i64, byte == 0, vec![byte as u8 + 1; 8])).unwrap();
+            assert_eq!(bytes[at], byte as u8);
+        }
+        let known = bytes.len();
+        write_packet(&mut bytes, &packet(PacketTrack::Video, 99, false, vec![1; 8])).unwrap();
+        bytes[known] = tracks.len() as u8;
+        fs::write(&spool, &bytes).unwrap();
+        let read = read_spool_packets(&spool).unwrap();
+        assert_eq!(read.iter().map(|p| p.track).collect::<Vec<_>>(), tracks);
+        assert!(read.iter().enumerate().all(|(i, p)| p.data[..] == [i as u8 + 1; 8]));
+        drop(read);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,9 +1,9 @@
 use super::*;
-use rewind::audio::SoundCueKind;
+use rewind::audio::{exe_matches_entry, SoundCueKind};
 use rewind::ipc::DaemonSnapshot;
 use rewind::config::{
-    AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, EcoMode, KeystrokeConfig,
-    OverlayMode, OverlayPosition, SharpenLevel,
+    AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, CustomAudioTrack, EcoMode,
+    KeystrokeConfig, OverlayMode, OverlayPosition, SharpenLevel, MAX_CUSTOM_AUDIO_TRACKS,
 };
 
 pub struct Page {
@@ -58,6 +58,7 @@ pub static PAGES: [Page; 8] = [
             "Separate Audio Tracks",
             "Voice / Comms Track",
             "Music / Media Track",
+            "Custom Audio Tracks",
             "Custom Keybind Sounds",
             "Volume",
             "Record Start",
@@ -79,6 +80,7 @@ pub static PAGES: [Page; 8] = [
             "Saving clips",
             "Clip Length",
             "Post-Clip Tail (Instant)",
+            "Allow Overlapping Clips",
             "Voice Clip Trigger (\"Rewind, clip that\")",
             "Storage",
             "Clips Folder",
@@ -110,6 +112,7 @@ pub static PAGES: [Page; 8] = [
             "Ignored Executables & Apps",
             "When to clip",
             "Enable Auto Clip",
+            "Mark Kills Only (Don't Auto-Save)",
             "Loud Moment Detection (Any Game)",
             "Loud Moment Sensitivity",
             "Counter-Strike 2 & Dota 2",
@@ -206,6 +209,8 @@ pub static PAGES: [Page; 8] = [
         title: "Info",
         text: "Who made Rewind, and where to find us.",
         rows: &[
+            "Support",
+            "Problem Report",
             "Creator",
             "Credits",
             "GitHub",
@@ -259,6 +264,7 @@ fn row_icon(title: &str) -> Option<Icon> {
         "CQP Quality Target" | "CBR Bitrate Target" | "Capture Sharpening (Experimental)" => Icon::AutoClipping,
         "Clip Length"
         | "Post-Clip Tail (Instant)"
+        | "Allow Overlapping Clips"
         | "Combine Nearby Moments"
         | "Wait Between Clips"
         | "Display Duration" => Icon::Clock,
@@ -270,15 +276,17 @@ fn row_icon(title: &str) -> Option<Icon> {
         | "Recognized Game Executables"
         | "Ignored Executables & Apps"
         | "SteamGridDB Game Icons (Optional)" => Icon::Games,
-        "Enable Auto Clip" => Icon::Scissors,
+        "Enable Auto Clip" | "Mark Kills Only (Don't Auto-Save)" => Icon::Scissors,
         "Loud Moment Detection (Any Game)"
         | "Loud Moment Sensitivity"
         | "Separate Audio Tracks"
         | "Music / Media Track"
+        | "Custom Audio Tracks"
         | "Volume" => Icon::Audio,
         "Take Snip" | "Replace Windows Snip (Win+Shift+S)" => Icon::Snipping,
         "Snipping Hotkey" => Icon::Hotkeys,
-        "Auto-Copy Lossless Image" => Icon::Copy,
+        "HEVC Playback Extension Missing" => Icon::Info,
+        "Auto-Copy Lossless Image" | "Problem Report" => Icon::Copy,
         "Auto-Save Lossless PNG" | "Audio Diagnostics Log" | "Clips Folder" => Icon::Folder,
         "Import from Another Clipper" => Icon::Export,
         "Maximum Storage Limit" => Icon::Storage,
@@ -562,7 +570,7 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
                 SettingsCategory::Personalization => appearance(ui, state, now_secs),
                 SettingsCategory::System => system(ui, state),
                 SettingsCategory::Info => {
-                    about(ui, state);
+                    about(ui, state, now_secs);
                     false
                 }
                 _ => video(ui, state, now_secs),
@@ -892,12 +900,12 @@ fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
     all.iter().position(|v| *v == value).unwrap_or(0)
 }
 
-fn fit_frame_rate(cfg: &mut AppConfig, budget: u64) {
+pub fn fit_frame_rate(cfg: &mut AppConfig, budget: u64) {
     if budget == 0 || cfg.fits_encode_budget(budget) {
         return;
     }
     let mut probe = cfg.clone();
-    cfg.fps = [FrameRate::Fps120, FrameRate::Fps60, FrameRate::Fps30]
+    cfg.fps = [FrameRate::Fps120, FrameRate::Fps90, FrameRate::Fps60, FrameRate::Fps30]
         .into_iter()
         .filter(|fps| cfg.codec != VideoCodec::H264 || *fps != FrameRate::Fps120)
         .find(|fps| {
@@ -1061,7 +1069,14 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                     .iter()
                     .map(|codec| {
                         let ok = hw.is_codec_supported(*codec);
-                        opt(codec.label(), (!ok).then(|| tr_ui("Unsupported on this GPU")), ok)
+                        let detail = if !ok {
+                            Some(tr_ui("Unsupported on this GPU"))
+                        } else if *codec == VideoCodec::Hevc && !hw.has_hevc_decoder {
+                            Some(tr_ui("Needs HEVC Video Extensions to play back"))
+                        } else {
+                            None
+                        };
+                        opt(codec.label(), detail, ok)
                     })
                     .collect()
             };
@@ -1070,7 +1085,8 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             }) {
                 cfg.codec = VideoCodec::ALL[i];
                 if cfg.codec == VideoCodec::H264 && cfg.fps == FrameRate::Fps120 {
-                    cfg.fps = FrameRate::Fps60;
+                    cfg.fps = FrameRate::Fps90;
+                    fit_frame_rate(cfg, budget);
                 }
                 changed = true;
             }
@@ -1082,6 +1098,25 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                 changed = true;
             }
         });
+        if cfg.codec == VideoCodec::Hevc && !hw.has_hevc_decoder && hw.supports_h264 {
+            let mut next = cfg.clone();
+            next.codec = VideoCodec::H264;
+            if next.fps == FrameRate::Fps120 && !next.h264_120fps_ok {
+                next.fps = FrameRate::Fps90;
+            }
+            fit_frame_rate(&mut next, budget);
+            let mut label = tr_ui("Switch to H.264").to_owned();
+            if next.fps != cfg.fps {
+                label = format!("{label} ({} fps)", next.fps.as_u32());
+            }
+            let warn = "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them.";
+            row(ui, "HEVC Playback Extension Missing", warn, |ui| {
+                if button(ui, Look::Primary, NO_ICON, &label).clicked() {
+                    *cfg = next;
+                    changed = true;
+                }
+            });
+        }
         let hint = "CQP (~18–20) keeps fast motion sharp and static frames small";
         row(ui, "Hardware Encoder & Rate Control", hint, |ui| {
             let current = cfg.encoder_preference;
@@ -1346,15 +1381,56 @@ fn sound_row(
     changed
 }
 
-fn app_choices(state: &RewindUiState) -> Vec<String> {
+pub(crate) fn sanitize_custom_track_name(name: &mut String) {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
+    if cleaned != *name {
+        *name = cleaned;
+    }
+}
+
+pub(crate) fn custom_track_conflict(cfg: &AppConfig, slot: usize) -> Option<String> {
+    let track = cfg.custom_audio_tracks.get(slot)?;
+    if !track.enabled {
+        return None;
+    }
+    let target = track.target_app()?;
+    if cfg.voice_track_enabled && exe_matches_entry(target, &cfg.voice_comms_app) {
+        return Some(tr_ui("Voice / Comms Track").to_owned());
+    }
+    if cfg.music_track_enabled
+        && !cfg.music_app.trim().eq_ignore_ascii_case("None")
+        && exe_matches_entry(target, &cfg.music_app)
+    {
+        return Some(tr_ui("Music / Media Track").to_owned());
+    }
+    for (prev_idx, prev) in cfg.custom_audio_tracks.iter().take(slot).enumerate() {
+        if prev.enabled
+            && prev
+                .target_app()
+                .is_some_and(|app| exe_matches_entry(target, app))
+        {
+            return Some(prev.display_name(prev_idx));
+        }
+    }
+    None
+}
+
+pub(crate) fn audio_app_choices(active_apps: &[String], current: &str) -> Vec<String> {
     let mut list = vec!["None".to_owned()];
-    for app in &state.snapshot.active_audio_apps {
+    for app in active_apps {
         let own = ["rewind.exe", "rewind-daemon.exe"]
             .iter()
             .any(|o| app.eq_ignore_ascii_case(o));
         if !own && !list.iter().any(|a| a.eq_ignore_ascii_case(app)) {
             list.push(app.clone());
         }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("None")
+        && !list.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
+    {
+        list.push(trimmed.to_owned());
     }
     list
 }
@@ -1380,7 +1456,8 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut mic_toggled = None;
     let outputs = state.snapshot.audio_outputs.clone();
     let inputs = state.snapshot.audio_inputs.clone();
-    let apps = app_choices(state);
+    let active_apps = state.snapshot.active_audio_apps.clone();
+    let recording_active = state.snapshot.recording_active;
     let cfg = &mut state.snapshot.config;
     section(ui, "Recording", None);
     card(ui, |ui| {
@@ -1432,7 +1509,7 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             ui,
             "Voice / Comms Track",
             "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)",
-            (&current, apps.clone()),
+            (&current, audio_app_choices(&active_apps, &cfg.voice_comms_app)),
             &mut cfg.voice_audio_volume,
             Some(&mut cfg.voice_track_enabled),
         );
@@ -1445,7 +1522,7 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             ui,
             "Music / Media Track",
             "Isolate music or browser onto Track 4 (excluded from Game Audio)",
-            (&current, apps),
+            (&current, audio_app_choices(&active_apps, &cfg.music_app)),
             &mut cfg.music_audio_volume,
             Some(&mut cfg.music_track_enabled),
         );
@@ -1453,6 +1530,271 @@ fn audio(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
         if let Some(app) = picked {
             cfg.music_app = stored_app(app);
         }
+
+        let is_mkv = cfg.container == ContainerFormat::Mkv;
+        let track_count = cfg.custom_audio_tracks.len().min(MAX_CUSTOM_AUDIO_TRACKS);
+        let conflicts: Vec<Option<String>> = (0..track_count)
+            .map(|slot| custom_track_conflict(cfg, slot))
+            .collect();
+        let rename_id = Id::new("v1_custom_track_renaming");
+        let mut renaming = ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<usize>>(rename_id))
+            .flatten()
+            .filter(|&s| s < track_count);
+        let mut remove_slot: Option<usize> = None;
+        for (slot, conflict) in conflicts.into_iter().enumerate() {
+            if refresh() {
+                ui.add_space(18.0);
+            } else {
+                line(ui, 11.0);
+            }
+            let track = &mut cfg.custom_audio_tracks[slot];
+            let placeholder = CustomAudioTrack {
+                name: String::new(),
+                ..track.clone()
+            }
+            .display_name(slot);
+            let label = track.display_name(slot);
+            let (hint_text, hint_col) = if let Some(owner) = conflict {
+                (
+                    format!("{}: {owner}", tr_ui("Already used by another track (will stay silent)")),
+                    Color32::from_rgb(245, 158, 11),
+                )
+            } else if is_mkv {
+                (tr_ui("MKV keeps extra tracks in Rewind Mix only").to_owned(), ink_muted())
+            } else {
+                (
+                    tr_ui("Isolate app onto its own audio track (excluded from Game Audio)").to_owned(),
+                    ink_muted(),
+                )
+            };
+
+            let icon = refresh().then_some(Icon::Audio);
+            let inset = if icon.is_some() { 45.0 } else { 0.0 };
+            let row_id = Id::new(("v1_custom_row", slot));
+            let size = ui
+                .data(|d| d.get_temp::<Vec2>(row_id))
+                .unwrap_or(Vec2::new(464.0, 32.0));
+            let full = ui.available_width();
+            let beside = full - inset - size.x - 24.0;
+            let stacked = beside < 200.0;
+            let text_width = if stacked { full - inset } else { beside };
+            let title_font = pick(body_font(), font(13.0, Weight::SemiBold));
+            let is_renaming = renaming == Some(slot);
+            let title_h = if is_renaming {
+                control_h()
+            } else {
+                ui.painter()
+                    .layout_no_wrap(label.clone(), title_font.clone(), ink())
+                    .size()
+                    .y
+            };
+            let hint_galley = ui
+                .painter()
+                .layout(hint_text, caption_font(), hint_col, text_width.max(80.0));
+            let lines_h = title_h + hint_galley.size().y + 2.0;
+            let text_h = if icon.is_some() { lines_h.max(32.0) } else { lines_h };
+            let height = if stacked {
+                text_h + 12.0 + size.y
+            } else {
+                text_h.max(size.y)
+            };
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(full, height), Sense::hover());
+
+            let top_block = if stacked {
+                rect.top()
+            } else {
+                rect.center().y - text_h * 0.5
+            };
+            if let Some(icon) = icon {
+                let mark = Rect::from_min_size(
+                    Pos2::new(rect.left(), top_block + (text_h - 32.0) * 0.5),
+                    Vec2::splat(32.0),
+                );
+                ui.painter()
+                    .rect_filled(mark, Rounding::same(10.0), on_card(surface_2()));
+                icon_at(ui, mark.center(), 15.0, icon, ink());
+            }
+
+            let left = rect.left() + inset;
+            let top = top_block + (text_h - lines_h) * 0.5;
+            let hint_y = top + title_h + 2.0;
+            if is_renaming {
+                let input_id = Id::new(("v1_custom_track_name", slot));
+                let input_w = (text_width - 28.0).clamp(100.0, 210.0);
+                let input_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(input_w, title_h));
+                let mut input_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(input_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                let resp = text_field(
+                    &mut input_ui,
+                    input_id,
+                    input_w,
+                    &mut track.name,
+                    &placeholder,
+                    false,
+                );
+                if resp.changed() {
+                    sanitize_custom_track_name(&mut track.name);
+                    changed = true;
+                }
+                if !resp.has_focus() {
+                    renaming = None;
+                }
+                let ok_rect = Rect::from_center_size(
+                    Pos2::new(input_rect.right() + 14.0, input_rect.center().y),
+                    Vec2::splat(20.0),
+                );
+                let ok_hit = click(ui, ok_rect, Id::new(("v1_custom_track_ok", slot)), tr_ui("Save"), true);
+                if ok_hit.hover > 0.01 {
+                    ui.painter().rect_filled(ok_rect, Rounding::same(6.0), ok_hit.fill(on_card(surface_2())));
+                }
+                icon_at(ui, ok_rect.center(), 12.0, Icon::Check, ok_hit.muted_to_ink());
+                if ok_hit.clicked() {
+                    renaming = None;
+                }
+            } else {
+                let title_cy = top + title_h * 0.5;
+                let max_title_w = (text_width - 48.0).max(40.0);
+                let title_rect = text_fit(ui, left, title_cy, &label, title_font, ink(), max_title_w);
+                let edit_rect = Rect::from_center_size(
+                    Pos2::new(title_rect.right() + 14.0, title_cy),
+                    Vec2::splat(20.0),
+                );
+                let edit_hit = click(
+                    ui,
+                    edit_rect,
+                    Id::new(("v1_custom_track_edit", slot)),
+                    tr_ui("Rename track"),
+                    true,
+                );
+                if edit_hit.hover > 0.01 {
+                    ui.painter().rect_filled(edit_rect, Rounding::same(6.0), edit_hit.fill(on_card(surface_2())));
+                }
+                icon_at(ui, edit_rect.center(), 12.0, Icon::Edit, edit_hit.muted_to_ink());
+                if edit_hit.clicked() {
+                    renaming = Some(slot);
+                    ui.ctx().memory_mut(|m| m.request_focus(Id::new(("v1_custom_track_name", slot))));
+                }
+                tip(edit_hit.resp, tr_ui("Rename track"), "");
+
+                let can_remove = !recording_active;
+                let del_rect = Rect::from_center_size(
+                    Pos2::new(edit_rect.right() + 12.0, title_cy),
+                    Vec2::splat(20.0),
+                );
+                let del_tip = if can_remove {
+                    tr_ui("Remove track")
+                } else {
+                    tr_ui("Stop recording to remove track")
+                };
+                let del_hit = click(
+                    ui,
+                    del_rect,
+                    Id::new(("v1_custom_track_remove", slot)),
+                    del_tip,
+                    can_remove,
+                );
+                if del_hit.hover > 0.01 && can_remove {
+                    ui.painter().rect_filled(del_rect, Rounding::same(6.0), del_hit.fill(on_card(surface_2())));
+                }
+                let del_col = if !can_remove {
+                    ink_muted().gamma_multiply(0.35)
+                } else if del_hit.hover > 0.01 {
+                    danger()
+                } else {
+                    ink_muted()
+                };
+                icon_at(ui, del_rect.center(), 12.0, Icon::Trash, del_col);
+                if del_hit.clicked() && can_remove {
+                    remove_slot = Some(slot);
+                }
+                tip(del_hit.resp, del_tip, "");
+            }
+
+            ui.painter()
+                .galley(Pos2::new(left, hint_y), hint_galley, hint_col);
+
+            let area = if stacked {
+                Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - size.y), rect.max)
+            } else {
+                rect
+            };
+            let mut controls_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(area)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            let shown = controls_ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(area)
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 24.0;
+                    if toggle(ui, &format!("v1_custom_track_on_{slot}"), &label, &mut track.enabled) {
+                        changed = true;
+                    }
+                    if !track.enabled {
+                        ui.disable();
+                        ui.multiply_opacity(0.75);
+                    }
+                    if volume(ui, &format!("v1_custom_track_vol_{slot}"), &label, &mut track.volume) {
+                        track.volume = track.volume.min(100);
+                        changed = true;
+                    }
+                    let current = shown_app(&track.app);
+                    let list = audio_app_choices(&active_apps, &track.app);
+                    let names = list.clone();
+                    if let Some(i) = select(
+                        ui,
+                        &format!("v1_custom_track_app_{slot}"),
+                        tr_ui(&current),
+                        Some(220.0),
+                        || names.iter().map(|n| Opt::from(tr_ui(n))).collect(),
+                        |i| list[i].eq_ignore_ascii_case(&current),
+                    ) {
+                        track.app = stored_app(list[i].clone());
+                        changed = true;
+                    }
+                },
+            );
+            let used = shown.response.rect.size();
+            if (used - size).length() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(row_id, used));
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(slot) = remove_slot {
+            if slot < cfg.custom_audio_tracks.len() {
+                cfg.custom_audio_tracks.remove(slot);
+                renaming = None;
+                changed = true;
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(rename_id, renaming));
+        let can_add = cfg.custom_audio_tracks.len() < MAX_CUSTOM_AUDIO_TRACKS;
+        row(
+            ui,
+            "Custom Audio Tracks",
+            "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)",
+            |ui| {
+                let label = tr_ui("Add Track");
+                let size = Vec2::new(button_w(ui, NO_ICON, label), control_h());
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+                let look = if can_add { Look::Primary } else { Look::OnCard };
+                let hit = button_at(ui, rect, resp.id.with("add_track"), look, NO_ICON, label, can_add);
+                if hit.clicked() && can_add {
+                    cfg.custom_audio_tracks.push(CustomAudioTrack::default());
+                    changed = true;
+                }
+                if !can_add {
+                    tip(hit.resp, tr_ui("Maximum 4 custom audio tracks"), "");
+                }
+            },
+        );
     });
     let mut on = cfg.custom_keybind_sounds_enabled;
     let switched = folding(ui, &SOUND_FOLD, None, Some(&mut on), |ui| card(ui, |ui| {
@@ -1663,6 +2005,12 @@ fn clips(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                 changed = true;
             }
         });
+        changed |= switch_row(
+            ui,
+            "Allow Overlapping Clips",
+            "Keep the full clip length even if you clip again right after",
+            &mut cfg.allow_overlapping_clips,
+        );
         let title = "Voice Clip Trigger (\"Rewind, clip that\")";
         row(ui, title, "Say \"Rewind, clip that\" or \"Rewind, clip it\"", |ui| {
             changed |= toggle(ui, title, tr_ui(title), &mut cfg.voice_clip_enabled);
@@ -1703,6 +2051,7 @@ fn auto_clip(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut changed = false;
     let mut auto_clip_toggled = None;
     let replay_on = state.snapshot.replay_on;
+    let recording_active = state.snapshot.recording_active;
     let status = state.snapshot.auto_clip_status.clone();
     let diag = state.snapshot.auto_clip_diag.clone().unwrap_or_default();
     section(ui, "Game Detection", Some(SettingsCategory::Games));
@@ -1728,11 +2077,34 @@ fn auto_clip(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             if !cfg.enabled {
                 return;
             }
+            let watching = cfg.watching(replay_on, recording_active);
             let (text, color) = match status.as_deref() {
-                _ if !replay_on => (tr_ui("Paused, the recorder is off").to_owned(), recorder_off()),
+                _ if !watching => (
+                    tr_ui(if cfg.mark_only {
+                        "Paused, replay and recording are off"
+                    } else {
+                        "Paused, the recorder is off"
+                    })
+                    .to_owned(),
+                    recorder_off(),
+                ),
                 Some(s) if s.starts_with("Auto clip failed") => (s.to_owned(), danger()),
                 Some(s) if s.starts_with("Triggered") => (tr_ui(s).to_owned(), success()),
-                Some(s) if s.starts_with("Coming soon") => (s.to_owned(), ink_muted()),
+                Some(s) if s.starts_with("Marking kills") => (
+                    rewind::i18n::translate_auto_clip_status(ui_lang(), s),
+                    success(),
+                ),
+                Some(s)
+                    if s.starts_with("No kill marks")
+                        || s.starts_with("Paused for")
+                        || s.starts_with("Coming soon") =>
+                {
+                    (
+                        rewind::i18n::translate_auto_clip_status(ui_lang(), s),
+                        ink_muted(),
+                    )
+                }
+                Some(s) if s == "Waiting for game" => (tr_ui(s).to_owned(), success()),
                 _ => (tr_ui("Ready, waiting for triggers").to_owned(), success()),
             };
             ui.add_space(6.0);
@@ -1746,12 +2118,17 @@ fn auto_clip(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
         });
         changed |= switch_row(
             ui,
-            "Loud Moment Detection (Any Game)",
-            "Save a clip when game or mic volume suddenly spikes",
-            &mut cfg.audio_spike_enabled,
+            "Mark Kills Only (Don't Auto-Save)",
+            "Add kill markers to your manual clips and recordings without saving clips automatically",
+            &mut cfg.mark_only,
         );
+        let title = "Loud Moment Detection (Any Game)";
+        let hint = "Save a clip when game or mic volume suddenly spikes";
+        changed |= row_if(ui, !cfg.mark_only, title, hint, |ui| {
+            toggle(ui, title, tr_ui(title), &mut cfg.audio_spike_enabled)
+        });
         if cfg.audio_spike_enabled {
-            row(ui, "Loud Moment Sensitivity", cfg.sensitivity.description(), |ui| {
+            row_if(ui, !cfg.mark_only, "Loud Moment Sensitivity", cfg.sensitivity.description(), |ui| {
                 let labels = AutoClipSensitivity::ALL.map(|s| tr_ui(s.label()));
                 let at = index_of(&AutoClipSensitivity::ALL, cfg.sensitivity);
                 if let Some(i) = options(ui, "sensitivity", &labels, at) {
@@ -1868,16 +2245,34 @@ fn game_rules(ui: &mut Ui, state: &mut RewindUiState, rect: Rect, game: &AutoCli
     text_fit(ui, x, rect.top() + 26.5, game.name, body_font(), color, room);
     let auto = &state.snapshot.config.auto_clip;
     let active = state.snapshot.active_game.as_deref();
-    let sources = if auto.enabled
-        && state.snapshot.replay_on
-        && active.is_some_and(|name| AutoClipConfig::match_game_id(name) == Some(game.id))
-    {
+    let watching = auto.watching(state.snapshot.replay_on, state.snapshot.recording_active);
+    let active_match =
+        watching && active.is_some_and(|name| AutoClipConfig::match_game_id(name) == Some(game.id));
+    let sources = if active_match {
         auto_clip_sources(auto, active)
     } else {
         Vec::new()
     };
     let (source, color) = if soon {
         (tr_ui("Coming soon").to_owned(), ink_muted())
+    } else if active_match && auto.mark_only {
+        if active.is_some_and(|name| rewind::auto_clip::kill_marks_possible(auto, name)) {
+            (
+                rewind::i18n::translate_auto_clip_status(
+                    ui_lang(),
+                    &format!("Marking kills ({})", game.name),
+                ),
+                success(),
+            )
+        } else {
+            (
+                rewind::i18n::translate_auto_clip_status(
+                    ui_lang(),
+                    &format!("No kill marks for {}", game.name),
+                ),
+                ink_muted(),
+            )
+        }
     } else if !sources.is_empty() {
         (format!("{}: {}", tr_ui("Listening"), sources.join(", ")), success())
     } else {
@@ -2510,7 +2905,7 @@ fn accent_picker(ui: &mut Ui, cfg: &mut AppConfig) -> bool {
     changed
 }
 
-fn about(ui: &mut Ui, state: &RewindUiState) {
+fn about(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
     card(ui, |ui| {
         let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
         let logo = Rect::from_min_size(head.min, Vec2::splat(56.0));
@@ -2520,6 +2915,18 @@ fn about(ui: &mut Ui, state: &RewindUiState) {
         paint_galley(ui, x, head.center().y - 11.0, title);
         let version = format!("{} v{CURRENT_VERSION}", tr_ui("Version"));
         text_left(ui, x, head.center().y + 15.0, &version, label_font(), ink_muted());
+    });
+    ui.add_space(8.0);
+    let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+    text_left(ui, head.left() + 2.0, head.center().y, tr_ui("Support"), label_font(), ink_muted());
+    ui.add_space(6.0);
+    card(ui, |ui| {
+        let hint = "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed";
+        row(ui, "Problem Report", hint, |ui| {
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Copy Problem Report")).clicked() {
+                request_problem_report(ui.ctx(), state, now_secs);
+            }
+        });
     });
     for (title, entries) in [("Project", &info::PROJECT[..]), ("Credits", &info::CREDITS[..])] {
         ui.add_space(8.0);
@@ -2704,7 +3111,7 @@ mod tests {
         }
     }
 
-    const EVERY_SETTING: [&str; 84] = [
+    const EVERY_SETTING: [&str; 88] = [
         "Color Preview",
         "Brightness",
         "Contrast",
@@ -2723,6 +3130,7 @@ mod tests {
         "Separate Audio Tracks",
         "Voice / Comms Track",
         "Music / Media Track",
+        "Custom Audio Tracks",
         "Volume",
         "Record Start",
         "Record Stop",
@@ -2733,12 +3141,14 @@ mod tests {
         "Ignored Executables & Apps",
         "Clip Length",
         "Post-Clip Tail (Instant)",
+        "Allow Overlapping Clips",
         "Voice Clip Trigger (\"Rewind, clip that\")",
         "Auto-Start Screen Capture on Launch",
         "Auto-Switch to Game Capture",
         "Clip Editor",
         "Clip Aspect Ratio",
         "Enable Auto Clip",
+        "Mark Kills Only (Don't Auto-Save)",
         "Loud Moment Detection (Any Game)",
         "Loud Moment Sensitivity",
         "Combine Nearby Moments",
@@ -2789,6 +3199,7 @@ mod tests {
         "Welcome & Quick Tour",
         "Counter-Strike 2 & Dota 2",
         "League of Legends",
+        "Problem Report",
     ];
 
     fn drawn_rows(theme: UiTheme, rate_control: RateControl) -> Vec<Vec<&'static str>> {

@@ -9,7 +9,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 
 use super::live::{CropKind, ScreenCrop, ScreenCropFeed};
 use super::{
-    even_crop, scale_region, NormalizedRect, PixelRect, VALORANT_KILL_FEED, VALORANT_SCORE,
+    even_crop, scale_region, valorant_kill_feed_rect, NormalizedRect, PixelRect,
+    VALORANT_KILL_FEED, VALORANT_SCORE,
 };
 
 const FEED_EVERY_100NS: i64 = 2_000_000;
@@ -45,7 +46,11 @@ impl TapRegion {
     fn staging_for(&mut self, device: &ID3D11Device, frame: (u32, u32)) -> Option<&Staging> {
         if self.staging.as_ref().map(|s| s.frame) != Some(frame) {
             self.staging = None;
-            let rect = even_crop(scale_region(self.area, frame.0, frame.1)?)?;
+            let raw = match self.kind {
+                CropKind::KillFeed => valorant_kill_feed_rect(frame.0, frame.1)?,
+                CropKind::Score => scale_region(self.area, frame.0, frame.1)?,
+            };
+            let rect = even_crop(raw)?;
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: rect.w,
                 Height: rect.h,

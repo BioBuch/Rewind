@@ -13,8 +13,9 @@ use egui::{
 };
 use rewind::auto_clip::auto_clip_sources;
 use rewind::config::{
-    AccentColor, AppConfig, AutoClipConfig, AutoClipRuleFlag, ClipLength, ContainerFormat, EncoderPreference,
-    FrameRate, RateControl, Resolution, UiTheme, VideoCodec, AUTO_CLIP_GAMES,
+    AccentColor, AppConfig, AutoClipConfig, AutoClipRuleFlag, ClipLength, ContainerFormat,
+    CustomAudioTrack, EncoderPreference, FrameRate, RateControl, Resolution, UiTheme, VideoCodec,
+    AUTO_CLIP_GAMES, MAX_CUSTOM_AUDIO_TRACKS,
 };
 use rewind::game_detector::normalize_game_entry;
 use rewind::game_icons::STEAMGRIDDB_API_KEY_URL;
@@ -559,6 +560,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     }
     let medal = is_medal_theme();
     if medal {
+        v1::note_zoom_factor(ctx);
         ctx.set_zoom_factor(1.0);
     } else {
         v1::app_zoom(ctx, state, now_secs);
@@ -841,7 +843,9 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     render_rename_clip_modal(ctx, state, now_secs);
     render_close_notice_modal(ctx, state);
     render_undo_or_status_toast(ctx, state, now_secs, modal_blocking);
-    render_encoder_capacity_alert(ctx, state);
+    if !render_steady_fps_banner(ctx, state, now_secs, modal_blocking) {
+        render_encoder_capacity_alert(ctx, state);
+    }
     render_daemon_connecting_overlay(ctx, state, now_secs);
     render_mandatory_update_modal(ctx, state);
     render_import_modal(ctx, state, now_secs);
@@ -7436,6 +7440,40 @@ fn render_settings(
                             },
                         );
 
+                        if state.snapshot.config.codec == VideoCodec::Hevc
+                            && !state.snapshot.hardware.has_hevc_decoder
+                            && state.snapshot.hardware.supports_h264
+                        {
+                            let next = with_h264(state);
+                            let mut btn_label = tr_ui("Switch to H.264").to_owned();
+                            if next.fps != state.snapshot.config.fps {
+                                btn_label = format!("{btn_label} ({} fps)", next.fps.as_u32());
+                            }
+                            settings_divider(ui);
+                            settings_row(
+                                ui,
+                                UiIcon::Codec,
+                                Color32::from_rgb(245, 190, 90),
+                                "HEVC Playback Extension Missing",
+                                "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them.",
+                                |ui| {
+                                    let fg = contrasting_fg(accent.color());
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Check,
+                                        &btn_label,
+                                        fg,
+                                        accent.color(),
+                                        accent.color(),
+                                        fg,
+                                    ) {
+                                        state.snapshot.config = next;
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+                        }
+
                         settings_divider(ui);
 
                         settings_row(
@@ -7782,8 +7820,13 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Audio,
-                    "audio tracks separate voice comms music media",
-                    &["Separate Audio Tracks", "Voice / Comms Track", "Music / Media Track"],
+                    "audio tracks separate voice comms music media custom",
+                    &[
+                        "Separate Audio Tracks",
+                        "Voice / Comms Track",
+                        "Music / Media Track",
+                        "Custom Audio Tracks",
+                    ],
                 ) {
                     settings_section_header(ui, "Tracks", None);
                     settings_card(ui, |ui| {
@@ -7805,6 +7848,7 @@ fn render_settings(
                                             state.active_popup,
                                             ActivePopup::SettingsVoiceApp
                                                 | ActivePopup::SettingsMusicApp
+                                                | ActivePopup::SettingsCustomAudioApp(_)
                                         )
                                     {
                                         state.active_popup = ActivePopup::None;
@@ -7935,6 +7979,384 @@ fn render_settings(
                                         cfg_changed = true;
                                     }
                                 });
+
+                                let is_mkv =
+                                    state.snapshot.config.container == ContainerFormat::Mkv;
+                                let recording_active = state.snapshot.recording_active;
+                                let track_count = state
+                                    .snapshot
+                                    .config
+                                    .custom_audio_tracks
+                                    .len()
+                                    .min(MAX_CUSTOM_AUDIO_TRACKS);
+                                let conflicts: Vec<Option<String>> = (0..track_count)
+                                    .map(|slot| {
+                                        v1::custom_track_conflict(&state.snapshot.config, slot)
+                                    })
+                                    .collect();
+                                let rename_id = Id::new("medal_custom_track_renaming");
+                                let mut renaming = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<Option<usize>>(rename_id))
+                                    .flatten()
+                                    .filter(|&s| s < track_count);
+                                let mut remove_slot: Option<usize> = None;
+                                for (slot, conflict) in conflicts.into_iter().enumerate() {
+                                    settings_divider(ui);
+                                    let popup_id = ActivePopup::SettingsCustomAudioApp(slot);
+                                    let popup_open = state.active_popup == popup_id;
+                                    let mut toggle_this_popup = false;
+                                    let mut anchor_rect: Option<Rect> = None;
+                                    let track =
+                                        &mut state.snapshot.config.custom_audio_tracks[slot];
+                                    let placeholder = CustomAudioTrack {
+                                        name: String::new(),
+                                        ..track.clone()
+                                    }
+                                    .display_name(slot);
+                                    let label = track.display_name(slot);
+                                    let app_label = if track.app.trim().is_empty()
+                                        || track.app.eq_ignore_ascii_case("None")
+                                    {
+                                        "None".to_owned()
+                                    } else {
+                                        track.app.clone()
+                                    };
+                                    let (hint_text, hint_col) = if let Some(owner) = conflict {
+                                        (
+                                            format!(
+                                                "{}: {owner}",
+                                                tr_ui(
+                                                    "Already used by another track (will stay silent)"
+                                                )
+                                            ),
+                                            Color32::from_rgb(245, 158, 11),
+                                        )
+                                    } else if is_mkv {
+                                        (
+                                            tr_ui("MKV keeps extra tracks in Rewind Mix only")
+                                                .to_owned(),
+                                            text_muted(),
+                                        )
+                                    } else {
+                                        (
+                                            tr_ui(
+                                                "Isolate app onto its own audio track (excluded from Game Audio)",
+                                            )
+                                            .to_owned(),
+                                            text_muted(),
+                                        )
+                                    };
+                                    let is_renaming = renaming == Some(slot);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 14.0;
+                                        let (icon_box, _) = ui.allocate_exact_size(
+                                            Vec2::splat(32.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            icon_box.shrink(8.0),
+                                            UiIcon::Speaker,
+                                            accent.color(),
+                                        );
+                                        let rw_id = Id::new(("medal_custom_row_rw", slot));
+                                        let cached_rw = ui
+                                            .ctx()
+                                            .data(|d| d.get_temp::<f32>(rw_id))
+                                            .unwrap_or(240.0);
+                                        let text_max_w =
+                                            (ui.available_width() - cached_rw - 12.0).max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(text_max_w, 38.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if is_renaming {
+                                                        let input_id = Id::new((
+                                                            "medal_custom_track_name",
+                                                            slot,
+                                                        ));
+                                                        egui::Frame::none()
+                                                            .fill(Color32::from_rgb(20, 20, 24))
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                border_col(),
+                                                            ))
+                                                            .rounding(Rounding::same(6.0))
+                                                            .inner_margin(Margin::symmetric(
+                                                                6.0, 2.0,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                let resp = ui.add(
+                                                                    TextEdit::singleline(
+                                                                        &mut track.name,
+                                                                    )
+                                                                    .id(input_id)
+                                                                    .desired_width(
+                                                                        (text_max_w - 40.0)
+                                                                            .clamp(80.0, 170.0),
+                                                                    )
+                                                                    .frame(false)
+                                                                    .hint_text(&placeholder)
+                                                                    .font(FontId::proportional(
+                                                                        13.0,
+                                                                    ))
+                                                                    .text_color(text_primary()),
+                                                                );
+                                                                if resp.changed() {
+                                                                    v1::sanitize_custom_track_name(
+                                                                        &mut track.name,
+                                                                    );
+                                                                    cfg_changed = true;
+                                                                }
+                                                                if !resp.has_focus() {
+                                                                    renaming = None;
+                                                                }
+                                                            });
+                                                        let (ok_r, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(20.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        let ok_resp = ui.interact(
+                                                            ok_r,
+                                                            Id::new(("medal_custom_track_ok", slot)),
+                                                            Sense::click(),
+                                                        );
+                                                        paint_icon(
+                                                            ui.painter(),
+                                                            ok_r.shrink(4.0),
+                                                            UiIcon::Check,
+                                                            if ok_resp.hovered() {
+                                                                text_primary()
+                                                            } else {
+                                                                text_muted()
+                                                            },
+                                                        );
+                                                        if ok_resp
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            renaming = None;
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new(fit_text_width(
+                                                                ui.painter(),
+                                                                &label,
+                                                                FontId::proportional(14.0),
+                                                                (text_max_w - 48.0).max(40.0),
+                                                            ))
+                                                            .font(FontId::proportional(14.0))
+                                                            .color(text_primary()),
+                                                        );
+                                                        let (edit_r, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(18.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        let edit_resp = ui.interact(
+                                                            edit_r,
+                                                            Id::new(("medal_custom_track_edit", slot)),
+                                                            Sense::click(),
+                                                        );
+                                                        paint_icon(
+                                                            ui.painter(),
+                                                            edit_r.shrink(3.5),
+                                                            UiIcon::Edit,
+                                                            if edit_resp.hovered() {
+                                                                text_primary()
+                                                            } else {
+                                                                text_muted()
+                                                            },
+                                                        );
+                                                        if edit_resp
+                                                            .on_hover_cursor(
+                                                                CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(tr_ui("Rename track"))
+                                                            .clicked()
+                                                        {
+                                                            renaming = Some(slot);
+                                                            ui.ctx().memory_mut(|m| {
+                                                                m.request_focus(Id::new((
+                                                                    "medal_custom_track_name",
+                                                                    slot,
+                                                                )))
+                                                            });
+                                                        }
+                                                        let can_remove = !recording_active;
+                                                        let (del_r, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(18.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        let del_resp = ui.interact(
+                                                            del_r,
+                                                            Id::new(("medal_custom_track_remove", slot)),
+                                                            if can_remove {
+                                                                Sense::click()
+                                                            } else {
+                                                                Sense::hover()
+                                                            },
+                                                        );
+                                                        let del_col = if !can_remove {
+                                                            text_dim()
+                                                        } else if del_resp.hovered() {
+                                                            Color32::from_rgb(244, 63, 94)
+                                                        } else {
+                                                            text_muted()
+                                                        };
+                                                        paint_icon(
+                                                            ui.painter(),
+                                                            del_r.shrink(3.5),
+                                                            UiIcon::Trash,
+                                                            del_col,
+                                                        );
+                                                        let del_resp = if can_remove {
+                                                            del_resp
+                                                                .on_hover_cursor(
+                                                                    CursorIcon::PointingHand,
+                                                                )
+                                                                .on_hover_text(tr_ui(
+                                                                    "Remove track",
+                                                                ))
+                                                        } else {
+                                                            del_resp.on_hover_text(tr_ui(
+                                                                "Stop recording to remove track",
+                                                            ))
+                                                        };
+                                                        if del_resp.clicked() && can_remove {
+                                                            remove_slot = Some(slot);
+                                                        }
+                                                    }
+                                                });
+                                                ui.label(
+                                                    RichText::new(hint_text)
+                                                        .size(12.5)
+                                                        .color(hint_col),
+                                                );
+                                            },
+                                        );
+
+                                        let mut measured_rw = 0.0_f32;
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let inner = ui.scope(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                                        let resp = dropdown_pill(
+                                                            ui,
+                                                            &truncate_text(&app_label, 22),
+                                                            None,
+                                                            None,
+                                                            popup_open,
+                                                            184.0,
+                                                        );
+                                                        if resp.clicked() {
+                                                            toggle_this_popup = true;
+                                                        }
+                                                        if popup_open || toggle_this_popup {
+                                                            anchor_rect = Some(resp.rect);
+                                                        }
+                                                        if toggle_switch(
+                                                            ui,
+                                                            &format!("custom_track_switch_{slot}"),
+                                                            &mut track.enabled,
+                                                            accent.color(),
+                                                        ) {
+                                                            cfg_changed = true;
+                                                        }
+                                                    });
+                                                });
+                                                measured_rw = inner.response.rect.width().max(0.0);
+                                            },
+                                        );
+                                        if (measured_rw - cached_rw).abs() > 1.0 {
+                                            ui.ctx().data_mut(|d| d.insert_temp(rw_id, measured_rw));
+                                            ui.ctx().request_repaint();
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.add_enabled_ui(track.enabled, |ui| {
+                                        if volume_row(
+                                            ui,
+                                            &format!("custom_track_vol_{slot}"),
+                                            &mut track.volume,
+                                            accent.color(),
+                                        ) {
+                                            track.volume = track.volume.min(100);
+                                            cfg_changed = true;
+                                        }
+                                    });
+                                    if toggle_this_popup {
+                                        state.toggle_popup(popup_id);
+                                        pop.toggled_this_frame = true;
+                                    }
+                                    if state.active_popup == popup_id {
+                                        pop.anchor = anchor_rect;
+                                    }
+                                }
+                                if let Some(slot) = remove_slot {
+                                    if slot < state.snapshot.config.custom_audio_tracks.len() {
+                                        state.snapshot.config.custom_audio_tracks.remove(slot);
+                                        renaming = None;
+                                        if matches!(
+                                            state.active_popup,
+                                            ActivePopup::SettingsCustomAudioApp(_)
+                                        ) {
+                                            state.active_popup = ActivePopup::None;
+                                        }
+                                        cfg_changed = true;
+                                    }
+                                }
+                                ui.ctx().data_mut(|d| d.insert_temp(rename_id, renaming));
+
+                                settings_divider(ui);
+                                let can_add = state.snapshot.config.custom_audio_tracks.len()
+                                    < MAX_CUSTOM_AUDIO_TRACKS;
+                                settings_row(
+                                    ui,
+                                    UiIcon::AudioTracks,
+                                    accent.color(),
+                                    "Custom Audio Tracks",
+                                    "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)",
+                                    |ui| {
+                                        let fg = contrasting_fg(accent.color());
+                                        let (text_col, bg, hover_bg, icon_col) = if can_add {
+                                            (fg, accent.color(), accent.color(), fg)
+                                        } else {
+                                            (
+                                                text_dim(),
+                                                Color32::from_rgb(28, 28, 32),
+                                                Color32::from_rgb(28, 28, 32),
+                                                text_dim(),
+                                            )
+                                        };
+                                        if modal_action_pill_ex(
+                                            ui,
+                                            UiIcon::AudioTracks,
+                                            tr_ui("Add Track"),
+                                            text_col,
+                                            bg,
+                                            hover_bg,
+                                            icon_col,
+                                            can_add,
+                                            Some(tr_ui("Maximum 4 custom audio tracks")),
+                                        ) && can_add
+                                        {
+                                            state
+                                                .snapshot
+                                                .config
+                                                .custom_audio_tracks
+                                                .push(CustomAudioTrack::default());
+                                            cfg_changed = true;
+                                        }
+                                    },
+                                );
                             };
 
                             if multi_anim >= 0.999 {
@@ -8117,8 +8539,13 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Clipping,
-                    "clip length post clip tail replay buffer duration voice",
-                    &["Clip Length", "Post-Clip Tail", "Voice Clip Trigger (\"Rewind, clip that\")"],
+                    "clip length post clip tail overlap overlapping replay buffer duration voice",
+                    &[
+                        "Clip Length",
+                        "Post-Clip Tail",
+                        "Allow Overlapping Clips",
+                        "Voice Clip Trigger (\"Rewind, clip that\")",
+                    ],
                 ) {
                     let lang = state.snapshot.config.language;
                     settings_section_header(ui, "Saving clips", None);
@@ -8178,6 +8605,26 @@ fn render_settings(
                                 }
                                 if state.active_popup == ActivePopup::SettingsPostClipTail {
                                     pop.anchor = Some(resp.rect);
+                                }
+                            },
+                        );
+
+                        settings_divider(ui);
+
+                        settings_row(
+                            ui,
+                            UiIcon::Clock,
+                            text_muted(),
+                            "Allow Overlapping Clips",
+                            "Keep the full clip length even if you clip again right after",
+                            |ui| {
+                                if toggle_switch(
+                                    ui,
+                                    "allow_overlapping_clips_switch",
+                                    &mut state.snapshot.config.allow_overlapping_clips,
+                                    accent.color(),
+                                ) {
+                                    cfg_changed = true;
                                 }
                             },
                         );
@@ -8854,8 +9301,13 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::AutoClipping,
-                    "auto clipping clipper audio spike kills multikills wins highlights loud moment sensitivity",
-                    &["Enable Auto Clip", "Loud Moment Detection (Extra Trigger)", "Loud Moment Sensitivity"],
+                    "auto clipping clipper mark kills only audio spike kills multikills wins highlights loud moment sensitivity",
+                    &[
+                        "Enable Auto Clip",
+                        "Mark Kills Only (Don't Auto-Save)",
+                        "Loud Moment Detection (Extra Trigger)",
+                        "Loud Moment Sensitivity",
+                    ],
                 ) {
                     settings_section_header(ui, "When to clip", None);
                     settings_card(ui, |ui| {
@@ -8891,6 +9343,30 @@ fn render_settings(
                         );
 
                         let auto_enabled = state.snapshot.config.auto_clip.enabled;
+                        let watching = state
+                            .snapshot
+                            .config
+                            .auto_clip
+                            .watching(state.snapshot.replay_on, state.snapshot.recording_active);
+                        let status = match state.snapshot.auto_clip_status.as_deref() {
+                            _ if !auto_enabled => None,
+                            _ if !watching => Some(if state.snapshot.config.auto_clip.mark_only {
+                                "Paused, replay and recording are off"
+                            } else {
+                                "Paused, the recorder is off"
+                            }),
+                            status => status,
+                        };
+                        if let Some(status) = status {
+                            let left = Margin { left: 46.0, ..Margin::ZERO };
+                            egui::Frame::none().inner_margin(left).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(rewind::i18n::translate_auto_clip_status(ui_lang(), status))
+                                        .size(12.5)
+                                        .color(text_primary()),
+                                );
+                            });
+                        }
                         let hint_t = ui.ctx().animate_bool_with_time(
                             Id::new("auto_clip_disabled_hint_t"),
                             !auto_enabled,
@@ -8930,15 +9406,15 @@ fn render_settings(
 
                             settings_row(
                                 ui,
-                                UiIcon::Speaker,
+                                UiIcon::Scissors,
                                 text_muted(),
-                                "Loud Moment Detection (Extra Trigger)",
-                                "Also save clips on loud audio spikes for games that have their own event detection",
+                                "Mark Kills Only (Don't Auto-Save)",
+                                "Add kill markers to your manual clips and recordings without saving clips automatically",
                                 |ui| {
                                     if toggle_switch(
                                         ui,
-                                        "auto_clip_audio_spike_switch",
-                                        &mut state.snapshot.config.auto_clip.audio_spike_enabled,
+                                        "auto_clip_mark_only_switch",
+                                        &mut state.snapshot.config.auto_clip.mark_only,
                                         accent.color(),
                                     ) {
                                         cfg_changed = true;
@@ -8946,92 +9422,120 @@ fn render_settings(
                                 },
                             );
 
-                            settings_divider(ui);
-
-                            let audio_triggers_active =
-                                state.snapshot.config.auto_clip.audio_spike_enabled
-                                    || AUTO_CLIP_GAMES.iter().any(|spec| {
-                                        if !spec.caps.audio {
-                                            return false;
-                                        }
-                                        let rule = state
-                                            .snapshot
-                                            .config
-                                            .auto_clip
-                                            .rule_for_game(spec.id);
-                                        rule.enabled && rule.clip_highlights
-                                    });
-                            let sensitivity = state.snapshot.config.auto_clip.sensitivity;
+                            let mark_only = state.snapshot.config.auto_clip.mark_only;
                             ui.scope(|ui| {
-                                if !audio_triggers_active {
+                                if mark_only {
                                     ui.multiply_opacity(0.45);
                                 }
-                                ui.add_enabled_ui(audio_triggers_active, |ui| {
+                                ui.add_enabled_ui(!mark_only, |ui| {
+                                    settings_divider(ui);
+
                                     settings_row(
                                         ui,
-                                        UiIcon::AudioTracks,
+                                        UiIcon::Speaker,
                                         text_muted(),
-                                        "Loud Moment Sensitivity",
-                                        sensitivity.description(),
+                                        "Loud Moment Detection (Extra Trigger)",
+                                        "Also save clips on loud audio spikes for games that have their own event detection",
                                         |ui| {
-                                            ui.with_layout(
-                                                Layout::left_to_right(Align::Center),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    for lvl in
-                                                        rewind::config::AutoClipSensitivity::ALL
-                                                    {
-                                                        let active = state
-                                                            .snapshot
-                                                            .config
-                                                            .auto_clip
-                                                            .sensitivity
-                                                            == lvl;
-                                                        let bg = if active {
-                                                            accent.soft_bg()
-                                                        } else {
-                                                            Color32::from_rgba_unmultiplied(
-                                                                255, 255, 255, 10,
-                                                            )
-                                                        };
-                                                        let stroke_col = if active {
-                                                            accent.color()
-                                                        } else {
-                                                            border_col()
-                                                        };
-                                                        let txt_col = if active {
-                                                            accent.color()
-                                                        } else {
-                                                            text_muted()
-                                                        };
-                                                        let resp = ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new(lvl.label())
-                                                                        .size(12.0)
-                                                                        .color(txt_col),
-                                                                )
-                                                                .fill(bg)
-                                                                .stroke(Stroke::new(
-                                                                    1.0_f32, stroke_col,
-                                                                ))
-                                                                .rounding(Rounding::same(6.0))
-                                                                .min_size(Vec2::new(64.0, 26.0)),
-                                                            )
-                                                            .on_hover_text(tr_ui(lvl.description()));
-                                                        if resp.clicked() && !active {
-                                                            state
-                                                                .snapshot
-                                                                .config
-                                                                .auto_clip
-                                                                .sensitivity = lvl;
-                                                            cfg_changed = true;
-                                                        }
-                                                    }
-                                                },
-                                            );
+                                            if toggle_switch(
+                                                ui,
+                                                "auto_clip_audio_spike_switch",
+                                                &mut state.snapshot.config.auto_clip.audio_spike_enabled,
+                                                accent.color(),
+                                            ) {
+                                                cfg_changed = true;
+                                            }
                                         },
                                     );
+
+                                    settings_divider(ui);
+
+                                    let audio_triggers_active =
+                                        state.snapshot.config.auto_clip.audio_spike_enabled
+                                            || AUTO_CLIP_GAMES.iter().any(|spec| {
+                                                if !spec.caps.audio {
+                                                    return false;
+                                                }
+                                                let rule = state
+                                                    .snapshot
+                                                    .config
+                                                    .auto_clip
+                                                    .rule_for_game(spec.id);
+                                                rule.enabled && rule.clip_highlights
+                                            });
+                                    let sensitivity = state.snapshot.config.auto_clip.sensitivity;
+                                    ui.scope(|ui| {
+                                        if !audio_triggers_active {
+                                            ui.multiply_opacity(0.45);
+                                        }
+                                        ui.add_enabled_ui(audio_triggers_active, |ui| {
+                                            settings_row(
+                                                ui,
+                                                UiIcon::AudioTracks,
+                                                text_muted(),
+                                                "Loud Moment Sensitivity",
+                                                sensitivity.description(),
+                                                |ui| {
+                                                    ui.with_layout(
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            for lvl in
+                                                                rewind::config::AutoClipSensitivity::ALL
+                                                            {
+                                                                let active = state
+                                                                    .snapshot
+                                                                    .config
+                                                                    .auto_clip
+                                                                    .sensitivity
+                                                                    == lvl;
+                                                                let bg = if active {
+                                                                    accent.soft_bg()
+                                                                } else {
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        255, 255, 255, 10,
+                                                                    )
+                                                                };
+                                                                let stroke_col = if active {
+                                                                    accent.color()
+                                                                } else {
+                                                                    border_col()
+                                                                };
+                                                                let txt_col = if active {
+                                                                    accent.color()
+                                                                } else {
+                                                                    text_muted()
+                                                                };
+                                                                let resp = ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new(lvl.label())
+                                                                                .size(12.0)
+                                                                                .color(txt_col),
+                                                                        )
+                                                                        .fill(bg)
+                                                                        .stroke(Stroke::new(
+                                                                            1.0_f32, stroke_col,
+                                                                        ))
+                                                                        .rounding(Rounding::same(6.0))
+                                                                        .min_size(Vec2::new(64.0, 26.0)),
+                                                                    )
+                                                                    .on_hover_text(tr_ui(lvl.description()));
+                                                                if resp.clicked() && !active {
+                                                                    state
+                                                                        .snapshot
+                                                                        .config
+                                                                        .auto_clip
+                                                                        .sensitivity = lvl;
+                                                                    cfg_changed = true;
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
                                 });
                             });
                         });
@@ -10829,9 +11333,38 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Info,
-                    "info about credits creator biobuch louss redivonaut github discord instagram",
-                    &[],
+                    "info about credits creator biobuch louss redivonaut github discord instagram problem report diagnostics log bug support",
+                    &["Problem Report"],
                 ) {
+                    ui.label(
+                        RichText::new(tr_ui("Support"))
+                            .font(medal_semibold(13.0))
+                            .color(text_muted()),
+                    );
+                    ui.add_space(8.0);
+                    settings_card(ui, |ui| {
+                        settings_row(
+                            ui,
+                            UiIcon::Gear,
+                            accent.color(),
+                            "Problem Report",
+                            "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed",
+                            |ui| {
+                                if modal_action_pill(
+                                    ui,
+                                    UiIcon::Link,
+                                    "Copy Problem Report",
+                                    text_primary(),
+                                    pill_bg(),
+                                    border_col(),
+                                    text_muted(),
+                                ) {
+                                    request_problem_report(ui.ctx(), state, now_secs);
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(20.0);
                     for (title, entries) in [("Project", &info::PROJECT[..]), ("Credits", &info::CREDITS[..])] {
                         ui.label(
                             RichText::new(tr_ui(title))
@@ -10910,14 +11443,15 @@ fn render_active_popover(
         ActivePopup::SettingsPostClipTail => (144.0, true),
         ActivePopup::SettingsResolution => (292.0, true),
         ActivePopup::SettingsFps => (228.0, true),
-        ActivePopup::SettingsCodec => (160.0, true),
+        ActivePopup::SettingsCodec => (328.0, true),
         ActivePopup::SettingsEncoder => (172.0, true),
         ActivePopup::SettingsRateControl => (150.0, true),
         ActivePopup::SettingsContainer => (132.0, true),
         ActivePopup::SettingsGameAudio
         | ActivePopup::SettingsMicDevice
         | ActivePopup::SettingsVoiceApp
-        | ActivePopup::SettingsMusicApp => (240.0, true),
+        | ActivePopup::SettingsMusicApp
+        | ActivePopup::SettingsCustomAudioApp(_) => (240.0, true),
         ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => (284.0, true),
         ActivePopup::SettingsLanguage => (184.0, true),
         ActivePopup::SettingsOverlayMode => (196.0, true),
@@ -10935,7 +11469,7 @@ fn render_active_popover(
     let anim_t = anim_open_progress(
         ctx,
         Id::new("popover_open_anim"),
-        state.active_popup as u64,
+        state.active_popup.anim_key(),
         now_secs,
         0.16,
     );
@@ -11958,6 +12492,7 @@ fn render_active_popover(
                                         let mut matched = false;
                                         for candidate in [
                                             FrameRate::Fps120,
+                                            FrameRate::Fps90,
                                             FrameRate::Fps60,
                                             FrameRate::Fps30,
                                         ] {
@@ -12026,7 +12561,15 @@ fn render_active_popover(
                         ActivePopup::SettingsCodec => {
                             for codec in VideoCodec::ALL {
                                 let supported = state.snapshot.hardware.is_codec_supported(codec);
-                                let sub = (!supported).then_some("Unsupported on this GPU");
+                                let sub = if !supported {
+                                    Some("Unsupported on this GPU")
+                                } else if codec == VideoCodec::Hevc
+                                    && !state.snapshot.hardware.has_hevc_decoder
+                                {
+                                    Some("Needs HEVC Video Extensions to play back")
+                                } else {
+                                    None
+                                };
                                 if popover_check_item_enabled(
                                     ui,
                                     codec.label(),
@@ -12036,7 +12579,11 @@ fn render_active_popover(
                                     supported,
                                 ) && supported
                                 {
-                                    state.snapshot.config.codec = codec;
+                                    if codec == VideoCodec::H264 {
+                                        state.snapshot.config = with_h264(state);
+                                    } else {
+                                        state.snapshot.config.codec = codec;
+                                    }
                                     state.push_config_update(now_secs);
                                     state.active_popup = ActivePopup::None;
                                 }
@@ -12183,6 +12730,43 @@ fn render_active_popover(
                                     state.push_config_update(now_secs);
                                     state.active_popup = ActivePopup::None;
                                 }
+                            }
+                        }
+                        ActivePopup::SettingsCustomAudioApp(slot) => {
+                            if let Some(current) = state
+                                .snapshot
+                                .config
+                                .custom_audio_tracks
+                                .get(slot)
+                                .map(|t| t.app.clone())
+                            {
+                                let options = v1::audio_app_choices(
+                                    &state.snapshot.active_audio_apps,
+                                    &current,
+                                );
+                                for app in options {
+                                    let sel = if app == "None" {
+                                        current.trim().is_empty()
+                                            || current.eq_ignore_ascii_case("None")
+                                    } else {
+                                        current.eq_ignore_ascii_case(&app)
+                                    };
+                                    if popover_check_item(ui, &app, None, sel, accent) {
+                                        if let Some(track) =
+                                            state.snapshot.config.custom_audio_tracks.get_mut(slot)
+                                        {
+                                            track.app = if app == "None" {
+                                                String::new()
+                                            } else {
+                                                app
+                                            };
+                                        }
+                                        state.push_config_update(now_secs);
+                                        state.active_popup = ActivePopup::None;
+                                    }
+                                }
+                            } else {
+                                state.active_popup = ActivePopup::None;
                             }
                         }
                         ActivePopup::SettingsCustomGameApp | ActivePopup::SettingsIgnoredGameApp => {
@@ -12889,7 +13473,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         .as_ref()
         .map(|d| d.audio_tracks())
         .unwrap_or_default();
-    let track_rows = (audio_tracks.len().max(1) as f32) * 30.0;
+    let track_rows = (audio_tracks.len().clamp(1, 4) as f32) * 30.0;
     let quick_trim_h = if is_medal_theme() { 84.0_f32 } else { 54.0_f32 };
     let editor_h = 108.0 + track_rows;
     let extra_edit_h = (editor_h - quick_trim_h) * editor_t;
@@ -13180,7 +13764,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             Pos2::new(left_rect.right(), overlay_rect.top()),
             overlay_rect.right_bottom(),
         );
-        let track_rows = (audio_tracks.len().min(3) as f32) * 26.0;
+        let track_rows = (audio_tracks.len().min(4) as f32) * 26.0;
         let tl_extra = (136.0 + track_rows) * editor_t;
         let avail_w = (left_rect.width() - 140.0).max(320.0);
         let avail_h = (left_rect.height() - 102.0 - tl_extra).max(200.0);
@@ -13569,6 +14153,45 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 &state.edit_cut_ranges,
                                 &state.edit_split_points,
                             );
+                            let mut wrapped_right: Option<(bool, String)> = None;
+                            let paint_right = |ui: &mut Ui,
+                                               state: &mut RewindUiState,
+                                               has_any: bool,
+                                               span_text: &str,
+                                               edit_changed: &mut bool| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(span_text)
+                                            .font(FontId::monospace(11.0))
+                                            .color(text_muted()),
+                                    );
+                                    if has_any
+                                        && modal_action_pill_sized(
+                                            ui,
+                                            UiIcon::Close,
+                                            "Reset",
+                                            text_muted(),
+                                            Color32::from_rgb(28, 28, 32),
+                                            Color32::from_rgb(46, 46, 52),
+                                            text_muted(),
+                                            true,
+                                            None,
+                                            None,
+                                        )
+                                    {
+                                        state.edit_split_points.clear();
+                                        state.edit_cut_ranges.clear();
+                                        state.edit_audio_split_points.clear();
+                                        state.edit_audio_mute_ranges.clear();
+                                        state.edit_muted_tracks.clear();
+                                        state.edit_track_volumes.clear();
+                                        state.edit_solo_track = None;
+                                        state.edit_selected_vid_seg = None;
+                                        state.edit_selected_aud_seg = None;
+                                        *edit_changed = true;
+                                    }
+                                });
+                            };
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let ph = state.player_pos_secs.clamp(0.0, dur);
@@ -13691,44 +14314,33 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                     || !state.edit_muted_tracks.is_empty()
                                     || !state.edit_track_volumes.is_empty()
                                     || state.edit_solo_track.is_some();
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let span_s = (state.trim_end_secs - state.trim_start_secs).max(0.1);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} - {}  ({span_s:.1}s)",
-                                            format_m_ss(state.trim_start_secs),
-                                            format_m_ss(state.trim_end_secs)
-                                        ))
-                                        .font(FontId::monospace(11.0))
-                                        .color(text_muted()),
-                                    );
-                                    if has_any
-                                        && modal_action_pill_sized(
-                                            ui,
-                                            UiIcon::Close,
-                                            "Reset",
-                                            text_muted(),
-                                            Color32::from_rgb(28, 28, 32),
-                                            Color32::from_rgb(46, 46, 52),
-                                            text_muted(),
-                                            true,
-                                            None,
-                                            None,
-                                        )
-                                    {
-                                        state.edit_split_points.clear();
-                                        state.edit_cut_ranges.clear();
-                                        state.edit_audio_split_points.clear();
-                                        state.edit_audio_mute_ranges.clear();
-                                        state.edit_muted_tracks.clear();
-                                        state.edit_track_volumes.clear();
-                                        state.edit_solo_track = None;
-                                        state.edit_selected_vid_seg = None;
-                                        state.edit_selected_aud_seg = None;
-                                        edit_changed = true;
-                                    }
-                                });
+                                let span_s = (state.trim_end_secs - state.trim_start_secs).max(0.1);
+                                let span_text = format!(
+                                    "{} - {}  ({span_s:.1}s)",
+                                    format_m_ss(state.trim_start_secs),
+                                    format_m_ss(state.trim_end_secs)
+                                );
+                                let span_w = ui
+                                    .painter()
+                                    .layout_no_wrap(
+                                        span_text.clone(),
+                                        FontId::monospace(11.0),
+                                        text_muted(),
+                                    )
+                                    .size()
+                                    .x;
+                                let right_need = span_w + if has_any { 86.0 } else { 12.0 };
+                                if ui.available_width() >= right_need {
+                                    paint_right(ui, state, has_any, &span_text, &mut edit_changed);
+                                } else {
+                                    wrapped_right = Some((has_any, span_text));
+                                }
                             });
+                            if let Some((has_any, span_text)) = wrapped_right {
+                                ui.horizontal(|ui| {
+                                    paint_right(ui, state, has_any, &span_text, &mut edit_changed);
+                                });
+                            }
 
                             let track_lbl_w = 86.0_f32;
                             let track_gap = 6.0_f32;
@@ -13995,107 +14607,113 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                                 v1::paint_marker_glyph(ui.painter(), center, kind, hovered);
                             }
 
-                            for tr in audio_tracks.iter().take(3) {
-                                let aud_splits: Vec<f32> = state
-                                    .edit_audio_split_points
-                                    .iter()
-                                    .filter(|&&(ti, _)| ti == tr.track_idx)
-                                    .map(|&(_, t)| t)
-                                    .collect();
-                                let mut all_splits = state.edit_split_points.clone();
-                                all_splits.extend(aud_splits);
-                                let aud_segs = compute_timeline_segments(
-                                    state.trim_start_secs,
-                                    state.trim_end_secs,
-                                    &state.edit_cut_ranges,
-                                    &all_splits,
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let is_muted = state.edit_muted_tracks.contains(&tr.track_idx);
-                                    let (lbl_r, lbl_resp) = ui.allocate_exact_size(Vec2::new(86.0, 20.0), Sense::click());
-                                    ui.painter().rect_filled(
-                                        lbl_r,
-                                        Rounding::same(5.0),
-                                        if is_muted { Color32::from_rgb(24, 24, 28) } else { Color32::from_rgb(30, 30, 35) },
-                                    );
-                                    let mic_r = Rect::from_center_size(Pos2::new(lbl_r.left() + 11.0, lbl_r.center().y), Vec2::splat(11.0));
-                                    paint_icon(ui.painter(), mic_r, UiIcon::Speaker, if is_muted { text_dim() } else { text_primary() });
-                                    ui.painter().text(
-                                        Pos2::new(mic_r.right() + 5.0, lbl_r.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        truncate_text(&tr.label, 9),
-                                        FontId::proportional(10.5),
-                                        if is_muted { text_dim() } else { text_primary() },
-                                    );
-                                    if lbl_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                        if is_muted {
-                                            state.edit_muted_tracks.retain(|&i| i != tr.track_idx);
-                                        } else {
-                                            state.edit_muted_tracks.push(tr.track_idx);
-                                        }
-                                        edit_changed = true;
-                                    }
-                                    let (wf_r, _) = ui.allocate_exact_size(Vec2::new(track_w, 20.0), Sense::hover());
-                                    ui.painter().rect_filled(wf_r, Rounding::same(5.0), Color32::from_rgb(20, 20, 24));
-                                    let gap = if aud_segs.len() > 1 { 4.0_f32 } else { 0.0 };
-                                    for (aseg_idx, &(ss, se)) in aud_segs.iter().enumerate() {
-                                        let x0 = inner_left + ((ss / dur).clamp(0.0, 1.0)) * inner_w + if aseg_idx > 0 { gap * 0.5 } else { 0.0 };
-                                        let x1 = inner_left + ((se / dur).clamp(0.0, 1.0)) * inner_w - if aseg_idx + 1 < aud_segs.len() { gap * 0.5 } else { 0.0 };
-                                        if x1 <= x0 + 2.0 {
-                                            continue;
-                                        }
-                                        let seg_r = Rect::from_min_max(Pos2::new(x0, wf_r.top() + 1.0), Pos2::new(x1, wf_r.bottom() - 1.0));
-                                        let seg_muted = is_muted || state.edit_audio_mute_ranges.iter().any(|&(ti, ms, me)| {
-                                            ti == tr.track_idx && ss >= ms - 0.05 && se <= me + 0.05
-                                        });
-                                        let is_sel = state
-                                            .edit_selected_aud_seg
-                                            .map(|(ti, a, b)| ti == tr.track_idx && (a - ss).abs() < 0.05 && (b - se).abs() < 0.05)
-                                            .unwrap_or(false);
-                                        ui.painter().rect_filled(
-                                            seg_r,
-                                            Rounding::same(4.0),
-                                            if seg_muted { Color32::from_rgb(22, 22, 25) } else { Color32::from_rgb(28, 28, 33) },
+                            egui::ScrollArea::vertical()
+                                .id_salt("medal_sound_layers")
+                                .max_height(track_rows + 4.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for tr in &audio_tracks {
+                                        let aud_splits: Vec<f32> = state
+                                            .edit_audio_split_points
+                                            .iter()
+                                            .filter(|&&(ti, _)| ti == tr.track_idx)
+                                            .map(|&(_, t)| t)
+                                            .collect();
+                                        let mut all_splits = state.edit_split_points.clone();
+                                        all_splits.extend(aud_splits);
+                                        let aud_segs = compute_timeline_segments(
+                                            state.trim_start_secs,
+                                            state.trim_end_secs,
+                                            &state.edit_cut_ranges,
+                                            &all_splits,
                                         );
-                                        let seg_w = seg_r.width();
-                                        let nb = ((seg_w / 4.5).floor() as usize).clamp(4, 120);
-                                        for bi in 0..nb {
-                                            let bx = seg_r.left() + 3.0 + ((bi as f32 + 0.5) / nb as f32) * (seg_w - 6.0).max(1.0);
-                                            let bt = ss + ((bi as f32 + 0.5) / nb as f32) * (se - ss);
-                                            let pi = (((bt / dur).clamp(0.0, 0.999)) * tr.peaks.len() as f32) as usize;
-                                            let amp = tr.peaks.get(pi).copied().unwrap_or(0.12);
-                                            let hh = (amp * 7.5).max(1.5);
-                                            let col = if seg_muted {
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
-                                            } else {
-                                                Color32::from_rgba_unmultiplied(163, 230, 53, 175)
-                                            };
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let is_muted = state.edit_muted_tracks.contains(&tr.track_idx);
+                                            let (lbl_r, lbl_resp) = ui.allocate_exact_size(Vec2::new(86.0, 20.0), Sense::click());
+                                            ui.painter().rect_filled(
+                                                lbl_r,
+                                                Rounding::same(5.0),
+                                                if is_muted { Color32::from_rgb(24, 24, 28) } else { Color32::from_rgb(30, 30, 35) },
+                                            );
+                                            let mic_r = Rect::from_center_size(Pos2::new(lbl_r.left() + 11.0, lbl_r.center().y), Vec2::splat(11.0));
+                                            paint_icon(ui.painter(), mic_r, UiIcon::Speaker, if is_muted { text_dim() } else { text_primary() });
+                                            ui.painter().text(
+                                                Pos2::new(mic_r.right() + 5.0, lbl_r.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                fit_text_width(ui.painter(), &tr.label, FontId::proportional(10.5), 60.0),
+                                                FontId::proportional(10.5),
+                                                if is_muted { text_dim() } else { text_primary() },
+                                            );
+                                            if lbl_resp.on_hover_text(&tr.label).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                if is_muted {
+                                                    state.edit_muted_tracks.retain(|&i| i != tr.track_idx);
+                                                } else {
+                                                    state.edit_muted_tracks.push(tr.track_idx);
+                                                }
+                                                edit_changed = true;
+                                            }
+                                            let (wf_r, _) = ui.allocate_exact_size(Vec2::new(track_w, 20.0), Sense::hover());
+                                            ui.painter().rect_filled(wf_r, Rounding::same(5.0), Color32::from_rgb(20, 20, 24));
+                                            let gap = if aud_segs.len() > 1 { 4.0_f32 } else { 0.0 };
+                                            for (aseg_idx, &(ss, se)) in aud_segs.iter().enumerate() {
+                                                let x0 = inner_left + ((ss / dur).clamp(0.0, 1.0)) * inner_w + if aseg_idx > 0 { gap * 0.5 } else { 0.0 };
+                                                let x1 = inner_left + ((se / dur).clamp(0.0, 1.0)) * inner_w - if aseg_idx + 1 < aud_segs.len() { gap * 0.5 } else { 0.0 };
+                                                if x1 <= x0 + 2.0 {
+                                                    continue;
+                                                }
+                                                let seg_r = Rect::from_min_max(Pos2::new(x0, wf_r.top() + 1.0), Pos2::new(x1, wf_r.bottom() - 1.0));
+                                                let seg_muted = is_muted || state.edit_audio_mute_ranges.iter().any(|&(ti, ms, me)| {
+                                                    ti == tr.track_idx && ss >= ms - 0.05 && se <= me + 0.05
+                                                });
+                                                let is_sel = state
+                                                    .edit_selected_aud_seg
+                                                    .map(|(ti, a, b)| ti == tr.track_idx && (a - ss).abs() < 0.05 && (b - se).abs() < 0.05)
+                                                    .unwrap_or(false);
+                                                ui.painter().rect_filled(
+                                                    seg_r,
+                                                    Rounding::same(4.0),
+                                                    if seg_muted { Color32::from_rgb(22, 22, 25) } else { Color32::from_rgb(28, 28, 33) },
+                                                );
+                                                let seg_w = seg_r.width();
+                                                let nb = ((seg_w / 4.5).floor() as usize).clamp(4, 120);
+                                                for bi in 0..nb {
+                                                    let bx = seg_r.left() + 3.0 + ((bi as f32 + 0.5) / nb as f32) * (seg_w - 6.0).max(1.0);
+                                                    let bt = ss + ((bi as f32 + 0.5) / nb as f32) * (se - ss);
+                                                    let pi = (((bt / dur).clamp(0.0, 0.999)) * tr.peaks.len() as f32) as usize;
+                                                    let amp = tr.peaks.get(pi).copied().unwrap_or(0.12);
+                                                    let hh = (amp * 7.5).max(1.5);
+                                                    let col = if seg_muted {
+                                                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(163, 230, 53, 175)
+                                                    };
+                                                    ui.painter().line_segment(
+                                                        [Pos2::new(bx, seg_r.center().y - hh), Pos2::new(bx, seg_r.center().y + hh)],
+                                                        Stroke::new(1.6_f32, col),
+                                                    );
+                                                }
+                                                if is_sel {
+                                                    ui.painter().rect_stroke(
+                                                        seg_r,
+                                                        Rounding::same(4.0),
+                                                        Stroke::new(1.5_f32, Color32::from_rgb(163, 230, 53)),
+                                                    );
+                                                }
+                                                let resp = ui.interact(seg_r, Id::new(("medal_aud_seg", tr.track_idx, (ss * 100.0) as i32)), Sense::click());
+                                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                    state.edit_selected_aud_seg = if is_sel { None } else { Some((tr.track_idx, ss, se)) };
+                                                    state.edit_selected_vid_seg = None;
+                                                }
+                                            }
+                                            let ap_x = inner_left + ((smooth_pos / dur).clamp(0.0, 1.0)) * inner_w;
                                             ui.painter().line_segment(
-                                                [Pos2::new(bx, seg_r.center().y - hh), Pos2::new(bx, seg_r.center().y + hh)],
-                                                Stroke::new(1.6_f32, col),
+                                                [Pos2::new(ap_x, wf_r.top()), Pos2::new(ap_x, wf_r.bottom())],
+                                                Stroke::new(1.4_f32, Color32::from_rgb(163, 230, 53)),
                                             );
-                                        }
-                                        if is_sel {
-                                            ui.painter().rect_stroke(
-                                                seg_r,
-                                                Rounding::same(4.0),
-                                                Stroke::new(1.5_f32, Color32::from_rgb(163, 230, 53)),
-                                            );
-                                        }
-                                        let resp = ui.interact(seg_r, Id::new(("medal_aud_seg", tr.track_idx, (ss * 100.0) as i32)), Sense::click());
-                                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                            state.edit_selected_aud_seg = if is_sel { None } else { Some((tr.track_idx, ss, se)) };
-                                            state.edit_selected_vid_seg = None;
-                                        }
+                                        });
                                     }
-                                    let ap_x = inner_left + ((smooth_pos / dur).clamp(0.0, 1.0)) * inner_w;
-                                    ui.painter().line_segment(
-                                        [Pos2::new(ap_x, wf_r.top()), Pos2::new(ap_x, wf_r.bottom())],
-                                        Stroke::new(1.4_f32, Color32::from_rgb(163, 230, 53)),
-                                    );
                                 });
-                            }
 
                             if edit_changed {
                                 if let Some(d) = &state.decoder {
@@ -15822,6 +16440,189 @@ fn render_undo_or_status_toast(
     v1::enter_layer(ctx, &shown.response);
 }
 
+fn request_problem_report(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
+    if state.daemon_connected {
+        state.dispatch_ipc(IpcRequest::GetProblemReport, now_secs);
+    } else {
+        let report = rewind::problem_report::collect(&state.snapshot);
+        state.copy_problem_report_text(ctx, &report, now_secs);
+    }
+}
+
+fn with_h264(state: &RewindUiState) -> rewind::config::AppConfig {
+    let mut cfg = state.snapshot.config.clone();
+    cfg.codec = VideoCodec::H264;
+    if cfg.fps == FrameRate::Fps120 && !cfg.h264_120fps_ok {
+        cfg.fps = FrameRate::Fps90;
+    }
+    v1::fit_frame_rate(&mut cfg, state.snapshot.hardware.encode_budget_pixels_per_sec);
+    cfg
+}
+
+fn render_steady_fps_banner(
+    ctx: &egui::Context,
+    state: &mut RewindUiState,
+    now_secs: f64,
+    modal_blocking: bool,
+) -> bool {
+    if modal_blocking {
+        return false;
+    }
+    let Some(advice) = state.snapshot.encoder_fps_advice.clone() else {
+        return false;
+    };
+    if state.dismissed_fps_advice.as_ref() == Some(&advice) {
+        return false;
+    }
+    let accent = ThemeAccent::from_config(&state.snapshot.config);
+    let bulk_bar_active = state.should_show_bulk_action_bar(modal_blocking);
+    let toast_active = state.status_banner.is_some()
+        || state.snapshot.pending_undo_clip_id.is_some()
+        || state.export_progress.is_some();
+    let y_offset = match (bulk_bar_active, toast_active) {
+        (true, true) => -128.0,
+        (true, false) | (false, true) => -76.0,
+        (false, false) => -22.0,
+    };
+    let msg = rewind::i18n::format_steady_fps_banner(
+        ui_lang(),
+        advice.configured_fps,
+        advice.drops_count,
+        advice.steady_fps,
+    );
+    let v1 = !is_medal_theme();
+    let h264 = with_h264(state);
+    let mut h264_label = tr_ui("Try H.264").to_owned();
+    if h264.fps != state.snapshot.config.fps {
+        h264_label = format!("{h264_label} ({} fps)", h264.fps.as_u32());
+    }
+    let max_w = (ctx.screen_rect().width() - 40.0).clamp(320.0, 680.0);
+    let mut picked: Option<&'static str> = None;
+
+    egui::Area::new(Id::new("steady_fps_advice_banner"))
+        .order(Order::Foreground)
+        .constrain(true)
+        .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, y_offset))
+        .show(ctx, |ui| {
+            ui.set_max_width(max_w);
+            let frame = if v1 {
+                v1::popup_frame(false, 1.0).inner_margin(Margin::symmetric(16.0, 12.0))
+            } else {
+                egui::Frame::none()
+                    .fill(popover_bg())
+                    .stroke(Stroke::new(1.0_f32, border_bright()))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(14.0, 10.0))
+            };
+            frame.show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(msg)
+                            .size(if v1 { 13.0 } else { 12.0 })
+                            .color(text_primary()),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        let action_btn = |ui: &mut Ui, id: &str, text: &str, primary: bool| {
+                            let font = FontId::proportional(12.0);
+                            let tw = ui
+                                .painter()
+                                .layout_no_wrap(text.to_owned(), font.clone(), text_primary())
+                                .size()
+                                .x;
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new((tw + 22.0).max(74.0), 28.0),
+                                Sense::hover(),
+                            );
+                            let resp = ui.interact(rect, Id::new(id), Sense::click());
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text)
+                            });
+                            let (fill, fg, stroke) = if primary {
+                                let base = accent.color();
+                                (
+                                    if resp.hovered() {
+                                        lerp_color(base, Color32::WHITE, 0.1)
+                                    } else {
+                                        base
+                                    },
+                                    contrasting_fg(base),
+                                    Stroke::new(1.0_f32, base),
+                                )
+                            } else {
+                                let base = if v1 { v1::surface_2() } else { pill_bg() };
+                                let hov = if v1 { v1::surface_3() } else { card_hover() };
+                                (
+                                    if resp.hovered() { hov } else { base },
+                                    text_primary(),
+                                    Stroke::new(1.0_f32, if v1 { v1::hairline() } else { border_col() }),
+                                )
+                            };
+                            ui.painter().rect_filled(rect, Rounding::same(7.0), fill);
+                            ui.painter().rect_stroke(rect, Rounding::same(7.0), stroke);
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                text,
+                                font,
+                                fg,
+                            );
+                            resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                        };
+                        if advice.configured_fps > 60
+                            && action_btn(ui, "steady_fps_60", tr_ui("Switch to 60 fps"), true)
+                        {
+                            picked = Some("60");
+                        }
+                        if advice.configured_fps == 120
+                            && action_btn(ui, "steady_fps_90", tr_ui("Try 90 fps"), false)
+                        {
+                            picked = Some("90");
+                        }
+                        if advice.can_try_h264
+                            && action_btn(ui, "steady_fps_h264", &h264_label, false)
+                        {
+                            picked = Some("h264");
+                        }
+                        if action_btn(ui, "steady_fps_dismiss", tr_ui("Dismiss"), false) {
+                            picked = Some("dismiss");
+                        }
+                    });
+                });
+            });
+        });
+
+    match picked {
+        Some("60") => {
+            state.snapshot.config.fps = FrameRate::Fps60;
+            state.snapshot.encoder_fps_advice = None;
+            state.dismissed_fps_advice = None;
+            state.push_config_update(now_secs);
+            state.status_banner = Some(("Switched recording to 60 fps".to_owned(), now_secs));
+        }
+        Some("90") => {
+            state.snapshot.config.fps = FrameRate::Fps90;
+            state.snapshot.encoder_fps_advice = None;
+            state.dismissed_fps_advice = None;
+            state.push_config_update(now_secs);
+            state.status_banner = Some(("Switched recording to 90 fps".to_owned(), now_secs));
+        }
+        Some("h264") => {
+            state.snapshot.config = h264;
+            state.snapshot.encoder_fps_advice = None;
+            state.dismissed_fps_advice = None;
+            state.push_config_update(now_secs);
+            state.status_banner = Some(("Switched codec to H.264".to_owned(), now_secs));
+        }
+        Some("dismiss") => {
+            state.dismissed_fps_advice = Some(advice);
+        }
+        _ => {}
+    }
+    true
+}
+
 fn render_encoder_capacity_alert(ctx: &egui::Context, state: &mut RewindUiState) {
     const ALERT_SECS: f32 = 6.5;
     let alert_id = Id::new("encoder_capacity_alert");
@@ -16899,16 +17700,21 @@ fn render_top_bar_auto_clip_pill(
     medal: bool,
 ) {
     let auto_on = state.snapshot.config.auto_clip.enabled;
-    let replay_on = state.snapshot.replay_on;
+    let watching = state
+        .snapshot
+        .config
+        .auto_clip
+        .watching(state.snapshot.replay_on, state.snapshot.recording_active);
     let status_text = state.snapshot.auto_clip_status.as_deref();
     let is_triggered = status_text.is_some_and(|s| s.starts_with("Triggered"));
     let is_waiting = status_text.is_some_and(|s| s.starts_with("Waiting"));
-    let is_paused = auto_on && !replay_on;
+    let is_marking = watching && status_text.is_some_and(|s| s.starts_with("Marking kills"));
+    let is_paused = auto_on && !watching;
     let tip = if let Some(st) = status_text {
         format!(
             "{}: {} ({})",
             tr_ui("Auto Clip"),
-            tr_ui(st),
+            rewind::i18n::translate_auto_clip_status(ui_lang(), st),
             tr_ui("click to toggle")
         )
     } else if is_paused {
@@ -16919,7 +17725,7 @@ fn render_top_bar_auto_clip_pill(
 
     let active_t = ui
         .ctx()
-        .animate_bool_with_time(Id::new("top_bar_autoclip_on_t"), auto_on && replay_on, 0.14);
+        .animate_bool_with_time(Id::new("top_bar_autoclip_on_t"), watching, 0.14);
     let trigger_t = ui
         .ctx()
         .animate_bool_with_time(Id::new("top_bar_autoclip_trig_t"), is_triggered, 0.16);
@@ -16930,6 +17736,8 @@ fn render_top_bar_auto_clip_pill(
             "OFF"
         } else if is_paused {
             "PAUSED"
+        } else if is_marking {
+            tr_ui("MARKS")
         } else if is_triggered {
             "CLIPPED"
         } else if is_waiting {
@@ -17000,6 +17808,8 @@ fn render_top_bar_auto_clip_pill(
         tr_ui("Auto")
     } else if is_paused {
         tr_ui("Auto Paused")
+    } else if is_marking {
+        tr_ui("MARKS")
     } else if is_triggered {
         tr_ui("Clipped!")
     } else if is_waiting {
@@ -21689,7 +22499,7 @@ mod medal_ui_tests {
 
     #[test]
     fn medal_lost_no_setting() {
-        const SETTINGS: [(&str, &str); 85] = [
+        const SETTINGS: [(&str, &str); 86] = [
             ("Video", "Color Preview"),
             ("Video", "Brightness"),
             ("Video", "Contrast"),
@@ -21708,6 +22518,7 @@ mod medal_ui_tests {
             ("Audio", "Separate Audio Tracks"),
             ("Audio", "Voice / Comms Track"),
             ("Audio", "Music / Media Track"),
+            ("Audio", "Custom Audio Tracks"),
             ("Audio", "Custom Keybind Sounds"),
             ("Audio", "Record Start"),
             ("Audio", "Record Stop"),
@@ -22754,5 +23565,553 @@ mod medal_ui_tests {
             .map(|v| v.repaint_delay)
             .unwrap_or(std::time::Duration::MAX);
         assert!(delay >= std::time::Duration::from_secs(60), "fallback kept spinning: {delay:?}");
+    }
+
+    fn app_test_run(
+        ctx: &egui::Context,
+        state: &mut RewindUiState,
+        t: &mut f64,
+        size: Vec2,
+        frames: usize,
+        mut events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut out = egui::FullOutput::default();
+        for _ in 0..frames {
+            *t += 0.05;
+            let now = *t;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(now),
+                predicted_dt: 0.05,
+                events: std::mem::take(&mut events),
+                focused: true,
+                ..Default::default()
+            };
+            out = ctx.run(input, |ctx| render_app(ctx, state));
+        }
+        UI_THEME.with(|x| x.set(UiTheme::Rewind));
+        set_ui_lang(rewind::config::AppLanguage::English);
+        out
+    }
+
+    #[test]
+    fn steady_fps_banner_actions_work_across_themes_and_cap_h264_safely() {
+        let size = Vec2::new(1280.0, 800.0);
+        let advice = || rewind::ipc::EncoderFpsAdvice {
+            configured_fps: 120,
+            steady_fps: 60,
+            drops_count: 3,
+            codec: VideoCodec::Hevc,
+            can_try_h264: true,
+        };
+        let click_id = |ctx: &egui::Context, state: &mut RewindUiState, t: &mut f64, id: &str| {
+            let pos = ctx.read_response(Id::new(id)).expect(id).rect.center();
+            let _ = app_test_run(
+                ctx,
+                state,
+                t,
+                size,
+                1,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+            let _ = app_test_run(
+                ctx,
+                state,
+                t,
+                size,
+                1,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }],
+            );
+        };
+
+        for theme in UiTheme::ALL {
+            for (btn, expect_fps, expect_codec, budget) in [
+                ("steady_fps_60", FrameRate::Fps60, VideoCodec::Hevc, 0_u64),
+                ("steady_fps_90", FrameRate::Fps90, VideoCodec::Hevc, 0_u64),
+                ("steady_fps_h264", FrameRate::Fps90, VideoCodec::H264, 0_u64),
+                ("steady_fps_h264", FrameRate::Fps60, VideoCodec::H264, 130_000_000_u64),
+            ] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _req_rx, _res_tx) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = theme;
+                state.snapshot.config.onboarding_completed = true;
+                state.snapshot.config.fps = FrameRate::Fps120;
+                state.snapshot.config.codec = VideoCodec::Hevc;
+                state.snapshot.config.h264_120fps_ok = false;
+                state.snapshot.hardware.encode_budget_pixels_per_sec = budget;
+                state.snapshot.encoder_fps_advice = Some(advice());
+                let mut t = 1.0;
+                let _ = app_test_run(&ctx, &mut state, &mut t, size, 3, vec![]);
+                click_id(&ctx, &mut state, &mut t, btn);
+                assert_eq!(state.snapshot.config.fps, expect_fps, "{theme:?} {btn}");
+                assert_eq!(state.snapshot.config.codec, expect_codec, "{theme:?} {btn}");
+                assert!(state.snapshot.encoder_fps_advice.is_none(), "{theme:?} {btn}");
+            }
+
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _req_rx, _res_tx) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.encoder_fps_advice = Some(advice());
+            let mut t = 1.0;
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 3, vec![]);
+            click_id(&ctx, &mut state, &mut t, "steady_fps_dismiss");
+            assert_eq!(state.dismissed_fps_advice, Some(advice()), "{theme:?} dismiss");
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 2, vec![]);
+            assert!(!render_steady_fps_banner(&ctx, &mut state, t, false));
+        }
+    }
+
+    #[test]
+    fn problem_report_formats_renderer_and_copies_redacted_text_offline_and_dispatches_online() {
+        let formatted = RewindUiState::format_problem_report(
+            "Rewind 2.0.3\nWindow: Rewind, English, size 100 %\n\nWarnings:\n[1][WARN] test\n",
+            "Dx12",
+        );
+        assert!(formatted.contains("Window: Rewind, English, size 100 %\nRenderer: Dx12\n"));
+        assert_eq!(
+            RewindUiState::format_problem_report("Rewind 2.0.3", "OpenGL"),
+            "Rewind 2.0.3\nRenderer: OpenGL\n"
+        );
+
+        let ctx = egui::Context::default();
+        let (mut state, req_rx, res_tx) = RewindUiState::for_tests_with_ipc();
+        state.daemon_connected = false;
+        state.ui_renderer = "Dx12";
+        state.snapshot.daemon_version = "2.0.3".to_owned();
+        state.snapshot.config.steamgriddb_api_key = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d".to_owned();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            request_problem_report(ctx, &mut state, 5.0);
+        });
+        let copied = out.platform_output.copied_text;
+        assert!(copied.contains("Renderer: Dx12"), "{copied}");
+        assert!(!copied.contains("1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d"), "{copied}");
+        assert_eq!(
+            state.status_banner.as_ref().map(|(m, _)| m.as_str()),
+            Some("Problem report copied to clipboard")
+        );
+
+        state.daemon_connected = true;
+        state.status_banner = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            request_problem_report(ctx, &mut state, 6.0);
+        });
+        assert!(matches!(req_rx.try_recv(), Ok(IpcRequest::GetProblemReport)));
+        res_tx
+            .send(Ok(rewind::ipc::IpcResponse::ok_problem_report(
+                "Rewind 2.0.3\nWindow: Medal, English, size 100 %\n".to_owned(),
+            )))
+            .unwrap();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            state.poll_background_ipc(ctx, 6.1);
+        });
+        assert!(
+            out.platform_output
+                .copied_text
+                .contains("Window: Medal, English, size 100 %\nRenderer: Dx12\n"),
+            "{}",
+            out.platform_output.copied_text
+        );
+        assert_eq!(
+            state.status_banner.as_ref().map(|(m, _)| m.as_str()),
+            Some("Problem report copied to clipboard")
+        );
+    }
+
+    #[test]
+    fn wave2_settings_pages_render_cleanly_in_all_themes_including_90fps_and_mark_only() {
+        let size = Vec2::new(1280.0, 800.0);
+        for theme in UiTheme::ALL {
+            for (cat, mark_only) in [
+                (SettingsCategory::Capture, false),
+                (SettingsCategory::Clipping, false),
+                (SettingsCategory::AutoClipping, true),
+                (SettingsCategory::Info, false),
+            ] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _req_rx, _res_tx) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = theme;
+                state.snapshot.config.onboarding_completed = true;
+                state.snapshot.config.fps = FrameRate::Fps90;
+                state.snapshot.config.allow_overlapping_clips = true;
+                state.snapshot.config.auto_clip.enabled = true;
+                state.snapshot.config.auto_clip.mark_only = mark_only;
+                state.snapshot.recording_active = mark_only;
+                state.snapshot.replay_on = !mark_only;
+                state.snapshot.auto_clip_status = mark_only
+                    .then(|| "Marking kills (Valorant)".to_owned());
+                state.active_tab = NavTab::Settings;
+                state.settings_category = cat;
+                let mut t = 1.0;
+                let _ = app_test_run(&ctx, &mut state, &mut t, size, 3, vec![]);
+            }
+        }
+    }
+
+    fn shown_texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        fn walk(shape: &Shape, into: &mut Vec<(String, Rect)>) {
+            match shape {
+                Shape::Vec(all) => all.iter().for_each(|s| walk(s, into)),
+                Shape::Text(t) => into.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut all));
+        all
+    }
+
+    fn mark_only_state(theme: UiTheme, status: &str) -> RewindUiState {
+        let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+        state.snapshot.config.ui_theme = theme;
+        state.snapshot.config.onboarding_completed = true;
+        state.snapshot.config.auto_clip.enabled = true;
+        state.snapshot.config.auto_clip.mark_only = true;
+        state.snapshot.config.auto_clip.audio_spike_enabled = true;
+        state.snapshot.replay_on = true;
+        state.snapshot.auto_clip_status = Some(status.to_owned());
+        state
+    }
+
+    #[test]
+    fn the_marks_badge_only_shows_while_kills_are_marked() {
+        for (status, marks) in [
+            ("Marking kills (Valorant)", true),
+            ("Waiting for game", false),
+            ("No kill marks for Minecraft", false),
+            ("Paused for Counter-Strike 2", false),
+        ] {
+            for (theme, open_at) in [(UiTheme::Rewind, Some(Pos2::new(175.0, 32.0))), (UiTheme::Medal, None)] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let mut state = mark_only_state(theme, status);
+                let (mut t, size) = (1.0, Vec2::new(1280.0, 800.0));
+                app_test_run(&ctx, &mut state, &mut t, size, 5, vec![]);
+                if let Some(pos) = open_at {
+                    for pressed in [true, false] {
+                        let press = egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        };
+                        app_test_run(&ctx, &mut state, &mut t, size, 1, vec![egui::Event::PointerMoved(pos), press]);
+                    }
+                }
+                let out = app_test_run(&ctx, &mut state, &mut t, size, 10, vec![]);
+                let seen = shown_texts(&out).iter().any(|(text, _)| text == "MARKS");
+                assert_eq!(seen, marks, "{theme:?} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_auto_clip_status_leaves_the_settings_rows_in_shape() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let status = "Marking kills (League of Legends) - LoL Live Client API not reachable";
+            let mut state = mark_only_state(theme, status);
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::AutoClipping;
+            let mut t = 1.0;
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(960.0, 2400.0), 20, vec![]);
+            let all = shown_texts(&out);
+            let at = |start: &str| {
+                all.iter()
+                    .find(|(text, _)| text.starts_with(start))
+                    .unwrap_or_else(|| panic!("{theme:?}: {start}"))
+                    .1
+            };
+            assert!(at("Enable Auto Clip").height() < 26.0, "{theme:?}: the title wraps");
+            assert!(at("Marking kills (League").right() < 940.0, "{theme:?}: the status leaves the window");
+            let gap = at("Loud Moment Detection").top() - at("Add kill markers").bottom();
+            assert!(gap > 12.0, "{theme:?}: rows touch, {gap}");
+        }
+    }
+
+    #[test]
+    fn the_h264_button_names_the_frame_rate_it_sets() {
+        for (budget, label) in [(0_u64, "Try H.264 (90 fps)"), (130_000_000, "Try H.264 (60 fps)")] {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let mut state = mark_only_state(UiTheme::Rewind, "Waiting for game");
+            state.snapshot.config.fps = FrameRate::Fps120;
+            state.snapshot.config.codec = VideoCodec::Hevc;
+            state.snapshot.hardware.encode_budget_pixels_per_sec = budget;
+            state.snapshot.encoder_fps_advice = Some(rewind::ipc::EncoderFpsAdvice {
+                configured_fps: 120,
+                steady_fps: 60,
+                drops_count: 3,
+                codec: VideoCodec::Hevc,
+                can_try_h264: true,
+            });
+            let mut t = 1.0;
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(960.0, 600.0), 5, vec![]);
+            assert!(shown_texts(&out).iter().any(|(text, _)| text == label), "{label}");
+        }
+    }
+
+    #[test]
+    fn missing_hevc_decoder_warns_in_video_settings_and_switches_to_h264_in_all_themes() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.codec = VideoCodec::Hevc;
+            state.snapshot.config.fps = FrameRate::Fps120;
+            state.snapshot.hardware.supports_hevc = true;
+            state.snapshot.hardware.supports_h264 = true;
+            state.snapshot.hardware.has_hevc_decoder = false;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(960.0, 1400.0), 10, vec![]);
+            let texts = shown_texts(&out);
+            let warn = texts
+                .iter()
+                .find(|(text, _)| text.starts_with("HEVC Playback Extension Missing"))
+                .unwrap_or_else(|| panic!("{theme:?}: missing HEVC warning"));
+            assert!(warn.1.right() < 940.0, "{theme:?}: warning clips right");
+            let btn = texts
+                .iter()
+                .find(|(text, _)| text == "Switch to H.264 (90 fps)")
+                .unwrap_or_else(|| panic!("{theme:?}: missing Switch to H.264 (90 fps) button"))
+                .1
+                .center();
+            for pressed in [true, false] {
+                app_test_run(
+                    &ctx,
+                    &mut state,
+                    &mut t,
+                    Vec2::new(960.0, 1400.0),
+                    1,
+                    vec![
+                        egui::Event::PointerMoved(btn),
+                        egui::Event::PointerButton {
+                            pos: btn,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            assert_eq!(state.snapshot.config.codec, VideoCodec::H264, "{theme:?}");
+            assert_eq!(state.snapshot.config.fps, FrameRate::Fps90, "{theme:?}");
+            let out_after = app_test_run(&ctx, &mut state, &mut t, Vec2::new(960.0, 1400.0), 5, vec![]);
+            assert!(
+                !shown_texts(&out_after)
+                    .iter()
+                    .any(|(text, _)| text.starts_with("HEVC Playback Extension Missing")),
+                "{theme:?}: warning stayed after switch"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_audio_tracks_ui_adds_caps_warns_and_handles_conflicts() {
+        let mut cfg = AppConfig {
+            separate_audio_tracks: true,
+            voice_track_enabled: true,
+            voice_comms_app: "Discord.exe".to_owned(),
+            music_track_enabled: true,
+            music_app: "Spotify.exe".to_owned(),
+            custom_audio_tracks: vec![
+                CustomAudioTrack {
+                    name: "VoiceDup".to_owned(),
+                    app: "discord".to_owned(),
+                    enabled: true,
+                    volume: 100,
+                },
+                CustomAudioTrack {
+                    name: "MusicDup".to_owned(),
+                    app: "SPOTIFY.EXE".to_owned(),
+                    enabled: true,
+                    volume: 80,
+                },
+                CustomAudioTrack {
+                    name: "Browser".to_owned(),
+                    app: "chrome.exe".to_owned(),
+                    enabled: true,
+                    volume: 90,
+                },
+                CustomAudioTrack {
+                    name: "BrowserDup".to_owned(),
+                    app: "chrome.exe".to_owned(),
+                    enabled: true,
+                    volume: 50,
+                },
+            ],
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            v1::custom_track_conflict(&cfg, 0).as_deref(),
+            Some("Voice / Comms Track")
+        );
+        assert_eq!(
+            v1::custom_track_conflict(&cfg, 1).as_deref(),
+            Some("Music / Media Track")
+        );
+        assert_eq!(v1::custom_track_conflict(&cfg, 2), None);
+        assert_eq!(
+            v1::custom_track_conflict(&cfg, 3).as_deref(),
+            Some("Browser")
+        );
+        cfg.custom_audio_tracks[3].enabled = false;
+        assert_eq!(v1::custom_track_conflict(&cfg, 3), None);
+
+        let mut dirty = "Ab\0c\n\t".to_owned() + &"x".repeat(40);
+        v1::sanitize_custom_track_name(&mut dirty);
+        assert_eq!(dirty.chars().count(), 32);
+        assert!(!dirty.chars().any(char::is_control));
+
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.separate_audio_tracks = true;
+            state.snapshot.config.voice_track_enabled = true;
+            state.snapshot.config.voice_comms_app = "Discord.exe".to_owned();
+            state.snapshot.active_audio_apps = vec!["Discord.exe".to_owned(), "chrome.exe".to_owned()];
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Audio;
+            let mut t = 1.0;
+            for click_n in 0..5 {
+                let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(960.0, 2200.0), 12, vec![]);
+                let texts = shown_texts(&out);
+                let add_btn = texts
+                    .iter()
+                    .find(|(text, _)| text == "Add Track")
+                    .unwrap_or_else(|| panic!("{theme:?} click {click_n}: missing Add Track button"))
+                    .1
+                    .center();
+                for pressed in [true, false] {
+                    app_test_run(
+                        &ctx,
+                        &mut state,
+                        &mut t,
+                        Vec2::new(960.0, 2200.0),
+                        1,
+                        vec![
+                            egui::Event::PointerMoved(add_btn),
+                            egui::Event::PointerButton {
+                                pos: add_btn,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
+                }
+            }
+            assert_eq!(
+                state.snapshot.config.custom_audio_tracks.len(),
+                MAX_CUSTOM_AUDIO_TRACKS,
+                "{theme:?}: should cap at MAX_CUSTOM_AUDIO_TRACKS"
+            );
+
+            state.snapshot.config.custom_audio_tracks[0].app = "Discord.exe".to_owned();
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(960.0, 2200.0), 4, vec![]);
+            let texts = shown_texts(&out);
+            let warn = texts
+                .iter()
+                .find(|(text, _)| text.starts_with("Already used by another track"))
+                .unwrap_or_else(|| panic!("{theme:?}: missing duplicate app conflict hint"));
+            assert!(warn.1.right() < 950.0, "{theme:?}: conflict hint clips right at {:?}", warn.1);
+
+            let out_wide = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1280.0, 2200.0), 4, vec![]);
+            let wide_texts = shown_texts(&out_wide);
+            let music_title = wide_texts
+                .iter()
+                .find(|(text, _)| text == "Music / Media Track")
+                .unwrap_or_else(|| panic!("{theme:?}: missing Music / Media Track"))
+                .1;
+            let custom_title = wide_texts
+                .iter()
+                .find(|(text, _)| text == "Discord")
+                .unwrap_or_else(|| panic!("{theme:?}: missing custom track title"))
+                .1;
+            assert!(
+                (music_title.left() - custom_title.left()).abs() <= 2.0,
+                "{theme:?}: title left mismatch: music={music_title:?}, custom={custom_title:?}"
+            );
+            if theme != UiTheme::Medal {
+                let custom_none = wide_texts
+                    .iter()
+                    .find(|(text, r)| text == "None" && (r.center().y - custom_title.center().y).abs() < 40.0);
+                let custom_app = wide_texts
+                    .iter()
+                    .find(|(text, r)| text == "Discord.exe" && (r.center().y - custom_title.center().y).abs() < 40.0);
+                assert!(
+                    custom_app.is_some() || custom_none.is_some(),
+                    "{theme:?}: custom dropdown should sit inline on same row as title at 1280px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_check_mark_of_a_track_rename_keeps_the_track() {
+        for theme in UiTheme::ALL {
+            let medal = theme == UiTheme::Medal;
+            let id = |v1: &'static str, own: &'static str| Id::new((if medal { own } else { v1 }, 1_usize));
+            let field = id("v1_custom_track_name", "medal_custom_track_name");
+            let edit = id("v1_custom_track_edit", "medal_custom_track_edit");
+            let ok = id("v1_custom_track_ok", "medal_custom_track_ok");
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.separate_audio_tracks = true;
+            state.snapshot.config.custom_audio_tracks = vec![CustomAudioTrack::default(); 3];
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Audio;
+            let (mut t, size) = (1.0, Vec2::new(1280.0, 2000.0));
+            app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+            let mut click = |state: &mut RewindUiState, id: Id| {
+                let pos = ctx.read_response(id).unwrap().rect.center();
+                for pressed in [true, false] {
+                    let button = egui::PointerButton::Primary;
+                    let press = egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+                    app_test_run(&ctx, state, &mut t, size, 2, vec![egui::Event::PointerMoved(pos), press]);
+                }
+                let typed = vec![egui::Event::Text("Radio".to_owned())];
+                app_test_run(&ctx, state, &mut t, size, 2, typed);
+            };
+            click(&mut state, edit);
+            click(&mut state, ok);
+            let names: Vec<_> = state.snapshot.config.custom_audio_tracks.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, ["", "Radio", ""], "{theme:?}");
+
+            click(&mut state, edit);
+            state.settings_category = SettingsCategory::Info;
+            app_test_run(&ctx, &mut state, &mut 60.0, size, 12, vec![]);
+            state.settings_category = SettingsCategory::Audio;
+            ctx.memory_mut(|m| m.stop_text_input());
+            app_test_run(&ctx, &mut state, &mut 70.0, size, 12, vec![]);
+            assert!(ctx.read_response(field).is_none(), "{theme:?}: still renaming after a page change");
+        }
     }
 }

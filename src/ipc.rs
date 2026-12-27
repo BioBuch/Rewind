@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::capture::HardwareInfo;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, VideoCodec};
 use crate::library::{ClipMarker, ClipRecord, ExternalClipSource};
 use crate::win_ffi::to_wide_null;
 
@@ -43,6 +43,15 @@ pub const PIPE_NAME: &str = r"\\.\pipe\RewindCaptureDaemonPipe";
 pub struct DaemonEvent {
     pub message: String,
     pub unix_secs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderFpsAdvice {
+    pub configured_fps: u32,
+    pub steady_fps: u32,
+    pub drops_count: u32,
+    pub codec: VideoCodec,
+    pub can_try_h264: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +92,8 @@ pub struct DaemonSnapshot {
     pub auto_clip_status: Option<String>,
     #[serde(default)]
     pub auto_clip_diag: Option<String>,
+    #[serde(default)]
+    pub encoder_fps_advice: Option<EncoderFpsAdvice>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -129,6 +140,7 @@ pub enum IpcRequest {
     ImportExternalClips { folders: Vec<String>, move_files: bool },
     LaunchSnip,
     TestOverlayToast,
+    GetProblemReport,
     ShutdownDaemon,
 }
 
@@ -142,6 +154,8 @@ pub struct IpcResponse {
     pub restarting: bool,
     #[serde(default)]
     pub external_sources: Option<Vec<ExternalClipSource>>,
+    #[serde(default)]
+    pub problem_report: Option<String>,
 }
 
 impl IpcResponse {
@@ -153,6 +167,16 @@ impl IpcResponse {
             snapshot: Some(snapshot),
             restarting: false,
             external_sources: None,
+            problem_report: None,
+        }
+    }
+
+    pub fn ok_problem_report(report: String) -> Self {
+        Self {
+            ok: true,
+            problem_report: Some(report),
+            message: None,
+            ..Self::err("")
         }
     }
 
@@ -164,6 +188,7 @@ impl IpcResponse {
             snapshot: None,
             restarting: false,
             external_sources: None,
+            problem_report: None,
         }
     }
 }

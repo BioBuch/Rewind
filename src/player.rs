@@ -1730,7 +1730,7 @@ fn probe_audio_track_specs(path: &Path, cancel: &AtomicBool) -> Vec<(usize, u32,
         {
             let wide = to_wide_null(&path.to_string_lossy());
             if let Ok(reader) = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) {
-                for idx in 0..8_u32 {
+                for idx in 0..16_u32 {
                     if let Ok(mt) = reader.GetNativeMediaType(idx, 0) {
                         if mt.GetGUID(&MF_MT_MAJOR_TYPE).ok() == Some(MF_MEDIATYPE_AUDIO) {
                             audio_indices.push(idx);
@@ -3603,6 +3603,55 @@ mod tests {
             }
             assert!(on_the_way.is_sorted() && on_the_way.iter().all(|at| *at < to), "{on_the_way:?}");
             assert_eq!(on_the_way.len() > 2, playing, "playing={playing}: {on_the_way:?}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn a_trimmed_clip_opens_on_the_chosen_picture() {
+        let clip = std::env::var("REWIND_TEST_CLIP").expect("REWIND_TEST_CLIP: a video of 12 s or longer");
+        let dir = std::env::var("REWIND_TEST_OUT").expect("REWIND_TEST_OUT: a folder for the trimmed copies");
+        let picture = |path: &Path, at: f64| {
+            let dec = VideoDecoder::open(path, 12.0).expect("open clip");
+            dec.set_audio_gain(0.0);
+            dec.set_playing(false);
+            let id = dec.seek_to(at, SeekKind::Exact);
+            let from = Instant::now();
+            loop {
+                match dec.take_frame() {
+                    Some((VideoFrame::Nv12(f), pts, seek, Shown::Exact)) if seek == id => return (pts, f.data.to_vec()),
+                    _ => thread::sleep(Duration::from_millis(2)),
+                }
+                assert!(from.elapsed() < Duration::from_secs(5), "no picture at {at}");
+            }
+        };
+        for (n, (start, end, cuts)) in [
+            (5.31_f32, 9.0_f32, &[][..]),
+            (2.77, 11.0, &[(4.4_f32, 6.93_f32)][..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = Path::new(&dir).join(format!("trim{n}.mp4"));
+            let spec = crate::remuxer::ClipEditSpec {
+                start_secs: start,
+                end_secs: end,
+                cut_ranges: cuts,
+                speed: 1.0,
+                ..Default::default()
+            };
+            let (_, kept) = crate::remuxer::edit_mp4_lossless_parts(Path::new(&clip), &out, &spec).unwrap();
+            let mut at = 0.0;
+            for part in &kept {
+                let (want_at, want) = picture(Path::new(&clip), part.0 as f64 + 0.004);
+                let (got_at, got) = picture(&out, at + 0.004);
+                println!("{part:?}: source {want_at:.4} s, trimmed {got_at:.4} s, same={}", want == got);
+                assert!(want == got, "another picture at {at}");
+                at += (part.1 - part.0) as f64;
+            }
+            let mut mf = SyncMfReader::open(&out).unwrap();
+            let (_, _, _, first) = mf.read_video_frame_rgba(1280).unwrap().unwrap();
+            println!("Media Foundation reader: first picture at {first:.4} s");
         }
     }
 }

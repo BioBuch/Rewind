@@ -388,6 +388,14 @@ pub fn auto_clip_sources(ac_cfg: &AutoClipConfig, active_game: Option<&str>) -> 
     sources
 }
 
+pub fn kill_marks_possible(ac_cfg: &AutoClipConfig, game_name: &str) -> bool {
+    AutoClipConfig::match_game_id(game_name).is_some_and(|id| match id {
+        "cs2" | "dota2" => ac_cfg.cs2_gsi_enabled && ac_cfg.rule_for_game(id).enabled,
+        "lol" => ac_cfg.lol_live_enabled && ac_cfg.rule_for_game(id).enabled,
+        _ => ac_cfg.screen_kills_on(id),
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Cs2GsiState {
     pub initialized: bool,

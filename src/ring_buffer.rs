@@ -10,6 +10,7 @@ pub enum PacketTrack {
     VoiceAudio,
     MusicAudio,
     MicAudio,
+    CustomAudio(u8),
 }
 
 static SILENCE: [u8; 16 * 1024] = [0; 16 * 1024];

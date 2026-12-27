@@ -553,8 +553,10 @@ fn quality_rows(ui: &mut Ui, ctx: &egui::Context, state: &mut RewindUiState, id:
     }
     menu_note(ui, tr_ui("Frame rate"));
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
-    let w = (row.width() - 24.0 - 12.0) / 3.0;
-    for (i, (fps, enabled)) in settings::frame_rate_choices(state).into_iter().enumerate() {
+    let choices = settings::frame_rate_choices(state);
+    let n = choices.len().max(1) as f32;
+    let w = (row.width() - 24.0 - 6.0 * (n - 1.0)) / n;
+    for (i, (fps, enabled)) in choices.into_iter().enumerate() {
         let rect = Rect::from_min_size(
             Pos2::new(row.left() + 12.0 + i as f32 * (w + 6.0), row.top()),
             Vec2::new(w, 30.0),

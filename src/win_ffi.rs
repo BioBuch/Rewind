@@ -1040,6 +1040,23 @@ pub fn own_client_size() -> Option<(i32, i32)> {
     }
 }
 
+pub fn own_monitor_logical_height() -> Option<f32> {
+    unsafe {
+        let hwnd = find_own_main_hwnd()?;
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        let h_px = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as f32;
+        let scale = (query_monitor_dpi(mon) as f32 / 96.0).max(0.5);
+        (h_px > 0.0).then_some(h_px / scale)
+    }
+}
+
 pub fn display_refresh_hz() -> u32 {
     unsafe {
         use windows::Win32::Graphics::Gdi::{
@@ -1918,6 +1935,34 @@ pub fn work_area_near(corner: (i32, i32), size: (i32, i32)) -> Option<(f32, f32,
     found.then_some((work.left as f32, work.top as f32, work.right as f32, work.bottom as f32))
 }
 
+pub fn default_window_size(
+    screen: (f32, f32),
+    scale: f32,
+    app_size_pct: u32,
+    medal_theme: bool,
+) -> (f32, f32) {
+    let scale = scale.max(0.5);
+    let mon_w = screen.0 / scale;
+    let mon_h = screen.1 / scale;
+    let zoom_pct = if medal_theme {
+        100
+    } else if app_size_pct == 0 {
+        if mon_h >= 1600.0 {
+            150
+        } else if mon_h >= 1300.0 {
+            125
+        } else {
+            100
+        }
+    } else {
+        app_size_pct.clamp(100, 150)
+    };
+    let zoom = zoom_pct as f32 / 100.0;
+    let max_w = (mon_w - 64.0).max(960.0);
+    let max_h = (mon_h - 96.0).max(600.0);
+    ((1280.0 * zoom).min(max_w), (800.0 * zoom).min(max_h))
+}
+
 pub fn restored_window_size(
     saved: Option<(i32, i32)>,
     screen: (f32, f32),
@@ -2026,5 +2071,16 @@ mod tests {
             restored_window_corner((-1500, 100), (1200.0, 700.0), left_monitor, 1.0),
             Some([-1500.0, 100.0])
         );
+    }
+
+    #[test]
+    fn default_window_size_scales_with_auto_zoom_and_fits_monitor() {
+        assert_eq!(default_window_size((1920.0, 1080.0), 1.0, 0, false), (1280.0, 800.0));
+        assert_eq!(default_window_size((2560.0, 1440.0), 1.0, 0, false), (1600.0, 1000.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 1.0, 0, false), (1920.0, 1200.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 1.5, 0, false), (1600.0, 1000.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 2.0, 0, false), (1280.0, 800.0));
+        assert_eq!(default_window_size((3840.0, 2160.0), 1.0, 0, true), (1280.0, 800.0));
+        assert_eq!(default_window_size((1920.0, 1080.0), 1.0, 150, false), (1856.0, 984.0));
     }
 }

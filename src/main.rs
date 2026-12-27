@@ -57,9 +57,11 @@ impl RewindApp {
         let wgpu_render_state = cc.wgpu_render_state.clone();
         if let Some(rs) = &wgpu_render_state {
             wgpu_nv12::init(rs);
+            state.ui_renderer = "Dx12";
             state.player_zc_supported.store(false, Ordering::Release);
         } else {
             wgpu_nv12::reset_inactive();
+            state.ui_renderer = "OpenGL";
             let zc_ok = cc.gl.as_deref().is_some_and(gl_interop::probe_support);
             state.player_zc_supported.store(zc_ok, Ordering::Release);
         }
@@ -315,7 +317,14 @@ fn main() -> eframe::Result<()> {
         cfg.window_width.zip(cfg.window_height)
     };
     let saved = rewind::win_ffi::restored_window_size(saved_size, (screen_w, screen_h), scale);
-    let (win_w, win_h) = saved.unwrap_or((1280.0, 800.0));
+    let (win_w, win_h) = saved.unwrap_or_else(|| {
+        rewind::win_ffi::default_window_size(
+            (screen_w, screen_h),
+            scale,
+            cfg.app_size_pct,
+            cfg.ui_theme == rewind::config::UiTheme::Medal,
+        )
+    });
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Rewind")
         .with_inner_size([win_w, win_h])

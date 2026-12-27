@@ -1663,7 +1663,7 @@ mod tests {
             is_idr_keyframe: true,
             data: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84].into(),
         };
-        crate::remuxer::mux_packets_to_mp4(&valid_mp4, &[pkt], 1280, 720, 60, VideoCodec::H264, false)
+        crate::remuxer::mux_packets_to_mp4(&valid_mp4, &[pkt], 1280, 720, 60, VideoCodec::H264, false, &[])
             .expect("mux valid mp4");
 
         let (imp1, skip1) = import_external_clips(std::slice::from_ref(&src_dir), &clips_root, false).expect("import 1");

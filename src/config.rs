@@ -7,6 +7,58 @@ use std::path::{Path, PathBuf};
 static LAST_CONFIG_WARNING: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
 
+pub const MAX_CUSTOM_AUDIO_TRACKS: usize = 4;
+const MAX_TRACK_NAME_CHARS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CustomAudioTrack {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default = "default_custom_track_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_custom_track_volume")]
+    pub volume: u32,
+}
+
+impl Default for CustomAudioTrack {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            app: String::new(),
+            enabled: default_custom_track_enabled(),
+            volume: default_custom_track_volume(),
+        }
+    }
+}
+
+impl CustomAudioTrack {
+    pub fn target_app(&self) -> Option<&str> {
+        Some(self.app.trim()).filter(|app| !app.is_empty() && !app.eq_ignore_ascii_case("None"))
+    }
+
+    pub fn display_name(&self, slot: usize) -> String {
+        let app = Path::new(self.target_app().unwrap_or_default());
+        let is_exe = app.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let stem = if is_exe { app.file_stem() } else { app.file_name() };
+        [clean_track_name(&self.name), clean_track_name(&stem.unwrap_or_default().to_string_lossy())]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or_else(|| fallback_track_name(slot))
+    }
+}
+
+pub(crate) fn fallback_track_name(slot: usize) -> String {
+    format!("Custom Track {}", slot + 1)
+}
+
+pub(crate) fn clean_track_name(name: &str) -> String {
+    let visible: String = name.chars().filter(|c| !c.is_control()).collect();
+    let short: String = visible.trim().chars().take(MAX_TRACK_NAME_CHARS).collect();
+    short.trim_end().to_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BufferMode {
     SystemRam,
@@ -126,16 +178,18 @@ impl Resolution {
 pub enum FrameRate {
     Fps30,
     Fps60,
+    Fps90,
     Fps120,
 }
 
 impl FrameRate {
-    pub const ALL: [FrameRate; 3] = [FrameRate::Fps30, FrameRate::Fps60, FrameRate::Fps120];
+    pub const ALL: [FrameRate; 4] = [FrameRate::Fps30, FrameRate::Fps60, FrameRate::Fps90, FrameRate::Fps120];
 
     pub fn as_u32(self) -> u32 {
         match self {
             FrameRate::Fps30 => 30,
             FrameRate::Fps60 => 60,
+            FrameRate::Fps90 => 90,
             FrameRate::Fps120 => 120,
         }
     }
@@ -144,6 +198,7 @@ impl FrameRate {
         match self {
             FrameRate::Fps30 => "30 fps",
             FrameRate::Fps60 => "60 fps",
+            FrameRate::Fps90 => "90 fps",
             FrameRate::Fps120 => "120 fps",
         }
     }
@@ -152,6 +207,7 @@ impl FrameRate {
         match self {
             FrameRate::Fps30 => "30fps",
             FrameRate::Fps60 => "60fps",
+            FrameRate::Fps90 => "90fps",
             FrameRate::Fps120 => "120fps",
         }
     }
@@ -603,6 +659,8 @@ pub struct AppConfig {
     #[serde(default = "default_music_audio_volume")]
     pub music_audio_volume: u32,
     #[serde(default)]
+    pub custom_audio_tracks: Vec<CustomAudioTrack>,
+    #[serde(default)]
     pub voice_clip_enabled: bool,
     #[serde(default = "default_voice_clip_phrase")]
     pub voice_clip_phrase: String,
@@ -614,6 +672,8 @@ pub struct AppConfig {
     pub hotkey_toggle_recording: String,
     #[serde(default = "default_hotkey_toggle_replay")]
     pub hotkey_toggle_replay: String,
+    #[serde(default)]
+    pub allow_overlapping_clips: bool,
 
     pub clips_folder: String,
     pub max_storage_gb: u32,
@@ -1158,6 +1218,8 @@ impl AutoClipSensitivity {
 #[serde(default)]
 pub struct AutoClipConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub mark_only: bool,
     pub cs2_gsi_enabled: bool,
     pub lol_live_enabled: bool,
     pub audio_spike_enabled: bool,
@@ -1177,6 +1239,7 @@ impl Default for AutoClipConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mark_only: false,
             cs2_gsi_enabled: true,
             lol_live_enabled: true,
             audio_spike_enabled: false,
@@ -1255,6 +1318,10 @@ impl AutoClipConfig {
         rule
     }
 
+    pub fn watching(&self, replay_on: bool, recording: bool) -> bool {
+        self.enabled && (replay_on || (self.mark_only && recording))
+    }
+
     pub fn screen_kills_on(&self, game_id: &str) -> bool {
         let rule = self.rule_for_game(game_id);
         self.enabled
@@ -1331,6 +1398,7 @@ impl Default for AppConfig {
             music_app: default_music_app(),
             music_track_enabled: false,
             music_audio_volume: default_music_audio_volume(),
+            custom_audio_tracks: Vec::new(),
             voice_clip_enabled: false,
             voice_clip_phrase: default_voice_clip_phrase(),
             hotkey_save_clip: "F8".to_owned(),
@@ -1338,6 +1406,7 @@ impl Default for AppConfig {
             hotkey_add_bookmark: "F9".to_owned(),
             hotkey_toggle_recording: default_hotkey_toggle_recording(),
             hotkey_toggle_replay: default_hotkey_toggle_replay(),
+            allow_overlapping_clips: false,
             clips_folder: default_clips_folder().to_string_lossy().into_owned(),
             max_storage_gb: 0,
             auto_delete_oldest: false,
@@ -1476,6 +1545,14 @@ fn default_music_audio_volume() -> u32 {
     100
 }
 
+fn default_custom_track_enabled() -> bool {
+    true
+}
+
+fn default_custom_track_volume() -> u32 {
+    100
+}
+
 fn default_voice_clip_phrase() -> String {
     "Rewind, clip that".to_owned()
 }
@@ -1524,6 +1601,12 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
         cfg.music_app = cfg.music_app.trim().to_owned();
     }
     cfg.music_audio_volume = cfg.music_audio_volume.min(100);
+    cfg.custom_audio_tracks.truncate(MAX_CUSTOM_AUDIO_TRACKS);
+    for track in &mut cfg.custom_audio_tracks {
+        track.name = clean_track_name(&track.name);
+        track.app = track.target_app().unwrap_or_default().to_owned();
+        track.volume = track.volume.min(100);
+    }
     let mut dedup_excluded = Vec::with_capacity(cfg.excluded_apps.len());
     for raw in cfg.excluded_apps.drain(..) {
         let t = raw.trim();
@@ -1731,6 +1814,7 @@ impl AppConfig {
                 let fps_scale = match self.fps {
                     FrameRate::Fps30 => 0.65,
                     FrameRate::Fps60 => 1.0,
+                    FrameRate::Fps90 => 1.3,
                     FrameRate::Fps120 => 1.55,
                 };
                 let codec_scale = match self.codec {
@@ -1759,7 +1843,7 @@ impl AppConfig {
     /// Extra ring-buffer retention so a multi-kill burst (which waits for the merge
     /// window before saving) still has the lead-up to its first event.
     pub fn auto_clip_retention_slack_secs(&self) -> u32 {
-        if self.auto_clip.enabled {
+        if self.auto_clip.enabled && !self.auto_clip.mark_only {
             self.auto_clip.merge_window_secs.clamp(3, 45).saturating_add(10)
         } else {
             0
@@ -1771,10 +1855,23 @@ impl AppConfig {
         let base = self
             .total_replay_window_secs()
             .saturating_add(self.auto_clip_retention_slack_secs());
-        if self.auto_clip.screen_kills_on("valorant") {
+        if self.auto_clip.screen_kills_on("valorant") && !self.auto_clip.mark_only {
             base.max(SCREEN_DETECTION_RETENTION_SECS)
         } else {
             base
+        }
+    }
+
+    pub fn custom_audio_track_names(&self) -> Vec<String> {
+        self.custom_audio_tracks.iter().enumerate().map(|(slot, t)| t.display_name(slot)).collect()
+    }
+
+    pub fn recorded_custom_tracks(&self) -> usize {
+        let recorded = |t: &&CustomAudioTrack| t.enabled && t.target_app().is_some();
+        if self.separate_audio_tracks {
+            self.custom_audio_tracks.iter().take(MAX_CUSTOM_AUDIO_TRACKS).filter(recorded).count()
+        } else {
+            0
         }
     }
 
@@ -1784,7 +1881,8 @@ impl AppConfig {
 
     pub fn ring_buffer_budget_bytes_for(&self, source: (u32, u32)) -> usize {
         let clip_mb = self.estimated_clip_mb_for(source) as u64;
-        let audio_mb = (self.replay_retention_secs() as u64 * 384) / 1024;
+        let audio_kb_per_sec = 384 + 192 * self.recorded_custom_tracks() as u64;
+        let audio_mb = (self.replay_retention_secs() as u64 * audio_kb_per_sec) / 1024;
         let headroom_pct = match self.rate_control {
             RateControl::Cqp => 300,
             RateControl::Cbr => 180,
@@ -1821,7 +1919,7 @@ impl AppConfig {
     ) -> bool {
         let mut changed = false;
         if self.codec == VideoCodec::H264 && self.fps == FrameRate::Fps120 && !h264_120_ok {
-            self.fps = FrameRate::Fps60;
+            self.fps = FrameRate::Fps90;
             changed = true;
         }
         if budget_pixels_per_sec > 0 && !self.fits_encode_budget_for(source, budget_pixels_per_sec) {
@@ -1830,6 +1928,17 @@ impl AppConfig {
                 &[
                     (Resolution::P1080, FrameRate::Fps120),
                     (Resolution::P720, FrameRate::Fps120),
+                    (Resolution::P1440, FrameRate::Fps60),
+                    (Resolution::P1080, FrameRate::Fps60),
+                    (Resolution::P720, FrameRate::Fps60),
+                    (Resolution::P1080, FrameRate::Fps30),
+                    (Resolution::P720, FrameRate::Fps30),
+                ]
+            } else if self.fps == FrameRate::Fps90 {
+                &[
+                    (Resolution::P1440, FrameRate::Fps90),
+                    (Resolution::P1080, FrameRate::Fps90),
+                    (Resolution::P720, FrameRate::Fps90),
                     (Resolution::P1440, FrameRate::Fps60),
                     (Resolution::P1080, FrameRate::Fps60),
                     (Resolution::P720, FrameRate::Fps60),
@@ -2005,7 +2114,7 @@ mod tests {
             ..AppConfig::default()
         };
         assert!(cfg_no.downgrade_to_encode_budget(280_000_000));
-        assert_eq!(cfg_no.fps, FrameRate::Fps60);
+        assert_eq!(cfg_no.fps, FrameRate::Fps90);
 
         let loaded = normalize_loaded_config(AppConfig {
             codec: VideoCodec::H264,
@@ -2013,6 +2122,49 @@ mod tests {
             ..AppConfig::default()
         });
         assert_eq!(loaded.fps, FrameRate::Fps120);
+    }
+
+    #[test]
+    fn ninety_fps_is_a_real_choice_and_works_with_h264() {
+        assert_eq!(FrameRate::ALL.map(FrameRate::as_u32), [30, 60, 90, 120]);
+        assert_eq!((FrameRate::Fps90.label(), FrameRate::Fps90.compact_label()), ("90 fps", "90fps"));
+        let cfg = |resolution, fps| AppConfig { codec: VideoCodec::H264, resolution, fps, ..AppConfig::default() };
+        let mut fits = cfg(Resolution::P1080, FrameRate::Fps90);
+        assert!(!fits.downgrade_to_encode_budget(200_000_000));
+        assert_eq!(fits.fps, FrameRate::Fps90);
+        let mut smaller = cfg(Resolution::K4, FrameRate::Fps90);
+        assert!(smaller.downgrade_to_encode_budget(200_000_000));
+        assert_eq!((smaller.resolution, smaller.fps), (Resolution::P1080, FrameRate::Fps90));
+        let mut slower = cfg(Resolution::P720, FrameRate::Fps90);
+        assert!(slower.downgrade_to_encode_budget(60_000_000));
+        assert_eq!((slower.resolution, slower.fps), (Resolution::P720, FrameRate::Fps60));
+        let mb = |fps| cfg(Resolution::P1080, fps).estimated_clip_mb_for((1920, 1080));
+        assert!(mb(FrameRate::Fps60) < mb(FrameRate::Fps90) && mb(FrameRate::Fps90) < mb(FrameRate::Fps120));
+        let text = toml::to_string(&fits).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().fps, FrameRate::Fps90);
+    }
+
+    #[test]
+    fn an_older_config_keeps_both_new_clip_switches_off() {
+        let old: AppConfig = toml::from_str("replay_on = true\n[auto_clip]\nenabled = true\n").unwrap();
+        assert!(!old.allow_overlapping_clips);
+        assert!(old.auto_clip.enabled && !old.auto_clip.mark_only);
+    }
+
+    #[test]
+    fn marking_kills_needs_no_longer_replay_and_also_runs_while_recording() {
+        let mut cfg = AppConfig::default();
+        let plain = cfg.replay_retention_secs();
+        cfg.auto_clip.enabled = true;
+        cfg.auto_clip.screen_detection_enabled = true;
+        assert!(cfg.replay_retention_secs() > plain);
+        assert!(cfg.auto_clip.watching(true, false) && !cfg.auto_clip.watching(false, true));
+        cfg.auto_clip.mark_only = true;
+        assert_eq!(cfg.replay_retention_secs(), plain);
+        assert!(cfg.auto_clip.watching(true, false) && cfg.auto_clip.watching(false, true));
+        assert!(!cfg.auto_clip.watching(false, false));
+        cfg.auto_clip.enabled = false;
+        assert!(!cfg.auto_clip.watching(true, true));
     }
 
     #[test]
@@ -2491,5 +2643,68 @@ mod tests {
         let kept = normalize_loaded_config(explicit_off);
         assert!(!kept.clip_editor_enabled);
         assert!(kept.clip_editor_v2_migrated);
+    }
+
+    #[test]
+    fn custom_audio_tracks_are_cleaned_named_and_kept_in_the_file() {
+        let old: AppConfig = toml::from_str("cqp_qp = 21").expect("older file");
+        assert!(normalize_loaded_config(old).custom_audio_tracks.is_empty());
+
+        let sparse: AppConfig = toml::from_str("[[custom_audio_tracks]]\napp = \"chrome.exe\"\n").expect("sparse");
+        let chrome = CustomAudioTrack { app: "chrome.exe".to_owned(), ..Default::default() };
+        assert_eq!(sparse.custom_audio_tracks, [chrome]);
+        assert!(sparse.custom_audio_tracks[0].enabled && sparse.custom_audio_tracks[0].volume == 100);
+
+        let track = |name: &str, app: &str, volume| CustomAudioTrack {
+            name: name.to_owned(),
+            app: app.to_owned(),
+            enabled: true,
+            volume,
+        };
+        let cfg = normalize_loaded_config(AppConfig {
+            custom_audio_tracks: vec![
+                track("  Mu\0sik \u{1f3b5}\r\n ", " Spotify.exe ", 250),
+                track("\t", "OBS.Studio.EXE", 0),
+                track("", "None", 7),
+                track(&"\u{e4}".repeat(80), "", 100),
+                track("fifth", "a.exe", 100),
+            ],
+            ..AppConfig::default()
+        });
+        let long = "\u{e4}".repeat(MAX_TRACK_NAME_CHARS);
+        assert_eq!(cfg.custom_audio_track_names(), ["Musik \u{1f3b5}", "OBS.Studio", "Custom Track 3", long.as_str()]);
+        assert_eq!(cfg.custom_audio_tracks[0], track("Musik \u{1f3b5}", "Spotify.exe", 100));
+        assert_eq!(cfg.custom_audio_tracks[2].app, "");
+        assert_eq!(track("", "foobar.2000", 1).display_name(0), "foobar.2000");
+        assert_eq!(track("Rewind", "", 1).display_name(0), "Rewind");
+
+        let toml = toml::to_string(&cfg).expect("write toml");
+        let again = normalize_loaded_config(toml::from_str(&toml).expect("read toml"));
+        assert_eq!(again.custom_audio_tracks, cfg.custom_audio_tracks);
+        let json = serde_json::to_string(&cfg).expect("write json");
+        let again: AppConfig = serde_json::from_str(&json).expect("read json");
+        assert_eq!(again.custom_audio_tracks, cfg.custom_audio_tracks);
+
+        let broken = toml.replacen("\nvolume = 100", "\nvolume = \"loud\"", 1);
+        assert!(toml::from_str::<AppConfig>(&broken).is_err());
+        let salvaged = salvage_config(&broken).expect("the other settings survive");
+        assert!(salvaged.custom_audio_tracks.is_empty());
+        assert_eq!(salvaged.cqp_qp, cfg.cqp_qp);
+    }
+
+    #[test]
+    fn the_replay_memory_grows_with_every_recorded_custom_track() {
+        let track = |app: &str, enabled| CustomAudioTrack { app: app.to_owned(), enabled, ..Default::default() };
+        let mut cfg = AppConfig {
+            custom_audio_tracks: vec![track("a.exe", true), track("b.exe", true), track("", true), track("c.exe", false)],
+            ..AppConfig::default()
+        };
+        assert_eq!(cfg.recorded_custom_tracks(), 0);
+        let before = cfg.ring_buffer_budget_bytes();
+        cfg.separate_audio_tracks = true;
+        assert_eq!(cfg.recorded_custom_tracks(), 2);
+        let secs = cfg.replay_retention_secs() as usize;
+        let more = cfg.ring_buffer_budget_bytes() - before;
+        assert!(more + (2 << 20) > secs * 2 * 192_000, "{more} more bytes for {secs} s");
     }
 }

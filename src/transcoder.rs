@@ -80,6 +80,13 @@ impl ExportPreset {
         self.target_bytes.map(|b| b.saturating_mul(9825) / 10_000)
     }
 
+    fn playable_with(mut self, hevc_decoder: bool) -> Self {
+        if !hevc_decoder {
+            self.codec_preference = [VideoCodec::H264; 2];
+        }
+        self
+    }
+
     fn prefer_hevc(self, video_bps: u32) -> bool {
         self.codec_preference[0] == VideoCodec::Hevc && video_bps < DISCORD_HEVC_MAX_VIDEO_BPS
     }
@@ -334,6 +341,7 @@ pub fn preview_export_plan(
     duration_secs: f32,
     has_audio: bool,
 ) -> ExportPreview {
+    let preset = preset.playable_with(crate::capture::has_hevc_decoder());
     if !preset.requires_encode() {
         return ExportPreview {
             width: (src_w & !1).clamp(16, 16384),
@@ -520,6 +528,7 @@ fn encode_for_preset_inner(
     cancel: &AtomicBool,
     edits: ExportEdits<'_>,
 ) -> Result<(PathBuf, u64), String> {
+    let preset = preset.playable_with(crate::capture::has_hevc_decoder());
     if !src_path.exists() {
         return Err("Source clip file does not exist".to_owned());
     }
@@ -1986,11 +1995,23 @@ mod tests {
 
     #[test]
     fn preview_60s_export_prefers_hevc_at_1080p60() {
-        let plan = preview_discord_export(1920, 1080, 60, 60.0, true);
+        let plan = compute_encode_plan(1920, 1080, 60, 60.0, true, discord_preset());
         assert!(plan.prefer_hevc, "60s clips should prefer HEVC");
-        assert_eq!(plan.height, 1080);
-        assert_eq!(plan.fps, 60);
+        assert_eq!(plan.out_h, 1080);
+        assert_eq!(plan.target_fps, 60);
         assert!(plan.video_bps < DISCORD_HEVC_MAX_VIDEO_BPS);
+    }
+
+    #[test]
+    fn without_an_hevc_decoder_exports_are_planned_for_h264() {
+        for kind in ExportPresetKind::ALL {
+            let preset = preset_for_kind(kind, 20);
+            assert_eq!(preset.playable_with(true), preset);
+            let plan = compute_encode_plan(1920, 1080, 60, 60.0, true, preset.playable_with(false));
+            assert!(!plan.prefer_hevc, "{kind:?}");
+        }
+        let plan = compute_encode_plan(1920, 1080, 60, 60.0, true, discord_preset().playable_with(false));
+        assert_eq!((plan.out_h, plan.target_fps), (720, 60));
     }
 
     #[test]
@@ -2008,28 +2029,16 @@ mod tests {
 
     #[test]
     fn custom_cap_trades_bitrate_for_size() {
-        let p10 = preview_export_plan(
-            preset_for_kind(ExportPresetKind::CustomSizeCap, 10),
-            1920,
-            1080,
-            60,
-            60.0,
-            true,
-        );
-        let p20 = preview_discord_export(1920, 1080, 60, 60.0, true);
-        let p50 = preview_export_plan(
-            preset_for_kind(ExportPresetKind::CustomSizeCap, 50),
-            1920,
-            1080,
-            60,
-            60.0,
-            true,
-        );
+        let plan = |mb| {
+            let preset = preset_for_kind(ExportPresetKind::CustomSizeCap, mb);
+            compute_encode_plan(1920, 1080, 60, 60.0, true, preset)
+        };
+        let (p10, p20, p50) = (plan(10), plan(20), plan(50));
         assert!(p10.video_bps < p20.video_bps, "10 MB must plan below 20 MB");
         assert!(p20.video_bps < p50.video_bps, "50 MB must plan above 20 MB");
-        assert_eq!(p20.height, 1080);
-        assert_eq!(p50.height, 1080);
-        assert_eq!(p10.fps, 60);
+        assert_eq!(p20.out_h, 1080);
+        assert_eq!(p50.out_h, 1080);
+        assert_eq!(p10.target_fps, 60);
     }
 
     #[test]
@@ -2068,7 +2077,8 @@ mod tests {
             if !preset.requires_encode() {
                 continue;
             }
-            let plan = compute_encode_plan(1920, 1080, 60, 45.0, true, preset);
+            let here = preset.playable_with(crate::capture::has_hevc_decoder());
+            let plan = compute_encode_plan(1920, 1080, 60, 45.0, true, here);
             let preview = preview_export_plan(preset, 1920, 1080, 60, 45.0, true);
             assert_eq!(preview.width, plan.out_w, "{kind:?}");
             assert_eq!(preview.height, plan.out_h, "{kind:?}");
@@ -2330,5 +2340,31 @@ mod tests {
         };
         let _ = fs::remove_dir_all(&base);
         assert!(delta < 2.0, "transcoded 1366x768 frame is sheared: delta={delta:.2}");
+    }
+
+    #[test]
+    fn an_export_mixes_custom_tracks_with_their_own_volume() {
+        use crate::remuxer::tests::{all_stems_clip, assert_levels};
+        let src = std::env::temp_dir().join(format!("rewind_custom_export_{}.mp4", std::process::id()));
+        let _ = fs::remove_file(&src);
+        all_stems_clip(&src, crate::config::ContainerFormat::Mp4, true);
+        let indices = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).unwrap();
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(to_wide_null(&src.to_string_lossy()).as_ptr()), None).unwrap();
+            find_stream_indices(&reader).1
+        };
+        assert_eq!(indices.len(), 9);
+        let mixed = |track_volumes: &[(usize, f32)]| {
+            let edits = ExportEdits { track_volumes, ..Default::default() };
+            decode_mixed_audio(&src, &indices, &[(0.0, 4.0)], &AtomicBool::new(false), edits).unwrap()
+        };
+        assert_levels(&mixed(&[]), 48_000, [1.0; 8], "untouched");
+        let volumes = [(0, 0.0), (5, 0.5), (7, 1.5)];
+        assert_levels(&mixed(&volumes), 48_000, [0.0, 1.0, 1.0, 1.0, 1.0, 0.5, 1.0, 1.5], "edited");
+        unsafe {
+            let _ = MFShutdown();
+        }
+        let _ = fs::remove_file(&src);
     }
 }

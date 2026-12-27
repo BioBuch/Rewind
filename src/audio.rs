@@ -29,7 +29,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CustomAudioTrack, MAX_CUSTOM_AUDIO_TRACKS};
 use crate::game_detector::build_process_tree_roots;
 
 #[link(name = "winmm")]
@@ -1281,9 +1281,10 @@ pub struct LoopbackPlan {
     pub game_route: GameAudioRoute,
     pub voice_trees: Vec<u32>,
     pub music_trees: Vec<u32>,
+    pub custom_trees: Vec<Vec<u32>>,
 }
 
-fn exe_matches_entry(exe_name: &str, entry: &str) -> bool {
+pub fn exe_matches_entry(exe_name: &str, entry: &str) -> bool {
     let e = entry.trim();
     if e.is_empty() {
         return false;
@@ -1296,6 +1297,18 @@ fn exe_matches_entry(exe_name: &str, entry: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+fn claim_trees(sessions: &[ActiveAudioSession], app: &str, claimed: &mut Vec<u32>) -> Vec<u32> {
+    let mut trees: Vec<u32> = Vec::new();
+    for s in sessions {
+        if exe_matches_entry(&s.exe_name, app) && !claimed.contains(&s.root_pid) {
+            claimed.push(s.root_pid);
+            trees.push(s.root_pid);
+        }
+    }
+    trees.sort_unstable();
+    trees
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plan_loopback_routing(
     sessions: &[ActiveAudioSession],
@@ -1305,39 +1318,28 @@ pub fn plan_loopback_routing(
     voice_enabled: bool,
     music_app: &str,
     music_enabled: bool,
+    custom_tracks: &[CustomAudioTrack],
 ) -> LoopbackPlan {
-    let mut voice_trees: Vec<u32> = Vec::new();
-    if multi_track && voice_enabled && !voice_comms_app.trim().is_empty() {
-        for s in sessions {
-            if exe_matches_entry(&s.exe_name, voice_comms_app) && !voice_trees.contains(&s.root_pid) {
-                voice_trees.push(s.root_pid);
-            }
+    let mut claimed: Vec<u32> = Vec::new();
+    let mut claim = |app: &str, enabled: bool| {
+        if multi_track && enabled {
+            claim_trees(sessions, app, &mut claimed)
+        } else {
+            Vec::new()
         }
-        voice_trees.sort_unstable();
-    }
-
-    let mut music_trees: Vec<u32> = Vec::new();
-    if multi_track
-        && music_enabled
-        && !music_app.trim().is_empty()
-        && !music_app.trim().eq_ignore_ascii_case("None")
-    {
-        for s in sessions {
-            if exe_matches_entry(&s.exe_name, music_app)
-                && !voice_trees.contains(&s.root_pid)
-                && !music_trees.contains(&s.root_pid)
-            {
-                music_trees.push(s.root_pid);
-            }
-        }
-        music_trees.sort_unstable();
-    }
+    };
+    let voice_trees = claim(voice_comms_app, voice_enabled);
+    let music_trees = claim(music_app, music_enabled && !music_app.trim().eq_ignore_ascii_case("None"));
+    let custom_trees: Vec<Vec<u32>> = custom_tracks
+        .iter()
+        .take(MAX_CUSTOM_AUDIO_TRACKS)
+        .map(|t| claim(t.target_app().unwrap_or_default(), t.enabled))
+        .collect();
 
     let mut excluded_roots: Vec<u32> = Vec::new();
     for s in sessions {
         let is_excluded = excluded_apps.iter().any(|ex| exe_matches_entry(&s.exe_name, ex))
-            || (!voice_trees.is_empty() && voice_trees.contains(&s.root_pid))
-            || (!music_trees.is_empty() && music_trees.contains(&s.root_pid));
+            || claimed.contains(&s.root_pid);
         if is_excluded && !excluded_roots.contains(&s.root_pid) {
             excluded_roots.push(s.root_pid);
         }
@@ -1363,6 +1365,7 @@ pub fn plan_loopback_routing(
         game_route,
         voice_trees,
         music_trees,
+        custom_trees,
     }
 }
 
@@ -1370,6 +1373,7 @@ pub struct AudioCaptureManager {
     game_streams: Vec<WasapiTrackStream>,
     voice_streams: Vec<WasapiTrackStream>,
     music_streams: Vec<WasapiTrackStream>,
+    custom_streams: [Vec<WasapiTrackStream>; MAX_CUSTOM_AUDIO_TRACKS],
     mic_stream: Option<WasapiTrackStream>,
     active_plan: Option<LoopbackPlan>,
     active_game_device: String,
@@ -1377,6 +1381,7 @@ pub struct AudioCaptureManager {
     game_qpc: i64,
     voice_qpc: i64,
     music_qpc: i64,
+    custom_qpcs: [i64; MAX_CUSTOM_AUDIO_TRACKS],
     mic_qpc: i64,
     mix_accum: Vec<i32>,
     mix_out: Vec<u8>,
@@ -1401,6 +1406,7 @@ impl AudioCaptureManager {
             game_streams: Vec::with_capacity(4),
             voice_streams: Vec::with_capacity(2),
             music_streams: Vec::with_capacity(2),
+            custom_streams: Default::default(),
             mic_stream: None,
             active_plan: None,
             active_game_device: String::new(),
@@ -1408,6 +1414,7 @@ impl AudioCaptureManager {
             game_qpc: 0,
             voice_qpc: 0,
             music_qpc: 0,
+            custom_qpcs: [0; MAX_CUSTOM_AUDIO_TRACKS],
             mic_qpc: 0,
             mix_accum: Vec::new(),
             mix_out: Vec::new(),
@@ -1432,6 +1439,7 @@ impl AudioCaptureManager {
         self.voice_streams.shrink_to_fit();
         self.music_streams.clear();
         self.music_streams.shrink_to_fit();
+        self.custom_streams = Default::default();
         self.mic_stream = None;
         self.active_plan = None;
         self.active_game_device.clear();
@@ -1447,6 +1455,7 @@ impl AudioCaptureManager {
         self.game_qpc = 0;
         self.voice_qpc = 0;
         self.music_qpc = 0;
+        self.custom_qpcs = [0; MAX_CUSTOM_AUDIO_TRACKS];
         self.mic_qpc = 0;
         self.last_cfg_sig = 0;
         self.event_handles.clear();
@@ -1465,6 +1474,9 @@ impl AudioCaptureManager {
         cfg.voice_comms_app.hash(&mut h);
         cfg.music_track_enabled.hash(&mut h);
         cfg.music_app.hash(&mut h);
+        for track in &cfg.custom_audio_tracks {
+            (track.enabled, &track.app).hash(&mut h);
+        }
         cfg.excluded_apps.hash(&mut h);
         h.finish()
     }
@@ -1474,6 +1486,7 @@ impl AudioCaptureManager {
         let any_lost = self.game_streams.iter().any(|s| s.device_lost)
             || self.voice_streams.iter().any(|s| s.device_lost)
             || self.music_streams.iter().any(|s| s.device_lost)
+            || self.custom_streams.iter().flatten().any(|s| s.device_lost)
             || self.mic_stream.as_ref().is_some_and(|s| s.device_lost);
         let scan_due = force
             || self.active_plan.is_none()
@@ -1506,6 +1519,7 @@ impl AudioCaptureManager {
             cfg.voice_track_enabled,
             &cfg.music_app,
             cfg.music_track_enabled,
+            &cfg.custom_audio_tracks,
         );
 
         let game_lost = self.game_streams.iter().any(|s| s.device_lost);
@@ -1605,6 +1619,21 @@ impl AudioCaptureManager {
             self.last_rebind = std::time::Instant::now();
         }
 
+        for (slot, streams) in self.custom_streams.iter_mut().enumerate() {
+            let trees = plan.custom_trees.get(slot).map_or(&[][..], Vec::as_slice);
+            let old_plan = self.active_plan.as_ref().and_then(|p| p.custom_trees.get(slot));
+            let changed = old_plan.map_or(&[][..], Vec::as_slice) != trees;
+            let lost = streams.iter().any(|s| s.device_lost);
+            if changed || lost || (!trees.is_empty() && streams.is_empty() && retry_due) {
+                let track = PacketTrack::CustomAudio(slot as u8);
+                streams.clear();
+                streams.extend(
+                    trees.iter().filter_map(|&pid| WasapiTrackStream::open_process_loopback(pid, true, track)),
+                );
+                self.last_rebind = std::time::Instant::now();
+            }
+        }
+
         if !cfg.mic_enabled {
             if self.mic_stream.is_some() {
                 self.mic_stream = None;
@@ -1635,6 +1664,7 @@ impl AudioCaptureManager {
                 .iter()
                 .chain(self.voice_streams.iter())
                 .chain(self.music_streams.iter())
+                .chain(self.custom_streams.iter().flatten())
             {
                 if let Some(h) = s.event_handle() {
                     self.event_handles.push(h);
@@ -1796,7 +1826,7 @@ impl AudioCaptureManager {
     }
 
     pub fn drain_all(&mut self, cfg: &AppConfig, now_qpc: i64) -> Vec<EncodedPacket> {
-        let mut packets = Vec::with_capacity(6);
+        let mut packets = Vec::with_capacity(6 + cfg.custom_audio_tracks.len());
         Self::mix_and_emit_track(
             &mut self.game_streams,
             PacketTrack::GameAudio,
@@ -1833,6 +1863,24 @@ impl AudioCaptureManager {
                 &mut self.mix_out,
                 &mut packets,
             );
+        }
+        if cfg.separate_audio_tracks {
+            let slots = self.custom_streams.iter_mut().zip(&mut self.custom_qpcs);
+            for (slot, ((streams, qpc), track)) in slots.zip(&cfg.custom_audio_tracks).enumerate() {
+                if track.enabled {
+                    Self::mix_and_emit_track(
+                        streams,
+                        PacketTrack::CustomAudio(slot as u8),
+                        track.volume,
+                        false,
+                        qpc,
+                        now_qpc,
+                        &mut self.mix_accum,
+                        &mut self.mix_out,
+                        &mut packets,
+                    );
+                }
+            }
         }
         if let Some(ma) = &mut self.mic_stream {
             let pcm = ma.drain_pcm_raw(cfg.mic_volume, !cfg.mic_enabled);
@@ -2272,5 +2320,71 @@ mod tests {
             let early_ms = (heard - packets.last().unwrap().pts_100ns) / MS;
             assert!(early_ms.abs() <= 40, "{quiet_ms} ms quiet: {early_ms} ms early");
         }
+    }
+
+    fn session(root_pid: u32, exe_name: &str) -> ActiveAudioSession {
+        ActiveAudioSession { root_pid, exe_name: exe_name.to_owned(), active: true }
+    }
+
+    fn custom(app: &str) -> CustomAudioTrack {
+        CustomAudioTrack { app: app.to_owned(), ..Default::default() }
+    }
+
+    #[test]
+    fn every_app_is_captured_by_one_track_only() {
+        let sessions = [
+            session(10, "game.exe"),
+            session(20, "Discord.exe"),
+            session(30, "Spotify.exe"),
+            session(41, "chrome.exe"),
+            session(40, "Chrome.exe"),
+            session(30, "SpotifyHelper.exe"),
+            session(50, "obs64.exe"),
+        ];
+        let plan = |multi_track, voice, music, tracks: &[CustomAudioTrack]| {
+            plan_loopback_routing(&sessions, &[], "Discord.exe", multi_track, voice, "Spotify.exe", music, tracks)
+        };
+
+        let tracks = [custom("chrome"), custom(" CHROME.EXE "), custom("Discord.exe"), custom("SpotifyHelper.exe")];
+        let p = plan(true, true, true, &tracks);
+        assert_eq!((p.voice_trees, p.music_trees), (vec![20], vec![30]));
+        assert_eq!(p.custom_trees, [vec![40, 41], vec![], vec![], vec![]]);
+        assert_eq!(p.game_route, GameAudioRoute::IncludeTrees(vec![10, 50]));
+
+        let p = plan(true, false, false, &tracks);
+        assert_eq!(p.custom_trees, [vec![40, 41], vec![], vec![20], vec![30]]);
+        assert_eq!(p.game_route, GameAudioRoute::IncludeTrees(vec![10, 50]));
+
+        let quiet = CustomAudioTrack { volume: 0, ..custom("obs64.exe") };
+        let off = CustomAudioTrack { enabled: false, ..custom("chrome.exe") };
+        let p = plan(true, false, false, &[off.clone(), custom(""), custom("none"), quiet]);
+        assert_eq!(p.custom_trees, [vec![], vec![], vec![], vec![50]]);
+        assert_eq!(p.game_route, GameAudioRoute::ExcludeSingleTree(50));
+
+        let p = plan(false, true, true, &tracks);
+        assert!(p.voice_trees.is_empty() && p.music_trees.is_empty() && p.custom_trees.iter().all(Vec::is_empty));
+        assert_eq!(p.game_route, GameAudioRoute::SystemLoopback);
+
+        let five = [off.clone(), off.clone(), off.clone(), off, custom("obs64.exe")];
+        let p = plan(true, false, false, &five);
+        assert_eq!(p.custom_trees.len(), MAX_CUSTOM_AUDIO_TRACKS);
+        assert_eq!(p.game_route, GameAudioRoute::SystemLoopback);
+    }
+
+    #[test]
+    fn only_a_custom_tracks_app_or_switch_changes_the_routing() {
+        let sig = |tracks: &[CustomAudioTrack]| {
+            AudioCaptureManager::routing_cfg_sig(&AppConfig {
+                custom_audio_tracks: tracks.to_vec(),
+                ..AppConfig::default()
+            })
+        };
+        let base = sig(&[custom("a.exe")]);
+        let renamed = CustomAudioTrack { name: "A".to_owned(), volume: 3, ..custom("a.exe") };
+        assert_eq!(base, sig(&[renamed]));
+        assert_ne!(base, sig(&[custom("b.exe")]));
+        assert_ne!(base, sig(&[CustomAudioTrack { enabled: false, ..custom("a.exe") }]));
+        assert_ne!(base, sig(&[]));
+        assert_ne!(base, sig(&[custom("a.exe"), custom("")]));
     }
 }

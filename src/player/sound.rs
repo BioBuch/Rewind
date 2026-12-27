@@ -914,7 +914,7 @@ mod tests {
         packets.push(packet(PacketTrack::GameAudio, 0, 4 * SEC, sweep(8_000.0)));
         packets.push(packet(PacketTrack::MicAudio, 0, 4 * SEC, sweep(2_000.0)));
         let path = std::env::temp_dir().join(format!("rewind_voice_{}.mp4", std::process::id()));
-        crate::remuxer::mux_packets_to_mp4(&path, &packets, 640, 360, 2, crate::config::VideoCodec::H264, true)
+        crate::remuxer::mux_packets_to_mp4(&path, &packets, 640, 360, 2, crate::config::VideoCodec::H264, true, &[])
             .unwrap();
         let tracks = Arc::new(crate::remuxer::read_mp4_tracks(&path).unwrap());
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -959,5 +959,71 @@ mod tests {
         assert_eq!(plain_aac_channels(&[0x2B, 0x11, 0x88]), None);
         assert_eq!(plain_aac_channels(&[0x11]), None);
         assert_eq!([0, 213_333, 426_667, SEC].map(frame_of), [0, 1024, 2048, 48_000]);
+    }
+
+    #[test]
+    fn a_clip_with_ten_streams_plays_and_edits_every_track() {
+        use crate::remuxer::tests::{all_stems_clip, assert_levels, STEM_NAMES};
+        use crate::remuxer::{edit_mp4_lossless, probe_mp4_audio_track_names, read_mp4_tracks, ClipEditSpec};
+        let _media = crate::player::MediaSession::start();
+        let dir = std::env::temp_dir().join(format!("rewind_ten_streams_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        all_stems_clip(&src, crate::config::ContainerFormat::Mp4, true);
+        let only = |wanted: usize, level: f64| std::array::from_fn(|i| if i == wanted { level } else { 0.0 });
+        let read = |mut voice: Voice| -> Vec<u8> {
+            let mut sound = vec![[0; 2]; 4 * RATE as usize];
+            for (i, part) in sound.chunks_mut(960).enumerate() {
+                voice.read(i as i64 * 960..(i as i64 + 1) * 960, part);
+            }
+            sound.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let mix_of = |path: &Path| {
+            let tracks = Arc::new(read_mp4_tracks(path).unwrap());
+            let sounds = tracks.iter().filter(|t| !t.is_video).count();
+            read(Voice::open(path, &tracks, sounds, u32::MAX).unwrap())
+        };
+
+        let tracks = Arc::new(read_mp4_tracks(&src).unwrap());
+        assert_eq!(tracks.len(), 10);
+        assert_eq!(probe_mp4_audio_track_names(&src)[1..], STEM_NAMES);
+        assert_levels(&mix_of(&src), 48_000, [1.0; 8], "mix");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let specs = crate::player::probe_audio_track_specs(&src, &stop);
+        assert_eq!(specs.iter().map(|s| s.2.as_str()).collect::<Vec<_>>(), STEM_NAMES);
+        for (ord, stream, name) in &specs {
+            for table in [tracks.clone(), Arc::default()] {
+                let voice = Voice::open(&src, &table, specs.len() - ord, *stream).unwrap();
+                assert_levels(&read(voice), 48_000, only(*ord, 1.0), name);
+            }
+        }
+
+        let out = dir.join("edited.mp4");
+        let spec = ClipEditSpec {
+            end_secs: 4.0,
+            track_volumes: &[(4, 0.5), (7, 1.5)],
+            muted_audio_tracks: &[5],
+            audio_mute_ranges: &[(6, 0.0, 2.0)],
+            speed: 1.0,
+            ..Default::default()
+        };
+        edit_mp4_lossless(&src, &out, &spec).unwrap();
+        let kept: Vec<usize> = (0..8).filter(|i| *i != 5).collect();
+        let names: Vec<&str> = kept.iter().map(|&i| STEM_NAMES[i]).collect();
+        assert_eq!(probe_mp4_audio_track_names(&out)[1..], names);
+        let stems = crate::player::decode_audio_tracks_for_export(&out, 4.0);
+        assert_eq!(stems.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), names);
+        let after = [1.0, 1.0, 1.0, 1.0, 0.5, 0.0, 1.0, 1.5];
+        let mut before = after;
+        before[6] = 0.0;
+        for ((_, pcm), &i) in stems.iter().zip(&kept) {
+            assert_levels(pcm, 24_000, only(i, before[i]), STEM_NAMES[i]);
+            assert_levels(pcm, 120_000, only(i, after[i]), STEM_NAMES[i]);
+        }
+        let mix = mix_of(&out);
+        assert_levels(&mix, 24_000, before, "edited mix, first half");
+        assert_levels(&mix, 120_000, after, "edited mix, second half");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

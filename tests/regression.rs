@@ -52,7 +52,7 @@ fn build_two_second_fixture(dir: &std::path::Path) -> PathBuf {
         packets.push(make_h264_packet(i, is_idr, pts, frame_dur));
     }
     let src_path = dir.join("fixture_2s.mp4");
-    mux_packets_to_mp4(&src_path, &packets, 640, 360, fps, VideoCodec::H264, false)
+    mux_packets_to_mp4(&src_path, &packets, 640, 360, fps, VideoCodec::H264, false, &[])
         .expect("mux 2s fixture");
     src_path
 }
@@ -87,7 +87,7 @@ fn remuxer_trim_byte_identical_and_gop_boundaries() {
         },
     )
     .expect("mid-GOP trim");
-    assert!(meta_mid.duration_secs >= 0.9, "mid-GOP start should snap back to 0.5s IDR");
+    assert!((meta_mid.duration_secs - 0.7).abs() < 0.04, "a trim between key frames starts at the handle");
 
     let out_past_end = dir.join("trim_past_end.mp4");
     let meta_past = edit_mp4_lossless(
@@ -272,7 +272,7 @@ fn long_path_over_260_and_worker_catch_unwind() {
     let out = deep.join("deep_clip.mp4");
     let pkt = make_h264_packet(0, true, 0, 333_333);
     let pkt2 = make_h264_packet(1, false, 333_333, 333_333);
-    mux_packets_to_file(&out, &[pkt, pkt2], 640, 360, 30, VideoCodec::H264, ContainerFormat::Mp4, false)
+    mux_packets_to_file(&out, &[pkt, pkt2], 640, 360, 30, VideoCodec::H264, ContainerFormat::Mp4, false, &[])
         .expect("mux to >280 char path");
     let v_out = rewind::win_ffi::verbatim_path(&out);
     assert!(v_out.exists());
@@ -369,7 +369,7 @@ fn multitrack_mix_name_and_trim_keeps_stems_disabled() {
     }
 
     let single_path = dir.join("single.mp4");
-    mux_packets_to_mp4(&single_path, &packets, 640, 360, fps, VideoCodec::H264, false)
+    mux_packets_to_mp4(&single_path, &packets, 640, 360, fps, VideoCodec::H264, false, &[])
         .expect("mux single");
     assert_eq!(probe_mp4_audio_track_names(&single_path), vec!["Rewind Mix"]);
     let single_trimmed = dir.join("single_trim.mp4");
@@ -388,7 +388,7 @@ fn multitrack_mix_name_and_trim_keeps_stems_disabled() {
     assert_eq!(single_info[0].1 & 0x01, 0x01);
 
     let multi_path = dir.join("multi.mp4");
-    mux_packets_to_mp4(&multi_path, &packets, 640, 360, fps, VideoCodec::H264, true)
+    mux_packets_to_mp4(&multi_path, &packets, 640, 360, fps, VideoCodec::H264, true, &[])
         .expect("mux multi");
     let multi_trimmed = dir.join("multi_trim.mp4");
     edit_mp4_lossless(
@@ -452,7 +452,7 @@ fn a_clip_saved_at_another_speed_keeps_its_tracks_and_pitch() {
         }
     }
     let src = dir.join("clip.mp4");
-    mux_packets_to_mp4(&src, &packets, 640, 360, fps, VideoCodec::H264, true).expect("mux");
+    mux_packets_to_mp4(&src, &packets, 640, 360, fps, VideoCodec::H264, true, &[]).expect("mux");
     let names = probe_mp4_audio_track_names(&src);
     assert_eq!(names.len(), 3);
 
@@ -528,7 +528,7 @@ fn clip_with_tones(path: &std::path::Path, secs: i64, tracks: &[PacketTrack], se
             });
         }
     }
-    mux_packets_to_mp4(path, &packets, 640, 360, 2, VideoCodec::H264, separate).expect("mux tones");
+    mux_packets_to_mp4(path, &packets, 640, 360, 2, VideoCodec::H264, separate, &[]).expect("mux tones");
 }
 
 fn assert_loudness(pcm: &[u8], secs: usize, wanted: i32, what: &str) {
@@ -646,6 +646,7 @@ fn mkv_remux_and_lossless_trim_roundtrip() {
         VideoCodec::H264,
         ContainerFormat::Mkv,
         false,
+        &[],
     )
     .expect("mux mkv");
     assert!(mkv_path.exists());
@@ -792,6 +793,7 @@ fn mux_rejects_empty_and_audio_only_snapshots_without_creating_file() {
         VideoCodec::Hevc,
         ContainerFormat::Mp4,
         false,
+        &[],
     );
     assert!(res_empty.is_err());
     assert!(!out_empty.exists());
@@ -815,6 +817,7 @@ fn mux_rejects_empty_and_audio_only_snapshots_without_creating_file() {
         VideoCodec::Av1,
         ContainerFormat::Mp4,
         false,
+        &[],
     );
     assert!(res_audio.is_err());
     assert!(!out_audio.exists());
@@ -844,7 +847,7 @@ fn a_video_of_twenty_hours_keeps_its_length() {
     let five_hours = 5 * 3_600 * 10_000_000_i64;
     let packets: Vec<_> =
         (0..4).map(|i| make_h264_packet(i as usize, true, i * five_hours, five_hours)).collect();
-    mux_packets_to_mp4(&path, &packets, 640, 360, 1, VideoCodec::H264, false).expect("mux long video");
+    mux_packets_to_mp4(&path, &packets, 640, 360, 1, VideoCodec::H264, false, &[]).expect("mux long video");
     let secs = probe_mp4_metadata(&path).expect("probe long video").duration_secs;
     assert!((secs - 72_000.0).abs() < 1.0, "20 hours became {secs} s");
     let _ = fs::remove_dir_all(&dir);
@@ -974,11 +977,11 @@ fn markers_stay_on_the_same_picture_after_an_edit() {
         &ClipEditSpec { start_secs: 0.8, end_secs: 2.0, ..Default::default() },
     )
     .expect("trim");
-    assert!((kept[0].0 - 0.5).abs() < 0.01, "a trim starts at the keyframe before it: {kept:?}");
+    assert!((kept[0].0 - 0.8).abs() < 0.01, "a trim starts at the handle: {kept:?}");
     let moved = markers_after_edit(&markers, &kept, 1.0);
     let labels: Vec<&str> = moved.iter().map(|m| m.label.as_str()).collect();
-    assert_eq!(labels, ["cut", "b", "c"], "a kill mark survived the trim");
-    assert!((moved[1].time_secs - 0.4).abs() < 0.01, "{moved:?}");
+    assert_eq!(labels, ["b", "c"], "a kill mark survived the trim");
+    assert!((moved[0].time_secs - 0.1).abs() < 0.01, "{moved:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 

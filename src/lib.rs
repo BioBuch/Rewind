@@ -27,6 +27,8 @@ pub mod nv12;
 pub mod overlay;
 #[cfg(all(feature = "ui", feature = "media"))]
 pub mod player;
+#[cfg(all(feature = "media", feature = "db"))]
+pub mod problem_report;
 #[cfg(feature = "media")]
 pub mod recorder;
 #[cfg(feature = "media")]

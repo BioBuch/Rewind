@@ -193,6 +193,11 @@ fn recorder_panel(ui: &mut Ui, state: &mut RewindUiState, id: Id, now_secs: f64)
     }
 
     let on = state.snapshot.config.auto_clip.enabled;
+    let watching = state
+        .snapshot
+        .config
+        .auto_clip
+        .watching(replay_on, recording);
     let (rect, hit) = panel_row(ui, id, Icon::AutoClipping, "Auto Clip");
     let switch = Rect::from_center_size(
         Pos2::new(rect.right() - 22.0, rect.center().y),
@@ -201,8 +206,10 @@ fn recorder_panel(ui: &mut Ui, state: &mut RewindUiState, id: Id, now_secs: f64)
     let status = state.snapshot.auto_clip_status.as_deref().unwrap_or("");
     let word = if !on {
         "OFF"
-    } else if !replay_on {
+    } else if !watching {
         "PAUSED"
+    } else if status.starts_with("Marking kills") {
+        "MARKS"
     } else if status.starts_with("Triggered") {
         "CLIPPED"
     } else if status.starts_with("Waiting") {

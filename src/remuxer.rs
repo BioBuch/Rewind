@@ -17,12 +17,23 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
-use crate::config::{ContainerFormat, VideoCodec};
+use crate::config::{
+    clean_track_name, fallback_track_name, ContainerFormat, VideoCodec, MAX_CUSTOM_AUDIO_TRACKS,
+};
 use crate::player::SoundWriter;
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
 
 const MF_MEDIATYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
 pub const MIX_TRACK_NAME: &str = "Rewind Mix";
+pub(crate) const UNNAMED_TRACK_NAME: &str = "Rewind Audio";
+const MIC_STEM: usize = 3;
+const BUILT_IN_STEMS: [(PacketTrack, &str, u32); 4] = [
+    (PacketTrack::GameAudio, "Game Audio", 24_000),
+    (PacketTrack::VoiceAudio, "Voice", 16_000),
+    (PacketTrack::MusicAudio, "Music", 16_000),
+    (PacketTrack::MicAudio, "Microphone", 16_000),
+];
+const CUSTOM_STEM_BYTES_PER_SEC: u32 = 16_000;
 
 pub fn is_mix_track_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("Master Mix") || name.eq_ignore_ascii_case(MIX_TRACK_NAME)
@@ -57,6 +68,7 @@ pub fn mux_packets_to_file(
     codec: VideoCodec,
     container: ContainerFormat,
     separate_audio_tracks: bool,
+    custom_track_names: &[String],
 ) -> Result<(), String> {
     let vpath = crate::win_ffi::verbatim_path(path);
     if let Some(parent) = vpath.parent() {
@@ -77,6 +89,7 @@ pub fn mux_packets_to_file(
             fps,
             codec,
             separate_audio_tracks,
+            custom_track_names,
         ),
         ContainerFormat::Mkv => mux_packets_to_mkv(
             &vpath,
@@ -86,6 +99,7 @@ pub fn mux_packets_to_file(
             fps,
             codec,
             separate_audio_tracks,
+            custom_track_names,
         ),
     };
     res.map_err(|e| {
@@ -97,6 +111,7 @@ pub fn mux_packets_to_file(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn mux_packets_to_mp4(
     path: &Path,
     packets: &[EncodedPacket],
@@ -105,6 +120,7 @@ pub fn mux_packets_to_mp4(
     fps: u32,
     codec: VideoCodec,
     separate_audio_tracks: bool,
+    custom_track_names: &[String],
 ) -> Result<(), String> {
     let mut video_pkts: Vec<&EncodedPacket> = packets
         .iter()
@@ -115,11 +131,9 @@ pub fn mux_packets_to_mp4(
     }
     video_pkts.sort_by_key(|p| p.pts_100ns);
     let (v_start, total_frames) = video_timeline_span(&video_pkts);
-    let game_pcm = TrackTimeline::new(packets, PacketTrack::GameAudio, v_start, total_frames);
-    let voice_pcm = TrackTimeline::new(packets, PacketTrack::VoiceAudio, v_start, total_frames);
-    let music_pcm = TrackTimeline::new(packets, PacketTrack::MusicAudio, v_start, total_frames);
-    let mic_pcm = TrackTimeline::new(packets, PacketTrack::MicAudio, v_start, total_frames);
-    let master_pcm = TimelineMix::new(&[&game_pcm, &voice_pcm, &music_pcm, &mic_pcm]);
+    let stems = sound_stems(packets, custom_track_names, v_start, total_frames);
+    let layers: Vec<&dyn PcmSource> = stems.iter().map(|s| &s.pcm as &dyn PcmSource).collect();
+    let master_pcm = TimelineMix::new(&layers);
 
     let mut sps_list: Vec<Vec<u8>> = Vec::new();
     let mut pps_list: Vec<Vec<u8>> = Vec::new();
@@ -253,7 +267,7 @@ impl Drop for RemuxTmpGuard {
 
     let audio_timescale = 48_000_u32;
     struct MuxedAudioTrack {
-        name: &'static [u8],
+        name: String,
         samples: Vec<MuxedSample>,
         total_ticks: u64,
         stsd: Vec<u8>,
@@ -265,7 +279,7 @@ impl Drop for RemuxTmpGuard {
         let (samples, total_ticks, stsd) = write_encoded_audio_pcm_bitrate(&mut f, &master_pcm, 24_000)?;
         if !samples.is_empty() {
             audio_tracks_out.push(MuxedAudioTrack {
-                name: MIX_TRACK_NAME.as_bytes(),
+                name: MIX_TRACK_NAME.to_owned(),
                 samples,
                 total_ticks,
                 stsd,
@@ -275,14 +289,9 @@ impl Drop for RemuxTmpGuard {
         }
     }
     if separate_audio_tracks {
-        for (name, pcm, bps) in [
-            (b"Game Audio".as_slice(), &game_pcm, 24_000_u32),
-            (b"Voice".as_slice(), &voice_pcm, 16_000_u32),
-            (b"Music".as_slice(), &music_pcm, 16_000_u32),
-            (b"Microphone".as_slice(), &mic_pcm, 16_000_u32),
-        ] {
+        for SoundStem { name, pcm, bytes_per_sec } in stems {
             if pcm.byte_len() > 0 {
-                let (samples, total_ticks, stsd) = write_encoded_audio_pcm_bitrate(&mut f, pcm, bps)?;
+                let (samples, total_ticks, stsd) = write_encoded_audio_pcm_bitrate(&mut f, &pcm, bytes_per_sec)?;
                 if !samples.is_empty() {
                     audio_tracks_out.push(MuxedAudioTrack {
                         name,
@@ -327,7 +336,7 @@ impl Drop for RemuxTmpGuard {
             tr.total_ticks,
             &tr.stsd,
             &tr.samples,
-            tr.name,
+            tr.name.as_bytes(),
             tr.enabled,
             tr.alternate_group,
         ));
@@ -343,6 +352,43 @@ impl Drop for RemuxTmpGuard {
     fs::rename(&tmp_path, path).map_err(|e| format!("rename mp4: {e}"))?;
     tmp_guard.0 = None;
     Ok(())
+}
+
+struct SoundStem<'a> {
+    name: String,
+    pcm: TrackTimeline<'a>,
+    bytes_per_sec: u32,
+}
+
+fn sound_stems<'a>(
+    packets: &'a [EncodedPacket],
+    custom_track_names: &[String],
+    v_start: i64,
+    total_frames: usize,
+) -> Vec<SoundStem<'a>> {
+    let built_in = BUILT_IN_STEMS.map(|(track, name, bytes_per_sec)| (track, name.to_owned(), bytes_per_sec));
+    let custom = (0..MAX_CUSTOM_AUDIO_TRACKS).map(|slot| {
+        let name = custom_track_label(custom_track_names, slot);
+        (PacketTrack::CustomAudio(slot as u8), name, CUSTOM_STEM_BYTES_PER_SEC)
+    });
+    built_in
+        .into_iter()
+        .chain(custom)
+        .map(|(track, name, bytes_per_sec)| SoundStem {
+            name,
+            pcm: TrackTimeline::new(packets, track, v_start, total_frames),
+            bytes_per_sec,
+        })
+        .collect()
+}
+
+fn custom_track_label(names: &[String], slot: usize) -> String {
+    let name = names.get(slot).map(|n| clean_track_name(n)).unwrap_or_default();
+    if name.is_empty() || is_mix_track_name(&name) || name.eq_ignore_ascii_case(UNNAMED_TRACK_NAME) {
+        fallback_track_name(slot)
+    } else {
+        name
+    }
 }
 
 fn video_timeline_span(video_pkts: &[&EncodedPacket]) -> (i64, usize) {
@@ -875,6 +921,7 @@ unsafe fn drain_aac_outputs(mft: &IMFTransform, out: &mut Vec<Vec<u8>>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mux_packets_to_mkv(
     path: &Path,
     packets: &[EncodedPacket],
@@ -883,6 +930,7 @@ fn mux_packets_to_mkv(
     fps: u32,
     codec: VideoCodec,
     separate_audio_tracks: bool,
+    custom_track_names: &[String],
 ) -> Result<(), String> {
     let mut video_pkts: Vec<&EncodedPacket> = packets
         .iter()
@@ -944,11 +992,9 @@ fn mux_packets_to_mkv(
     ebml_master(&mut v_entry, 0xE0, &v_pix);
     ebml_master(&mut tracks, 0xAE, &v_entry);
 
-    let game_pcm = TrackTimeline::new(packets, PacketTrack::GameAudio, v_start, total_frames);
-    let voice_pcm = TrackTimeline::new(packets, PacketTrack::VoiceAudio, v_start, total_frames);
-    let music_pcm = TrackTimeline::new(packets, PacketTrack::MusicAudio, v_start, total_frames);
-    let mic_pcm = TrackTimeline::new(packets, PacketTrack::MicAudio, v_start, total_frames);
-    let master_pcm = TimelineMix::new(&[&game_pcm, &voice_pcm, &music_pcm, &mic_pcm]);
+    let stems = sound_stems(packets, custom_track_names, v_start, total_frames);
+    let layers: Vec<&dyn PcmSource> = stems.iter().map(|s| &s.pcm as &dyn PcmSource).collect();
+    let master_pcm = TimelineMix::new(&layers);
 
     enum MkvAudioEncoded {
         Aac { frames: Vec<Vec<u8>>, asc: Vec<u8> },
@@ -970,7 +1016,7 @@ fn mux_packets_to_mkv(
 
     let track2_audio = encode_mkv_audio(&master_pcm);
     let track3_audio = if separate_audio_tracks {
-        encode_mkv_audio(&mic_pcm)
+        encode_mkv_audio(&stems[MIC_STEM].pcm)
     } else {
         None
     };
@@ -1718,7 +1764,7 @@ pub fn remux_mkv_to_mp4(src_path: &Path, dst_path: &Path) -> Result<Mp4Metadata,
         if codec == VideoCodec::Av1 {
             mp4_sample.extend_from_slice(&vp.data);
         } else {
-            let nals = split_annex_b_nals(&vp.data);
+            let nals = if nal_len_hint.is_none() { split_annex_b_nals(&vp.data) } else { Vec::new() };
             if !nals.is_empty() {
                 for nal in nals {
                     if nal.is_empty() {
@@ -2346,6 +2392,21 @@ fn build_tkhd(
     box_bytes(*b"tkhd", &b)
 }
 
+fn with_edit_start(trak: Vec<u8>, movie_dur: u32, start_ticks: u64) -> Vec<u8> {
+    if start_ticks == 0 {
+        return trak;
+    }
+    let mut elst = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    elst.extend_from_slice(&movie_dur.to_be_bytes());
+    elst.extend_from_slice(&(start_ticks as u32).to_be_bytes());
+    elst.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+    let after_tkhd = 8 + be_u32(&trak, 8) as usize;
+    let mut body = trak[8..after_tkhd].to_vec();
+    body.extend_from_slice(&box_bytes(*b"edts", &box_bytes(*b"elst", &elst)));
+    body.extend_from_slice(&trak[after_tkhd..]);
+    box_bytes(*b"trak", &body)
+}
+
 fn build_mdhd(timescale: u32, duration: u64) -> Vec<u8> {
     let Ok(short) = u32::try_from(duration) else {
         let mut b = vec![0_u8; 36];
@@ -2722,6 +2783,12 @@ struct ParsedTrack {
     edit_media_time: i64,
 }
 
+impl ParsedTrack {
+    fn edit_start(&self, movie_scale: u32) -> f64 {
+        self.edit_media_time as f64 / self.timescale.max(1) as f64 - self.edit_delay as f64 / movie_scale.max(1) as f64
+    }
+}
+
 pub(crate) struct Mp4Packet {
     pub offset: u64,
     pub size: u32,
@@ -2796,7 +2863,7 @@ fn mp4_tracks_from_moov(moov: &[u8], file_len: u64) -> Result<Vec<Mp4Track>, Str
                 height: t.height,
                 config,
                 nal_len,
-                edit_start: t.edit_media_time as f64 / scale - t.edit_delay as f64 / movie_scale as f64,
+                edit_start: t.edit_start(movie_scale),
                 packets,
             }
         })
@@ -3553,7 +3620,7 @@ pub fn edit_mp4_lossless_parts(
         }
     }
     let moov_bytes = read_moov_bytes(&mut src_file, src_len)?;
-    let (_, _, tracks) = parse_moov_bytes(&moov_bytes)?;
+    let (movie_scale, _, tracks) = parse_moov_bytes(&moov_bytes)?;
     drop(moov_bytes);
     let mut src_reader = BufReader::with_capacity(256 * 1024, src_file);
     let mut src_pos = u64::MAX;
@@ -3580,7 +3647,10 @@ pub fn edit_mp4_lossless_parts(
         let to = starts
             .partition_point(|&t| t < ticks(iv_end.max(iv_start + 0.05) as f64))
             .min(vid.samples.len());
-        let wanted_from = wanted_from.max(min_next_sample);
+        let mut wanted_from = wanted_from.max(min_next_sample);
+        while wanted_from < to && vid.samples[wanted_from].duration_ticks <= 1 {
+            wanted_from += 1;
+        }
         if wanted_from >= to {
             continue;
         }
@@ -3591,7 +3661,7 @@ pub fn edit_mp4_lossless_parts(
         else {
             continue;
         };
-        let from = if key >= min_next_sample { key } else { wanted_from };
+        let from = wanted_from.max(key);
         min_next_sample = to;
         let secs = |sample: usize| (starts[sample] as f64 / vid.timescale as f64) as f32;
         vid_segments.push(VideoPart {
@@ -3683,7 +3753,7 @@ pub fn edit_mp4_lossless_parts(
         }
     }
 
-    let mut out_tracks_samples: Vec<(usize, Vec<MuxedSample>, u64)> = Vec::new();
+    let mut out_tracks_samples: Vec<(usize, Vec<MuxedSample>, u64, u64)> = Vec::new();
     let mut encoded_stsd: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut audio_ordinal = 0_usize;
     for (t_idx, tr) in tracks.iter().enumerate() {
@@ -3711,7 +3781,7 @@ pub fn edit_mp4_lossless_parts(
                 }
                 let edited = EditedTrack::new(spec, cur_ord, &stems[cur_ord].1, &kept);
                 let (samples, ticks, stsd) = write_edited_sound(&mut f, &edited, speed)?;
-                out_tracks_samples.push((t_idx, samples, ticks));
+                out_tracks_samples.push((t_idx, samples, ticks, 0));
                 encoded_stsd.push((t_idx, stsd));
                 continue;
             }
@@ -3719,12 +3789,16 @@ pub fn edit_mp4_lossless_parts(
             let mut copied = Vec::new();
             let mut total_ticks = 0_u64;
             let mut cum_target_ticks = 0_u64;
-            for &(actual_start_secs, actual_end_secs) in &kept {
-                let t_start = (actual_start_secs * tr.timescale as f32) as u64;
+            let mut lead_ticks = 0_u64;
+            let sound_offset = tr.edit_start(movie_scale) - vid.edit_start(movie_scale);
+            for (part, &(actual_start_secs, actual_end_secs)) in kept.iter().enumerate() {
+                let part_start = (actual_start_secs as f64 + sound_offset) * tr.timescale as f64;
+                let late_ticks = total_ticks.saturating_sub(lead_ticks + cum_target_ticks);
+                let t_start = part_start.round().max(0.0) as u64 + late_ticks;
                 let seg_dur_ticks =
                     ((actual_end_secs - actual_start_secs).max(0.0) * tr.timescale as f32).round() as u64;
                 cum_target_ticks += seg_dur_ticks;
-                let t_end = t_start.saturating_add(cum_target_ticks.saturating_sub(total_ticks));
+                let t_end = t_start.saturating_add((cum_target_ticks + lead_ticks).saturating_sub(total_ticks));
                 let mut a = 0_u64;
                 let mut from_i = tr.samples.len();
                 let mut to_i = tr.samples.len();
@@ -3735,6 +3809,9 @@ pub fn edit_mp4_lossless_parts(
                         from_i = i;
                         from_ticks = a;
                         found_from = true;
+                        if part == 0 {
+                            lead_ticks = t_start.saturating_sub(a);
+                        }
                     }
                     a += s.duration_ticks as u64;
                     if a >= t_end {
@@ -3807,12 +3884,13 @@ pub fn edit_mp4_lossless_parts(
                     }
                 }
             }
-            out_tracks_samples.push((t_idx, copied, total_ticks));
+            out_tracks_samples.push((t_idx, copied, total_ticks, lead_ticks));
             continue;
         }
 
         let mut copied = Vec::new();
         let mut total_ticks = 0_u64;
+        let lead_ticks = (vid_segments[0].from - vid_segments[0].hidden_from) as u64;
         for part in &vid_segments {
             for (i, s) in (part.hidden_from..part.to).map(|i| (i, &tr.samples[i])) {
                 if spec
@@ -3843,7 +3921,7 @@ pub fn edit_mp4_lossless_parts(
                 }
             }
         }
-        out_tracks_samples.push((t_idx, copied, total_ticks));
+        out_tracks_samples.push((t_idx, copied, total_ticks, lead_ticks));
     }
 
     finish_mdat(&mut f, mdat_pos)?;
@@ -3851,8 +3929,8 @@ pub fn edit_mp4_lossless_parts(
     let movie_timescale = 1000_u32;
     let vid_ticks_out = out_tracks_samples
         .iter()
-        .find(|(ti, _, _)| *ti == vid_idx)
-        .map(|(_, _, tk)| *tk)
+        .find(|(ti, ..)| *ti == vid_idx)
+        .map(|(_, _, ticks, lead)| ticks - lead)
         .unwrap_or(0);
     let vid_timescale_out = (vid.timescale as f64 * speed as f64).round() as u32;
     let movie_dur_ms = ((vid_ticks_out * movie_timescale as u64) / vid_timescale_out as u64).max(1) as u32;
@@ -3873,10 +3951,10 @@ pub fn edit_mp4_lossless_parts(
     let mut next_tid = 1_u32;
     let out_audio_count = out_tracks_samples
         .iter()
-        .filter(|(ti, s, _)| !tracks[*ti].is_video && !s.is_empty())
+        .filter(|(ti, s, ..)| !tracks[*ti].is_video && !s.is_empty())
         .count()
         + usize::from(burned_master.is_some());
-    for (t_idx, samples_out, ticks_out) in out_tracks_samples {
+    for (t_idx, samples_out, ticks_out, lead_ticks) in out_tracks_samples {
         if samples_out.is_empty() {
             continue;
         }
@@ -3887,10 +3965,11 @@ pub fn edit_mp4_lossless_parts(
             (false, Some(_)) => 48_000,
             (false, None) => tr.timescale,
         };
-        let dur_ms = ((ticks_out * movie_timescale as u64) / timescale as u64).max(1) as u32;
+        let shown_ticks = ticks_out.saturating_sub(lead_ticks);
+        let dur_ms = ((shown_ticks * movie_timescale as u64) / timescale as u64).max(1) as u32;
         if tr.is_video {
             let stsd_with_pasp = ensure_video_stsd_pasp(&tr.stsd_box);
-            moov_body.extend_from_slice(&build_video_trak(
+            let trak = build_video_trak(
                 next_tid,
                 dur_ms,
                 timescale,
@@ -3899,7 +3978,8 @@ pub fn edit_mp4_lossless_parts(
                 out_h,
                 &stsd_with_pasp,
                 &samples_out,
-            ));
+            );
+            moov_body.extend_from_slice(&with_edit_start(trak, dur_ms, lead_ticks));
             next_tid += 1;
             if let Some((ref bm_samples, bm_ticks, ref bm_stsd)) = burned_master {
                 let bm_dur_ms = ((bm_ticks * movie_timescale as u64) / 48_000).max(1) as u32;
@@ -3920,7 +4000,7 @@ pub fn edit_mp4_lossless_parts(
             let is_mix = is_mix_track_name(&tr.handler_name);
             let enabled = out_audio_count == 1 || is_mix;
             let alt_group = if is_mix { 0 } else { 1 };
-            moov_body.extend_from_slice(&build_audio_trak(
+            let trak = build_audio_trak(
                 next_tid,
                 dur_ms,
                 timescale,
@@ -3928,13 +4008,14 @@ pub fn edit_mp4_lossless_parts(
                 encoded.unwrap_or(&tr.stsd_box),
                 &samples_out,
                 if tr.handler_name.is_empty() {
-                    b"Rewind Audio"
+                    UNNAMED_TRACK_NAME.as_bytes()
                 } else {
                     tr.handler_name.as_bytes()
                 },
                 enabled,
                 alt_group,
-            ));
+            );
+            moov_body.extend_from_slice(&with_edit_start(trak, dur_ms, lead_ticks));
             next_tid += 1;
         }
     }
@@ -3966,7 +4047,7 @@ pub fn edit_mp4_lossless_parts(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4005,7 +4086,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("cfr120.mp4");
-        mux_packets_to_mp4(&out, &pkts, 1920, 1080, 120, VideoCodec::H264, false)
+        mux_packets_to_mp4(&out, &pkts, 1920, 1080, 120, VideoCodec::H264, false, &[])
             .expect("mux_packets_to_mp4");
         let meta = probe_mp4_metadata(&out).expect("probe_mp4_metadata");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4262,5 +4343,286 @@ mod tests {
             assert_eq!(out[19_198..19_200], want.to_le_bytes());
             assert_eq!(out[19_200..], [0; 4800]);
         }
+    }
+
+    struct TrimDir(std::path::PathBuf);
+    impl TrimDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rewind_lib_test_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TrimDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn numbered_clip(path: &Path) {
+        let mut packets = Vec::new();
+        for i in 0..240_i64 {
+            let mut p = video(i * 10_000_000 / 60, (i % 120 == 0).then_some(HEVC_720));
+            p.duration_100ns = 166_667;
+            let mut data = p.data.to_vec();
+            data.extend([0x77, i as u8 + 1, 0x77]);
+            p.data = data.into();
+            packets.push(p);
+        }
+        for i in 0..400_i64 {
+            let mut p = audio(i * 100_000, 480, 0);
+            let tone = (0..480_i64).flat_map(|n| {
+                let v = (((i * 480 + n) as f64 / (20.0 + i as f64 / 10.0)).sin() * 9000.0) as i16;
+                [v.to_le_bytes(), v.to_le_bytes()].concat()
+            });
+            p.data = tone.collect::<Vec<u8>>().into();
+            packets.push(p);
+        }
+        mux_packets_to_mp4(path, &packets, 1280, 720, 60, VideoCodec::Hevc, false, &[]).unwrap();
+    }
+
+    fn packet_bytes(path: &Path, video: bool) -> (Mp4Track, Vec<Vec<u8>>) {
+        let bytes = std::fs::read(path).unwrap();
+        let track = read_mp4_tracks(path).unwrap().into_iter().find(|t| t.is_video == video).unwrap();
+        let data = track
+            .packets
+            .iter()
+            .map(|p| bytes[p.offset as usize..(p.offset + p.size as u64) as usize].to_vec())
+            .collect();
+        (track, data)
+    }
+
+    fn shown_pictures(path: &Path) -> Vec<usize> {
+        let (track, data) = packet_bytes(path, true);
+        let shown = track.packets.iter().zip(&data).filter(|(p, _)| !p.hidden());
+        shown.map(|(_, d)| d[d.len() - 2] as usize - 1).collect()
+    }
+
+    fn sound_lead_ticks(source: &Path, edited: &Path) -> i64 {
+        let (track, data) = packet_bytes(edited, false);
+        let (_, all) = packet_bytes(source, false);
+        let at = all.iter().position(|d| *d == data[3]).unwrap() as i64 - 3;
+        at * 1024 + (track.edit_start * 48_000.0).round() as i64
+    }
+
+    fn trim(src: &Path, dst: &Path, start: f32, end: f32, cuts: &[(f32, f32)]) -> (Mp4Metadata, Vec<(f32, f32)>) {
+        let spec = ClipEditSpec { start_secs: start, end_secs: end, cut_ranges: cuts, speed: 1.0, ..Default::default() };
+        edit_mp4_lossless_parts(src, dst, &spec).unwrap()
+    }
+
+    #[test]
+    fn small_frames_of_an_imported_mkv_stay_whole() {
+        let dir = TrimDir::new("mkv_small_frames");
+        let (src, out) = (dir.0.join("a.mkv"), dir.0.join("b.mp4"));
+        let sps = vec![0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x01, 0xE8, 0x80];
+        let mut entry = Vec::new();
+        ebml_uint(&mut entry, 0xD7, 1);
+        ebml_uint(&mut entry, 0x83, 1);
+        ebml_str(&mut entry, 0x86, b"V_MPEG4/ISO/AVC");
+        ebml_bin(&mut entry, 0x63A2, &build_avcc_box(&[sps], &[vec![0x68, 0xCE, 0x3C, 0x80]])[8..]);
+        let mut size = Vec::new();
+        ebml_uint(&mut size, 0xB0, 640);
+        ebml_uint(&mut size, 0xBA, 360);
+        ebml_master(&mut entry, 0xE0, &size);
+        let (mut tracks, mut cluster, mut seg, mut file) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        ebml_master(&mut tracks, 0xAE, &entry);
+        ebml_uint(&mut cluster, 0xE7, 0);
+        let frames: Vec<Vec<u8>> = [600_u32, 293, 511, 40]
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let mut data = len.to_be_bytes().to_vec();
+                data.push(if i == 0 { 0x65 } else { 0x41 });
+                data.resize(len as usize + 4, 0x55);
+                data
+            })
+            .collect();
+        for (i, data) in frames.iter().enumerate() {
+            let head = [0x81, 0, i as u8 * 16, if i == 0 { 0x80 } else { 0 }];
+            ebml_bin(&mut cluster, 0xA3, &[&head[..], data].concat());
+        }
+        ebml_master(&mut seg, 0x1654AE6B, &tracks);
+        ebml_master(&mut seg, 0x1F43B675, &cluster);
+        ebml_master(&mut file, 0x18538067, &seg);
+        std::fs::write(&src, file).unwrap();
+        remux_mkv_to_mp4(&src, &out).unwrap();
+        assert!(packet_bytes(&out, true).1 == frames, "a frame lost bytes");
+    }
+
+    #[test]
+    fn a_trim_starts_at_the_handle_and_not_at_the_key_frame() {
+        let dir = TrimDir::new("trim_start");
+        let (src, out) = (dir.0.join("a.mp4"), dir.0.join("b.mp4"));
+        numbered_clip(&src);
+        let (meta, kept) = trim(&src, &out, 1.5, 3.0, &[]);
+        assert_eq!(shown_pictures(&out), (90..180).collect::<Vec<_>>());
+        assert!((kept[0].0 - 1.5).abs() < 0.001 && (kept[0].1 - 3.0).abs() < 0.001, "{kept:?}");
+        assert!((meta.duration_secs - 1.5).abs() < 0.005, "{}", meta.duration_secs);
+        assert_eq!(meta.fps, 60);
+        let (track, _) = packet_bytes(&out, true);
+        assert!(track.packets[0].is_key && track.packets[0].hidden());
+        assert!((track.edit_start - 90.0 / 90_000.0).abs() < 1e-9, "{}", track.edit_start);
+        assert!((sound_lead_ticks(&src, &out) - 72_000).abs() <= 2);
+    }
+
+    #[test]
+    fn a_trim_from_the_start_needs_no_edit_list() {
+        let dir = TrimDir::new("trim_zero");
+        let (src, out) = (dir.0.join("a.mp4"), dir.0.join("b.mp4"));
+        numbered_clip(&src);
+        trim(&src, &out, 0.0, 2.5, &[]);
+        assert_eq!(shown_pictures(&out), (0..150).collect::<Vec<_>>());
+        assert!(!std::fs::read(&out).unwrap().windows(4).any(|w| w == b"elst"));
+    }
+
+    #[test]
+    fn every_part_of_a_cut_clip_starts_exactly() {
+        let dir = TrimDir::new("trim_cuts");
+        let (src, out) = (dir.0.join("a.mp4"), dir.0.join("b.mp4"));
+        numbered_clip(&src);
+        let (meta, kept) = trim(&src, &out, 0.5, 3.7, &[(1.2, 1.7), (2.1, 3.0)]);
+        let want: Vec<usize> = (30..72).chain(102..126).chain(180..222).collect();
+        assert_eq!(shown_pictures(&out), want);
+        assert_eq!(kept.len(), 3);
+        assert!((meta.duration_secs - 1.8).abs() < 0.01, "{}", meta.duration_secs);
+        let (sound, data) = packet_bytes(&out, false);
+        let (_, all) = packet_bytes(&src, false);
+        for (p, d) in sound.packets.iter().zip(&data) {
+            let heard = p.pts as f64 / 1e7 - sound.edit_start;
+            let from = all.iter().position(|a| a == d).unwrap() as f64 * 1024.0 / 48_000.0;
+            let mut left = heard.max(0.0);
+            let part = kept.iter().find(|k| {
+                let inside = left < (k.1 - k.0) as f64;
+                left -= if inside { 0.0 } else { (k.1 - k.0) as f64 };
+                inside
+            });
+            let Some(part) = part.filter(|_| heard >= 0.0) else {
+                continue;
+            };
+            let late = part.0 as f64 + left - from;
+            assert!((-0.022..0.022).contains(&late) || left < 0.022, "{heard}: {late}");
+        }
+    }
+
+    #[test]
+    fn a_trimmed_clip_can_be_trimmed_again_exactly() {
+        let dir = TrimDir::new("trim_again");
+        let (src, one, two) = (dir.0.join("a.mp4"), dir.0.join("b.mp4"), dir.0.join("c.mp4"));
+        numbered_clip(&src);
+        trim(&src, &one, 1.5, 3.5, &[]);
+        trim(&one, &two, 0.0, 1.0, &[]);
+        assert_eq!(shown_pictures(&two)[0], 90);
+        assert!((sound_lead_ticks(&src, &two) - 72_000).abs() <= 60);
+        trim(&one, &two, 0.25 + 0.001, 1.0, &[]);
+        assert_eq!(shown_pictures(&two)[0], 105);
+        assert!((sound_lead_ticks(&src, &two) - 84_000).abs() <= 60);
+    }
+
+    #[test]
+    fn a_faster_or_silent_trim_starts_exactly_too() {
+        let dir = TrimDir::new("trim_speed");
+        let (src, out) = (dir.0.join("a.mp4"), dir.0.join("b.mp4"));
+        numbered_clip(&src);
+        let spec = ClipEditSpec { start_secs: 1.5, end_secs: 3.5, speed: 2.0, ..Default::default() };
+        let (meta, _) = edit_mp4_lossless_parts(&src, &out, &spec).unwrap();
+        assert_eq!(shown_pictures(&out), (90..210).collect::<Vec<_>>());
+        assert!((meta.duration_secs - 1.0).abs() < 0.005, "{}", meta.duration_secs);
+        let (track, _) = packet_bytes(&out, true);
+        assert!((track.edit_start - 90.0 / 180_000.0).abs() < 1e-9);
+        let (sound, _) = packet_bytes(&out, false);
+        assert_eq!(sound.edit_start, 0.0);
+        let muted = ClipEditSpec { start_secs: 1.5, end_secs: 3.5, speed: 1.0, muted_audio_tracks: &[0], ..Default::default() };
+        edit_mp4_lossless_parts(&src, &out, &muted).unwrap();
+        assert_eq!(shown_pictures(&out)[0], 90);
+        assert_eq!(read_mp4_tracks(&out).unwrap().iter().filter(|t| !t.is_video).count(), 0);
+    }
+
+    #[test]
+    fn custom_track_labels_are_never_empty_or_mistaken_for_the_mix() {
+        let names = ["  Browser\0\n ", "", "rewind MIX", "Rewind audio"].map(str::to_owned);
+        let labels: Vec<String> = (0..5).map(|slot| custom_track_label(&names, slot)).collect();
+        assert_eq!(labels, ["Browser", "Custom Track 2", "Custom Track 3", "Custom Track 4", "Custom Track 5"]);
+        assert_eq!(custom_track_label(&["master mix".to_owned()], 0), "Custom Track 1");
+        assert_eq!(BUILT_IN_STEMS[MIC_STEM].0, PacketTrack::MicAudio);
+    }
+
+    pub(crate) const STEM_HZ: [f64; 8] = [300.0, 500.0, 800.0, 1_100.0, 1_700.0, 2_300.0, 3_100.0, 4_300.0];
+    pub(crate) const STEM_NAMES: [&str; 8] =
+        ["Game Audio", "Voice", "Music", "Microphone", "Browser", "\u{dc}bung \u{1f3b5}", "Custom Track 3", "Custom Track 4"];
+    pub(crate) const STEM_LEVEL: f64 = 3_000.0;
+
+    pub(crate) fn all_stems_clip(path: &Path, container: ContainerFormat, separate: bool) {
+        let mut packets: Vec<EncodedPacket> = (0..8).map(|i| video(i * 5_000_000, None)).collect();
+        for (i, p) in packets.iter_mut().enumerate() {
+            p.duration_100ns = 5_000_000;
+            p.is_idr_keyframe = true;
+            p.data = [
+                &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x01, 0xE8, 0x80][..],
+                &[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0 + i as u8],
+            ]
+            .concat()
+            .into();
+        }
+        let tracks = BUILT_IN_STEMS.map(|s| s.0).into_iter().chain((0..4).map(PacketTrack::CustomAudio));
+        for (track, hz) in tracks.zip(STEM_HZ) {
+            let second: Vec<u8> = (0..48_000)
+                .flat_map(|i| {
+                    let v = ((i as f64 / 48_000.0 * hz * std::f64::consts::TAU).sin() * STEM_LEVEL) as i16;
+                    [v.to_le_bytes(); 2].concat()
+                })
+                .collect();
+            for sec in 0..4 {
+                packets.push(EncodedPacket {
+                    track,
+                    pts_100ns: sec * 10_000_000,
+                    dts_100ns: sec * 10_000_000,
+                    duration_100ns: 10_000_000,
+                    is_idr_keyframe: false,
+                    data: second.clone().into(),
+                });
+            }
+        }
+        let names = ["Browser", " \u{dc}bung\0 \u{1f3b5} ", "Rewind Mix"].map(str::to_owned);
+        mux_packets_to_file(path, &packets, 640, 360, 2, VideoCodec::H264, container, separate, &names).unwrap();
+    }
+
+    pub(crate) fn stem_levels(pcm: &[u8], from_frame: usize) -> [f64; 8] {
+        let part = &pcm[from_frame * 4..][..48_000 * 4];
+        STEM_HZ.map(|hz| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, f) in part.as_chunks::<4>().0.iter().enumerate() {
+                let v = i16::from_le_bytes([f[0], f[1]]) as f64;
+                let (sin, cos) = (i as f64 / 48_000.0 * hz * std::f64::consts::TAU).sin_cos();
+                re += v * cos;
+                im += v * sin;
+            }
+            re.hypot(im) / 24_000.0 / STEM_LEVEL
+        })
+    }
+
+    pub(crate) fn assert_levels(pcm: &[u8], from_frame: usize, wanted: [f64; 8], what: &str) {
+        let got = stem_levels(pcm, from_frame);
+        let near = got.iter().zip(wanted).all(|(got, wanted)| (got - wanted).abs() < 0.08);
+        assert!(near, "{what}: {got:.2?} instead of {wanted:?}");
+    }
+
+    #[test]
+    fn custom_tracks_are_in_the_mix_of_every_container() {
+        let dir = std::env::temp_dir().join(format!("rewind_custom_mix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let single = dir.join("single.mp4");
+        all_stems_clip(&single, ContainerFormat::Mp4, false);
+        let mkv = dir.join("clip.mkv");
+        all_stems_clip(&mkv, ContainerFormat::Mkv, false);
+        let from_mkv = dir.join("from_mkv.mp4");
+        remux_mkv_to_mp4(&mkv, &from_mkv).unwrap();
+        for path in [&single, &from_mkv] {
+            assert_eq!(probe_mp4_audio_track_names(path), [MIX_TRACK_NAME]);
+            let sound = crate::player::decode_audio_tracks_for_export(path, 4.0);
+            assert_eq!(sound.len(), 1);
+            assert_levels(&sound[0].1, 48_000, [1.0; 8], &path.display().to_string());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

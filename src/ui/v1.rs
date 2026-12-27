@@ -34,7 +34,7 @@ const GAP: f32 = 20.0;
 
 pub(super) use motion::{fold, fold_open, fold_turn, follow_id, turn_fold, Follow};
 pub(super) use widgets::arrow;
-pub(super) use settings::{advanced_fold, color_sliders, color_value, finish_jump, found, jump_to, land_section, land_setting, mark_top, note_search, keystroke_preview_size, keystroke_sliders, keystroke_wait, Fold, COLOR_FOLD, COLOR_PREVIEW, KEYSTROKES, KEYSTROKE_FOLD, KEYSTROKE_DESKTOP, KEYSTROKE_MOUSE, KEYSTROKE_PREVIEW, KEYSTROKE_WAIT, PAGES, SHARPEN_HINT, SNIP_FOLD, SOUND_FOLD, SOUND_VOLUME, TAKE_SNIP};
+pub(super) use settings::{advanced_fold, audio_app_choices, color_sliders, color_value, custom_track_conflict, finish_jump, fit_frame_rate, found, jump_to, land_section, land_setting, mark_top, note_search, keystroke_preview_size, keystroke_sliders, keystroke_wait, sanitize_custom_track_name, Fold, COLOR_FOLD, COLOR_PREVIEW, KEYSTROKES, KEYSTROKE_FOLD, KEYSTROKE_DESKTOP, KEYSTROKE_MOUSE, KEYSTROKE_PREVIEW, KEYSTROKE_WAIT, PAGES, SHARPEN_HINT, SNIP_FOLD, SOUND_FOLD, SOUND_VOLUME, TAKE_SNIP};
 
 pub(super) fn settings_page(category: SettingsCategory) -> &'static settings::Page {
     &PAGES[settings::page_of(category)]
@@ -206,11 +206,21 @@ pub(super) fn paint_background(ctx: &egui::Context, with_image: bool) {
     painter.add(Shape::mesh(mesh));
 }
 
+pub(super) fn note_zoom_factor(ctx: &egui::Context) {
+    let now = ctx.zoom_factor();
+    ctx.data_mut(|d| d.insert_temp(Id::new("v1_prev_zoom"), now));
+}
+
 pub(super) fn app_zoom(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
     const SIZES: [u32; 3] = [100, 125, 150];
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    let monitor_h = ctx.input(|i| i.viewport().monitor_size).map(|m| m.y);
-    let auto = auto_app_size(monitor_h.unwrap_or(0.0) * ctx.zoom_factor());
+    let input_zoom = ctx
+        .data(|d| d.get_temp::<f32>(Id::new("v1_prev_zoom")))
+        .unwrap_or(1.0);
+    let monitor_h = rewind::win_ffi::own_monitor_logical_height()
+        .or_else(|| ctx.input(|i| i.viewport().monitor_size).map(|m| m.y * input_zoom));
+    let window_w = ctx.screen_rect().width() * ctx.zoom_factor();
+    let auto = auto_app_size(monitor_h.unwrap_or(0.0), window_w);
     let current = match state.snapshot.config.app_size_pct {
         0 => auto,
         pct => pct.clamp(SIZES[0], SIZES[2]),
@@ -229,16 +239,22 @@ pub(super) fn app_zoom(ctx: &egui::Context, state: &mut RewindUiState, now_secs:
             state.push_config_update(now_secs);
         }
     }
-    let zoom = current as f32 / 100.0;
-    if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+    let target = match state.snapshot.config.app_size_pct {
+        0 => auto,
+        pct => pct.clamp(SIZES[0], SIZES[2]),
+    };
+    let zoom = target as f32 / 100.0;
+    let now_zoom = ctx.zoom_factor();
+    note_zoom_factor(ctx);
+    if (now_zoom - zoom).abs() > 0.001 {
         ctx.set_zoom_factor(zoom);
     }
 }
 
-fn auto_app_size(monitor_points_h: f32) -> u32 {
-    match monitor_points_h {
-        h if h >= 1600.0 => 150,
-        h if h >= 1300.0 => 125,
+fn auto_app_size(monitor_points_h: f32, window_points_w: f32) -> u32 {
+    match (monitor_points_h, window_points_w) {
+        (h, w) if h >= 1600.0 && w >= 1440.0 => 150,
+        (h, w) if h >= 1300.0 && w >= 1200.0 => 125,
         _ => 100,
     }
 }
@@ -569,9 +585,86 @@ mod tests {
 
     #[test]
     fn auto_app_size_follows_the_monitor() {
-        assert_eq!(auto_app_size(0.0), 100);
-        assert_eq!(auto_app_size(1080.0), 100);
-        assert_eq!(auto_app_size(1440.0), 125);
-        assert_eq!(auto_app_size(2160.0), 150);
+        assert_eq!(auto_app_size(0.0, 1920.0), 100);
+        assert_eq!(auto_app_size(1080.0, 1280.0), 100);
+        assert_eq!(auto_app_size(1440.0, 1600.0), 125);
+        assert_eq!(auto_app_size(2160.0, 1920.0), 150);
+        assert_eq!(auto_app_size(2160.0, 1280.0), 125);
+        assert_eq!(auto_app_size(2160.0, 960.0), 100);
+    }
+
+    #[test]
+    fn auto_app_zoom_settles_without_oscillating_across_monitor_sizes_and_theme_switches() {
+        for (monitor_points_h, want_zoom) in [
+            (1080.0_f32, 1.0_f32),
+            (1440.0, 1.25),
+            (1600.0, 1.5),
+            (2160.0, 1.5),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = RewindUiState::for_tests();
+            state.snapshot.config.app_size_pct = 0;
+            let mut seen = Vec::new();
+            for frame in 0..20 {
+                let pre_zoom = ctx.zoom_factor();
+                let mut input = egui::RawInput {
+                    time: Some(frame as f64 * 0.016),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .monitor_size = Some(Vec2::new(2560.0 / pre_zoom, monitor_points_h / pre_zoom));
+                let _ = ctx.run(input, |ctx| {
+                    app_zoom(ctx, &mut state, frame as f64 * 0.016);
+                    seen.push(ctx.zoom_factor());
+                });
+            }
+            for (i, &z) in seen.iter().enumerate().skip(1) {
+                assert!(
+                    (z - want_zoom).abs() < 0.001,
+                    "monitor_h={monitor_points_h} frame {i}: expected {want_zoom}, got {z} (all={seen:?})"
+                );
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut state = RewindUiState::for_tests();
+        state.snapshot.config.app_size_pct = 0;
+        let run_step = |frame: usize, monitor_h: f32, medal: bool, state: &mut RewindUiState| -> f32 {
+            let pre_zoom = ctx.zoom_factor();
+            let mut input = egui::RawInput {
+                time: Some(frame as f64 * 0.016),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .monitor_size = Some(Vec2::new(2560.0 / pre_zoom, monitor_h / pre_zoom));
+            let mut z = 0.0;
+            let _ = ctx.run(input, |ctx| {
+                if medal {
+                    note_zoom_factor(ctx);
+                    ctx.set_zoom_factor(1.0);
+                } else {
+                    app_zoom(ctx, state, frame as f64 * 0.016);
+                }
+                z = ctx.zoom_factor();
+            });
+            z
+        };
+        let _ = run_step(0, 1440.0, false, &mut state);
+        assert!((run_step(1, 1440.0, false, &mut state) - 1.25).abs() < 0.001);
+        let _ = run_step(2, 1440.0, true, &mut state);
+        let _ = run_step(3, 1440.0, false, &mut state);
+        for f in 4..10 {
+            assert!((run_step(f, 1440.0, false, &mut state) - 1.25).abs() < 0.001, "frame {f}");
+        }
+        let _ = run_step(10, 1080.0, false, &mut state);
+        for f in 11..16 {
+            assert!((run_step(f, 1080.0, false, &mut state) - 1.0).abs() < 0.001, "frame {f}");
+        }
     }
 }

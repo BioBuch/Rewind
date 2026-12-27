@@ -123,6 +123,16 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Discord/Comms auf Spur 3 isolieren (aus Spiel-Audio entfernt)",
         "Music / Media Track" => "Musik- / Medien-Spur",
         "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Musik/Browser auf Spur 4 isolieren (aus Spiel-Audio entfernt)",
+        "Custom Audio Tracks" => "Eigene Tonspuren",
+        "Add Track" => "Spur hinzufügen",
+        "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)" => "Bis zu 4 weitere App-Spuren hinzufügen (~11 MB/Min. RAM pro aktiver Spur)",
+        "Maximum 4 custom audio tracks" => "Maximal 4 eigene Tonspuren",
+        "Isolate app onto its own audio track (excluded from Game Audio)" => "App auf eigener Tonspur isolieren (aus Spiel-Audio entfernt)",
+        "MKV keeps extra tracks in Rewind Mix only" => "MKV speichert zusätzliche Spuren nur im Rewind-Mix",
+        "Already used by another track (will stay silent)" => "Bereits in einer anderen Spur belegt (bleibt stumm)",
+        "Remove track" => "Spur entfernen",
+        "Rename track" => "Spur umbenennen",
+        "Stop recording to remove track" => "Aufnahme stoppen, um Spur zu entfernen",
         "Audio Diagnostics Log" => "Audio-Diagnoseprotokoll",
         "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Protokolliert WASAPI-Geräte, Formate und Pakete in audio_diag.log",
         "Open Audio Log" => "Audio-Log öffnen",
@@ -784,6 +794,30 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Too long to encode (max 10 min) — trim first or use Original Quality" => "Zu lang (max. 10 Min.). Erst kürzen oder Originalqualität nutzen",
         "Export cancelled" => "Export abgebrochen",
         "Could not open this background video. Pick another file." => "Dieses Hintergrundvideo lässt sich nicht öffnen. Wähle eine andere Datei.",
+        "Allow Overlapping Clips" => "Überlappende Clips erlauben",
+        "Keep the full clip length even if you clip again right after" => "Volle Cliplänge behalten, auch wenn du kurz danach erneut clipst",
+        "Mark Kills Only (Don't Auto-Save)" => "Nur Kills markieren (nicht automatisch speichern)",
+        "Add kill markers to your manual clips and recordings without saving clips automatically" => "Fügt manuellen Clips und Aufnahmen Kill-Markierungen hinzu, ohne automatisch zu speichern",
+        "Paused, replay and recording are off" => "Pausiert, Replay und Aufnahme sind aus",
+        "Auto-Clip only marks kills" => "Auto-Clip markiert nur Kills",
+        "LoL Live Client API not reachable" => "LoL Live Client API nicht erreichbar",
+        "Problem Report" => "Problembericht",
+        "Support" => "Hilfe & Diagnose",
+        "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed" => "Kopiert System, GPU, Monitor, Einstellungen und letzte Warnungen ohne Pfade oder private Namen",
+        "Copy Problem Report" => "Problembericht kopieren",
+        "Problem report copied to clipboard" => "Problembericht in die Zwischenablage kopiert",
+        "Switched recording to 60 fps" => "Aufnahme auf 60 fps umgestellt",
+        "Switched recording to 90 fps" => "Aufnahme auf 90 fps umgestellt",
+        "Switched codec to H.264" => "Codec auf H.264 umgestellt",
+        "Switch to 60 fps" => "Auf 60 fps wechseln",
+        "Try 90 fps" => "90 fps testen",
+        "Try H.264" => "H.264 testen",
+        "Switch to H.264" => "Auf H.264 wechseln",
+        "Needs HEVC Video Extensions to play back" => "Benötigt HEVC-Videoerweiterungen zur Wiedergabe",
+        "HEVC Playback Extension Missing" => "HEVC-Wiedergabeerweiterung fehlt",
+        "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them." => "Windows braucht für H.265-Clips die HEVC-Videoerweiterungen. Neue Clips in H.264 laufen auch ohne.",
+        "Dismiss" => "Schließen",
+        "MARKS" => "MARK.",
         _ => return None,
     })
 }
@@ -899,6 +933,16 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Isolate Discord or comms app onto Track 3 (excluded from Game Audio)" => "Απομόνωση Discord/Comms στο Κανάλι 3 (εκτός ήχου παιχνιδιού)",
         "Music / Media Track" => "Κανάλι Μουσικής / Media",
         "Isolate music or browser onto Track 4 (excluded from Game Audio)" => "Απομόνωση μουσικής/browser στο Κανάλι 4 (εκτός ήχου παιχνιδιού)",
+        "Custom Audio Tracks" => "Προσαρμοσμένα κανάλια ήχου",
+        "Add Track" => "Προσθήκη καναλιού",
+        "Add up to 4 extra app tracks (~11 MB/min RAM each while playing)" => "Πρόσθεσε έως 4 επιπλέον κανάλια εφαρμογών (~11 MB/λεπτό RAM το καθένα)",
+        "Maximum 4 custom audio tracks" => "Μέγιστο 4 προσαρμοσμένα κανάλια ήχου",
+        "Isolate app onto its own audio track (excluded from Game Audio)" => "Απομόνωση εφαρμογής σε δικό της κανάλι (εκτός ήχου παιχνιδιού)",
+        "MKV keeps extra tracks in Rewind Mix only" => "Το MKV κρατά τα επιπλέον κανάλια μόνο στο Rewind Mix",
+        "Already used by another track (will stay silent)" => "Χρησιμοποιείται ήδη από άλλο κανάλι (θα μείνει σιωπηλό)",
+        "Remove track" => "Αφαίρεση καναλιού",
+        "Rename track" => "Μετονομασία καναλιού",
+        "Stop recording to remove track" => "Σταμάτησε την εγγραφή για αφαίρεση",
         "Audio Diagnostics Log" => "Αρχείο καταγραφής ήχου",
         "Logs WASAPI endpoints, formats, and packet stats to audio_diag.log" => "Καταγραφή συσκευών και πακέτων WASAPI στο audio_diag.log",
         "Open Audio Log" => "Άνοιγμα αρχείου ήχου",
@@ -1560,6 +1604,120 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Too long to encode (max 10 min) — trim first or use Original Quality" => "Πολύ μεγάλο (έως 10 λεπτά). Κόψε το πρώτα ή διάλεξε αρχική ποιότητα",
         "Export cancelled" => "Η εξαγωγή ακυρώθηκε",
         "Could not open this background video. Pick another file." => "Δεν άνοιξε αυτό το βίντεο φόντου. Διάλεξε άλλο αρχείο.",
+        "Allow Overlapping Clips" => "Επικάλυψη κλιπ",
+        "Keep the full clip length even if you clip again right after" => "Κρατά όλη τη διάρκεια του κλιπ ακόμα κι αν κόψεις ξανά αμέσως μετά",
+        "Mark Kills Only (Don't Auto-Save)" => "Μόνο σήμανση kills (χωρίς αυτόματη αποθήκευση)",
+        "Add kill markers to your manual clips and recordings without saving clips automatically" => "Προσθέτει σημάδια kill στα χειροκίνητα κλιπ και στις εγγραφές χωρίς αυτόματη αποθήκευση",
+        "Paused, replay and recording are off" => "Σε παύση, το replay και η εγγραφή είναι κλειστά",
+        "Auto-Clip only marks kills" => "Το Auto-Clip σημειώνει μόνο kills",
+        "LoL Live Client API not reachable" => "Το LoL Live Client API δεν είναι προσβάσιμο",
+        "Problem Report" => "Αναφορά προβλήματος",
+        "Support" => "Υποστήριξη & Διάγνωση",
+        "Copies system, GPU, monitor, settings, and recent warnings with paths and private names removed" => "Αντιγράφει σύστημα, GPU, οθόνη, ρυθμίσεις και πρόσφατες προειδοποιήσεις χωρίς διαδρομές ή ιδιωτικά ονόματα",
+        "Copy Problem Report" => "Αντιγραφή αναφοράς",
+        "Problem report copied to clipboard" => "Η αναφορά προβλήματος αντιγράφηκε στο πρόχειρο",
+        "Switched recording to 60 fps" => "Η εγγραφή άλλαξε σε 60 fps",
+        "Switched recording to 90 fps" => "Η εγγραφή άλλαξε σε 90 fps",
+        "Switched codec to H.264" => "Ο κωδικοποιητής άλλαξε σε H.264",
+        "Switch to 60 fps" => "Αλλαγή σε 60 fps",
+        "Try 90 fps" => "Δοκιμή 90 fps",
+        "Try H.264" => "Δοκιμή H.264",
+        "Switch to H.264" => "Αλλαγή σε H.264",
+        "Needs HEVC Video Extensions to play back" => "Χρειάζεται HEVC Video Extensions για αναπαραγωγή",
+        "HEVC Playback Extension Missing" => "Λείπει η επέκταση αναπαραγωγής HEVC",
+        "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them." => "Τα Windows χρειάζονται τις HEVC Video Extensions για κλιπ H.265. Τα νέα κλιπ σε H.264 παίζουν και χωρίς αυτές.",
+        "Dismiss" => "Απόρριψη",
+        "MARKS" => "ΣΗΜ.",
         _ => return None,
     })
+}
+
+pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
+    if lang == AppLanguage::English {
+        return status.to_owned();
+    }
+    if let Some(rest) = status.strip_prefix("Marking kills (") {
+        if let Some((game, note)) = rest.split_once(") - ") {
+            let note = tr_dyn(lang, note);
+            return match lang {
+                AppLanguage::Deutsch => format!("Markiert Kills ({game}) - {note}"),
+                AppLanguage::Greek => format!("Σήμανση kills ({game}) - {note}"),
+                AppLanguage::English => status.to_owned(),
+            };
+        }
+        if let Some(game) = rest.strip_suffix(')') {
+            return match lang {
+                AppLanguage::Deutsch => format!("Markiert Kills ({game})"),
+                AppLanguage::Greek => format!("Σήμανση kills ({game})"),
+                AppLanguage::English => status.to_owned(),
+            };
+        }
+    }
+    if let Some(game) = status.strip_prefix("No kill marks for ") {
+        return match lang {
+            AppLanguage::Deutsch => format!("Keine Kill-Markierungen für {game}"),
+            AppLanguage::Greek => format!("Χωρίς σημάδια kill για {game}"),
+            AppLanguage::English => status.to_owned(),
+        };
+    }
+    if let Some(game) = status.strip_prefix("Paused for ") {
+        return match lang {
+            AppLanguage::Deutsch => format!("Pausiert für {game}"),
+            AppLanguage::Greek => format!("Σε παύση για {game}"),
+            AppLanguage::English => status.to_owned(),
+        };
+    }
+    if let Some(game) = status.strip_prefix("Coming soon for ") {
+        return match lang {
+            AppLanguage::Deutsch => format!("Bald verfügbar für {game}"),
+            AppLanguage::Greek => format!("Σύντομα για {game}"),
+            AppLanguage::English => status.to_owned(),
+        };
+    }
+    tr_dyn(lang, status).to_owned()
+}
+
+pub fn format_steady_fps_banner(
+    lang: AppLanguage,
+    configured_fps: u32,
+    drops_count: u32,
+    steady_fps: u32,
+) -> String {
+    match lang {
+        AppLanguage::English => format!(
+            "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps."
+        ),
+        AppLanguage::Deutsch => format!(
+            "{configured_fps} fps hat deinen Encoder {drops_count}-mal überlastet. Aufnahme läuft stabil mit {steady_fps} fps."
+        ),
+        AppLanguage::Greek => format!(
+            "Τα {configured_fps} fps υπερφόρτωσαν τον κωδικοποιητή {drops_count} φορές. Η εγγραφή συνεχίζει σταθερά στα {steady_fps} fps."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_clip_mark_only_statuses_and_fps_banner_translate_in_german_and_greek() {
+        for lang in [AppLanguage::Deutsch, AppLanguage::Greek] {
+            for sample in [
+                "Waiting for game",
+                "Marking kills (Valorant)",
+                "Marking kills (League of Legends) - LoL Live Client API not reachable",
+                "No kill marks for Minecraft",
+                "Paused for Counter-Strike 2",
+                "Coming soon for Fortnite",
+                "Auto-Clip only marks kills",
+            ] {
+                let translated = translate_auto_clip_status(lang, sample);
+                assert_ne!(translated, sample, "{lang:?} did not translate {sample:?}");
+            }
+            let banner = format_steady_fps_banner(lang, 120, 3, 60);
+            assert!(banner.contains("120") && banner.contains("60") && banner.contains('3'));
+            assert_ne!(banner, format_steady_fps_banner(AppLanguage::English, 120, 3, 60));
+        }
+    }
 }

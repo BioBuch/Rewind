@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::ipc::{EncoderFpsState, EncoderFpsStatus};
 use crate::enhance::{GpuColorAdjuster, GpuHdrToneMapper, GpuSharpener, GpuUprightTurner};
 
 use windows::core::{Interface, GUID, VARIANT};
@@ -51,7 +53,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFMediaEventGenerator, IMFSample, IMFShutdown, IMFTransform, MFCreateDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFStartup, MFTEnumEx, METransformHaveOutput, METransformNeedInput,
     MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
@@ -432,14 +434,53 @@ impl SlotUses {
     }
 }
 
-const LOST_PICTURE_100NS: i64 = 10_000_000;
+const LONGEST_INPUT_WAIT_100NS: i64 = 10_000_000;
 
-type InFlight = (Option<usize>, u64, i64);
+struct InFlight {
+    slot: Option<usize>,
+    pool_epoch: u64,
+    abs_pts: i64,
+}
 
-fn advance_cfr_slot(start_qpc: i64, last_slot: i64, step: i64, feed_qpc: i64, fps: u32) -> (i64, i64, i64) {
+fn take_finished(
+    in_flight: &mut VecDeque<InFlight>,
+    output_pts: Option<i64>,
+    finish: &mut dyn FnMut(InFlight, bool),
+) -> Option<i64> {
+    const ROUNDING: i64 = 40_000;
+    let done = match output_pts {
+        Some(at) => in_flight.iter().position(|p| (p.abs_pts - at).abs() <= ROUNDING).map_or(0, |n| n + 1),
+        None => in_flight.len().min(1),
+    };
+    let own_pts = in_flight.get(done.wrapping_sub(1)).map(|p| p.abs_pts);
+    for (n, picture) in in_flight.drain(..done).enumerate() {
+        finish(picture, n + 1 < done);
+    }
+    own_pts
+}
+
+#[derive(Default)]
+struct SilentEncoder {
+    since: i64,
+}
+
+impl SilentEncoder {
+    const PATIENCE: i64 = 50_000_000;
+
+    fn note(&mut self, now: i64, missed: u32, delivered: bool) -> bool {
+        if delivered {
+            self.since = 0;
+        } else if missed > 0 && self.since == 0 {
+            self.since = now;
+        }
+        self.since > 0 && now - self.since >= Self::PATIENCE
+    }
+}
+
+fn advance_cfr_slot(start_qpc: i64, last_slot: i64, feed_qpc: i64, fps: u32) -> (i64, i64, i64) {
     let fps_i = fps.max(1) as i128;
     let nominal_dur = (10_000_000_i128 / fps_i) as i64;
-    let next_slot = last_slot.saturating_add(step).max(0);
+    let next_slot = last_slot.saturating_add(1).max(0);
     let expected_rel = ((next_slot as i128 * 10_000_000) / fps_i) as i64;
     let actual_rel = feed_qpc.saturating_sub(start_qpc).max(0);
     let slot = if actual_rel <= expected_rel.saturating_add((nominal_dur * 3) / 4) {
@@ -485,29 +526,174 @@ impl Behind {
     }
 }
 
+#[derive(Default)]
+struct FrameClock {
+    start_qpc: Option<i64>,
+    base_rel: i64,
+    slot: i64,
+    fps: u32,
+}
+
+impl FrameClock {
+    fn set_fps(&mut self, fps: u32) {
+        if self.start_qpc.is_some() && self.fps != fps {
+            let last_rel = self.slot * 10_000_000 / self.fps.max(1) as i64;
+            self.base_rel += last_rel + 10_000_000 / fps.max(1) as i64;
+            self.slot = -1;
+        }
+        self.fps = fps;
+    }
+
+    fn next(&mut self, feed_qpc: i64) -> (i64, i64, i64) {
+        let Some(start) = self.start_qpc else {
+            self.start_qpc = Some(feed_qpc);
+            return (0, 0, feed_qpc);
+        };
+        let base = start + self.base_rel;
+        let (slot, rel, abs) = advance_cfr_slot(base, self.slot, feed_qpc, self.fps);
+        let skipped = slot - self.slot - 1;
+        self.slot = slot;
+        (skipped, self.base_rel + rel, abs)
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct FpsDrops {
-    at: VecDeque<i64>,
-    steady: bool,
+pub struct FpsControl {
+    requested: u32,
+    active: u32,
+    fallback: u32,
+    episode: Option<u64>,
+    kept: bool,
+    quiet_until: i64,
+    second: i64,
+    missed: u32,
+    bad_seconds: u8,
+    since: i64,
+    clean_since: i64,
+    wait: i64,
+    next_try: i64,
 }
 
-impl FpsDrops {
-    const WINDOW: i64 = 6_000_000_000;
-    const LIMIT: usize = 3;
+impl FpsControl {
+    const SECOND: i64 = 10_000_000;
+    const SETTLE: i64 = 2 * Self::SECOND;
+    const FIRST_WAIT: i64 = 15 * Self::SECOND;
+    const LONGEST_WAIT: i64 = 300 * Self::SECOND;
+    const FAILED_SOON: i64 = 30 * Self::SECOND;
+    const RECOVERED: i64 = 120 * Self::SECOND;
 
-    pub fn add(&mut self, now: i64) -> bool {
-        self.at.push_back(now);
-        self.at.retain(|at| now - at <= Self::WINDOW);
-        self.steady |= self.at.len() >= Self::LIMIT;
-        self.steady
+    pub fn active_fps(&self) -> u32 {
+        self.active
     }
 
-    pub fn steady_after(&self) -> Option<u32> {
-        self.steady.then_some(self.at.len() as u32)
+    fn at_lowest(&self) -> bool {
+        self.active == Self::below(self.requested, self.active)
+    }
+
+    fn below(requested: u32, active: u32) -> u32 {
+        match (requested, active) {
+            (90, 60) => 45,
+            (61.., now) if now > 60 => 60,
+            _ => active,
+        }
+    }
+
+    pub fn opened(&mut self, requested: u32, now: i64) {
+        if self.requested != requested {
+            *self = Self { requested, active: requested, ..Self::default() };
+        }
+        self.set_active(self.active, now);
+        self.quiet_until = now + Self::SETTLE;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self { requested: self.requested, active: self.requested, ..Self::default() };
+    }
+
+    pub fn retry(&mut self, now: i64) -> bool {
+        let reduced = self.active != self.requested;
+        if reduced {
+            self.reset();
+            self.set_active(self.requested, now);
+        }
+        reduced
+    }
+
+    pub fn keep(&mut self) -> bool {
+        let reduced = self.active != self.requested;
+        self.kept |= reduced;
+        reduced
+    }
+
+    pub fn status(&self, now: i64, codec: VideoCodec, supports_h264: bool) -> Option<EncoderFpsStatus> {
+        let episode = self.episode.filter(|_| self.active != self.requested)?;
+        let left = (self.next_try - now).max(0) + Self::SECOND - 1;
+        Some(EncoderFpsStatus {
+            state: if self.kept { EncoderFpsState::Kept } else { EncoderFpsState::Reduced },
+            episode,
+            requested_fps: self.requested,
+            active_fps: self.active,
+            retry_in_secs: (!self.kept).then_some(((left / Self::SECOND) as u32).max(1)),
+            codec,
+            can_try_h264: codec != VideoCodec::H264 && supports_h264,
+        })
+    }
+
+    fn set_active(&mut self, fps: u32, now: i64) {
+        self.active = fps;
+        (self.second, self.missed, self.bad_seconds) = (now, 0, 0);
+        (self.since, self.clean_since) = (now, now);
+    }
+
+    fn slow_down(&mut self, now: i64) {
+        let full = self.active == self.requested;
+        if self.wait == 0 {
+            self.wait = Self::FIRST_WAIT;
+        } else if full && now - self.since < Self::FAILED_SOON {
+            self.wait = (self.wait * 2).min(Self::LONGEST_WAIT);
+        }
+        let next = Self::below(self.requested, self.active);
+        self.fallback = if full && self.fallback > 0 { self.fallback } else { next };
+        self.episode.get_or_insert(now as u64);
+        self.set_active(self.fallback, now);
+        self.quiet_until = now + Self::SETTLE;
+        self.next_try = now + self.wait;
+    }
+
+    pub fn note(&mut self, now: i64, missed: u32) -> Option<u32> {
+        if self.requested <= 60 {
+            return None;
+        }
+        if now < self.quiet_until {
+            (self.second, self.missed) = (now, 0);
+            return None;
+        }
+        self.missed += missed;
+        if now - self.second < Self::SECOND {
+            return None;
+        }
+        let bad = self.missed * 20 > self.active;
+        self.bad_seconds = (self.bad_seconds << 1 | bad as u8) & 0b1_1111;
+        (self.second, self.missed) = (now, 0);
+        if bad {
+            self.clean_since = now;
+            self.next_try = now + self.wait;
+        }
+        let before = self.active;
+        if self.bad_seconds.count_ones() >= 3 && !self.at_lowest() {
+            self.slow_down(now);
+        } else if self.active != self.requested {
+            if !self.kept && now >= self.next_try {
+                self.set_active(self.requested, now);
+            }
+        } else if now - self.clean_since >= Self::RECOVERED {
+            (self.wait, self.fallback, self.episode) = (0, 0, None);
+        }
+        (self.active != before).then_some(before)
     }
 }
 
-pub type SharedFpsDrops = Arc<Mutex<FpsDrops>>;
+pub type SharedFpsControl = Arc<Mutex<FpsControl>>;
 
 struct KeyTimer {
     gop: u32,
@@ -543,49 +729,6 @@ fn gop_frames_for(fps: u32, gop_secs: u32) -> u32 {
     fps.min(60).saturating_mul(gop_secs.max(1)).max(15)
 }
 
-#[derive(Default)]
-struct Relief {
-    drops: SharedFpsDrops,
-    steady: bool,
-    second: i64,
-    busy: u32,
-    half_until: i64,
-    rest: i64,
-    skip_next: bool,
-}
-
-impl Relief {
-    const REST: i64 = 300_000_000;
-    const LONGEST_REST: i64 = 8 * Self::REST;
-
-    fn active(&self, now: i64) -> bool {
-        self.steady || now < self.half_until
-    }
-
-    fn feeds(&mut self, now: i64) -> bool {
-        self.skip_next = self.active(now) && !self.skip_next;
-        !self.skip_next
-    }
-
-    fn note(&mut self, now: i64, encoder_busy: bool, fps: u32) -> bool {
-        if now - self.second >= 10_000_000 {
-            (self.second, self.busy) = (now, 0);
-        }
-        self.busy += encoder_busy as u32;
-        if fps <= 60 || self.busy * 20 <= fps {
-            return false;
-        }
-        let already = self.active(now);
-        if !already {
-            let again = self.rest > 0 && now - self.half_until < 100_000_000;
-            self.rest = if again { (self.rest * 2).min(Self::LONGEST_REST) } else { Self::REST };
-            self.steady = self.drops.lock().is_ok_and(|mut d| d.add(now));
-        }
-        self.half_until = now + self.rest;
-        !already
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Overload {
     pub reached_pixels_per_sec: u64,
@@ -596,7 +739,6 @@ pub struct Overload {
 struct Strain {
     since: i64,
     ticks: u32,
-    wanted: u32,
     missed: u32,
     bad: u32,
 }
@@ -604,17 +746,16 @@ struct Strain {
 impl Strain {
     const WINDOW: i64 = 30_000_000;
 
-    fn note(&mut self, now: i64, encoder_busy: bool, frames_wanted: u32) -> Option<(f64, u32)> {
+    fn note(&mut self, now: i64, missed: u32) -> Option<(f64, u32)> {
         if self.since == 0 {
             self.since = now;
         }
         self.ticks += 1;
-        self.wanted += frames_wanted;
-        self.missed += encoder_busy as u32;
+        self.missed += missed;
         if now - self.since < Self::WINDOW {
             return None;
         }
-        let kept = ((self.ticks - self.missed) as f64 / self.wanted as f64).min(0.9);
+        let kept = (1.0 - self.missed as f64 / self.ticks as f64).clamp(0.1, 0.9);
         let bad = if self.missed * 20 >= self.ticks { self.bad + 1 } else { 0 };
         *self = Self { since: now, bad, ..Self::default() };
         (bad >= 3).then_some((kept, bad * (Self::WINDOW / 10_000_000) as u32))
@@ -828,7 +969,7 @@ struct SendMft {
     ev_gen: Option<IMFMediaEventGenerator>,
     codec: VideoCodec,
     is_async: bool,
-    seq_header: Vec<u8>,
+    param_sets: ParamSets,
     pkt_scratch: Vec<u8>,
 }
 unsafe impl Send for SendMft {}
@@ -879,12 +1020,13 @@ pub struct GpuCapturePipeline {
     last_bgra_tex: Option<ID3D11Texture2D>,
     dup_next_attempt_100ns: i64,
     dup_fail_ticks: u32,
-    start_qpc: i64,
-    started: bool,
-    last_submitted_slot: i64,
+    clock: FrameClock,
+    lost_pictures: Arc<AtomicU32>,
     dropped_frames: u64,
+    missing: [u32; 3],
+    silent: SilentEncoder,
     behind: Behind,
-    relief: Option<Relief>,
+    fps_control: Option<SharedFpsControl>,
     strain: Strain,
     encode_budget: u64,
     refused_size: Option<RefusedSize>,
@@ -1365,27 +1507,17 @@ impl GpuCapturePipeline {
             }
 
             let now_start = qpc_now_100ns();
-            let mut seq_header = Vec::new();
-            if let Some(mft) = &encoder {
-                if let Ok(cur_out_mt) = mft.GetOutputCurrentType(0) {
-                    let mut blob_ptr: *mut u8 = std::ptr::null_mut();
-                    let mut blob_sz = 0_u32;
-                    if cur_out_mt
-                        .GetAllocatedBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob_ptr, &mut blob_sz)
-                        .is_ok()
-                        && !blob_ptr.is_null()
-                        && blob_sz > 0
-                    {
-                        seq_header = std::slice::from_raw_parts(blob_ptr, blob_sz as usize).to_vec();
-                        CoTaskMemFree(Some(blob_ptr.cast()));
-                    }
-                }
-            }
+            let param_sets = encoder
+                .as_ref()
+                .and_then(|mft| mft.GetOutputCurrentType(0).ok())
+                .map(|mt| ParamSets::announced_by(&mt, chosen_codec))
+                .unwrap_or_default();
 
             let slot_uses = Arc::new(SlotUses::default());
             let pool_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let encode_stop = Arc::new(AtomicBool::new(false));
             let force_idr = Arc::new(AtomicBool::new(false));
+            let lost_pictures = Arc::new(AtomicU32::new(0));
             let has_encoder = encoder.is_some();
             let pool_len = if nv12_pool.is_empty() {
                 4
@@ -1400,13 +1532,14 @@ impl GpuCapturePipeline {
                     ev_gen,
                     codec: chosen_codec,
                     is_async: is_async_mft,
-                    seq_header,
+                    param_sets,
                     pkt_scratch: Vec::with_capacity(256 * 1024),
                 };
                 let slots_ref = slot_uses.clone();
                 let epoch_ref = pool_epoch.clone();
                 let stop_ref = encode_stop.clone();
                 let idr_ref = force_idr.clone();
+                let lost_ref = lost_pictures.clone();
                 let gop_frames = gop_frames_for(fps, cfg.gop_secs);
                 let base_qp = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
                 let is_cqp = cfg.rate_control == RateControl::Cqp;
@@ -1420,6 +1553,7 @@ impl GpuCapturePipeline {
                         epoch_ref,
                         stop_ref,
                         idr_ref,
+                        lost_ref,
                         now_start,
                         pool_len,
                         gop_frames,
@@ -1478,12 +1612,17 @@ impl GpuCapturePipeline {
                 last_bgra_tex: None,
                 dup_next_attempt_100ns: 0,
                 dup_fail_ticks: 0,
-                start_qpc: now_start,
-                started: false,
-                last_submitted_slot: -1,
+                clock: FrameClock::default(),
+                lost_pictures,
                 dropped_frames: 0,
+                missing: [0; 3],
+                silent: SilentEncoder::default(),
                 behind: Behind::default(),
-                relief: (!allow_upscale).then(Relief::default),
+                fps_control: (!allow_upscale).then(|| {
+                    let mut control = FpsControl::default();
+                    control.opened(fps, now_start);
+                    Arc::new(Mutex::new(control))
+                }),
                 strain: Strain::default(),
                 encode_budget: hw.encode_budget_pixels_per_sec,
                 refused_size,
@@ -1519,11 +1658,18 @@ impl GpuCapturePipeline {
         self.has_encoder
     }
 
-    pub fn share_fps_drops(&mut self, drops: SharedFpsDrops) {
-        if let Some(relief) = &mut self.relief {
-            relief.steady = drops.lock().is_ok_and(|d| d.steady);
-            relief.drops = drops;
+    pub fn share_fps_control(&mut self, control: SharedFpsControl) {
+        if self.fps_control.is_some() {
+            if let Ok(mut c) = control.lock() {
+                c.opened(self.fps, qpc_now_100ns());
+            }
+            self.fps_control = Some(control);
         }
+    }
+
+    pub fn active_fps(&self) -> u32 {
+        let control = self.fps_control.as_ref().and_then(|c| c.lock().ok());
+        control.map_or(self.fps, |c| c.active_fps()).max(1)
     }
 
     pub fn request_force_idr(&self) {
@@ -1757,12 +1903,9 @@ impl GpuCapturePipeline {
             tap.collect(&self.context);
         }
 
-        if self.relief.as_mut().is_some_and(|r| !r.feeds(began)) {
-            return out_pkts;
-        }
-
-        let fps = self.fps.max(1) as i128;
-        let nominal_dur = (10_000_000_i64) / (fps as i64);
+        let fps = self.active_fps();
+        self.clock.set_fps(fps);
+        let nominal_dur = 10_000_000_i64 / fps as i64;
 
         unsafe {
             let mut got_new_frame = false;
@@ -1809,7 +1952,7 @@ impl GpuCapturePipeline {
                 } else {
                     let window = self.target_hwnd;
                     let next = self.still_watch.nothing(
-                        self.fps,
+                        fps,
                         self.has_real_frame,
                         || window.is_none_or(crate::game_detector::is_window_foreground),
                         || window.is_none_or(crate::game_detector::fills_its_monitor),
@@ -2010,22 +2153,12 @@ impl GpuCapturePipeline {
                 self.last_bgra_tex.clone().map(|t| (t, None))
             };
 
-            let dropped_before = self.dropped_frames;
             let no_room = prepared_tex.is_none() && self.last_nv12_tex.is_some();
+            let mut queue_full = false;
             let mut skipped = 0;
             if let Some((gpu_tex, used_slot)) = prepared_tex {
-                let feed_qpc = qpc_now_100ns();
-                let resting = self.relief.as_ref().is_some_and(|r| r.active(began));
-                let step = 1 + resting as i64;
-                let (slot_idx, cfr_rel_pts, abs_pts) = if !self.started {
-                    self.start_qpc = feed_qpc;
-                    self.started = true;
-                    (0_i64, 0_i64, feed_qpc)
-                } else {
-                    advance_cfr_slot(self.start_qpc, self.last_submitted_slot, step, feed_qpc, self.fps)
-                };
-                skipped = slot_idx - self.last_submitted_slot - step;
-                self.last_submitted_slot = slot_idx;
+                let (late, cfr_rel_pts, abs_pts) = self.clock.next(qpc_now_100ns());
+                skipped = late;
 
                 if let Some(tx) = &self.job_tx {
                     let cur_epoch = self.pool_epoch.load(Ordering::Acquire);
@@ -2041,28 +2174,29 @@ impl GpuCapturePipeline {
                         if let Some(s) = used_slot {
                             self.slot_uses.give_back(s);
                         }
-                        self.dropped_frames = self.dropped_frames.saturating_add(1);
-                        self.force_idr.store(true, Ordering::Release);
+                        queue_full = true;
                     }
                 } else if let Some(s) = used_slot {
                     self.slot_uses.give_back(s);
                 }
             }
             let now = qpc_now_100ns();
-            let busy = no_room || self.dropped_frames != dropped_before;
-            let fps = self.fps;
-            if self.relief.as_mut().is_some_and(|r| r.note(now, busy, fps)) {
-                let half = fps / 2;
-                let how_long = if self.relief.as_ref().is_some_and(|r| r.steady) { "from now on" } else { "for a while" };
-                crate::log::warn("capture", &format!("video encoder is too busy, recording an even {half} fps {how_long}"));
-            }
-            if let Some(line) = self.behind.note(now, now - began, skipped, busy, self.fps) {
+            let missing = [no_room as u32, queue_full as u32, self.lost_pictures.swap(0, Ordering::AcqRel)];
+            let missed = missing.iter().sum();
+            self.dropped_frames += missed as u64;
+            self.note_missing(now, missing);
+            if let Some(line) = self.behind.note(now, now - began, skipped, missed > 0, fps) {
                 crate::log::warn("capture", &line);
             }
-            let frames_wanted = 1 + self.relief.as_ref().is_some_and(|r| r.active(began)) as u32;
-            let strain = self.strain.note(now, busy, frames_wanted);
-            if let Some((kept, lasted_secs)) = strain.filter(|_| self.native_mode) {
-                let rate = self.width as f64 * self.height as f64 * self.fps as f64 * kept;
+            let at_lowest = self.fps_control.as_ref().and_then(|c| c.lock().ok()).is_none_or(|c| c.at_lowest());
+            if !at_lowest {
+                self.strain = Strain::default();
+            } else if let Some((kept, lasted_secs)) = self
+                .strain
+                .note(now, missed)
+                .filter(|&(_, secs)| self.native_mode && (self.fps <= 60 || secs >= 30))
+            {
+                let rate = self.width as f64 * self.height as f64 * fps as f64 * kept;
                 let source = (self.in_width, self.in_height);
                 let smaller = Resolution::native_size_for(source, self.fps, rate as u64);
                 if smaller != (self.width, self.height) {
@@ -2073,7 +2207,37 @@ impl GpuCapturePipeline {
             if let Some(rx) = &self.pkt_rx {
                 out_pkts.extend(rx.try_iter());
             }
+            if self.silent.note(now, missed, !out_pkts.is_empty()) && !self.reinit_pending {
+                crate::log::warn("capture", "video encoder sent nothing for 5 s, opening it again");
+                self.reinit_pending = true;
+                self.reinit_dims = None;
+            }
             out_pkts
+        }
+    }
+
+    fn note_missing(&mut self, now: i64, missing: [u32; 3]) {
+        for (total, new) in self.missing.iter_mut().zip(missing) {
+            *total += new;
+        }
+        let Some(mut control) = self.fps_control.as_ref().and_then(|c| c.lock().ok()) else {
+            return;
+        };
+        let Some(before) = control.note(now, missing.iter().sum()) else {
+            return;
+        };
+        let [no_picture, queue_full, given_up] = std::mem::take(&mut self.missing);
+        let after = control.active_fps();
+        if after < before {
+            crate::log::warn(
+                "capture",
+                &format!(
+                    "video encoder cannot keep up at {before} fps, recording at {after} fps, next try in {} s: {no_picture} without a free picture, {queue_full} queue full, {given_up} given up",
+                    (control.next_try - now) / FpsControl::SECOND
+                ),
+            );
+        } else {
+            crate::log::info("capture", &format!("trying {after} fps again after {before} fps"));
         }
     }
 
@@ -2229,6 +2393,7 @@ fn run_encode_worker(
     pool_epoch: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
+    lost_pictures: Arc<AtomicU32>,
     initial_qpc: i64,
     pool_len: usize,
     gop_frames: u32,
@@ -2245,8 +2410,7 @@ fn run_encode_worker(
         let codec_api = send_mft.mft.cast::<ICodecAPI>().ok();
         let mut need_input_count = 0_usize;
         let mut have_output_count = 0_usize;
-        let mut in_flight_abs_pts: VecDeque<i64> = VecDeque::with_capacity(16);
-        let mut in_flight_slots: VecDeque<InFlight> = VecDeque::with_capacity(16);
+        let mut in_flight: VecDeque<InFlight> = VecDeque::with_capacity(16);
         let mut start_qpc = initial_qpc;
         let mut started = false;
         let mut ema_pkt_bytes: f64 = 0.0;
@@ -2256,6 +2420,7 @@ fn run_encode_worker(
         let mut window_bytes: u64 = 0;
         let mut window_frames: u32 = 0;
         let mut pkt_out_buf: Vec<EncodedPacket> = Vec::with_capacity(4);
+        let mut last_input_error = None;
 
         let poll_async_events = |eg_opt: &Option<IMFMediaEventGenerator>,
                                  need_in: &mut usize,
@@ -2273,8 +2438,8 @@ fn run_encode_worker(
             }
         };
 
-        let release_slot = |slot_info: InFlight| {
-            if let (Some(s), job_epoch, _) = slot_info {
+        let release_slot = |slot: Option<usize>, job_epoch: u64| {
+            if let Some(s) = slot {
                 if job_epoch == pool_epoch.load(Ordering::Acquire) {
                     slot_uses.give_back(s);
                 }
@@ -2285,8 +2450,7 @@ fn run_encode_worker(
                                  start_qpc: i64,
                                  fallback_qpc: i64,
                                  nominal_dur: i64,
-                                 in_flight_abs_pts: &mut VecDeque<i64>,
-                                 in_flight_slots: &mut VecDeque<InFlight>,
+                                 in_flight: &mut VecDeque<InFlight>,
                                  have_out: Option<&mut usize>,
                                  pkt_tx: &mpsc::Sender<EncodedPacket>,
                                  ema_pkt_bytes: &mut f64,
@@ -2302,21 +2466,24 @@ fn run_encode_worker(
                 start_qpc,
                 fallback_qpc,
                 nominal_dur,
-                &mut send_mft.seq_header,
+                &mut send_mft.param_sets,
                 &mut send_mft.pkt_scratch,
-                in_flight_abs_pts,
+                in_flight,
+                &mut |picture, skipped| {
+                    release_slot(picture.slot, picture.pool_epoch);
+                    lost_pictures.fetch_add(skipped as u32, Ordering::AcqRel);
+                },
                 have_out,
                 out_pkts,
             );
+            let mut fed_since = in_flight.len() + out_pkts.len();
             for pkt in out_pkts.drain(..) {
-                if let Some(s) = in_flight_slots.pop_front() {
-                    release_slot(s);
-                }
+                fed_since -= 1;
                 let sz = pkt.data.len() as u64;
                 *window_bytes = window_bytes.saturating_add(sz);
                 *window_frames = window_frames.saturating_add(1);
                 if pkt.is_idr_keyframe {
-                    key_timer.key_came_out(qpc_now_100ns(), in_flight_slots.len());
+                    key_timer.key_came_out(qpc_now_100ns(), fed_since);
                 } else {
                     let sz_f = sz as f64;
                     *ema_pkt_bytes = if *ema_pkt_bytes <= 0.0 {
@@ -2329,16 +2496,9 @@ fn run_encode_worker(
             }
         };
 
-        let release_lost = |in_flight_slots: &mut VecDeque<InFlight>| {
-            let oldest_kept = qpc_now_100ns() - LOST_PICTURE_100NS;
-            while in_flight_slots.front().is_some_and(|s| s.2 < oldest_kept) {
-                in_flight_slots.pop_front().into_iter().for_each(&release_slot);
-            }
-        };
-
         let last_nominal_dur = 10_000_000_i64 / (fps.max(1) as i64);
         while !stop.load(Ordering::Acquire) {
-            let job = if send_mft.is_async && !in_flight_slots.is_empty() {
+            let job = if send_mft.is_async && !in_flight.is_empty() {
                 loop {
                     if stop.load(Ordering::Acquire) {
                         break None;
@@ -2354,8 +2514,7 @@ fn run_encode_worker(
                             start_qpc,
                             qpc_now_100ns(),
                             last_nominal_dur,
-                            &mut in_flight_abs_pts,
-                            &mut in_flight_slots,
+                            &mut in_flight,
                             Some(&mut have_output_count),
                             &pkt_tx,
                             &mut ema_pkt_bytes,
@@ -2371,11 +2530,10 @@ fn run_encode_worker(
                             &mut have_output_count,
                         );
                     }
-                    release_lost(&mut in_flight_slots);
                     match job_rx.recv_timeout(std::time::Duration::from_millis(1)) {
                         Ok(j) => break Some(j),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if in_flight_slots.is_empty() {
+                            if in_flight.is_empty() {
                                 break job_rx.recv().ok();
                             }
                         }
@@ -2389,7 +2547,7 @@ fn run_encode_worker(
                 break;
             };
             if stop.load(Ordering::Acquire) {
-                release_slot((job.slot, job.pool_epoch, job.abs_pts));
+                release_slot(job.slot, job.pool_epoch);
                 break;
             }
 
@@ -2401,8 +2559,7 @@ fn run_encode_worker(
                         start_qpc,
                         qpc_now_100ns(),
                         job.nominal_dur,
-                        &mut in_flight_abs_pts,
-                        &mut in_flight_slots,
+                        &mut in_flight,
                         Some(&mut have_output_count),
                         &pkt_tx,
                         &mut ema_pkt_bytes,
@@ -2415,8 +2572,7 @@ fn run_encode_worker(
                     poll_async_events(&send_mft.ev_gen, &mut need_input_count, &mut have_output_count);
                 }
                 if need_input_count == 0 {
-                    let wait_budget = (job.nominal_dur * 4).clamp(250_000, 500_000);
-                    let deadline = qpc_now_100ns() + wait_budget;
+                    let deadline = qpc_now_100ns() + LONGEST_INPUT_WAIT_100NS;
                     let mut wait_us = 100_u64;
                     while qpc_now_100ns() < deadline && !stop.load(Ordering::Acquire) {
                         poll_async_events(
@@ -2430,8 +2586,7 @@ fn run_encode_worker(
                                 start_qpc,
                                 qpc_now_100ns(),
                                 job.nominal_dur,
-                                &mut in_flight_abs_pts,
-                                &mut in_flight_slots,
+                                &mut in_flight,
                                 Some(&mut have_output_count),
                                 &pkt_tx,
                                 &mut ema_pkt_bytes,
@@ -2461,9 +2616,11 @@ fn run_encode_worker(
             }
 
             let mut submitted = false;
+            let mut key_due = false;
             if !send_mft.is_async || need_input_count > 0 {
                 let asked = force_idr.swap(false, Ordering::AcqRel);
-                if key_timer.force(qpc_now_100ns(), asked) {
+                key_due = key_timer.force(qpc_now_100ns(), asked);
+                if key_due {
                     if let Some(api) = &codec_api {
                         let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1_u32));
                     }
@@ -2471,13 +2628,13 @@ fn run_encode_worker(
                 if is_cqp && last_qp_adjust.elapsed() >= std::time::Duration::from_millis(500) {
                     let elapsed_s = last_qp_adjust.elapsed().as_secs_f64().max(0.1);
                     let cur_bps = ((window_bytes as f64) * 8.0 / elapsed_s) as u64;
-                    let target_qp = if in_flight_slots.len() >= pool_len.saturating_sub(1)
+                    let target_qp = if in_flight.len() >= pool_len.saturating_sub(1)
                         || cur_bps > (cap_bps as u64 * 90) / 100
                     {
                         (base_qp + 2).min(32)
                     } else if window_frames >= (fps / 3).max(8)
                         && cur_bps < (cap_bps as u64 * 45) / 100
-                        && in_flight_slots.len() <= 2
+                        && in_flight.len() <= 2
                     {
                         base_qp.saturating_sub(1).max(12)
                     } else {
@@ -2513,7 +2670,13 @@ fn run_encode_worker(
                         let _ = sample.AddBuffer(&buf);
                         let _ = sample.SetSampleTime(job.cfr_rel_pts);
                         let _ = sample.SetSampleDuration(job.nominal_dur);
-                        if send_mft.mft.ProcessInput(0, &sample, 0).is_ok() {
+                        let fed = send_mft.mft.ProcessInput(0, &sample, 0);
+                        let error = fed.as_ref().err().map(|e| e.code());
+                        if error.is_some() && error != last_input_error {
+                            crate::log::warn("capture", &format!("video encoder refused a picture: {error:?}"));
+                        }
+                        last_input_error = error.or(last_input_error);
+                        if fed.is_ok() {
                             submitted = true;
                             key_timer.fed += 1;
                             if !started {
@@ -2523,11 +2686,11 @@ fn run_encode_worker(
                             if send_mft.is_async {
                                 need_input_count = need_input_count.saturating_sub(1);
                             }
-                            if in_flight_abs_pts.len() >= 32 {
-                                in_flight_abs_pts.pop_front();
-                            }
-                            in_flight_abs_pts.push_back(job.abs_pts);
-                            in_flight_slots.push_back((job.slot, job.pool_epoch, qpc_now_100ns()));
+                            in_flight.push_back(InFlight {
+                                slot: job.slot,
+                                pool_epoch: job.pool_epoch,
+                                abs_pts: job.abs_pts,
+                            });
                         } else if send_mft.is_async {
                             need_input_count = 0;
                         }
@@ -2535,8 +2698,9 @@ fn run_encode_worker(
                 }
             }
             if !submitted {
-                force_idr.store(true, Ordering::Release);
-                release_slot((job.slot, job.pool_epoch, job.abs_pts));
+                force_idr.fetch_or(key_due, Ordering::AcqRel);
+                lost_pictures.fetch_add(1, Ordering::AcqRel);
+                release_slot(job.slot, job.pool_epoch);
             }
 
             if send_mft.is_async {
@@ -2549,8 +2713,7 @@ fn run_encode_worker(
                     start_qpc,
                     qpc_now_100ns(),
                     job.nominal_dur,
-                    &mut in_flight_abs_pts,
-                    &mut in_flight_slots,
+                    &mut in_flight,
                     if is_async {
                         Some(&mut have_output_count)
                     } else {
@@ -2567,8 +2730,8 @@ fn run_encode_worker(
             }
         }
 
-        while let Some(s) = in_flight_slots.pop_front() {
-            release_slot(s);
+        for picture in in_flight.drain(..) {
+            release_slot(picture.slot, picture.pool_epoch);
         }
         let _ = send_mft.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         if let Ok(shutdown) = send_mft.mft.cast::<IMFShutdown>() {
@@ -3191,7 +3354,7 @@ unsafe fn configure_hardware_encoder_mft(
         if !minimal_tuning {
             let _ = attrs.SetUINT32(
                 &MF_LOW_LATENCY,
-                u32::from(cfg.rate_control == RateControl::Cqp && fps < 100),
+                u32::from(cfg.rate_control == RateControl::Cqp && !speed_comes_first(vendor, codec, fps)),
             );
         }
     }
@@ -3381,7 +3544,7 @@ unsafe fn configure_hardware_encoder_mft(
         None
     };
 
-    let tuning = tuning_for(vendor, cfg, full_range, fps);
+    let tuning = tuning_for(vendor, codec, cfg, full_range, fps);
     let pool_count = nv12_pool_size_for(w, h);
     log_encoder_startup(
         vendor,
@@ -3408,11 +3571,21 @@ struct EncoderTuning {
     full_range_output: bool,
 }
 
-fn quality_vs_speed_for(fps: u32, eco_active: bool) -> u32 {
-    if fps >= 100 {
+fn is_amd_h264(vendor: GpuVendor, codec: VideoCodec) -> bool {
+    vendor == GpuVendor::Amd && codec == VideoCodec::H264
+}
+
+fn speed_comes_first(vendor: GpuVendor, codec: VideoCodec, fps: u32) -> bool {
+    fps >= 100 || (fps > 60 && is_amd_h264(vendor, codec))
+}
+
+fn quality_vs_speed_for(vendor: GpuVendor, codec: VideoCodec, fps: u32, eco_active: bool) -> u32 {
+    if speed_comes_first(vendor, codec, fps) {
         10
     } else if eco_active {
         25
+    } else if is_amd_h264(vendor, codec) {
+        50
     } else {
         75
     }
@@ -3420,6 +3593,7 @@ fn quality_vs_speed_for(fps: u32, eco_active: bool) -> u32 {
 
 fn tuning_for(
     vendor: GpuVendor,
+    codec: VideoCodec,
     cfg: &AppConfig,
     full_range_output: bool,
     fps: u32,
@@ -3431,7 +3605,7 @@ fn tuning_for(
         0
     };
     EncoderTuning {
-        low_latency: fps < 100,
+        low_latency: !speed_comes_first(vendor, codec, fps),
         b_frames,
         spatial_aq: quality_mode && vendor != GpuVendor::Amd && vendor != GpuVendor::Unknown,
         full_range_output,
@@ -3500,7 +3674,7 @@ unsafe fn apply_codec_api_settings(
         let gop_frames = gop_frames_for(fps, cfg.gop_secs);
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
         if !minimal_tuning {
-            let tuning = tuning_for(vendor, cfg, full_range_output, fps);
+            let tuning = tuning_for(vendor, codec, cfg, full_range_output, fps);
             let _ = codec_api.SetValue(
                 &CODECAPI_AVLowLatencyMode,
                 &VARIANT::from(tuning.low_latency),
@@ -3522,7 +3696,7 @@ unsafe fn apply_codec_api_settings(
                 &CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE,
                 u32::from(tuning.full_range_output),
             );
-            let qvs = quality_vs_speed_for(fps, eco_active);
+            let qvs = quality_vs_speed_for(vendor, codec, fps, eco_active);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
         }
     }
@@ -3535,9 +3709,10 @@ unsafe fn drain_encoder_outputs(
     start_qpc: i64,
     fallback_abs_qpc: i64,
     fallback_dur: i64,
-    seq_header: &mut Vec<u8>,
+    param_sets: &mut ParamSets,
     pkt_scratch: &mut Vec<u8>,
-    in_flight_abs_pts: &mut VecDeque<i64>,
+    in_flight: &mut VecDeque<InFlight>,
+    finish: &mut dyn FnMut(InFlight, bool),
     mut async_have_output: Option<&mut usize>,
     out: &mut Vec<EncodedPacket>,
 ) {
@@ -3576,14 +3751,15 @@ unsafe fn drain_encoder_outputs(
 
         if let Some(sample) = ManuallyDrop::into_inner(out_buf.pSample) {
             if res.is_ok() {
-                let queued_pts = in_flight_abs_pts.pop_front().unwrap_or(fallback_abs_qpc);
+                let output_pts = sample.GetSampleTime().ok().filter(|rel| *rel >= 0).map(|rel| start_qpc + rel);
+                let queued_pts = take_finished(in_flight, output_pts, finish).unwrap_or(fallback_abs_qpc);
                 if let Some(pkt) = extract_packet_from_sample(
                     &sample,
                     codec,
                     start_qpc,
                     queued_pts,
                     fallback_dur,
-                    seq_header,
+                    param_sets,
                     pkt_scratch,
                 ) {
                     out.push(pkt);
@@ -3610,24 +3786,10 @@ unsafe fn drain_encoder_outputs(
                     if let Some(bps) = prev_bitrate {
                         let _ = out_mt.SetUINT32(&MF_MT_AVG_BITRATE, bps);
                     }
-                    let _ = mft.SetOutputType(0, &out_mt, 0);
-                    if let Ok(cur_out_mt) = mft.GetOutputCurrentType(0) {
-                        let mut blob_ptr: *mut u8 = std::ptr::null_mut();
-                        let mut blob_sz = 0_u32;
-                        if cur_out_mt
-                            .GetAllocatedBlob(
-                                &MF_MT_MPEG_SEQUENCE_HEADER,
-                                &mut blob_ptr,
-                                &mut blob_sz,
-                            )
-                            .is_ok()
-                            && !blob_ptr.is_null()
-                            && blob_sz > 0
-                        {
-                            *seq_header =
-                                std::slice::from_raw_parts(blob_ptr, blob_sz as usize).to_vec();
-                            CoTaskMemFree(Some(blob_ptr.cast()));
-                        }
+                    if mft.SetOutputType(0, &out_mt, 0).is_ok() {
+                        let new_mt = mft.GetOutputCurrentType(0).unwrap_or(out_mt);
+                        let announced = ParamSets::announced_by(&new_mt, codec);
+                        param_sets.renegotiated(announced);
                     }
                 }
                 continue;
@@ -3656,7 +3818,7 @@ unsafe fn extract_packet_from_sample(
     start_qpc: i64,
     fallback_abs_qpc: i64,
     fallback_dur: i64,
-    seq_header: &mut Vec<u8>,
+    param_sets: &mut ParamSets,
     scratch: &mut Vec<u8>,
 ) -> Option<EncodedPacket> {
     let buf: IMFMediaBuffer = sample.ConvertToContiguousBuffer().ok()?;
@@ -3674,19 +3836,15 @@ unsafe fn extract_packet_from_sample(
     }
 
     let (has_param_sets, has_idr_nal) = inspect_annex_b_nals(scratch, codec);
-    if seq_header.is_empty() && has_param_sets {
-        *seq_header = extract_param_set_prefix(scratch, codec);
-    }
+    let present = if has_param_sets { param_set_nals(scratch, codec) } else { Vec::new() };
+    param_sets.note_sent(scratch, &present);
 
+    let av1_has_seq = codec == VideoCodec::Av1 && has_av1_sequence_header(scratch);
     let clean = (sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0)
         || has_idr_nal
-        || (codec == VideoCodec::Av1 && has_av1_sequence_header(scratch));
-    if clean && !has_param_sets && !seq_header.is_empty() {
-        let orig_len = scratch.len();
-        let hdr_len = seq_header.len();
-        scratch.resize(orig_len + hdr_len, 0);
-        scratch.copy_within(..orig_len, hdr_len);
-        scratch[..hdr_len].copy_from_slice(seq_header);
+        || av1_has_seq;
+    if clean && !av1_has_seq {
+        param_sets.complete(scratch, &present);
     }
 
     let abs_pts = match sample.GetSampleTime() {
@@ -3797,8 +3955,7 @@ fn inspect_annex_b_nals(data: &[u8], codec: VideoCodec) -> (bool, bool) {
     (has_param, has_idr)
 }
 
-fn extract_param_set_prefix(data: &[u8], codec: VideoCodec) -> Vec<u8> {
-    let mut out = Vec::new();
+fn param_set_nals(data: &[u8], codec: VideoCodec) -> Vec<(usize, Range<usize>)> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 2 < data.len() {
@@ -3812,28 +3969,117 @@ fn extract_param_set_prefix(data: &[u8], codec: VideoCodec) -> Vec<u8> {
             i += 1;
         }
     }
-    for idx in 0..starts.len() {
-        let (pos, sc) = starts[idx];
-        let end = if idx + 1 < starts.len() { starts[idx + 1].0 } else { data.len() };
-        if pos + sc < end {
-            let b = data[pos + sc];
-            let is_param = match codec {
-                VideoCodec::H264 => matches!(b & 0x1F, 7 | 8),
-                VideoCodec::Hevc => matches!((b >> 1) & 0x3F, 32..=34),
-                VideoCodec::Av1 => false,
-            };
-            if is_param {
-                out.extend_from_slice(&data[pos..end]);
-            }
+    let mut out = Vec::new();
+    for (idx, &(pos, sc)) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).map_or(data.len(), |next| next.0);
+        let Some(b) = data[..end].get(pos + sc) else { continue };
+        let kind = match codec {
+            VideoCodec::H264 => match b & 0x1F {
+                7 => Some(1),
+                8 => Some(2),
+                _ => None,
+            },
+            VideoCodec::Hevc => ((b >> 1) & 0x3F).checked_sub(32).filter(|k| *k < 3).map(usize::from),
+            VideoCodec::Av1 => None,
+        };
+        if let Some(kind) = kind {
+            out.push((kind, pos..end));
         }
     }
     out
 }
 
+fn split_param_sets(data: &[u8], nals: &[(usize, Range<usize>)]) -> [Vec<u8>; 3] {
+    let mut sets = <[Vec<u8>; 3]>::default();
+    for (kind, range) in nals {
+        sets[*kind].extend_from_slice(&data[range.clone()]);
+    }
+    sets
+}
+
+#[derive(Default)]
+struct ParamSets {
+    format: Option<(Option<GUID>, Option<u64>)>,
+    announced: [Vec<u8>; 3],
+    sent: [Vec<u8>; 3],
+}
+
+impl ParamSets {
+    fn announced_as(header: Vec<u8>, codec: VideoCodec) -> Self {
+        let announced = if codec == VideoCodec::Av1 {
+            [header, Vec::new(), Vec::new()]
+        } else {
+            split_param_sets(&header, &param_set_nals(&header, codec))
+        };
+        Self { announced, ..Self::default() }
+    }
+
+    unsafe fn announced_by(mt: &IMFMediaType, codec: VideoCodec) -> Self {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len = 0_u32;
+        let mut header = Vec::new();
+        if mt.GetAllocatedBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut ptr, &mut len).is_ok() && !ptr.is_null() {
+            header.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
+            CoTaskMemFree(Some(ptr.cast()));
+        }
+        let mut sets = Self::announced_as(header, codec);
+        sets.format = Some(output_format(mt));
+        sets
+    }
+
+    fn renegotiated(&mut self, new: Self) {
+        let format_changed = self.format.is_some() && self.format != new.format;
+        if format_changed {
+            *self = new;
+        } else {
+            if self.format.is_none() {
+                self.format = new.format;
+            }
+            if new.announced.iter().any(|set| !set.is_empty()) {
+                self.announced = new.announced;
+            }
+        }
+    }
+
+    fn note_sent(&mut self, data: &[u8], present: &[(usize, Range<usize>)]) {
+        for (known, sent) in self.sent.iter_mut().zip(split_param_sets(data, present)) {
+            if !sent.is_empty() {
+                *known = sent;
+            }
+        }
+    }
+
+    fn complete(&self, data: &mut Vec<u8>, present: &[(usize, Range<usize>)]) {
+        let mut at = present.first().map_or(0, |(_, range)| range.start);
+        let mut added = 0;
+        for (kind, (sent, announced)) in self.sent.iter().zip(&self.announced).enumerate() {
+            if let Some((_, range)) = present.iter().rfind(|(k, _)| *k == kind) {
+                at = at.max(range.end);
+                continue;
+            }
+            let set = if sent.is_empty() { announced } else { sent };
+            if !set.is_empty() {
+                data.splice(at + added..at + added, set.iter().copied());
+                added += set.len();
+            }
+        }
+    }
+}
+
+unsafe fn output_format(mt: &IMFMediaType) -> (Option<GUID>, Option<u64>) {
+    (mt.GetGUID(&MF_MT_SUBTYPE).ok(), mt.GetUINT64(&MF_MT_FRAME_SIZE).ok())
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::{E_FAIL, S_OK};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::Win32::Media::MediaFoundation::{
+        IMFAttributes, IMFMediaEvent, IMFTransform_Impl, MFT_INPUT_STREAM_INFO, MFT_MESSAGE_TYPE,
+        MFT_OUTPUT_STREAM_INFO,
+    };
 
     #[test]
     fn cfr_slot_snaps_jitter_to_exact_120fps_and_preserves_sync_on_stall() {
@@ -3843,7 +4089,7 @@ mod tests {
         for i in 1..120_i64 {
             let jitter = if i % 2 == 0 { 22_000 } else { -22_000 };
             let feed = start + ((i * 10_000_000) / 120) + jitter;
-            let (slot, rel_pts, abs_pts) = advance_cfr_slot(start, last_slot, 1, feed, 120);
+            let (slot, rel_pts, abs_pts) = advance_cfr_slot(start, last_slot, feed, 120);
             assert_eq!(slot, i, "jitter within 2.2ms must stay on slot {i}");
             assert_eq!(abs_pts - start, rel_pts);
             last_slot = slot;
@@ -3852,7 +4098,7 @@ mod tests {
         assert_eq!(last_rel, 9_916_666);
 
         let stall_feed = start + 10_000_000 + 166_666;
-        let (slot_after_stall, _, _) = advance_cfr_slot(start, last_slot, 1, stall_feed, 120);
+        let (slot_after_stall, _, _) = advance_cfr_slot(start, last_slot, stall_feed, 120);
         assert_eq!(slot_after_stall, 122);
     }
 
@@ -3865,13 +4111,532 @@ mod tests {
         assert_eq!(choose_nv12_slot(0b1000, Some(3), 12, 12), SlotChoice::Use(3));
     }
 
+    pub(crate) enum Step {
+        Packet(Vec<u8>),
+        Timed(i64, Vec<u8>),
+        NewType(IMFMediaType, bool),
+        NewTypeNoCurrent(IMFMediaType, bool),
+    }
+
+    #[windows::core::implement(IMFTransform)]
+    pub(crate) struct FakeEncoder {
+        steps: std::cell::RefCell<VecDeque<Step>>,
+        current: std::cell::RefCell<Option<IMFMediaType>>,
+        inputs: std::cell::RefCell<VecDeque<HRESULT>>,
+    }
+
+    impl FakeEncoder {
+        pub(crate) fn transform(steps: Vec<Step>, current: IMFMediaType, inputs: &[HRESULT]) -> IMFTransform {
+            Self {
+                steps: std::cell::RefCell::new(steps.into()),
+                current: std::cell::RefCell::new(Some(current)),
+                inputs: std::cell::RefCell::new(inputs.iter().copied().collect()),
+            }
+            .into()
+        }
+    }
+
+    type Answer<T> = windows::core::Result<T>;
+
+    fn not_used<T>() -> Answer<T> {
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    #[allow(non_snake_case)]
+    impl IMFTransform_Impl for FakeEncoder_Impl {
+        fn GetStreamLimits(&self, _: *mut u32, _: *mut u32, _: *mut u32, _: *mut u32) -> Answer<()> {
+            not_used()
+        }
+        fn GetStreamCount(&self, _: *mut u32, _: *mut u32) -> Answer<()> {
+            not_used()
+        }
+        fn GetStreamIDs(&self, _: u32, _: *mut u32, _: u32, _: *mut u32) -> Answer<()> {
+            not_used()
+        }
+        fn GetInputStreamInfo(&self, _: u32, _: *mut MFT_INPUT_STREAM_INFO) -> Answer<()> {
+            not_used()
+        }
+        fn GetOutputStreamInfo(&self, _: u32) -> Answer<MFT_OUTPUT_STREAM_INFO> {
+            Ok(MFT_OUTPUT_STREAM_INFO::default())
+        }
+        fn GetAttributes(&self) -> Answer<IMFAttributes> {
+            not_used()
+        }
+        fn GetInputStreamAttributes(&self, _: u32) -> Answer<IMFAttributes> {
+            not_used()
+        }
+        fn GetOutputStreamAttributes(&self, _: u32) -> Answer<IMFAttributes> {
+            not_used()
+        }
+        fn DeleteInputStream(&self, _: u32) -> Answer<()> {
+            not_used()
+        }
+        fn AddInputStreams(&self, _: u32, _: *const u32) -> Answer<()> {
+            not_used()
+        }
+        fn GetInputAvailableType(&self, _: u32, _: u32) -> Answer<IMFMediaType> {
+            not_used()
+        }
+        fn GetOutputAvailableType(&self, _: u32, _: u32) -> Answer<IMFMediaType> {
+            match self.steps.borrow().front() {
+                Some(Step::NewType(mt, _) | Step::NewTypeNoCurrent(mt, _)) => Ok(mt.clone()),
+                _ => not_used(),
+            }
+        }
+        fn SetInputType(&self, _: u32, _: Option<&IMFMediaType>, _: u32) -> Answer<()> {
+            not_used()
+        }
+        fn SetOutputType(&self, _: u32, mt: Option<&IMFMediaType>, _: u32) -> Answer<()> {
+            match self.steps.borrow_mut().pop_front() {
+                Some(Step::NewType(_, true) | Step::NewTypeNoCurrent(_, true)) => {
+                    *self.current.borrow_mut() = Some(mt.unwrap().clone());
+                }
+                _ => return Err(E_FAIL.into()),
+            }
+            Ok(())
+        }
+        fn GetInputCurrentType(&self, _: u32) -> Answer<IMFMediaType> {
+            not_used()
+        }
+        fn GetOutputCurrentType(&self, _: u32) -> Answer<IMFMediaType> {
+            self.current.borrow().clone().ok_or_else(|| E_FAIL.into())
+        }
+        fn GetInputStatus(&self, _: u32) -> Answer<u32> {
+            not_used()
+        }
+        fn GetOutputStatus(&self) -> Answer<u32> {
+            not_used()
+        }
+        fn SetOutputBounds(&self, _: i64, _: i64) -> Answer<()> {
+            not_used()
+        }
+        fn ProcessEvent(&self, _: u32, _: Option<&IMFMediaEvent>) -> Answer<()> {
+            not_used()
+        }
+        fn ProcessMessage(&self, _: MFT_MESSAGE_TYPE, _: usize) -> Answer<()> {
+            Ok(())
+        }
+        fn ProcessInput(&self, _: u32, _: Option<&IMFSample>, _: u32) -> Answer<()> {
+            self.inputs.borrow_mut().pop_front().unwrap_or(E_FAIL).ok()
+        }
+        fn ProcessOutput(&self, _: u32, _: u32, out: *mut MFT_OUTPUT_DATA_BUFFER, _: *mut u32) -> Answer<()> {
+            let mut steps = self.steps.borrow_mut();
+            match steps.front() {
+                Some(Step::NewType(..)) => return Err(MF_E_TRANSFORM_STREAM_CHANGE.into()),
+                Some(Step::NewTypeNoCurrent(..)) => {
+                    *self.current.borrow_mut() = None;
+                    return Err(MF_E_TRANSFORM_STREAM_CHANGE.into());
+                }
+                None => return Err(MF_E_TRANSFORM_NEED_MORE_INPUT.into()),
+                Some(Step::Packet(_) | Step::Timed(..)) => {}
+            }
+            let (time, data) = match steps.pop_front() {
+                Some(Step::Packet(data)) => (None, data),
+                Some(Step::Timed(time, data)) => (Some(time), data),
+                _ => unreachable!(),
+            };
+            unsafe {
+                if let Some(time) = time {
+                    (*out).pSample.as_ref().unwrap().SetSampleTime(time)?;
+                }
+                let buf = (*out).pSample.as_ref().unwrap().GetBufferByIndex(0)?;
+                if (buf.GetMaxLength()? as usize) < data.len() {
+                    return Err(MF_E_BUFFERTOOSMALL.into());
+                }
+                let mut ptr = std::ptr::null_mut();
+                buf.Lock(&mut ptr, None, None)?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(data.len() as u32)
+            }
+        }
+    }
+
+    pub(crate) fn output_type(height: u32, header: &[u8]) -> IMFMediaType {
+        unsafe {
+            let mt = MFCreateMediaType().unwrap();
+            mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(1920, height)).unwrap();
+            if !header.is_empty() {
+                mt.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, header).unwrap();
+            }
+            mt
+        }
+    }
+
+    fn drained(codec: VideoCodec, announced: &[u8], steps: Vec<Step>) -> Vec<Vec<u8>> {
+        unsafe {
+            let first = output_type(1080, announced);
+            let mut param_sets = ParamSets::announced_by(&first, codec);
+            let mft = FakeEncoder::transform(steps, first, &[]);
+            let mut out = Vec::new();
+            drain_encoder_outputs(
+                &mft,
+                codec,
+                0,
+                0,
+                1,
+                &mut param_sets,
+                &mut Vec::new(),
+                &mut VecDeque::new(),
+                &mut |_, _| {},
+                None,
+                &mut out,
+            );
+            out.iter().map(|p| p.data.to_vec()).collect()
+        }
+    }
+
+    fn nal(codec: VideoCodec, name: &str, version: u8) -> Vec<u8> {
+        let header = match (codec, name) {
+            (VideoCodec::H264, "vps") => return Vec::new(),
+            (VideoCodec::H264, "sps") => 0x67,
+            (VideoCodec::H264, "pps") => 0x68,
+            (VideoCodec::H264, "key") => 0x65,
+            (VideoCodec::H264, _) => 0x41,
+            (_, "vps") => 0x40,
+            (_, "sps") => 0x42,
+            (_, "pps") => 0x44,
+            (_, "key") => 0x26,
+            _ => 0x02,
+        };
+        vec![0, 0, 0, 1, header, 1, version]
+    }
+
+    fn packet(codec: VideoCodec, nals: &[(&str, u8)]) -> Vec<u8> {
+        nals.iter().flat_map(|&(name, version)| nal(codec, name, version)).collect()
+    }
+
+    #[test]
+    fn a_key_frame_carries_the_parameter_sets_the_encoder_last_sent() {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let whole = |v| [("vps", v), ("sps", v), ("pps", v), ("key", 0)];
+            let cases: [(&[(&str, u8)], &[(&str, u8)]); 13] = [
+                (&[("key", 0)], &whole(9)),
+                (&whole(1), &whole(1)),
+                (&[("key", 0)], &whole(1)),
+                (&[("sps", 2), ("delta", 0)], &[("sps", 2), ("delta", 0)]),
+                (&[("key", 0)], &[("vps", 1), ("sps", 2), ("pps", 1), ("key", 0)]),
+                (&[("pps", 3), ("delta", 0)], &[("pps", 3), ("delta", 0)]),
+                (&[("key", 0)], &[("vps", 1), ("sps", 2), ("pps", 3), ("key", 0)]),
+                (&[("pps", 4), ("key", 0)], &[("vps", 1), ("sps", 2), ("pps", 4), ("key", 0)]),
+                (&[("sps", 5), ("key", 0)], &[("vps", 1), ("sps", 5), ("pps", 4), ("key", 0)]),
+                (&[("vps", 6), ("pps", 6), ("key", 0)], &[("vps", 6), ("sps", 5), ("pps", 6), ("key", 0)]),
+                (&[("vps", 7), ("key", 0)], &[("vps", 7), ("sps", 5), ("pps", 6), ("key", 0)]),
+                (&[("delta", 0)], &[("delta", 0)]),
+                (&[("key", 0)], &[("vps", 7), ("sps", 5), ("pps", 6), ("key", 0)]),
+            ];
+            let steps = cases.iter().map(|(sent, _)| Step::Packet(packet(codec, sent))).collect();
+            let got = drained(codec, &packet(codec, &whole(9)[..3]), steps);
+            assert_eq!(got.len(), cases.len());
+            for (i, (got, (_, want))) in got.iter().zip(&cases).enumerate() {
+                assert_eq!(*got, packet(codec, want), "{codec:?} packet {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_change_only_drops_parameter_sets_of_another_format() {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let whole = |v| packet(codec, &[("vps", v), ("sps", v), ("pps", v), ("key", 0)]);
+            let sets = |v| packet(codec, &[("vps", v), ("sps", v), ("pps", v)]);
+            let key = || Step::Packet(packet(codec, &[("key", 0)]));
+            let got = drained(
+                codec,
+                &sets(9),
+                vec![
+                    Step::Packet(whole(1)),
+                    Step::NewType(output_type(1080, &sets(9)), true),
+                    key(),
+                    Step::NewType(output_type(720, &sets(8)), false),
+                    key(),
+                    Step::NewType(output_type(720, &sets(8)), true),
+                    key(),
+                    Step::Packet(whole(2)),
+                    key(),
+                    Step::NewType(output_type(1080, &[]), true),
+                    key(),
+                ],
+            );
+            let bare = packet(codec, &[("key", 0)]);
+            assert_eq!(got, [whole(1), whole(1), whole(1), whole(8), whole(2), whole(2), bare], "{codec:?}");
+
+            let no_cur = drained(
+                codec,
+                &sets(9),
+                vec![
+                    Step::Packet(whole(1)),
+                    Step::NewTypeNoCurrent(output_type(1080, &sets(9)), true),
+                    key(),
+                    Step::NewTypeNoCurrent(output_type(720, &sets(8)), true),
+                    key(),
+                ],
+            );
+            assert_eq!(no_cur, [whole(1), whole(1), whole(8)], "{codec:?} missing current type");
+        }
+    }
+
+    fn jobs(count: i64) -> Vec<EncodeJob> {
+        unsafe {
+            let mut device = None;
+            D3D11CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut tex = None;
+            device.unwrap().CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+            let tex = tex.unwrap();
+            (0..count)
+                .map(|n| EncodeJob {
+                    tex: SendTex(tex.clone()),
+                    slot: Some(n as usize),
+                    pool_epoch: 0,
+                    cfr_rel_pts: n * 166_666,
+                    abs_pts: n * 166_666,
+                    nominal_dur: 166_666,
+                })
+                .collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct WorkerRun {
+        steps: Vec<Step>,
+        ev_gen: Option<IMFMediaEventGenerator>,
+        stop: Arc<AtomicBool>,
+        slots: Arc<SlotUses>,
+        lost: Arc<AtomicU32>,
+        force_idr: Arc<AtomicBool>,
+    }
+
+    impl WorkerRun {
+        fn feed(&self, job_tx: &mpsc::SyncSender<EncodeJob>, count: i64) {
+            for job in jobs(count) {
+                self.slots.take(job.slot.unwrap());
+                assert!(job_tx.try_send(job).is_ok());
+            }
+        }
+
+        fn run(self, job_rx: mpsc::Receiver<EncodeJob>, inputs: &[HRESULT]) -> Vec<EncodedPacket> {
+            let send_mft = SendMft {
+                mft: FakeEncoder::transform(self.steps, output_type(64, &[]), inputs),
+                is_async: self.ev_gen.is_some(),
+                ev_gen: self.ev_gen,
+                codec: VideoCodec::H264,
+                param_sets: ParamSets::default(),
+                pkt_scratch: Vec::new(),
+            };
+            let (pkt_tx, pkt_rx) = mpsc::channel();
+            run_encode_worker(
+                send_mft,
+                job_rx,
+                pkt_tx,
+                self.slots,
+                Arc::default(),
+                self.stop,
+                self.force_idr,
+                self.lost,
+                0,
+                4,
+                120,
+                false,
+                17,
+                30_000_000,
+                60,
+            );
+            pkt_rx.iter().collect()
+        }
+    }
+
+    fn run_worker(inputs: &[HRESULT], ev_gen: Option<IMFMediaEventGenerator>, stop: Arc<AtomicBool>) -> (bool, u32) {
+        let run = WorkerRun { ev_gen, stop, ..Default::default() };
+        let (lost, force_idr) = (run.lost.clone(), run.force_idr.clone());
+        let (job_tx, job_rx) = mpsc::sync_channel(inputs.len());
+        run.feed(&job_tx, inputs.len() as i64);
+        drop(job_tx);
+        run.run(job_rx, inputs);
+        (force_idr.load(Ordering::Acquire), lost.load(Ordering::Acquire))
+    }
+
+    #[test]
+    fn only_a_key_frame_that_did_not_reach_the_encoder_is_asked_for_again() {
+        let run = |inputs: &[HRESULT]| run_worker(inputs, None, Arc::default());
+        assert_eq!(run(&[E_FAIL]), (true, 1));
+        assert_eq!(run(&[E_FAIL, E_FAIL]), (true, 2));
+        assert_eq!(run(&[E_FAIL, S_OK]), (false, 1));
+        assert_eq!(run(&[S_OK, E_FAIL]), (false, 1));
+    }
+
+    #[windows::core::implement(IMFMediaEventGenerator)]
+    struct FakeEvents(windows::Win32::Media::MediaFoundation::IMFMediaEventQueue);
+
+    #[allow(non_snake_case)]
+    impl windows::Win32::Media::MediaFoundation::IMFMediaEventGenerator_Impl for FakeEvents_Impl {
+        fn GetEvent(
+            &self,
+            flags: windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+        ) -> Answer<IMFMediaEvent> {
+            unsafe { self.0.GetEvent(flags.0) }
+        }
+        fn BeginGetEvent(
+            &self,
+            _: Option<&windows::Win32::Media::MediaFoundation::IMFAsyncCallback>,
+            _: Option<&windows::core::IUnknown>,
+        ) -> Answer<()> {
+            not_used()
+        }
+        fn EndGetEvent(&self, _: Option<&windows::Win32::Media::MediaFoundation::IMFAsyncResult>) -> Answer<IMFMediaEvent> {
+            not_used()
+        }
+        fn QueueEvent(&self, _: u32, _: *const GUID, _: HRESULT, _: *const windows::core::PROPVARIANT) -> Answer<()> {
+            not_used()
+        }
+    }
+
+    #[test]
+    fn a_picture_waits_for_a_late_encoder_but_not_forever_and_not_after_a_stop() {
+        assert!(ensure_mf_started());
+        let run = |asks_after: Option<u64>, stops_after: Option<u64>| unsafe {
+            let queue = windows::Win32::Media::MediaFoundation::MFCreateEventQueue().unwrap();
+            let events: IMFMediaEventGenerator = FakeEvents(queue.clone()).into();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (stopper, queue) = (stop.clone(), SendQueue(queue));
+            let helper = thread::spawn(move || {
+                let queue = queue;
+                if let Some(ms) = asks_after {
+                    thread::sleep(std::time::Duration::from_millis(ms));
+                    let kind = METransformNeedInput.0 as u32;
+                    queue.0.QueueEventParamVar(kind, &GUID::zeroed(), S_OK, std::ptr::null()).unwrap();
+                }
+                if let Some(ms) = stops_after {
+                    thread::sleep(std::time::Duration::from_millis(ms));
+                    stopper.store(true, Ordering::Release);
+                }
+            });
+            let began = std::time::Instant::now();
+            let lost = run_worker(&[S_OK], Some(events), stop).1;
+            helper.join().unwrap();
+            (lost, began.elapsed().as_millis())
+        };
+        assert_eq!(run(Some(300), None).0, 0);
+        let (lost, took) = run(None, None);
+        assert!(lost == 1 && (900..3_000).contains(&took), "{lost} lost after {took} ms");
+        assert!(run(None, Some(100)).1 < 700);
+    }
+
+    #[test]
+    fn a_stalled_encoder_keeps_its_pictures_until_they_really_come_out() {
+        assert!(ensure_mf_started());
+        unsafe {
+            let queue = windows::Win32::Media::MediaFoundation::MFCreateEventQueue().unwrap();
+            let picture = |n: i64| Step::Timed(n * 166_666, packet(VideoCodec::H264, &[("delta", 0)]));
+            let run = WorkerRun {
+                steps: vec![picture(0), picture(1)],
+                ev_gen: Some(FakeEvents(queue.clone()).into()),
+                ..Default::default()
+            };
+            let (job_tx, job_rx) = mpsc::sync_channel(3);
+            run.feed(&job_tx, 3);
+            let (slots, lost, queue) = (run.slots.clone(), run.lost.clone(), SendQueue(queue));
+            let helper = thread::spawn(move || {
+                let queue = queue;
+                let send = |kind: i32| queue.0.QueueEventParamVar(kind as u32, &GUID::zeroed(), S_OK, std::ptr::null()).unwrap();
+                let seen = |ms: u64| {
+                    thread::sleep(std::time::Duration::from_millis(ms));
+                    (slots.free() & 0b111, lost.load(Ordering::Acquire))
+                };
+                send(METransformNeedInput.0);
+                send(METransformNeedInput.0);
+                let mut states = vec![seen(1_500)];
+                for _ in 0..2 {
+                    send(METransformHaveOutput.0);
+                    states.push(seen(150));
+                }
+                drop(job_tx);
+                states
+            });
+            let packets = run.run(job_rx, &[S_OK, S_OK]);
+            assert_eq!(helper.join().unwrap(), [(0b100, 1), (0b101, 1), (0b111, 1)]);
+            assert_eq!(packets.iter().map(|p| p.pts_100ns).collect::<Vec<_>>(), [0, 166_666]);
+        }
+    }
+
+    #[test]
+    fn an_output_only_finishes_its_own_picture_and_the_skipped_ones_before_it() {
+        let mut inside: VecDeque<InFlight> = (0..6)
+            .map(|n| InFlight { slot: Some(n), pool_epoch: 0, abs_pts: 1_000_000 + n as i64 * 83_333 })
+            .collect();
+        let mut take = |at: Option<i64>| {
+            let mut finished = Vec::new();
+            let own = take_finished(&mut inside, at, &mut |p, skipped| finished.push((p.slot.unwrap(), skipped)));
+            (own, finished)
+        };
+        assert_eq!(take(Some(900_000)), (None, vec![]));
+        assert_eq!(take(Some(1_000_000)), (Some(1_000_000), vec![(0, false)]));
+        assert_eq!(take(Some(1_000_000)), (None, vec![]));
+        assert_eq!(take(Some(1_249_990)), (Some(1_249_999), vec![(1, true), (2, true), (3, false)]));
+        assert_eq!(take(Some(9_000_000)), (None, vec![]));
+        assert_eq!(take(Some(1_375_000)), (None, vec![]));
+        assert_eq!(take(None), (Some(1_333_332), vec![(4, false)]));
+        assert_eq!(take(Some(1_456_665)), (Some(1_416_665), vec![(5, false)]));
+        assert_eq!(take(None), (None, vec![]));
+    }
+
+    #[test]
+    fn an_encoder_that_stays_silent_is_opened_again() {
+        let secs = |s: i64| s * 10_000_000;
+        let mut silent = SilentEncoder::default();
+        assert!(!silent.note(secs(1), 0, false) && !silent.note(secs(100), 1, false));
+        assert!(!silent.note(secs(104), 1, false) && !silent.note(secs(104), 1, true));
+        assert!(!silent.note(secs(110), 1, false) && !silent.note(secs(114), 0, false));
+        assert!(silent.note(secs(115), 0, false));
+    }
+
+    #[test]
+    fn an_encoder_that_refuses_every_picture_is_opened_again() {
+        let mut silent = SilentEncoder::default();
+        let reopened = (0..10).find(|second| {
+            let (_, missed) = run_worker(&[E_FAIL; 3], None, Arc::default());
+            assert_eq!(missed, 3);
+            silent.note(second * 10_000_000 + 1, missed, false)
+        });
+        assert_eq!(reopened, Some(5));
+    }
+
+    struct SendQueue(windows::Win32::Media::MediaFoundation::IMFMediaEventQueue);
+    unsafe impl Send for SendQueue {}
+
     #[test]
     fn high_fps_tuning_enables_pipelining_and_speed_preset() {
         let cfg = AppConfig::default();
-        assert!(!tuning_for(GpuVendor::Amd, &cfg, false, 120).low_latency);
-        assert!(tuning_for(GpuVendor::Amd, &cfg, false, 60).low_latency);
-        assert!(quality_vs_speed_for(120, false) <= 15);
-        assert_eq!(quality_vs_speed_for(60, false), 75);
+        assert!(!tuning_for(GpuVendor::Amd, VideoCodec::Hevc, &cfg, false, 120).low_latency);
+        assert!(tuning_for(GpuVendor::Amd, VideoCodec::Hevc, &cfg, false, 60).low_latency);
+        let speed = |codec, fps| quality_vs_speed_for(GpuVendor::Amd, codec, fps, false);
+        assert!(speed(VideoCodec::Hevc, 120) <= 15);
+        assert_eq!((speed(VideoCodec::Hevc, 60), speed(VideoCodec::Hevc, 90)), (75, 75));
+        assert_eq!((speed(VideoCodec::H264, 60), speed(VideoCodec::H264, 90)), (50, 10));
+        assert!(!tuning_for(GpuVendor::Amd, VideoCodec::H264, &cfg, false, 90).low_latency);
+        let eco = |fps| quality_vs_speed_for(GpuVendor::Amd, VideoCodec::H264, fps, true);
+        assert_eq!((eco(60), eco(90)), (25, 10));
+        assert_eq!(quality_vs_speed_for(GpuVendor::Nvidia, VideoCodec::H264, 90, false), 75);
         assert_eq!(nv12_pool_size_for(1920, 1080), 12);
     }
 
@@ -4125,7 +4890,7 @@ mod tests {
     fn amd_rdna3_vendor_tuning_and_codec_fallback_chain() {
         assert_eq!(classify_vendor(0x1002), GpuVendor::Amd);
         let cfg = AppConfig::default();
-        let tuning = tuning_for(GpuVendor::Amd, &cfg, false, 60);
+        let tuning = tuning_for(GpuVendor::Amd, VideoCodec::Hevc, &cfg, false, 60);
         assert_eq!(tuning.b_frames, 0);
         assert!(!tuning.spatial_aq);
 
@@ -4370,24 +5135,24 @@ mod tests {
 
     #[test]
     fn an_encoder_that_stays_too_slow_is_reported_but_a_short_hiccup_is_not() {
-        let run = |strain: &mut Strain, from: i64, to: i64, busy_every: i64, wanted: u32| {
+        let run = |strain: &mut Strain, from: i64, to: i64, busy_every: i64| {
             (from * 60..to * 60)
-                .filter_map(|n| strain.note(n * 10_000_000 / 60, busy_every > 0 && n % busy_every == 0, wanted))
+                .filter_map(|n| strain.note(n * 10_000_000 / 60, (busy_every > 0 && n % busy_every == 0) as u32))
                 .collect::<Vec<_>>()
         };
         let mut strain = Strain::default();
-        assert!(run(&mut strain, 1, 30, 0, 1).is_empty());
-        assert!(run(&mut strain, 30, 33, 4, 1).is_empty());
-        assert!(run(&mut strain, 33, 60, 30, 1).is_empty());
-        let kept = run(&mut strain, 60, 75, 16, 1);
+        assert!(run(&mut strain, 1, 30, 0).is_empty());
+        assert!(run(&mut strain, 30, 33, 4).is_empty());
+        assert!(run(&mut strain, 33, 60, 30).is_empty());
+        let kept = run(&mut strain, 60, 75, 16);
         assert!(!kept.is_empty() && kept[0] == (0.9, 9), "{kept:?}");
         let mut strain = Strain::default();
-        let kept = run(&mut strain, 60, 75, 4, 1);
+        let kept = run(&mut strain, 60, 75, 4);
         assert!(!kept.is_empty() && (kept[0].0 - 0.75).abs() < 0.03, "{kept:?}");
         assert!(kept.last().unwrap().1 >= 12, "{kept:?}");
         let mut strain = Strain::default();
-        let kept = run(&mut strain, 60, 75, 4, 2);
-        assert!((kept[0].0 - 0.375).abs() < 0.02, "half rate counted as full: {kept:?}");
+        let kept = run(&mut strain, 60, 95, 1);
+        assert!(kept.iter().all(|k| k.0 == 0.1) && kept.last().unwrap().1 >= 30, "{kept:?}");
     }
 
     #[test]
@@ -4491,69 +5256,124 @@ mod tests {
         assert!(timer.force(0, false) && !timer.force(1, false) && timer.force(2, true));
     }
 
-    #[test]
-    fn an_encoder_that_keeps_falling_behind_stays_at_the_even_rate() {
-        let secs = |s: i64| s * 10_000_000;
-        let drops = SharedFpsDrops::default();
-        let mut relief = Relief { drops: drops.clone(), ..Relief::default() };
-        let overload = |relief: &mut Relief, at: i64| {
-            let started = (0..20).filter(|n| relief.note(secs(at) + n, true, 120)).count();
-            assert_eq!(started, 1, "at {at} s");
-        };
-        overload(&mut relief, 100);
-        assert!(relief.active(secs(101)) && !relief.active(secs(140)));
-        overload(&mut relief, 200);
-        assert_eq!(drops.lock().unwrap().steady_after(), None);
-        overload(&mut relief, 400);
-        assert_eq!(drops.lock().unwrap().steady_after(), Some(3));
-        assert!(relief.active(secs(100_000)));
-        assert!(!relief.note(secs(100_001), true, 120));
+    struct Load(FpsControl, i64);
 
-        let seldom = SharedFpsDrops::default();
-        let mut relief = Relief { drops: seldom.clone(), ..Relief::default() };
-        for at in [1_000, 1_400, 1_800, 2_200] {
-            overload(&mut relief, at);
+    impl Load {
+        fn new(fps: u32) -> Self {
+            let mut control = FpsControl::default();
+            control.opened(fps, 0);
+            Self(control, 0)
         }
-        assert_eq!(seldom.lock().unwrap().steady_after(), None);
-        assert!(!relief.active(secs(9_000)));
+
+        fn run(&mut self, secs: i64, holds: u32) -> Vec<(i64, u32)> {
+            let mut changes = Vec::new();
+            for tenth in 0..secs as u32 * 10 {
+                self.1 += 1_000_000;
+                let short = self.0.active_fps().saturating_sub(holds);
+                let missed = short * (tenth % 10 + 1) / 10 - short * (tenth % 10) / 10;
+                if self.0.note(self.1, missed).is_some() {
+                    changes.push((self.1 / 10_000_000, self.0.active_fps()));
+                }
+            }
+            changes
+        }
+
+        fn status(&self) -> Option<EncoderFpsStatus> {
+            self.0.status(self.1, VideoCodec::Hevc, true)
+        }
     }
 
     #[test]
-    fn a_busy_encoder_gets_an_even_half_rate_and_then_another_try() {
-        let secs = |s: f64| (s * 1e7) as i64;
-        let mut relief = Relief::default();
-        let mut run = |from: f64, to: f64, busy_every: usize, fps: u32| {
-            let ticks = ((to - from) * fps as f64) as usize;
-            let fed = (0..ticks).filter(|n| {
-                let now = secs(from + *n as f64 / fps as f64);
-                let feed = relief.feeds(now);
-                if feed {
-                    relief.note(now, busy_every > 0 && n % busy_every == 0, fps);
-                }
-                feed
-            });
-            fed.count()
-        };
-        assert_eq!(run(1.0, 11.0, 0, 120), 1200);
-        assert_eq!(run(11.0, 13.0, 60, 120), 240);
-        let start = run(13.0, 15.0, 4, 120);
-        assert!((120..150).contains(&start), "{start}");
-        assert_eq!(run(15.0, 40.0, 0, 120), 1500);
-        assert!(run(40.0, 60.0, 0, 120) > 1700);
-        assert_eq!(run(60.0, 70.0, 0, 120), 1200);
-        assert_eq!(run(70.0, 80.0, 2, 60), 600);
-        run(100.0, 101.0, 2, 120);
-        assert!(run(101.0, 135.0, 0, 120) > 2040);
-        run(135.0, 136.0, 2, 120);
-        assert_eq!(run(137.0, 190.0, 0, 120), 3180);
-        let mut last = 100;
-        for n in 1..50 {
-            let jitter = if n % 2 == 0 { 30_000 } else { -30_000 };
-            let at = (100 + n * 2) * 10_000_000 / 120 + 20_000 + jitter;
-            let slot = advance_cfr_slot(0, last, 2, at, 120).0;
-            assert_eq!(slot, last + 2);
-            last = slot;
+    fn an_encoder_that_cannot_hold_the_rate_steps_down_and_is_tried_again() {
+        let mut load = Load::new(90);
+        assert_eq!(load.run(100, 90), []);
+        assert_eq!(load.status(), None);
+        assert_eq!(load.run(5, 70), [(102, 60)]);
+        let first = load.status().unwrap();
+        assert_eq!((first.state, first.requested_fps, first.active_fps), (EncoderFpsState::Reduced, 90, 60));
+        assert!(first.can_try_h264 && first.retry_in_secs == Some(13), "{first:?}");
+        assert_eq!(load.0.status(load.1 * 2, VideoCodec::Hevc, true).unwrap().retry_in_secs, Some(1));
+        assert_eq!(load.run(25, 90), [(118, 90)]);
+        assert_eq!(load.status(), None);
+        load.run(100, 90);
+        assert_eq!(load.run(5, 70).len(), 1);
+        let again = load.status().unwrap();
+        assert_eq!((again.episode, again.active_fps), (first.episode, 60));
+        load.run(200, 90);
+        load.run(5, 70);
+        let later = load.status().unwrap();
+        assert_ne!(later.episode, first.episode);
+        assert!(later.retry_in_secs <= Some(15));
+    }
+
+    #[test]
+    fn failed_tries_wait_longer_each_time_and_keep_the_rate_that_worked() {
+        let mut load = Load::new(90);
+        let changes = load.run(1500, 50);
+        assert_eq!(changes[..2].iter().map(|c| c.1).collect::<Vec<_>>(), [60, 45]);
+        let episode = load.0.episode;
+        assert!(changes[2..].iter().all(|c| c.1 != 60), "{changes:?}");
+        let tries: Vec<i64> = changes.iter().filter(|c| c.1 == 90).map(|c| c.0).collect();
+        let gaps: Vec<i64> = tries.windows(2).map(|t| t[1] - t[0]).collect();
+        for (gap, wait) in gaps.iter().zip([30, 60, 120, 240, 300, 300]) {
+            assert!((wait..=wait + 5).contains(gap), "{gaps:?}");
         }
+        assert!(gaps.len() >= 6 && episode == load.0.episode, "{gaps:?}");
+        assert_eq!(Load::new(120).run(60, 40).iter().map(|c| c.1).min(), Some(60));
+    }
+
+    #[test]
+    fn short_trouble_and_low_rates_never_change_the_rate() {
+        for fps in [30, 60] {
+            assert_eq!(Load::new(fps).run(100, 10), []);
+        }
+        let mut load = Load::new(120);
+        assert_eq!(load.run(2, 0), []);
+        for _ in 0..20 {
+            assert_eq!(load.run(1, 40), []);
+            assert_eq!(load.run(5, 120), []);
+        }
+        assert_eq!(load.run(30, 114), []);
+    }
+
+    #[test]
+    fn the_user_can_try_again_or_keep_the_lower_rate() {
+        let mut load = Load::new(90);
+        assert!(!load.0.retry(0) && !load.0.keep());
+        load.run(20, 50);
+        let first = load.status().unwrap();
+        assert!(load.0.keep());
+        assert_eq!(load.run(2000, 90), []);
+        let kept = load.status().unwrap();
+        assert_eq!((kept.state, kept.episode, kept.retry_in_secs), (EncoderFpsState::Kept, first.episode, None));
+        assert!(load.0.retry(load.1));
+        assert_eq!((load.0.active_fps(), load.status()), (90, None));
+        load.run(4, 50);
+        let second = load.status().unwrap();
+        assert!(second.episode != first.episode && second.state == EncoderFpsState::Reduced);
+        load.0.opened(90, load.1);
+        assert_eq!(load.status().unwrap().episode, second.episode);
+        load.0.opened(120, load.1);
+        assert_eq!((load.0.active_fps(), load.status()), (120, None));
+    }
+
+    #[test]
+    fn the_clock_follows_the_active_rate_without_gaps_or_steps_back() {
+        let mut clock = FrameClock::default();
+        let (mut feed, mut rel) = (5_000_000, Vec::new());
+        for (n, (fps, frames)) in [(90, 180), (60, 120), (45, 90), (90, 180)].into_iter().enumerate() {
+            clock.set_fps(fps);
+            for _ in 0..frames {
+                feed += if rel.is_empty() { 0 } else { 10_000_000 / fps as i64 };
+                let (skipped, at, abs) = clock.next(feed);
+                assert_eq!((skipped, abs), (0, 5_000_000 + at), "part {n}");
+                assert!((abs - feed).abs() < 400, "part {n}: {}", abs - feed);
+                rel.push(at);
+            }
+        }
+        assert!(rel.windows(2).all(|r| (111_110..=222_224).contains(&(r[1] - r[0]))), "{rel:?}");
+        assert!((rel.last().unwrap() - 80_000_000).abs() < 120_000);
+        assert_eq!(clock.next(feed + 5_000_000).0, 44);
     }
 
     #[test]

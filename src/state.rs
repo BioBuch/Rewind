@@ -28,7 +28,7 @@ use rewind::win_ffi::{
     set_active_window_icons_rgba, unix_now_secs, MonitorInfo,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavTab {
     Home,
     AllClips,
@@ -49,7 +49,7 @@ impl NavTab {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FilterPill {
     AllClips,
     Favorites,
@@ -474,6 +474,7 @@ pub struct RewindUiState {
     pub active_tab: NavTab,
     pub history: Vec<NavTab>,
     pub history_idx: usize,
+    library_views: HashMap<NavTab, (FilterPill, String, SortOrder, ViewMode)>,
 
     pub search_open: bool,
     pub search_query: String,
@@ -481,7 +482,6 @@ pub struct RewindUiState {
     pub sort_order: SortOrder,
     pub view_mode: ViewMode,
     pub active_popup: ActivePopup,
-    pub recorder_mic_dropdown_open: bool,
     pub recorder_monitors: Vec<MonitorInfo>,
     pub recorder_monitor_thumbs: Vec<Option<TextureHandle>>,
     pub recorder_monitors_refresh_at: f64,
@@ -501,6 +501,7 @@ pub struct RewindUiState {
     pub reveal_tx: Sender<bool>,
 
     pub selected_clip_id: Option<i64>,
+    pub last_watched_clip_id: Option<i64>,
     pub modal_opened_at: f64,
     pub memory_trim_due: bool,
     pub modal_fullscreen: bool,
@@ -645,7 +646,7 @@ pub struct RewindUiState {
     pub show_import_modal: bool,
     pub external_preview_idx: Option<usize>,
     pub ui_renderer: &'static str,
-    pub dismissed_fps_advice: Option<rewind::ipc::EncoderFpsAdvice>,
+    pub dismissed_fps_episode: Option<u64>,
 
     ipc_tx: Sender<IpcRequest>,
     ipc_rx: Receiver<Result<IpcResponse, String>>,
@@ -774,6 +775,7 @@ impl RewindUiState {
             active_tab: init_tab,
             history: vec![init_tab],
             history_idx: 0,
+            library_views: HashMap::new(),
 
             search_open: false,
             search_query: String::new(),
@@ -781,7 +783,6 @@ impl RewindUiState {
             sort_order: SortOrder::Newest,
             view_mode: ViewMode::Grid,
             active_popup: ActivePopup::None,
-            recorder_mic_dropdown_open: false,
             recorder_monitors: Vec::new(),
             recorder_monitor_thumbs: Vec::new(),
             recorder_monitors_refresh_at: 0.0,
@@ -801,6 +802,7 @@ impl RewindUiState {
             reveal_tx,
 
             selected_clip_id: None,
+            last_watched_clip_id: None,
             modal_opened_at: 0.0,
             memory_trim_due: false,
             modal_fullscreen: false,
@@ -942,7 +944,7 @@ impl RewindUiState {
             show_import_modal: false,
             external_preview_idx: None,
             ui_renderer: "OpenGL",
-            dismissed_fps_advice: None,
+            dismissed_fps_episode: None,
             ipc_tx: req_tx,
             ipc_rx: res_rx,
         }
@@ -972,9 +974,6 @@ impl RewindUiState {
         self.snapshot = snap;
         if !self.snapshot.hardware.has_hevc_decoder {
             self.snapshot.hardware.has_hevc_decoder = rewind::capture::has_hevc_decoder();
-        }
-        if self.snapshot.encoder_fps_advice.is_none() {
-            self.dismissed_fps_advice = None;
         }
         if let Some(cfg) = local_cfg {
             self.snapshot.config = cfg;
@@ -1735,9 +1734,43 @@ impl RewindUiState {
         self.dispatch_ipc(IpcRequest::UpdateConfig(cfg), now_secs);
     }
 
+    pub fn retry_encoder_fps(&mut self, now_secs: f64) {
+        let target = self
+            .snapshot
+            .encoder_fps
+            .as_ref()
+            .map_or(self.snapshot.config.fps.as_u32(), |e| e.requested_fps);
+        self.dispatch_ipc(IpcRequest::RetryEncoderFps, now_secs);
+        self.status_banner = Some((format!("Trying {} fps...", target), now_secs));
+    }
+
+    pub fn remember_library_view(&mut self) {
+        if matches!(self.active_tab, NavTab::Settings | NavTab::Folders) {
+            return;
+        }
+        let view = self.library_views.entry(self.active_tab).or_insert_with(|| {
+            (FilterPill::AllClips, String::new(), self.sort_order, self.view_mode)
+        });
+        if view.0 != self.filter_pill {
+            view.0 = self.filter_pill.clone();
+        }
+        view.1.clone_from(&self.search_query);
+        view.2 = self.sort_order;
+        view.3 = self.view_mode;
+    }
+
+    fn restore_history_tab(&mut self) {
+        self.active_tab = self.history[self.history_idx];
+        if let Some(view) = self.library_views.get(&self.active_tab) {
+            (self.filter_pill, self.search_query, self.sort_order, self.view_mode) = view.clone();
+        } else if self.active_tab == NavTab::Home {
+            self.filter_pill = FilterPill::AllClips;
+            self.search_query.clear();
+        }
+    }
+
     pub fn navigate(&mut self, tab: NavTab) {
         self.active_popup = ActivePopup::None;
-        self.recorder_mic_dropdown_open = false;
         if self.active_tab != tab {
             self.color_preview = None;
             self.keystroke_preview = None;
@@ -1748,7 +1781,11 @@ impl RewindUiState {
             self.history.truncate(self.history_idx + 1);
             self.history.push(tab);
             self.history_idx = self.history.len() - 1;
-            self.active_tab = tab;
+            if tab == NavTab::Home {
+                self.restore_history_tab();
+            } else {
+                self.active_tab = tab;
+            }
         }
     }
 
@@ -1762,31 +1799,25 @@ impl RewindUiState {
 
     pub fn go_back(&mut self) {
         self.active_popup = ActivePopup::None;
-        self.recorder_mic_dropdown_open = false;
         if self.can_go_back() {
             self.history_idx -= 1;
-            self.active_tab = self.history[self.history_idx];
+            self.restore_history_tab();
         }
     }
 
     pub fn go_forward(&mut self) {
         self.active_popup = ActivePopup::None;
-        self.recorder_mic_dropdown_open = false;
         if self.can_go_forward() {
             self.history_idx += 1;
-            self.active_tab = self.history[self.history_idx];
+            self.restore_history_tab();
         }
     }
 
     pub fn toggle_popup(&mut self, popup: ActivePopup) {
         if self.active_popup == popup {
             self.active_popup = ActivePopup::None;
-            self.recorder_mic_dropdown_open = false;
         } else {
             self.active_popup = popup;
-            if popup != ActivePopup::Recorder {
-                self.recorder_mic_dropdown_open = false;
-            }
         }
     }
 
@@ -1974,6 +2005,7 @@ impl RewindUiState {
             self.modal_opened_at = now_secs;
         }
         self.selected_clip_id = Some(clip.id);
+        self.last_watched_clip_id = Some(clip.id);
         self.player_pos_secs = 0.0;
         self.player_playing = true;
         self.player_speed = 1.0;
@@ -2816,7 +2848,7 @@ fn empty_snapshot() -> DaemonSnapshot {
         voice_trigger_status: None,
         auto_clip_status: None,
         auto_clip_diag: None,
-        encoder_fps_advice: None,
+        encoder_fps: None,
         mic_ptt_active: false,
     }
 }

@@ -18,6 +18,9 @@ static ARABIC: LazyLock<HashMap<&'static str, Arabic>> = LazyLock::new(|| {
 static RUSSIAN: LazyLock<HashMap<&'static str, String>> =
     LazyLock::new(|| file_texts(include_str!("../translations/ru.txt")).collect());
 
+static FRENCH: LazyLock<HashMap<&'static str, String>> =
+    LazyLock::new(|| file_texts(include_str!("../translations/fr.txt")).collect());
+
 fn file_texts(file: &'static str) -> impl Iterator<Item = (&'static str, String)> {
     file.lines()
         .filter(|line| !line.starts_with('#'))
@@ -40,6 +43,7 @@ pub fn tr_dyn(lang: AppLanguage, en: &str) -> &str {
         AppLanguage::Greek => tr_el(en).unwrap_or(en),
         AppLanguage::ArabicEgypt => ARABIC.get(en).map_or(en, |text| &text.joined),
         AppLanguage::Russian => RUSSIAN.get(en).map_or(en, |text| text),
+        AppLanguage::French => FRENCH.get(en).map_or(en, |text| text),
     }
 }
 
@@ -172,6 +176,8 @@ const NAME_MESSAGES: &[&str] = &[
     "Recording saved: {}",
     "Recovered recording: {}",
     "Saved {}",
+    "Trying {} fps...",
+    "Keeping {} fps",
 ];
 
 fn tr_de(en: &str) -> Option<&'static str> {
@@ -972,6 +978,13 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Switched recording to 60 fps" => "Aufnahme auf 60 fps umgestellt",
         "Switched recording to 90 fps" => "Aufnahme auf 90 fps umgestellt",
         "Switched codec to H.264" => "Codec auf H.264 umgestellt",
+        "Recording performance adjusted" => "Aufnahmeleistung angepasst",
+        "The video encoder can't keep up. Recording at {} fps. Next try at {} fps in {}s." => "Der Video-Encoder kommt nicht hinterher. Aufnahme läuft mit {} fps. Nächster Versuch mit {} fps in {}s.",
+        "The video encoder can't keep up. Recording at {} fps." => "Der Video-Encoder kommt nicht hinterher. Aufnahme läuft mit {} fps.",
+        "Retry {} fps" => "Nochmal {} fps",
+        "Keep {} fps" => "{} fps behalten",
+        "Trying {} fps..." => "Versuche {} fps...",
+        "Keeping {} fps" => "Bleibe bei {} fps",
         "Switch to 60 fps" => "Auf 60 fps wechseln",
         "Try 90 fps" => "90 fps testen",
         "Try H.264" => "H.264 testen",
@@ -1077,6 +1090,7 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Balanced: strong audio spikes trigger a clip, smaller spikes are ignored" => "Ausgewogen: starke Audiospitzen lösen einen Clip aus, kleinere werden ignoriert",
         "Most sensitive: smaller or shorter audio spikes trigger more clips" => "Am empfindlichsten: auch kleinere oder kürzere Audiospitzen lösen Clips aus",
         "Russian translation" => "Russische Übersetzung",
+        "French translation" => "Französische Übersetzung",
         "Clip Saved" => "Clip gespeichert",
         "Saved the last {}s" => "Letzte {} s gespeichert",
         "Saved the last {}m" => "Letzte {} min gespeichert",
@@ -1176,6 +1190,7 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Executable Files (*.exe)" => "Programme (*.exe)",
         "Audio Files (*.wav;*.mp3;*.ogg;*.flac)" => "Audiodateien (*.wav;*.mp3;*.ogg;*.flac)",
         "All Files (*.*)" => "Alle Dateien (*.*)",
+        "Just watched" => "Gerade angesehen",
         _ => return None,
     })
 }
@@ -1978,6 +1993,13 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Switched recording to 60 fps" => "Η εγγραφή άλλαξε σε 60 fps",
         "Switched recording to 90 fps" => "Η εγγραφή άλλαξε σε 90 fps",
         "Switched codec to H.264" => "Ο κωδικοποιητής άλλαξε σε H.264",
+        "Recording performance adjusted" => "Η απόδοση εγγραφής προσαρμόστηκε",
+        "The video encoder can't keep up. Recording at {} fps. Next try at {} fps in {}s." => "Ο κωδικοποιητής βίντεο δεν προλαβαίνει. Εγγραφή στα {} fps. Επόμενη δοκιμή στα {} fps σε {}s.",
+        "The video encoder can't keep up. Recording at {} fps." => "Ο κωδικοποιητής βίντεο δεν προλαβαίνει. Εγγραφή στα {} fps.",
+        "Retry {} fps" => "Ξανά {} fps",
+        "Keep {} fps" => "Διατήρηση {} fps",
+        "Trying {} fps..." => "Δοκιμή {} fps...",
+        "Keeping {} fps" => "Διατήρηση στα {} fps",
         "Switch to 60 fps" => "Αλλαγή σε 60 fps",
         "Try 90 fps" => "Δοκιμή 90 fps",
         "Try H.264" => "Δοκιμή H.264",
@@ -2083,6 +2105,7 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Balanced: strong audio spikes trigger a clip, smaller spikes are ignored" => "Ισορροπημένο: οι δυνατές κορυφές ήχου δημιουργούν κλιπ, οι μικρότερες αγνοούνται",
         "Most sensitive: smaller or shorter audio spikes trigger more clips" => "Πιο ευαίσθητο: και μικρότερες ή συντομότερες κορυφές ήχου δημιουργούν κλιπ",
         "Russian translation" => "Μετάφραση στα ρωσικά",
+        "French translation" => "Γαλλική μετάφραση",
         "Clip Saved" => "Το κλιπ αποθηκεύτηκε",
         "Saved the last {}s" => "Αποθηκεύτηκαν τα τελευταία {} δ.",
         "Saved the last {}m" => "Αποθηκεύτηκαν τα τελευταία {} λ.",
@@ -2182,6 +2205,7 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Executable Files (*.exe)" => "Εκτελέσιμα αρχεία (*.exe)",
         "Audio Files (*.wav;*.mp3;*.ogg;*.flac)" => "Αρχεία ήχου (*.wav;*.mp3;*.ogg;*.flac)",
         "All Files (*.*)" => "Όλα τα αρχεία (*.*)",
+        "Just watched" => "Μόλις το είδες",
         _ => return None,
     })
 }
@@ -2196,9 +2220,11 @@ pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
             return match lang {
                 AppLanguage::Deutsch => format!("Markiert Kills ({game}) - {note}"),
                 AppLanguage::Greek => format!("Σήμανση kills ({game}) - {note}"),
-                AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Marking kills ({game}) - {note}")
-                    .replace("{game}", game)
-                    .replace("{note}", note),
+                AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+                    tr_dyn(lang, "Marking kills ({game}) - {note}")
+                        .replace("{game}", game)
+                        .replace("{note}", note)
+                }
                 AppLanguage::English => status.to_owned(),
             };
         }
@@ -2206,7 +2232,9 @@ pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
             return match lang {
                 AppLanguage::Deutsch => format!("Markiert Kills ({game})"),
                 AppLanguage::Greek => format!("Σήμανση kills ({game})"),
-                AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Marking kills ({game})").replace("{game}", game),
+                AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+                    tr_dyn(lang, "Marking kills ({game})").replace("{game}", game)
+                }
                 AppLanguage::English => status.to_owned(),
             };
         }
@@ -2215,7 +2243,9 @@ pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
         return match lang {
             AppLanguage::Deutsch => format!("Keine Kill-Markierungen für {game}"),
             AppLanguage::Greek => format!("Χωρίς σημάδια kill για {game}"),
-            AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "No kill marks for {game}").replace("{game}", game),
+            AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+                tr_dyn(lang, "No kill marks for {game}").replace("{game}", game)
+            }
             AppLanguage::English => status.to_owned(),
         };
     }
@@ -2223,7 +2253,9 @@ pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
         return match lang {
             AppLanguage::Deutsch => format!("Pausiert für {game}"),
             AppLanguage::Greek => format!("Σε παύση για {game}"),
-            AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Paused for {game}").replace("{game}", game),
+            AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+                tr_dyn(lang, "Paused for {game}").replace("{game}", game)
+            }
             AppLanguage::English => status.to_owned(),
         };
     }
@@ -2231,36 +2263,36 @@ pub fn translate_auto_clip_status(lang: AppLanguage, status: &str) -> String {
         return match lang {
             AppLanguage::Deutsch => format!("Bald verfügbar für {game}"),
             AppLanguage::Greek => format!("Σύντομα για {game}"),
-            AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(lang, "Coming soon for {game}").replace("{game}", game),
+            AppLanguage::ArabicEgypt | AppLanguage::Russian | AppLanguage::French => {
+                tr_dyn(lang, "Coming soon for {game}").replace("{game}", game)
+            }
             AppLanguage::English => status.to_owned(),
         };
     }
     tr_dyn(lang, status).to_owned()
 }
 
-pub fn format_steady_fps_banner(
+pub fn format_encoder_fps_banner(
     lang: AppLanguage,
-    configured_fps: u32,
-    drops_count: u32,
-    steady_fps: u32,
+    active_fps: u32,
+    requested_fps: u32,
+    retry_in_secs: Option<u32>,
 ) -> String {
-    match lang {
-        AppLanguage::English => format!(
-            "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps."
-        ),
-        AppLanguage::Deutsch => format!(
-            "{configured_fps} fps hat deinen Encoder {drops_count}-mal überlastet. Aufnahme läuft stabil mit {steady_fps} fps."
-        ),
-        AppLanguage::Greek => format!(
-            "Τα {configured_fps} fps υπερφόρτωσαν τον κωδικοποιητή {drops_count} φορές. Η εγγραφή συνεχίζει σταθερά στα {steady_fps} fps."
-        ),
-        AppLanguage::ArabicEgypt | AppLanguage::Russian => tr_dyn(
+    let active = active_fps.to_string();
+    if let Some(secs) = retry_in_secs {
+        let req = requested_fps.to_string();
+        let wait = secs.to_string();
+        tr_fill(
             lang,
-            "{configured_fps} fps overloaded your encoder {drops_count} times. Recording at a steady {steady_fps} fps.",
+            "The video encoder can't keep up. Recording at {} fps. Next try at {} fps in {}s.",
+            &[&active, &req, &wait],
         )
-        .replace("{configured_fps}", &configured_fps.to_string())
-        .replace("{drops_count}", &drops_count.to_string())
-        .replace("{steady_fps}", &steady_fps.to_string()),
+    } else {
+        tr_fill(
+            lang,
+            "The video encoder can't keep up. Recording at {} fps.",
+            &[&active],
+        )
     }
 }
 
@@ -2283,9 +2315,20 @@ mod tests {
                 let translated = translate_auto_clip_status(lang, sample);
                 assert_ne!(translated, sample, "{lang:?} did not translate {sample:?}");
             }
-            let banner = format_steady_fps_banner(lang, 120, 3, 60);
-            assert!(banner.contains("120") && banner.contains("60") && banner.contains('3'));
-            assert_ne!(banner, format_steady_fps_banner(AppLanguage::English, 120, 3, 60));
+            let with_wait = format_encoder_fps_banner(lang, 60, 90, Some(15));
+            assert!(with_wait.contains("60") && with_wait.contains("90") && with_wait.contains("15"));
+            let without_wait = format_encoder_fps_banner(lang, 45, 90, None);
+            assert!(without_wait.contains("45"));
+            if matches!(lang, AppLanguage::Deutsch | AppLanguage::Greek) {
+                assert_ne!(
+                    with_wait,
+                    format_encoder_fps_banner(AppLanguage::English, 60, 90, Some(15))
+                );
+                assert_ne!(
+                    without_wait,
+                    format_encoder_fps_banner(AppLanguage::English, 45, 90, None)
+                );
+            }
         }
     }
 
@@ -2343,9 +2386,13 @@ mod tests {
     #[test]
     fn translation_files_keep_every_placeholder() {
         assert!(RUSSIAN.len() > 800);
+        assert!(FRENCH.len() > 800);
         assert_eq!(tr_dyn(AppLanguage::Russian, "Home"), "Главная");
+        assert_eq!(tr_dyn(AppLanguage::French, "Home"), "Accueil");
         let arabic = ARABIC.iter().map(|(en, text)| (*en, &text.plain));
-        for (en, text) in arabic.chain(RUSSIAN.iter().map(|(en, text)| (*en, text))) {
+        let russian = RUSSIAN.iter().map(|(en, text)| (*en, text));
+        let french = FRENCH.iter().map(|(en, text)| (*en, text));
+        for (en, text) in arabic.chain(russian).chain(french) {
             for part in ["{}", "{game}", "{note}", "{configured_fps}", "{drops_count}", "{steady_fps}", "\n"] {
                 assert_eq!(en.matches(part).count(), text.matches(part).count(), "{en:?}");
             }

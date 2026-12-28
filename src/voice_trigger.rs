@@ -83,7 +83,10 @@ fn build_phrase_aliases(lang: AppLanguage) -> Vec<String> {
             out.push("rewind kopse to".to_owned());
             out.push("rewind kopse afto".to_owned());
         }
-        AppLanguage::English | AppLanguage::ArabicEgypt | AppLanguage::Russian => {}
+        AppLanguage::English
+        | AppLanguage::ArabicEgypt
+        | AppLanguage::Russian
+        | AppLanguage::French => {}
     }
     out
 }
@@ -163,7 +166,10 @@ pub fn build_kws_keywords_buf_for_lang(lang: AppLanguage) -> String {
                 "R IY1 W AY0 N D S AO1 S EH0 T OW1 @rewind_clip_that",
             ]);
         }
-        AppLanguage::English | AppLanguage::ArabicEgypt | AppLanguage::Russian => {}
+        AppLanguage::English
+        | AppLanguage::ArabicEgypt
+        | AppLanguage::Russian
+        | AppLanguage::French => {}
     }
     lines.join("\n")
 }
@@ -820,7 +826,10 @@ fn listening_status_msg(language: AppLanguage) -> &'static str {
         AppLanguage::Greek => {
             "Έτοιμο για \"Rewind, κόψε το\" / \"Rewind, clip that\" (Neural KWS)"
         }
-        AppLanguage::English | AppLanguage::ArabicEgypt | AppLanguage::Russian => {
+        AppLanguage::English
+        | AppLanguage::ArabicEgypt
+        | AppLanguage::Russian
+        | AppLanguage::French => {
             "Listening for \"Rewind, clip that\" / \"Rewind, clip it\" (Neural KWS)"
         }
     }

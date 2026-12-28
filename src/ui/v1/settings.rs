@@ -225,6 +225,7 @@ pub static PAGES: [Page; 8] = [
             "redivonaut",
             "Ash",
             "mousEHEHE",
+            "Giuliano",
         ],
         advanced: &[],
     },
@@ -1011,6 +1012,8 @@ fn refresh_rate(ui: &Ui, now_secs: f64) -> (String, Color32) {
 
 fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut changed = false;
+    let mut retry_fps = false;
+    let fps_reduced = state.snapshot.encoder_fps.is_some();
     let hw = state.snapshot.hardware.clone();
     let budget = hw.encode_budget_pixels_per_sec;
     let cfg = &mut state.snapshot.config;
@@ -1045,9 +1048,16 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             if let Some(i) = select(ui, "fps", current.label(), None, list, |i| {
                 FrameRate::ALL[i] == current
             }) {
-                cfg.fps = FrameRate::ALL[i];
-                fit_resolution(cfg, budget);
-                changed = true;
+                let picked = FrameRate::ALL[i];
+                if picked == current {
+                    if fps_reduced {
+                        retry_fps = true;
+                    }
+                } else {
+                    cfg.fps = picked;
+                    fit_resolution(cfg, budget);
+                    changed = true;
+                }
             }
         });
         let megabytes = cfg.estimated_clip_mb();
@@ -1203,6 +1213,9 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             });
         });
     });
+    if retry_fps {
+        state.retry_encoder_fps(now_secs);
+    }
     changed
 }
 

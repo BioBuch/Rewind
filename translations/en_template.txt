@@ -1,4 +1,4 @@
-# Rewind UI Translation Template (v2.0.4)
+# Rewind UI Translation Template (v2.0.5)
 #
 # How to translate Rewind into your language:
 # 1. Fill in the Language, Language Code, and optional Translator / GitHub lines below.
@@ -1088,3 +1088,14 @@ Select Custom Keybind Sound =>
 Executable Files (*.exe) => 
 Audio Files (*.wav;*.mp3;*.ogg;*.flac) => 
 All Files (*.*) => 
+
+# === Added in v2.0.5 ===
+Just watched => 
+Recording performance adjusted => 
+The video encoder can't keep up. Recording at {} fps. Next try at {} fps in {}s. => 
+The video encoder can't keep up. Recording at {} fps. => 
+Retry {} fps => 
+Keep {} fps => 
+Trying {} fps... => 
+Keeping {} fps => 
+French translation => 

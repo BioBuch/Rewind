@@ -11,7 +11,7 @@ use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, AudioSessionStateActive, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT,
+    IMMDeviceEnumerator, MMDeviceEnumerator, EDataFlow, ERole, PlaySoundW, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
@@ -625,6 +625,36 @@ impl MicChannelMirror {
     }
 }
 
+unsafe fn endpoint_id(dev: &IMMDevice) -> Option<String> {
+    let id = dev.GetId().ok()?;
+    if id.is_null() {
+        return None;
+    }
+    let text = id.to_string().ok();
+    CoTaskMemFree(Some(id.0.cast()));
+    text
+}
+
+fn default_endpoint_id(flow: EDataFlow, role: ERole) -> Option<String> {
+    unsafe {
+        let _com = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        endpoint_id(&enumerator.GetDefaultAudioEndpoint(flow, role).ok()?)
+    }
+}
+
+fn default_switched(opened_with: Option<&str>, current: impl FnOnce() -> Option<String>) -> bool {
+    opened_with.is_some_and(|old| current().is_some_and(|now| now != old))
+}
+
+fn sound_state(frames: u64, peak: i32) -> &'static str {
+    match (frames, peak) {
+        (0, _) => "no packets",
+        (_, 0) => "silent",
+        _ => "sound",
+    }
+}
+
 pub struct WasapiTrackStream {
     audio_client: std::mem::ManuallyDrop<IAudioClient>,
     capture_client: std::mem::ManuallyDrop<IAudioCaptureClient>,
@@ -642,6 +672,8 @@ pub struct WasapiTrackStream {
     diag_frames_silent: u64,
     diag_peak_pcm: i32,
     diag_last_log: std::time::Instant,
+    diag_state: &'static str,
+    default_at_open: Option<String>,
 }
 
 impl WasapiTrackStream {
@@ -779,24 +811,14 @@ impl WasapiTrackStream {
                 diag_frames_silent: 0,
                 diag_peak_pcm: 0,
                 diag_last_log: std::time::Instant::now(),
+                diag_state: "",
+                default_at_open: None,
             })
         }
     }
 
     unsafe fn try_init_loopback_device(dev: &IMMDevice, role_label: &str) -> Option<Self> {
-        let dev_id = dev
-            .GetId()
-            .ok()
-            .map(|pw| {
-                let mut len = 0;
-                while *pw.0.add(len) != 0 {
-                    len += 1;
-                }
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(pw.0, len));
-                CoTaskMemFree(Some(pw.0.cast()));
-                s
-            })
-            .unwrap_or_else(|| "<unknown>".to_owned());
+        let dev_id = endpoint_id(dev).unwrap_or_else(|| "<unknown>".to_owned());
 
         if let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
             if let Ok(mix_fmt) = client.GetMixFormat() {
@@ -834,6 +856,8 @@ impl WasapiTrackStream {
                                     diag_frames_silent: 0,
                                     diag_peak_pcm: 0,
                                     diag_last_log: std::time::Instant::now(),
+                                    diag_state: "",
+                                    default_at_open: None,
                                 });
                             }
                         }
@@ -872,6 +896,8 @@ impl WasapiTrackStream {
             diag_frames_silent: 0,
             diag_peak_pcm: 0,
             diag_last_log: std::time::Instant::now(),
+            diag_state: "",
+            default_at_open: None,
         })
     }
 
@@ -898,6 +924,7 @@ impl WasapiTrackStream {
                     log_audio_diag(&format!("open_loopback hint \"{trimmed}\" failed waveOut resolution"));
                 }
             }
+            let default_id = default_endpoint_id(eRender, eConsole).unwrap_or_default();
             for (role, label) in [
                 (eConsole, "eConsole"),
                 (eMultimedia, "eMultimedia"),
@@ -905,6 +932,7 @@ impl WasapiTrackStream {
             ] {
                 if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
                     if let Some(mut stream) = Self::try_init_loopback_device(&dev, label) {
+                        stream.default_at_open = Some(default_id);
                         stream.com_initialized = com_guard.0;
                         com_guard.0 = false;
                         return Some(stream);
@@ -927,6 +955,8 @@ impl WasapiTrackStream {
             } else {
                 None
             };
+            let default_id = default_endpoint_id(eCapture, eMultimedia).unwrap_or_default();
+            let mut uses_default = dev.is_none();
             let dev = dev
                 .or_else(|| enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia).ok())
                 .or_else(|| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications).ok())
@@ -941,6 +971,7 @@ impl WasapiTrackStream {
                     .and_then(|id| enumerator.GetDevice(PCWSTR(id.as_ptr())).ok())?;
                 let c = fallback.Activate(CLSCTX_ALL, None).ok()?;
                 active_dev = fallback;
+                uses_default = true;
                 Some(c)
             })?;
 
@@ -1006,6 +1037,8 @@ impl WasapiTrackStream {
                 diag_frames_silent: 0,
                 diag_peak_pcm: 0,
                 diag_last_log: std::time::Instant::now(),
+                diag_state: "",
+                default_at_open: uses_default.then_some(default_id),
             })
         }
     }
@@ -1192,7 +1225,26 @@ impl WasapiTrackStream {
         packets
     }
 
+    fn log_sound_state(&mut self) {
+        if self.diag_last_log.elapsed() < std::time::Duration::from_secs(30) {
+            return;
+        }
+        let state = sound_state(self.diag_frames_total, self.diag_peak_pcm);
+        if state != self.diag_state {
+            log_audio_diag(&format!(
+                "stream {:?}: {state} in the last 30 s, frames={} silent_flag={} peak_i16={}",
+                self.track, self.diag_frames_total, self.diag_frames_silent, self.diag_peak_pcm
+            ));
+            self.diag_state = state;
+        }
+        self.diag_frames_total = 0;
+        self.diag_frames_silent = 0;
+        self.diag_peak_pcm = 0;
+        self.diag_last_log = std::time::Instant::now();
+    }
+
     pub fn drain_pcm_raw(&mut self, volume_pct: u32, muted: bool) -> &[u8] {
+        self.log_sound_state();
         self.scratch_pcm.clear();
         unsafe {
             match self.capture_client.GetNextPacketSize() {
@@ -1234,7 +1286,9 @@ impl WasapiTrackStream {
                 }
                 let frames = num_frames as usize;
                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                self.diag_frames_total += num_frames as u64;
                 if silent {
+                    self.diag_frames_silent += num_frames as u64;
                     let out_f = if fmt.sample_rate == 48_000 {
                         frames
                     } else {
@@ -1265,6 +1319,9 @@ impl WasapiTrackStream {
             let slice = &mut self.scratch_pcm[start_len..];
             self.mic_mirror.process(slice);
         }
+        let samples = self.scratch_pcm.as_chunks::<2>().0.iter();
+        let peak = samples.map(|v| (i16::from_le_bytes(*v) as i32).abs()).max();
+        self.diag_peak_pcm = self.diag_peak_pcm.max(peak.unwrap_or(0));
         &self.scratch_pcm
     }
 }
@@ -1670,7 +1727,12 @@ impl AudioCaptureManager {
             .as_ref()
             .is_none_or(|p| p.game_route != plan.game_route)
             || self.active_game_device != cfg.game_audio_device;
-        if game_plan_changed || game_lost || (self.game_streams.is_empty() && retry_due) {
+        let game_default = self.game_streams.iter().find_map(|s| s.default_at_open.as_deref());
+        let game_switched = default_switched(game_default, || default_endpoint_id(eRender, eConsole));
+        if game_switched {
+            log_audio_diag("Windows default output changed; reopening system loopback");
+        }
+        if game_plan_changed || game_switched || game_lost || (self.game_streams.is_empty() && retry_due) {
             self.game_streams.clear();
             match &plan.game_route {
                 GameAudioRoute::SystemLoopback => {
@@ -1779,7 +1841,12 @@ impl AudioCaptureManager {
             }
         } else {
             let mic_changed = self.active_mic_device != cfg.mic_device;
-            if mic_changed || mic_lost || (self.mic_stream.is_none() && retry_due) {
+            let mic_default = self.mic_stream.as_ref().and_then(|s| s.default_at_open.as_deref());
+            let mic_switched = default_switched(mic_default, || default_endpoint_id(eCapture, eMultimedia));
+            if mic_switched {
+                log_audio_diag("Windows default input changed; reopening microphone");
+            }
+            if mic_changed || mic_switched || mic_lost || (self.mic_stream.is_none() && retry_due) {
                 self.mic_stream = WasapiTrackStream::open_microphone(&cfg.mic_device);
                 self.active_mic_device = cfg.mic_device.clone();
                 self.last_rebind = std::time::Instant::now();
@@ -2399,6 +2466,23 @@ impl Drop for PcmWaveOutPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_on_the_windows_default_reopens_only_when_the_default_moves() {
+        let switched = |opened: Option<&str>, now: Option<&str>| default_switched(opened, || now.map(str::to_owned));
+        assert!(switched(Some("speakers"), Some("headset")));
+        assert!(!switched(Some("speakers"), Some("speakers")));
+        assert!(!switched(Some("speakers"), None));
+        assert!(switched(Some(""), Some("headset")));
+        assert!(!default_switched(None, || panic!("a chosen device or app does not follow the default")));
+    }
+
+    #[test]
+    fn the_sound_log_tells_silence_from_missing_sound() {
+        assert_eq!(sound_state(0, 0), "no packets");
+        assert_eq!(sound_state(480, 0), "silent");
+        assert_eq!(sound_state(480, 900), "sound");
+    }
 
     #[test]
     fn scale_pcm16_in_place_scales_and_clamps_cleanly() {

@@ -33,7 +33,10 @@ const TOP_BAR_H: f32 = 64.0;
 const GAP: f32 = 20.0;
 
 pub(super) use motion::{fold, fold_open, fold_turn, follow_id, turn_fold, Follow};
-pub(super) use widgets::arrow;
+pub(super) use widgets::{
+    arrow, flyout_begin_nav, flyout_close, flyout_finish, flyout_flipped, flyout_is_open,
+    flyout_place, flyout_trigger, FlyoutNav,
+};
 pub(super) use settings::{advanced_fold, audio_app_choices, color_sliders, color_value, custom_track_conflict, finish_jump, fit_frame_rate, found, jump_to, land_section, land_setting, mark_top, note_search, keystroke_preview_size, keystroke_sliders, keystroke_wait, push_to_talk_hint, sanitize_custom_track_name, Fold, COLOR_FOLD, COLOR_PREVIEW, KEYSTROKES, KEYSTROKE_FOLD, KEYSTROKE_DESKTOP, KEYSTROKE_MOUSE, KEYSTROKE_PREVIEW, KEYSTROKE_WAIT, PAGES, SHARPEN_HINT, SNIP_FOLD, SOUND_FOLD, SOUND_VOLUME, TAKE_SNIP};
 
 pub(super) fn settings_page(category: SettingsCategory) -> &'static settings::Page {
@@ -525,7 +528,7 @@ fn storage_text(gb: f32) -> String {
     }
 }
 
-fn page(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+fn page(ui: &mut Ui, id: impl Into<ScrollKey>, add: impl FnOnce(&mut Ui)) {
     smooth_bounce_scroll(ui, id, |ui| {
         egui::Frame::none()
             .inner_margin(pick(Margin::symmetric(40.0, 32.0), Margin::symmetric(24.0, 20.0)))

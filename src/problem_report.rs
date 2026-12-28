@@ -137,14 +137,14 @@ pub fn build(
         snapshot.ring_buffer_bytes / 1_000_000,
         snapshot.daemon_ram_mb
     );
-    if let Some(a) = &snapshot.encoder_fps_advice {
+    if let Some(e) = &snapshot.encoder_fps {
         let _ = writeln!(
             out,
-            "Encoder too busy: {} times, {} instead of {} fps, {}",
-            a.drops_count,
-            a.steady_fps,
-            a.configured_fps,
-            a.codec.short_name()
+            "Encoder too busy: {} instead of {} fps, next try {}, {}",
+            e.active_fps,
+            e.requested_fps,
+            e.retry_in_secs.map_or("off".to_owned(), |s| format!("in {s} s")),
+            e.codec.short_name()
         );
     }
     let _ = writeln!(
@@ -491,7 +491,7 @@ mod tests {
             voice_trigger_status: None,
             auto_clip_status: None,
             auto_clip_diag: None,
-            encoder_fps_advice: None,
+            encoder_fps: None,
             mic_ptt_active: false,
         }
     }

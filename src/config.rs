@@ -1376,15 +1376,18 @@ pub enum AppLanguage {
     ArabicEgypt,
     #[serde(alias = "ru")]
     Russian,
+    #[serde(alias = "fr")]
+    French,
 }
 
 impl AppLanguage {
-    pub const ALL: [AppLanguage; 5] = [
+    pub const ALL: [AppLanguage; 6] = [
         AppLanguage::English,
         AppLanguage::Deutsch,
         AppLanguage::Greek,
         AppLanguage::ArabicEgypt,
         AppLanguage::Russian,
+        AppLanguage::French,
     ];
 
     pub fn is_rtl(self) -> bool {
@@ -1398,6 +1401,7 @@ impl AppLanguage {
             AppLanguage::Greek => "Ελληνικά",
             AppLanguage::ArabicEgypt => "العربية (مصري)",
             AppLanguage::Russian => "Русский",
+            AppLanguage::French => "Français",
         }
     }
 }

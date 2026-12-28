@@ -6,12 +6,12 @@ use std::path::Path;
 
 use windows::core::GUID;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
+    IMFActivate, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFShutdown, MFStartup, MFTEnumEx, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
-    MFSTARTUP_NOSOCKET, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AAC_PAYLOAD_TYPE,
+    MFSTARTUP_NOSOCKET, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION,
 };
@@ -675,7 +675,7 @@ fn write_edited_sound<W: Write + Seek>(
         let stretched = stretched.finish()?;
         (write_encoded_audio_pcm_bitrate(f, &*stretched, 24_000)?, stretched.len())
     };
-    if written.0.is_empty() || written.1 + 24_000 < (bytes / 4) as u64 {
+    if written.0.is_empty() || sound_is_cut_short(written.1, (bytes / 4) as u64) {
         return Err(failed());
     }
     Ok(written)
@@ -852,25 +852,41 @@ fn encode_pcm_to_aac_with_bitrate(
 
             for start in (0..pcm_48k_stereo.byte_len()).step_by(chunk_bytes) {
                 let len = chunk_bytes.min(pcm_48k_stereo.byte_len() - start);
-                let Ok(buf) = MFCreateMemoryBuffer(len as u32) else { break };
-                let mut ptr: *mut u8 = std::ptr::null_mut();
-                if buf.Lock(&mut ptr, None, None).is_ok() && !ptr.is_null() {
+                let fed = (|| -> windows::core::Result<()> {
+                    let buf = MFCreateMemoryBuffer(len as u32)?;
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    buf.Lock(&mut ptr, None, None)?;
                     pcm_48k_stereo.read_at(start, std::slice::from_raw_parts_mut(ptr, len));
-                    let _ = buf.Unlock();
-                    let _ = buf.SetCurrentLength(len as u32);
+                    buf.Unlock()?;
+                    buf.SetCurrentLength(len as u32)?;
+                    let sample = MFCreateSample()?;
+                    sample.AddBuffer(&buf)?;
+                    sample.SetSampleTime(pts_100ns)?;
+                    sample.SetSampleDuration(frame_dur)?;
+                    feed_aac_encoder(&mft, &sample, &mut aac_frames)
+                })();
+                if let Err(e) = fed {
+                    crate::log::warn("remuxer", &format!("AAC encoder stopped at byte {start}, saving plain PCM: {e}"));
+                    return None;
                 }
-                if let Ok(sample) = MFCreateSample() {
-                    let _ = sample.AddBuffer(&buf);
-                    let _ = sample.SetSampleTime(pts_100ns);
-                    let _ = sample.SetSampleDuration(frame_dur);
-                    let _ = mft.ProcessInput(0, &sample, 0);
-                    pts_100ns += frame_dur;
-                }
-                drain_aac_outputs(&mft, &mut aac_frames);
+                pts_100ns += frame_dur;
             }
 
-            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-            drain_aac_outputs(&mft, &mut aac_frames);
+            let drained = mft
+                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+                .and_then(|()| drain_aac_outputs(&mft, &mut aac_frames));
+            if let Err(e) = drained {
+                crate::log::warn("remuxer", &format!("AAC encoder did not finish, saving plain PCM: {e}"));
+                return None;
+            }
+            let (got, wanted) = (aac_frames.len() as u64 * 1024, pcm_48k_stereo.byte_len() as u64 / 4);
+            if sound_is_cut_short(got, wanted) {
+                crate::log::warn(
+                    "remuxer",
+                    &format!("AAC sound has {got} of {wanted} samples, saving plain PCM"),
+                );
+                return None;
+            }
 
             Some((aac_frames, asc))
         })();
@@ -879,16 +895,35 @@ fn encode_pcm_to_aac_with_bitrate(
     }
 }
 
-unsafe fn drain_aac_outputs(mft: &IMFTransform, out: &mut Vec<Vec<u8>>) {
-    let Ok(info) = mft.GetOutputStreamInfo(0) else { return };
+fn sound_is_cut_short(got_samples: u64, wanted_samples: u64) -> bool {
+    wanted_samples.saturating_sub(got_samples) > 24_000.min((wanted_samples / 10).max(2_048))
+}
+
+unsafe fn feed_aac_encoder(
+    mft: &IMFTransform,
+    sample: &IMFSample,
+    out: &mut Vec<Vec<u8>>,
+) -> windows::core::Result<()> {
+    match mft.ProcessInput(0, sample, 0) {
+        Err(e) if e.code() == MF_E_NOTACCEPTING => {
+            drain_aac_outputs(mft, out)?;
+            mft.ProcessInput(0, sample, 0)?;
+        }
+        fed => fed?,
+    }
+    drain_aac_outputs(mft, out)
+}
+
+unsafe fn drain_aac_outputs(mft: &IMFTransform, out: &mut Vec<Vec<u8>>) -> windows::core::Result<()> {
+    let info = mft.GetOutputStreamInfo(0)?;
     let mft_alloc = (info.dwFlags & 0x0000_0100) != 0;
     loop {
         let sample_opt = if mft_alloc {
             None
         } else {
-            let Ok(s) = MFCreateSample() else { break };
-            let Ok(b) = MFCreateMemoryBuffer(info.cbSize.max(8192)) else { break };
-            let _ = s.AddBuffer(&b);
+            let s = MFCreateSample()?;
+            let b = MFCreateMemoryBuffer(info.cbSize.max(8192))?;
+            s.AddBuffer(&b)?;
             Some(s)
         };
         let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
@@ -899,24 +934,23 @@ unsafe fn drain_aac_outputs(mft: &IMFTransform, out: &mut Vec<Vec<u8>>) {
         };
         let mut status = 0_u32;
         let res = mft.ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status);
+        let _events = ManuallyDrop::into_inner(out_buf.pEvents);
         if let Some(sample) = ManuallyDrop::into_inner(out_buf.pSample) {
             if res.is_ok() {
-                if let Ok(buf) = sample.ConvertToContiguousBuffer() {
-                    let mut ptr: *mut u8 = std::ptr::null_mut();
-                    let mut len = 0_u32;
-                    if buf.Lock(&mut ptr, None, Some(&mut len)).is_ok() && !ptr.is_null() && len > 0
-                    {
-                        out.push(std::slice::from_raw_parts(ptr, len as usize).to_vec());
-                        let _ = buf.Unlock();
-                    }
+                let buf = sample.ConvertToContiguousBuffer()?;
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut len = 0_u32;
+                buf.Lock(&mut ptr, None, Some(&mut len))?;
+                if !ptr.is_null() && len > 0 {
+                    out.push(std::slice::from_raw_parts(ptr, len as usize).to_vec());
                 }
+                buf.Unlock()?;
             }
         }
-        let _ = ManuallyDrop::into_inner(out_buf.pEvents);
         match res {
             Ok(()) => continue,
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-            Err(_) => break,
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -4051,6 +4085,34 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn the_aac_encoder_never_loses_sound_quietly() {
+        use crate::capture::tests::{output_type, FakeEncoder, Step};
+        use windows::Win32::Foundation::{E_FAIL, S_OK};
+        let fed = |inputs: &[windows::core::HRESULT], steps| unsafe {
+            let mft = FakeEncoder::transform(steps, output_type(0, &[]), inputs);
+            let mut out = Vec::new();
+            let res = feed_aac_encoder(&mft, &MFCreateSample().unwrap(), &mut out);
+            res.map(|()| out).map_err(|e| e.code())
+        };
+        let frame = || vec![Step::Packet(vec![1, 2, 3])];
+        assert_eq!(fed(&[S_OK], frame()), Ok(vec![vec![1, 2, 3]]));
+        assert_eq!(fed(&[MF_E_NOTACCEPTING, S_OK], frame()), Ok(vec![vec![1, 2, 3]]));
+        assert_eq!(fed(&[MF_E_NOTACCEPTING, MF_E_NOTACCEPTING], frame()), Err(MF_E_NOTACCEPTING));
+        assert_eq!(fed(&[E_FAIL, S_OK], frame()), Err(E_FAIL));
+        assert!(fed(&[S_OK], vec![Step::NewType(output_type(0, &[]), true)]).is_err());
+
+        let minute = 60 * 48_000;
+        assert!(!sound_is_cut_short(minute, minute));
+        assert!(!sound_is_cut_short(minute - 24_000, minute));
+        assert!(sound_is_cut_short(minute - 24_001, minute));
+        assert!(sound_is_cut_short(0, minute));
+        assert!(sound_is_cut_short(1_024, 23_040));
+        assert!(!sound_is_cut_short(21_504, 23_040));
+        assert!(!sound_is_cut_short(4_096, 4_800));
+        assert!(sound_is_cut_short(1_024, 4_800));
+    }
+
+    #[test]
     fn ensure_video_stsd_pasp_injects_only_when_missing() {
         let with_pasp = build_video_stsd(VideoCodec::Av1, 1920, 1080, &[], &[], &[], true);
         assert_eq!(ensure_video_stsd_pasp(&with_pasp), with_pasp);
@@ -4092,6 +4154,52 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(meta.fps, 120);
         assert!((meta.duration_secs - 1.0).abs() < 0.002, "dur={}", meta.duration_secs);
+    }
+
+    #[test]
+    fn a_rate_that_drops_and_comes_back_keeps_exact_times_and_the_sound_in_step() {
+        let (mut at, mut times) = (0_i64, Vec::new());
+        for fps in [90, 60, 90] {
+            for _ in 0..fps * 2 {
+                times.push(at);
+                at += 10_000_000 / fps;
+            }
+        }
+        let mut pkts: Vec<_> = (0..times.len())
+            .map(|i| EncodedPacket {
+                track: PacketTrack::Video,
+                pts_100ns: times[i],
+                dts_100ns: times[i],
+                duration_100ns: times.get(i + 1).map_or(111_111, |next| next - times[i]),
+                is_idr_keyframe: i == 0,
+                data: vec![0, 0, 0, 1, 0x65, 0x88].into(),
+            })
+            .collect();
+        pkts.extend((0..600).map(|n| EncodedPacket {
+            track: PacketTrack::GameAudio,
+            pts_100ns: n * 100_000,
+            dts_100ns: n * 100_000,
+            duration_100ns: 100_000,
+            is_idr_keyframe: true,
+            data: vec![0; 480 * 4].into(),
+        }));
+        let dir = std::env::temp_dir().join(format!("rewind_remux_mixed_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("mixed.mp4");
+        mux_packets_to_mp4(&out, &pkts, 1920, 1080, 90, VideoCodec::H264, false, &[]).unwrap();
+        let (_, _, tracks) = read_and_parse_mp4_moov(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let ticks = |video: bool| {
+            let track = tracks.iter().find(|t| t.is_video == video).unwrap();
+            (track.timescale as f64, track.samples.iter().map(|s| s.duration_ticks).collect::<Vec<_>>())
+        };
+        let (scale, video) = ticks(true);
+        assert_eq!((scale, video.len()), (90_000.0, times.len()));
+        assert!(video[..180].iter().chain(&video[300..]).all(|t| t.abs_diff(1_000) <= 1), "{video:?}");
+        assert!(video[180..300].iter().all(|t| t.abs_diff(1_500) <= 1), "{video:?}");
+        let secs = |(scale, ticks): (f64, Vec<u32>)| ticks.iter().map(|t| *t as f64).sum::<f64>() / scale;
+        let (video, sound) = (secs(ticks(true)), secs(ticks(false)));
+        assert!((video - 6.0).abs() < 0.002 && (video - sound).abs() < 0.03, "{video} {sound}");
     }
 
     fn sample(offset: u64, size: u32, ticks: u32, cts: i32, key: bool) -> MuxedSample {

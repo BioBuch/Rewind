@@ -45,11 +45,19 @@ pub struct DaemonEvent {
     pub unix_secs: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderFpsState {
+    Reduced,
+    Kept,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncoderFpsAdvice {
-    pub configured_fps: u32,
-    pub steady_fps: u32,
-    pub drops_count: u32,
+pub struct EncoderFpsStatus {
+    pub state: EncoderFpsState,
+    pub episode: u64,
+    pub requested_fps: u32,
+    pub active_fps: u32,
+    pub retry_in_secs: Option<u32>,
     pub codec: VideoCodec,
     pub can_try_h264: bool,
 }
@@ -93,7 +101,7 @@ pub struct DaemonSnapshot {
     #[serde(default)]
     pub auto_clip_diag: Option<String>,
     #[serde(default)]
-    pub encoder_fps_advice: Option<EncoderFpsAdvice>,
+    pub encoder_fps: Option<EncoderFpsStatus>,
     #[serde(default)]
     pub mic_ptt_active: bool,
 }
@@ -143,6 +151,8 @@ pub enum IpcRequest {
     LaunchSnip,
     TestOverlayToast,
     GetProblemReport,
+    RetryEncoderFps,
+    KeepEncoderFps,
     ShutdownDaemon,
 }
 

@@ -55,7 +55,7 @@ use rewind::auto_clip::{
 use rewind::overlay::{keystrokes, DOT_RECORDING, DOT_SAVED, DOT_STOPPED};
 use rewind::push_to_talk::PUSH_TO_TALK;
 use rewind::voice_trigger::VoiceTriggerManager;
-use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo, SharedFpsDrops};
+use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo, SharedFpsControl};
 use rewind::config::{
     AppConfig, AutoClipConfig, BufferMode, EncoderPreference, MicInputMode, VideoCodec,
 };
@@ -64,7 +64,7 @@ use rewind::game_detector::{
     take_foreground_changed, window_exe_name, window_of_exe, DetectedGame,
 };
 use rewind::ipc::{
-    run_pipe_server, DaemonEvent, DaemonSnapshot, EncoderFpsAdvice, IpcRequest, IpcResponse, PIPE_NAME,
+    run_pipe_server, DaemonEvent, DaemonSnapshot, IpcRequest, IpcResponse, PIPE_NAME,
 };
 use rewind::library::{
     import_external_clips, markers_after_edit, scan_external_clip_sources, total_disk_usage_bytes,
@@ -429,7 +429,7 @@ struct DaemonCore {
     recording_forced_desktop: bool,
     recorded_game: Option<RecordedGame>,
     kill_marks: KillMarks,
-    encoder_fps_advice: Option<EncoderFpsAdvice>,
+    fps_control: SharedFpsControl,
     pending_finalizers: Vec<thread::JoinHandle<()>>,
     disk_usage_bytes: Arc<AtomicU64>,
     disk_usage_scan_inflight: Arc<AtomicBool>,
@@ -571,7 +571,7 @@ impl DaemonCore {
             recording_forced_desktop: false,
             recorded_game: None,
             kill_marks: KillMarks::default(),
-            encoder_fps_advice: None,
+            fps_control: SharedFpsControl::default(),
             pending_finalizers: Vec::new(),
             disk_usage_bytes: Arc::new(AtomicU64::new(0)),
             disk_usage_scan_inflight: Arc::new(AtomicBool::new(false)),
@@ -764,9 +764,16 @@ impl DaemonCore {
             voice_trigger_status: self.voice_status.lock().ok().and_then(|s| s.clone()),
             auto_clip_status,
             auto_clip_diag,
-            encoder_fps_advice: self.encoder_fps_advice.clone().filter(|a| {
-                (self.config.replay_on || rec_active) && a.configured_fps == self.config.fps.as_u32()
-            }),
+            encoder_fps: self
+                .fps_control
+                .lock()
+                .ok()
+                .filter(|_| self.capture_active && (self.config.replay_on || rec_active))
+                .and_then(|c| {
+                    let codec = self.capture_codec.unwrap_or(self.config.codec);
+                    c.status(qpc_now_100ns(), codec, self.hardware.supports_h264)
+                })
+                .filter(|e| e.requested_fps == self.config.fps.as_u32()),
             mic_ptt_active: PUSH_TO_TALK.mic_active(&self.config, qpc_now_100ns()),
         }
     }
@@ -3411,6 +3418,17 @@ fn handle_ipc_request(
                 Err(e) => IpcResponse::err(e),
             }
         }
+        request @ (IpcRequest::RetryEncoderFps | IpcRequest::KeepEncoderFps) => {
+            let Ok(mut g) = core.lock() else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            let done = g.capture_active
+                && g.fps_control.lock().is_ok_and(|mut c| match request {
+                    IpcRequest::RetryEncoderFps => c.retry(qpc_now_100ns()),
+                    _ => c.keep(),
+                });
+            IpcResponse { ok: done, ..IpcResponse::ok_snapshot(g.snapshot(), None) }
+        }
         IpcRequest::GetProblemReport => {
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
@@ -3729,15 +3747,14 @@ type VideoSettings = (
 );
 
 #[derive(Default)]
-struct SteadyFps {
-    drops: SharedFpsDrops,
-    video: Option<VideoSettings>,
+struct FpsReset {
+    video: Option<(VideoSettings, usize)>,
     game_window: Option<isize>,
 }
 
-impl SteadyFps {
-    fn follow(&mut self, cfg: &AppConfig, game_window: Option<isize>) {
-        let video = Some((
+impl FpsReset {
+    fn follow(&mut self, cfg: &AppConfig, game_window: Option<isize>, control: &SharedFpsControl) {
+        let settings = (
             cfg.resolution,
             cfg.fps,
             cfg.codec,
@@ -3745,23 +3762,26 @@ impl SteadyFps {
             [cfg.cqp_qp, cfg.bitrate_mbps, cfg.gop_secs],
             cfg.encoder_preference,
             cfg.capture_sharpen,
-        ));
+        );
+        let video = Some((settings, cfg.desktop_monitor_index));
         let game_window = game_window.or(self.game_window);
         if (video, game_window) != (self.video, self.game_window) {
-            *self = Self { drops: SharedFpsDrops::default(), video, game_window };
+            *self = Self { video, game_window };
+            Self::reset(control);
         }
     }
 
-    fn advice(&self, cfg: &AppConfig, codec: VideoCodec, hw: &HardwareInfo) -> Option<EncoderFpsAdvice> {
-        let drops_count = self.drops.lock().ok()?.steady_after()?;
-        let configured_fps = cfg.fps.as_u32();
-        Some(EncoderFpsAdvice {
-            configured_fps,
-            steady_fps: configured_fps / 2,
-            drops_count,
-            codec,
-            can_try_h264: codec != VideoCodec::H264 && hw.supports_h264,
-        })
+    fn capture_stopped(&mut self, control: &SharedFpsControl) {
+        if self.video.is_some() {
+            *self = Self::default();
+            Self::reset(control);
+        }
+    }
+
+    fn reset(control: &SharedFpsControl) {
+        if let Ok(mut c) = control.lock() {
+            c.reset();
+        }
     }
 }
 
@@ -3816,12 +3836,12 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     rewind::log::info("capture", "video capture thread priority=ABOVE_NORMAL");
-    let (packet_sink, screen_crops) = loop {
+    let (packet_sink, screen_crops, fps_control) = loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
         if let Ok(g) = core.lock() {
-            break (g.packet_sink.clone(), g.screen_crops.clone());
+            break (g.packet_sink.clone(), g.screen_crops.clone(), g.fps_control.clone());
         }
         thread::sleep(Duration::from_millis(10));
     };
@@ -3857,7 +3877,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut pending_reinit_hint: Option<(u32, u32)> = None;
     let mut attempted_reinit_dims: Option<(u32, u32)> = None;
     let mut encoder_limit = None;
-    let mut steady_fps = SteadyFps::default();
+    let mut fps_reset = FpsReset::default();
 
     let mut last_cfg_refresh = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -3873,6 +3893,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let pace_timer = HighResTimer::new();
     let mut pace_origin_qpc: i64 = 0;
     let mut pace_frame_count: u64 = 0;
+    let mut pace_fps: u32 = 0;
     let mut empty_video_ticks: u32 = 0;
     let mut overshoot_ema_100ns: i64 = 2_000;
     while !stop.load(Ordering::Acquire) {
@@ -3911,13 +3932,11 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 } else {
                     g.active_hwnd
                 };
-                if g.config.replay_on || rec_now {
-                    steady_fps.follow(&g.config, cached_hwnd);
+                if active {
+                    fps_reset.follow(&g.config, cached_hwnd, &fps_control);
                 } else {
-                    steady_fps = SteadyFps::default();
+                    fps_reset.capture_stopped(&fps_control);
                 }
-                let codec = pipeline.as_ref().map_or(g.config.codec, |p| p.active_codec);
-                g.encoder_fps_advice = steady_fps.advice(&g.config, codec, &g.hardware);
                 last_cfg_refresh = Instant::now();
             } else if cached_cfg.is_none() {
                 thread::sleep(Duration::from_millis(50));
@@ -4037,7 +4056,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             }
             if let Some(p) = &mut pipeline {
                 p.screen_tap = Some(ScreenTap::new(screen_crops.clone()));
-                p.share_fps_drops(steady_fps.drops.clone());
+                p.share_fps_control(fps_control.clone());
                 let dims = (p.width, p.height);
                 if dims != budgeted_src {
                     if let Ok(mut sink) = packet_sink.lock() {
@@ -4155,12 +4174,13 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             last_video_retry = Instant::now();
         }
 
-        let fps = cfg.fps.as_u32().max(1);
+        let fps = pipeline.as_ref().map_or(cfg.fps.as_u32(), |p| p.active_fps()).max(1);
         let frame_interval_100ns = (10_000_000_i64) / (fps as i64);
         let now_qpc = qpc_now_100ns();
-        if pace_origin_qpc == 0 {
+        if pace_origin_qpc == 0 || pace_fps != fps {
             pace_origin_qpc = now_qpc;
             pace_frame_count = 0;
+            pace_fps = fps;
         }
         pace_frame_count += 1;
         let mut target_qpc =
@@ -5818,32 +5838,66 @@ mod tests {
     }
 
     #[test]
-    fn the_fps_advice_ends_with_the_settings_it_was_about() {
-        let hw = HardwareInfo { supports_hevc: true, supports_h264: true, ..Default::default() };
-        let mut cfg = AppConfig { fps: rewind::config::FrameRate::Fps120, ..Default::default() };
-        let mut steady = SteadyFps::default();
-        steady.follow(&cfg, Some(7));
-        assert_eq!(steady.advice(&cfg, VideoCodec::Hevc, &hw), None);
-        let drop_three_times = |steady: &SteadyFps| {
-            let mut drops = steady.drops.lock().unwrap();
-            for n in 1..=3 {
-                drops.add(n * 600_000_000);
+    fn a_reduced_rate_ends_with_the_settings_it_was_about() {
+        let mut cfg = AppConfig { fps: rewind::config::FrameRate::Fps90, ..Default::default() };
+        let control = SharedFpsControl::default();
+        control.lock().unwrap().opened(90, 0);
+        let mut follower = FpsReset::default();
+        follower.follow(&cfg, Some(7), &control);
+        let keep = || control.lock().unwrap().keep();
+        let slow_down = || {
+            let mut c = control.lock().unwrap();
+            c.opened(90, 0);
+            for second in 3..=6 {
+                c.note(second * 10_000_000, 50);
             }
         };
-        drop_three_times(&steady);
-        let advice = steady.advice(&cfg, VideoCodec::Hevc, &hw).unwrap();
-        assert_eq!((advice.configured_fps, advice.steady_fps, advice.drops_count), (120, 60, 3));
-        assert!(advice.can_try_h264);
-        assert!(!steady.advice(&cfg, VideoCodec::H264, &hw).unwrap().can_try_h264);
-        steady.follow(&cfg, None);
-        steady.follow(&cfg, Some(7));
-        assert!(steady.advice(&cfg, VideoCodec::Hevc, &hw).is_some());
-        steady.follow(&cfg, Some(8));
-        assert_eq!(steady.advice(&cfg, VideoCodec::Hevc, &hw), None);
-        drop_three_times(&steady);
-        cfg.fps = rewind::config::FrameRate::Fps90;
-        steady.follow(&cfg, Some(8));
-        assert_eq!(steady.advice(&cfg, VideoCodec::Hevc, &hw), None);
+        assert!(!keep());
+        slow_down();
+        follower.follow(&cfg, None, &control);
+        follower.follow(&cfg, Some(7), &control);
+        assert!(keep());
+        follower.follow(&cfg, Some(8), &control);
+        assert!(!keep());
+        slow_down();
+        cfg.desktop_monitor_index += 1;
+        follower.follow(&cfg, Some(8), &control);
+        assert!(!keep());
+        slow_down();
+        cfg.codec = VideoCodec::Av1;
+        follower.follow(&cfg, Some(8), &control);
+        assert!(!keep());
+        slow_down();
+        follower.capture_stopped(&control);
+        assert!(!keep());
+    }
+
+    #[test]
+    fn a_reduced_rate_is_shown_only_while_capturing_and_can_be_kept_or_retried() {
+        let mut core = DaemonCore::new();
+        core.config = AppConfig { fps: rewind::config::FrameRate::Fps90, replay_on: true, ..Default::default() };
+        core.capture_active = true;
+        let control = core.fps_control.clone();
+        control.lock().unwrap().opened(90, 0);
+        assert_eq!(core.snapshot().encoder_fps, None);
+        for second in 3..=6 {
+            control.lock().unwrap().note(second * 10_000_000, 50);
+        }
+        core.capture_active = false;
+        assert_eq!(core.snapshot().encoder_fps, None);
+        core.capture_active = true;
+        let core = Arc::new(Mutex::new(core));
+        let ask = |request| {
+            let answer = handle_ipc_request(request, &core, &Arc::default());
+            (answer.ok, answer.snapshot.unwrap().encoder_fps.map(|e| (e.state, e.requested_fps, e.active_fps)))
+        };
+        let reduced = Some((rewind::ipc::EncoderFpsState::Reduced, 90, 60));
+        assert_eq!(ask(IpcRequest::GetSnapshot), (true, reduced));
+        let kept = Some((rewind::ipc::EncoderFpsState::Kept, 90, 60));
+        assert_eq!(ask(IpcRequest::KeepEncoderFps), (true, kept));
+        assert_eq!(ask(IpcRequest::RetryEncoderFps), (true, None));
+        assert_eq!(ask(IpcRequest::RetryEncoderFps), (false, None));
+        assert_eq!(ask(IpcRequest::KeepEncoderFps), (false, None));
     }
 
     #[test]

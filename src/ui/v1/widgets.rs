@@ -970,6 +970,7 @@ pub fn popup<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     if !popup_open(ctx, id) {
+        flyout_close(ctx, id);
         return None;
     }
     let screen = ctx.screen_rect().shrink(8.0);
@@ -989,6 +990,12 @@ pub fn popup<R>(
         (screen.bottom() - last_h).max(screen.top())
     };
     let pad = if panel { 20.0 } else { 8.0 };
+    let approx = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, last_h.max(120.0)));
+    ctx.data_mut(|d| {
+        if d.get_temp::<Rect>(id.with("rect")).is_none() {
+            d.insert_temp(id.with("rect"), approx);
+        }
+    });
     let children_from = popup_rects(ctx).len();
     let shown = egui::Area::new(id.with("area"))
         .order(Order::Foreground)
@@ -1022,6 +1029,7 @@ pub fn popup<R>(
     let children = popup_rects(ctx).split_off(children_from);
     ctx.data_mut(|d| {
         d.insert_temp(id.with("height"), rect.height());
+        d.insert_temp(id.with("rect"), rect);
         d.get_temp_mut_or_default::<Vec<Rect>>(popup_rects_id()).push(rect);
     });
     let outside = ctx.input(|i| {
@@ -1034,8 +1042,476 @@ pub fn popup<R>(
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
     if outside || esc {
         set_popup(ctx, id, false);
+        flyout_close(ctx, id);
     }
     Some(shown.inner)
+}
+
+#[derive(Clone, Copy, Default)]
+struct FlyoutState {
+    active: Option<Id>,
+    active_rect: Option<Rect>,
+    flipped: bool,
+    hover_candidate: Option<(Id, f64)>,
+    suppressed_hover: Option<Id>,
+    leave_grace_until: Option<f64>,
+    prev_pointer: Option<Pos2>,
+    curr_pointer: Option<Pos2>,
+    pointer_pass: u64,
+    kbd_index: Option<usize>,
+    opened_by_click: bool,
+}
+
+pub struct FlyoutNav {
+    index: usize,
+    focused: Option<usize>,
+    activate: bool,
+    moved: bool,
+}
+
+impl FlyoutNav {
+    pub fn next_slot(&mut self) -> (bool, bool, bool) {
+        let idx = self.index;
+        self.index += 1;
+        let focused = self.focused == Some(idx);
+        (focused, focused && self.activate, focused && self.moved)
+    }
+
+    pub fn count(&self) -> usize {
+        self.index
+    }
+}
+
+pub fn flyout_is_open(ctx: &egui::Context, parent_id: Id, sub_id: Id) -> bool {
+    ctx.data(|d| d.get_temp::<FlyoutState>(parent_id.with("flyout")))
+        .is_some_and(|s| s.active == Some(sub_id))
+}
+
+pub fn flyout_flipped(ctx: &egui::Context, parent_id: Id, sub_id: Id) -> bool {
+    ctx.data(|d| d.get_temp::<FlyoutState>(parent_id.with("flyout")))
+        .is_some_and(|s| s.active == Some(sub_id) && s.flipped)
+}
+
+pub fn flyout_close(ctx: &egui::Context, parent_id: Id) {
+    ctx.data_mut(|d| d.remove::<FlyoutState>(parent_id.with("flyout")));
+}
+
+pub fn flyout_dismiss(ctx: &egui::Context, parent_id: Id, suppress_row: Option<Id>) {
+    let key = parent_id.with("flyout");
+    let mut state = ctx.data(|d| d.get_temp::<FlyoutState>(key)).unwrap_or_default();
+    state.active = None;
+    state.active_rect = None;
+    state.flipped = false;
+    state.hover_candidate = None;
+    state.suppressed_hover = suppress_row;
+    state.leave_grace_until = None;
+    state.kbd_index = None;
+    state.opened_by_click = false;
+    ctx.data_mut(|d| d.insert_temp(key, state));
+}
+
+pub fn flyout_place(
+    screen: Rect,
+    parent_rect: Rect,
+    row_rect: Rect,
+    desired_width: f32,
+    last_h: f32,
+) -> (Pos2, f32, bool) {
+    let gap = 8.0;
+    let right_avail = (screen.right() - (parent_rect.right() + gap)).max(0.0);
+    let left_avail = ((parent_rect.left() - gap) - screen.left()).max(0.0);
+    let (x, width, flipped) = if right_avail >= desired_width {
+        (parent_rect.right() + gap, desired_width, false)
+    } else if left_avail >= desired_width {
+        (parent_rect.left() - gap - desired_width, desired_width, true)
+    } else if right_avail >= left_avail && right_avail >= 160.0 {
+        (parent_rect.right() + gap, right_avail.min(desired_width), false)
+    } else if left_avail >= 160.0 {
+        let w = left_avail.min(desired_width);
+        (parent_rect.left() - gap - w, w, true)
+    } else {
+        let w = desired_width.min(screen.width().max(160.0));
+        ((screen.right() - w).max(screen.left()), w, right_avail < left_avail)
+    };
+    let desired_y = row_rect.top() - 8.0;
+    let y = if last_h > 0.0 {
+        desired_y.min(screen.bottom() - last_h).max(screen.top())
+    } else {
+        desired_y.max(screen.top())
+    };
+    (Pos2::new(x, y), width, flipped)
+}
+
+pub fn flyout_trigger(
+    ctx: &egui::Context,
+    parent_id: Id,
+    sub_id: Id,
+    row_rect: Rect,
+    clicked: bool,
+    hovered: bool,
+    focused: bool,
+) -> bool {
+    let key = parent_id.with("flyout");
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let pointer_click = ctx.input(|i| i.pointer.any_released());
+    let mut state = ctx.data(|d| d.get_temp::<FlyoutState>(key)).unwrap_or_default();
+    let open_key = if crate::ui::rtl::active() { Key::ArrowLeft } else { Key::ArrowRight };
+    let kbd_open = state.active != Some(sub_id)
+        && (hovered || focused)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, open_key));
+
+    if state.pointer_pass != pass {
+        state.prev_pointer = state.curr_pointer;
+        state.curr_pointer = pointer;
+        state.pointer_pass = pass;
+    }
+
+    let moving_toward_flyout = match (state.active_rect, state.prev_pointer, state.curr_pointer) {
+        (Some(sub_r), Some(prev), Some(curr)) => {
+            let old_dx = if curr.x < sub_r.left() {
+                (sub_r.left() - prev.x).max(0.0)
+            } else if curr.x > sub_r.right() {
+                (prev.x - sub_r.right()).max(0.0)
+            } else {
+                0.0
+            };
+            let new_dx = if curr.x < sub_r.left() {
+                (sub_r.left() - curr.x).max(0.0)
+            } else if curr.x > sub_r.right() {
+                (curr.x - sub_r.right()).max(0.0)
+            } else {
+                0.0
+            };
+            new_dx + 0.5 < old_dx && curr.y >= sub_r.top() - 48.0 && curr.y <= sub_r.bottom() + 48.0
+        }
+        _ => false,
+    };
+
+    if !hovered && state.suppressed_hover == Some(sub_id) {
+        state.suppressed_hover = None;
+    }
+
+    if state.active == Some(sub_id)
+        && (hovered || pointer.is_some_and(|p| row_rect.contains(p)))
+    {
+        state.leave_grace_until = Some(now + 0.22);
+        state.hover_candidate = None;
+    }
+
+    if kbd_open {
+        state.active = Some(sub_id);
+        state.active_rect = None;
+        state.opened_by_click = true;
+        state.kbd_index = Some(0);
+        state.hover_candidate = None;
+        state.suppressed_hover = None;
+        state.leave_grace_until = None;
+        ctx.memory_mut(|m| m.request_focus(sub_id));
+    } else if clicked {
+        let kbd_activate_while_open = state.active == Some(sub_id) && !pointer_click;
+        if !kbd_activate_while_open {
+            if state.active == Some(sub_id) && state.opened_by_click {
+                state.active = None;
+                state.active_rect = None;
+                state.flipped = false;
+                state.kbd_index = None;
+                state.hover_candidate = None;
+                state.suppressed_hover = Some(sub_id);
+                state.opened_by_click = false;
+            } else {
+                state.active = Some(sub_id);
+                state.active_rect = None;
+                state.opened_by_click = true;
+                state.kbd_index = (!pointer_click).then_some(0);
+                state.hover_candidate = None;
+                state.suppressed_hover = None;
+                state.leave_grace_until = Some(now + 0.22);
+                if !pointer_click {
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                        i.consume_key(egui::Modifiers::NONE, Key::Space);
+                    });
+                    ctx.memory_mut(|m| m.request_focus(sub_id));
+                }
+            }
+        }
+    } else if hovered
+        && state.active != Some(sub_id)
+        && state.suppressed_hover != Some(sub_id)
+        && (state.kbd_index.is_none() || state.prev_pointer != state.curr_pointer)
+    {
+        if moving_toward_flyout {
+            state.leave_grace_until = Some(now + 0.20);
+            state.hover_candidate = Some((sub_id, now));
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        } else {
+            let delay = if state.active.is_some()
+                && state.leave_grace_until.is_some_and(|until| now < until)
+            {
+                0.22
+            } else {
+                0.16
+            };
+            match state.hover_candidate {
+                Some((cand, since)) if cand == sub_id => {
+                    if now - since >= delay {
+                        state.active = Some(sub_id);
+                        state.active_rect = None;
+                        state.opened_by_click = false;
+                        state.kbd_index = None;
+                        state.hover_candidate = None;
+                        state.leave_grace_until = Some(now + 0.22);
+                    } else {
+                        let rem = ((delay - (now - since)).max(0.016) * 1000.0) as u64;
+                        ctx.request_repaint_after(std::time::Duration::from_millis(rem.min(80)));
+                    }
+                }
+                _ => {
+                    state.hover_candidate = Some((sub_id, now));
+                    ctx.request_repaint_after(std::time::Duration::from_millis((delay * 1000.0) as u64));
+                }
+            }
+        }
+    } else if !hovered && state.hover_candidate.is_some_and(|(cand, _)| cand == sub_id) {
+        state.hover_candidate = None;
+    }
+
+    ctx.data_mut(|d| d.insert_temp(key, state));
+    state.active == Some(sub_id)
+}
+
+pub fn flyout_begin_nav(
+    ctx: &egui::Context,
+    parent_id: Id,
+    sub_id: Id,
+) -> Option<(FlyoutNav, bool)> {
+    let key = parent_id.with("flyout");
+    let mut state = ctx.data(|d| d.get_temp::<FlyoutState>(key)).unwrap_or_default();
+    if state.active != Some(sub_id) {
+        return None;
+    }
+    let close_key = if crate::ui::rtl::active() ^ state.flipped {
+        Key::ArrowRight
+    } else {
+        Key::ArrowLeft
+    };
+    let esc = ctx.input_mut(|i| {
+        i.consume_key(egui::Modifiers::NONE, Key::Escape)
+            || i.consume_key(egui::Modifiers::NONE, close_key)
+    });
+    let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+    let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
+    let activate = ctx.input_mut(|i| {
+        let non_repeat = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::Enter | Key::Space,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        });
+        let consumed = i.consume_key(egui::Modifiers::NONE, Key::Enter)
+            || i.consume_key(egui::Modifiers::NONE, Key::Space);
+        consumed && non_repeat
+    });
+    let last_count = ctx
+        .data(|d| d.get_temp::<usize>(sub_id.with("flyout_count")))
+        .unwrap_or(0);
+    if last_count > 0 {
+        if down {
+            state.kbd_index = Some(state.kbd_index.map_or(0, |i| (i + 1) % last_count));
+        } else if up {
+            state.kbd_index = Some(
+                state
+                    .kbd_index
+                    .map_or(last_count - 1, |i| (i + last_count - 1) % last_count),
+            );
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(key, state));
+    Some((
+        FlyoutNav {
+            index: 0,
+            focused: state.kbd_index,
+            activate,
+            moved: down || up,
+        },
+        esc,
+    ))
+}
+
+pub fn flyout_finish(
+    ctx: &egui::Context,
+    parent_id: Id,
+    sub_id: Id,
+    row_rect: Rect,
+    rect: Rect,
+    flipped: bool,
+    item_count: usize,
+    esc: bool,
+    closed_inside: bool,
+) -> bool {
+    let key = parent_id.with("flyout");
+    let mut state = ctx.data(|d| d.get_temp::<FlyoutState>(key)).unwrap_or_default();
+    let now = ctx.input(|i| i.time);
+    let hover_inside = ctx
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| rect.contains(p));
+    if hover_inside {
+        state.hover_candidate = None;
+        state.leave_grace_until = Some(now + 0.22);
+    }
+    state.active_rect = Some(rect);
+    state.flipped = flipped;
+    let outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !rect.contains(p) && !row_rect.contains(p))
+    });
+    let already_closed = state.active != Some(sub_id);
+    let should_dismiss = esc || outside || closed_inside;
+    ctx.data_mut(|d| {
+        d.insert_temp(sub_id.with("flyout_h"), rect.height());
+        d.insert_temp(sub_id.with("flyout_count"), item_count);
+    });
+    if should_dismiss {
+        flyout_dismiss(ctx, parent_id, if esc || closed_inside { Some(sub_id) } else { None });
+        false
+    } else if !already_closed {
+        ctx.data_mut(|d| d.insert_temp(key, state));
+        true
+    } else {
+        false
+    }
+}
+
+pub fn flyout_submenu<R>(
+    ctx: &egui::Context,
+    parent_id: Id,
+    sub_id: Id,
+    row_rect: Rect,
+    width: f32,
+    add: impl FnOnce(&mut Ui, &mut FlyoutNav) -> R,
+) -> Option<R> {
+    let (mut nav, esc) = flyout_begin_nav(ctx, parent_id, sub_id)?;
+    let screen = ctx.screen_rect().shrink(8.0);
+    let parent_rect = ctx
+        .data(|d| d.get_temp::<Rect>(parent_id.with("rect")))
+        .unwrap_or(row_rect);
+    let last_h = ctx
+        .data(|d| d.get_temp::<f32>(sub_id.with("flyout_h")))
+        .unwrap_or(0.0);
+    let (pos, width, flipped) = flyout_place(screen, parent_rect, row_rect, width, last_h);
+
+    let pad = 8.0;
+    let shown = egui::Area::new(sub_id.with("flyout_area"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            popup_frame(false, 1.0)
+                .show(ui, |ui| {
+                    let tallest = (screen.height() - pad * 2.0).min(560.0);
+                    ui.set_width(width - pad * 2.0);
+                    ui.set_max_height(tallest);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    egui::ScrollArea::vertical()
+                        .id_salt(sub_id.with("flyout_scroll"))
+                        .max_height(tallest)
+                        .show(ui, |ui| {
+                            ui.set_width(width - pad * 2.0);
+                            add(ui, &mut nav)
+                        })
+                        .inner
+                })
+                .inner
+        });
+
+    let rect = shown.response.rect;
+    let from = Pos2::new(
+        if flipped { rect.right() } else { rect.left() },
+        row_rect.center().y.clamp(rect.top(), rect.bottom()),
+    );
+    motion::enter(ctx, shown.response.layer_id, Some(from));
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<Rect>>(popup_rects_id()).push(rect);
+    });
+    let _ = flyout_finish(
+        ctx,
+        parent_id,
+        sub_id,
+        row_rect,
+        rect,
+        flipped,
+        nav.count(),
+        esc,
+        false,
+    );
+    Some(shown.inner)
+}
+
+pub fn flyout_option(
+    ui: &mut Ui,
+    nav: &mut FlyoutNav,
+    id: Id,
+    opt: &Opt,
+    selected: bool,
+) -> bool {
+    let (focused, activate, scroll_to) = nav.next_slot();
+    let h = if opt.detail.is_some() { pick(54.0, 46.0) } else { menu_h() };
+    let (rect, hit) = menu_row(ui, id, &opt.label, opt.enabled, h, selected);
+    if scroll_to {
+        ui.scroll_to_rect(rect, None);
+    }
+    if focused && !selected {
+        ui.painter()
+            .rect_filled(rect, Rounding::same(10.0), surface_3().gamma_multiply(0.7));
+    }
+    if focused {
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            Rounding::same(10.0),
+            Stroke::new(1.0_f32, accent().main.gamma_multiply(0.75)),
+        );
+    }
+    let dim = if opt.enabled { 1.0 } else { 0.4 };
+    let w = rect.width() - 24.0 - if selected { 26.0 } else { 0.0 };
+    let x = rect.left() + 12.0;
+    let cy = rect.center().y;
+    let name_y = if opt.detail.is_some() { cy - 9.0 } else { cy };
+    let on_fill = selected && refresh();
+    let color = if on_fill {
+        accent().on_button
+    } else if selected || opt.detail.is_some() || refresh() || focused {
+        ink()
+    } else {
+        hit.muted_to_ink()
+    };
+    let clipped = text_w(ui, &opt.label, body_font()) > w + 1.0;
+    text_fit(ui, x, name_y, &opt.label, body_font(), color.gamma_multiply(dim), w);
+    if let Some(detail) = &opt.detail {
+        let color = if on_fill { accent().on_button } else { ink_muted() };
+        text_fit(ui, x, cy + pick(11.0, 9.5), detail, caption_font(), color.gamma_multiply(dim), w);
+    }
+    if selected {
+        icon_at(ui, Pos2::new(rect.right() - 19.0, cy), 14.0, Icon::Check, color);
+    }
+    let clicked = hit.clicked();
+    if clipped {
+        hit.resp.on_hover_text(&opt.label);
+    }
+    opt.enabled && (clicked || activate)
+}
+
+pub fn flyout_pick(ui: &mut Ui, nav: &mut FlyoutNav, id: Id, label: &str, selected: bool) -> bool {
+    flyout_option(ui, nav, id, &Opt::from(label), selected)
 }
 
 pub fn menu_row(ui: &mut Ui, id: Id, label: &str, enabled: bool, h: f32, selected: bool) -> (Rect, Hit) {
@@ -1160,5 +1636,49 @@ mod tests {
             });
         }
         assert_eq!(value, 50.0);
+    }
+
+    #[test]
+    fn flipped_flyout_closes_with_arrow_while_row_is_hovered() {
+        let ctx = egui::Context::default();
+        let parent_id = Id::new("p");
+        let sub_id = Id::new("sub");
+        let parent_rect = Rect::from_min_size(Pos2::new(420.0, 40.0), Vec2::new(260.0, 300.0));
+        let row_rect = Rect::from_min_size(Pos2::new(430.0, 120.0), Vec2::new(240.0, 36.0));
+        let sub_rect = Rect::from_min_size(Pos2::new(152.0, 112.0), Vec2::new(260.0, 180.0));
+        let key_ev = |key: Key, repeat: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let run_frame = |events: Vec<egui::Event>, clicked: bool| {
+            let mut open = false;
+            let mut activated = false;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ctx.data_mut(|d| d.insert_temp(parent_id.with("rect"), parent_rect));
+                let active = flyout_trigger(ctx, parent_id, sub_id, row_rect, clicked, true, true);
+                if active {
+                    if let Some((mut nav, esc)) = flyout_begin_nav(ctx, parent_id, sub_id) {
+                        let (_, act, _) = nav.next_slot();
+                        activated = act;
+                        open = flyout_finish(ctx, parent_id, sub_id, row_rect, sub_rect, true, 1, esc, false);
+                    }
+                }
+            });
+            (open, activated)
+        };
+        let (open, activated) = run_frame(vec![key_ev(Key::Enter, false)], true);
+        assert!(open && !activated);
+        let (open, activated) = run_frame(vec![key_ev(Key::Enter, true)], false);
+        assert!(open && !activated);
+        let (open, _) = run_frame(vec![key_ev(Key::ArrowRight, false)], false);
+        assert!(!open);
     }
 }

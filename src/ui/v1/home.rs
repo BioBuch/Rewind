@@ -4,7 +4,7 @@ const CARDS_H: f32 = 260.0;
 const CARD_H: f32 = 120.0;
 
 pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
-    page(ui, "v1_home", |ui| {
+    page(ui, library_scroll(state), |ui| {
         page_title(ui, tr_ui("Clips & Highlights"));
         ui.add_space(24.0);
         section_title(ui, tr_ui("Your games"));
@@ -52,7 +52,7 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
 }
 
 pub fn render_refresh(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
-    page(ui, "v1_home", |ui| {
+    page(ui, library_scroll(state), |ui| {
         section_title(ui, tr_ui("Your games"));
         ui.add_space(12.0);
         let cols = library::columns(ui.available_width());

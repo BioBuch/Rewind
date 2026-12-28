@@ -9,7 +9,7 @@ pub fn columns(width: f32) -> usize {
 }
 
 pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
-    page(ui, "v1_library", |ui| {
+    page(ui, library_scroll(state), |ui| {
         let favorites = state.active_tab == NavTab::Favorites;
         let title = pick("Your Library", "All Clips");
         page_title(ui, tr_ui(if favorites { "Favorites" } else { title }));
@@ -69,7 +69,7 @@ pub fn clips(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64, salt: &'stat
 }
 
 pub fn render_folders(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
-    page(ui, "folders_scroll", |ui| {
+    page(ui, library_scroll(state), |ui| {
         page_title(ui, tr_ui("Game Folders"));
         let root = state.snapshot.config.clips_folder.clone();
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
@@ -562,7 +562,9 @@ pub fn clip_grid(
     );
     let opacity = ui.opacity();
     let mut used = false;
-    for row in 0..rows {
+    let first = ((view.top() - area.top()) / row_h).floor() as usize;
+    let end = ((view.bottom() - area.top()) / row_h).ceil() as usize;
+    for row in first..end.min(rows) {
         let top = area.top() + row as f32 * row_h;
         if top > view.bottom() || top + card_h < view.top() {
             continue;
@@ -719,9 +721,48 @@ fn clip_card(
         }
     }
     let selected = state.clip_selected(clip.id);
+    let watched = state.last_watched_clip_id == Some(clip.id)
+        && state.selected_clip_id.is_none()
+        && !selected;
     let ring = ui
         .ctx()
         .animate_bool_with_time(id.with("selected"), selected, HOVER_SECS);
+    if watched && !motion::card_flies(ui.ctx(), clip.id, picture) {
+        let dim = 1.0 - show * 0.55;
+        ui.painter()
+            .rect_filled(picture, round, black(0.46 * dim));
+        let edge = Stroke::new(2.0_f32, accent().main);
+        if list {
+            ui.painter()
+                .rect_stroke(rect.shrink(1.0), Rounding::same(card_round - 1.0), edge);
+        } else {
+            ui.painter().rect_stroke(
+                picture.shrink(1.0),
+                Rounding::same((picture_round - 1.0).max(0.0)),
+                edge,
+            );
+            let lbl_alpha = 1.0 - show * 0.75;
+            if lbl_alpha > 0.05 {
+                let lbl = tr_ui("Just watched");
+                let f = font(14.5, Weight::SemiBold);
+                let c = picture.center();
+                ui.painter().text(
+                    c + Vec2::new(0.0, 1.0),
+                    egui::Align2::CENTER_CENTER,
+                    lbl,
+                    f.clone(),
+                    black(0.6 * lbl_alpha),
+                );
+                ui.painter().text(
+                    c,
+                    egui::Align2::CENTER_CENTER,
+                    lbl,
+                    f,
+                    ink().gamma_multiply(lbl_alpha),
+                );
+            }
+        }
+    }
     if ring > 0.0 && refresh() {
         let edge = Stroke::new(2.0_f32, accent().main.gamma_multiply(ring));
         ui.painter()
@@ -904,6 +945,12 @@ fn card_text(
         let mut meta = format!("{meta} • {} • {} • {quality}", clip.duration_str(), size_text(clip.size_bytes));
         if clip.auto_clip {
             meta = format!("{meta} • {}", auto_clip_badge_text(clip));
+        }
+        if state.last_watched_clip_id == Some(clip.id)
+            && state.selected_clip_id.is_none()
+            && !state.clip_selected(clip.id)
+        {
+            meta = format!("{meta} • {}", tr_ui("Just watched"));
         }
         text_fit(ui, x, rect.center().y + 9.5, &meta, caption_font(), ink_muted(), room);
         return;

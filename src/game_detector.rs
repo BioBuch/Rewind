@@ -127,6 +127,32 @@ fn is_own_exe(exe: &str) -> bool {
     ) || exe.starts_with("rewind-setup")
 }
 
+fn is_shell_exe(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "applicationframehost.exe"
+            | "textinputhost.exe"
+            | "shellexperiencehost.exe"
+            | "shellhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "lockapp.exe"
+            | "screenclippinghost.exe"
+            | "snippingtool.exe"
+            | "systemsettings.exe"
+            | "nvidia overlay.exe"
+            | "gamebar.exe"
+            | "gamebarftserver.exe"
+            | "steamwebhelper.exe"
+            | "widgets.exe"
+            | "phoneexperiencehost.exe"
+            | "crossdeviceresume.exe"
+            | "securityhealthsystray.exe"
+            | "taskmgr.exe"
+    )
+}
+
 fn detect_window(
     hwnd: isize,
     exe: Option<&str>,
@@ -136,7 +162,7 @@ fn detect_window(
     custom_games: &[String],
     ignored_games: &[String],
 ) -> Option<DetectedGame> {
-    if exe.is_some_and(is_own_exe) {
+    if exe.is_some_and(|e| is_own_exe(e) || is_shell_exe(e)) {
         return None;
     }
     if let Some(exe) = exe {
@@ -393,11 +419,15 @@ pub fn classify_game_window(
         return None;
     }
 
-    const SHELL_CLASSES: [&str; 4] = [
+    const SHELL_CLASSES: [&str; 8] = [
         "Progman",
         "WorkerW",
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
+        "XamlExplorerHostIslandWindow",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+        "TaskSwitcherWnd",
     ];
     if SHELL_CLASSES.contains(&class_name) {
         return None;
@@ -429,11 +459,7 @@ pub fn classify_game_window(
         return None;
     }
 
-    const NON_GAME_CLASSES: [&str; 10] = [
-        "Progman",
-        "WorkerW",
-        "Shell_TrayWnd",
-        "Shell_SecondaryTrayWnd",
+    const NON_GAME_CLASSES: [&str; 6] = [
         "CabinetWClass",
         "ConsoleWindowClass",
         "CASCADIA_HOSTING_WINDOW_CLASS",
@@ -660,29 +686,7 @@ pub fn enumerate_running_window_apps() -> Vec<RunningWindowApp> {
             exe = child_exe;
         }
 
-        let lower = exe.to_ascii_lowercase();
-        let ignored = matches!(
-            lower.as_str(),
-            "rewind.exe"
-                | "rewind-daemon.exe"
-                | "applicationframehost.exe"
-                | "textinputhost.exe"
-                | "shellexperiencehost.exe"
-                | "startmenuexperiencehost.exe"
-                | "searchhost.exe"
-                | "lockapp.exe"
-                | "systemsettings.exe"
-                | "nvidia overlay.exe"
-                | "gamebar.exe"
-                | "gamebarftserver.exe"
-                | "steamwebhelper.exe"
-                | "widgets.exe"
-                | "phoneexperiencehost.exe"
-                | "crossdeviceresume.exe"
-                | "securityhealthsystray.exe"
-                | "taskmgr.exe"
-        );
-        if ignored {
+        if is_own_exe(&exe) || is_shell_exe(&exe) {
             return BOOL(1);
         }
 
@@ -830,6 +834,28 @@ mod tests {
         assert_eq!(snip(None), None);
         let game = detect_window(1, Some("RewindTime.exe"), "UnityWndClass", "Rewind Time", true, &[], &[]);
         assert_eq!(game.unwrap().display_name, "Rewind Time");
+    }
+
+    #[test]
+    fn the_alt_tab_switcher_and_other_windows_screens_are_never_a_game() {
+        let custom = ["explorer".to_owned(), "Task Switching".to_owned()];
+        for title in ["Task Switching", "Programmumschaltung", "Valorant"] {
+            let seen = |exe, class, custom: &[String]| detect_window(1, exe, class, title, true, custom, &[]);
+            assert_eq!(seen(Some("Explorer.EXE"), "XamlExplorerHostIslandWindow", &[]), None, "{title}");
+            assert_eq!(seen(Some("explorer.exe"), "SomeNewShellClass", &custom), None, "{title}");
+            for class in ["XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging", "TaskSwitcherWnd"] {
+                assert_eq!(seen(None, class, &custom), None, "{title} {class}");
+            }
+        }
+        for exe in ["ShellHost.exe", "SearchHost.exe", "LockApp.exe", "ScreenClippingHost.exe", "steamwebhelper.exe"] {
+            assert_eq!(detect_window(1, Some(exe), "SDL_app", "Some Screen", true, &[], &[]), None, "{exe}");
+        }
+        for exe in [Some("ExplorerQuest.exe"), Some("NewGame.exe"), None] {
+            let game = detect_window(1, exe, "UnknownEngine", "New Game", true, &[], &[]);
+            assert_eq!(game.unwrap().display_name, "New Game", "{exe:?}");
+        }
+        let custom = detect_window(1, Some("Odd.exe"), "OddClass", "Odd", false, &["Odd.exe".to_owned()], &[]);
+        assert!(custom.is_some());
     }
 
     #[test]

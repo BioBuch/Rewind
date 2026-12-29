@@ -2523,11 +2523,8 @@ fn render_top_bar_medal(
 
                     ui.add_space(6.0);
 
-                    let mut rec_labels =
+                    let rec_labels =
                         hotkey_keycaps(&state.snapshot.config.hotkey_toggle_recording);
-                    if rec_labels.is_empty() {
-                        rec_labels = hotkey_keycaps("F10");
-                    }
                     let rec_kc_w = medal_keycaps_width(ui.painter(), &rec_labels);
                     let rec_text = tr_ui("Long Recording");
                     let rec_font = medal_semibold(13.0);
@@ -4229,26 +4226,23 @@ fn render_medal_card(
             thumb_round,
             Color32::from_rgba_unmultiplied(0, 0, 0, (118.0 * dim) as u8),
         );
-        let lbl_alpha = 1.0 - hover_t * 0.75;
-        if lbl_alpha > 0.05 {
-            let lbl = tr_ui("Just watched");
-            let f = medal_semibold(14.0);
-            let c = thumb_rect.center();
-            ui.painter().text(
-                c + Vec2::new(0.0, 1.0),
-                egui::Align2::CENTER_CENTER,
-                lbl,
-                f.clone(),
-                Color32::from_rgba_unmultiplied(0, 0, 0, (153.0 * lbl_alpha) as u8),
-            );
-            ui.painter().text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                lbl,
-                f,
-                Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * lbl_alpha) as u8),
-            );
-        }
+        let lbl = tr_ui("Just watched");
+        let f = medal_semibold(14.0);
+        let c = thumb_rect.center();
+        ui.painter().text(
+            c + Vec2::new(0.0, 1.0),
+            egui::Align2::CENTER_CENTER,
+            lbl,
+            f.clone(),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 153),
+        );
+        ui.painter().text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            lbl,
+            f,
+            Color32::WHITE,
+        );
     }
     let (thumb_border_w, thumb_border) = if selected {
         (1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 170))
@@ -7735,8 +7729,16 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Capture,
-                    "color video",
-                    &["Color Preview", "Brightness", "Contrast", "Saturation", "Hue"],
+                    "color video picture",
+                    &[
+                        v1::COLOR_FOLD.title,
+                        "Color Preview",
+                        "Brightness",
+                        "Contrast",
+                        "Saturation",
+                        "Hue",
+                        "Capture Sharpening (Experimental)",
+                    ],
                 ) {
                     let before = state.snapshot.config.colors;
                     settings_fold(ui, &v1::COLOR_FOLD, &query, None, None, |ui| settings_card(ui, |ui| {
@@ -7779,14 +7781,7 @@ fn render_settings(
                             }
                             ui.add_space(6.0);
                         }
-                    }));
-                    cfg_changed |= state.snapshot.config.colors != before;
-                }
-
-                if show_advanced(SettingsCategory::Capture) {
-                    let fold = v1::advanced_fold(SettingsCategory::Capture);
-                    settings_fold(ui, &fold, &query, None, None, |ui| {
-                    settings_card(ui, |ui| {
+                        settings_divider(ui);
                         settings_row(
                             ui,
                             UiIcon::Codec,
@@ -7833,9 +7828,14 @@ fn render_settings(
                                 });
                             },
                         );
+                    }));
+                    cfg_changed |= state.snapshot.config.colors != before;
+                }
 
-                        settings_divider(ui);
-
+                if show_advanced(SettingsCategory::Capture) {
+                    let fold = v1::advanced_fold(SettingsCategory::Capture);
+                    settings_fold(ui, &fold, &query, None, None, |ui| {
+                    settings_card(ui, |ui| {
                         settings_row(
                             ui,
                             UiIcon::Codec,
@@ -9407,17 +9407,20 @@ fn render_settings(
                             "Show Edit mode in the clip player (split clips, cut segments, mute audio tracks)",
                             |ui| {
                                 if is_medal_theme() {
-                                    let mut always_on = true;
-                                    ui.add_enabled_ui(false, |ui| {
-                                        let _ = toggle_switch(
-                                            ui,
-                                            "clip_editor_enabled_switch",
-                                            &mut always_on,
-                                            accent.color(),
-                                        );
-                                    })
-                                    .response
-                                    .on_disabled_hover_text(tr_ui("Always enabled in Medal theme"));
+                                    egui::Frame::none()
+                                        .fill(accent.color().gamma_multiply(0.16))
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(Margin::symmetric(10.0, 4.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(tr_ui("Always on"))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(accent.color()),
+                                            );
+                                        })
+                                        .response
+                                        .on_hover_text(tr_ui("Always enabled in Medal theme"));
                                 } else if toggle_switch(
                                     ui,
                                     "clip_editor_enabled_switch",
@@ -9873,8 +9876,8 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::AutoClipping,
-                    "gsi cs2 counter strike dota2 lol league rocket minecraft game event sources",
-                    &["Counter-Strike 2 & Dota 2", "League of Legends", "Rocket League & Minecraft"],
+                    "gsi cs2 counter strike dota2 lol league minecraft game event sources",
+                    &["Counter-Strike 2 & Dota 2", "League of Legends", "Minecraft"],
                 ) {
                     settings_section_header(ui, "Game Event Sources", None);
                     settings_card(ui, |ui| {
@@ -9918,7 +9921,7 @@ fn render_settings(
                             ui,
                             UiIcon::Gamepad,
                             text_muted(),
-                            "Rocket League & Minecraft",
+                            "Minecraft",
                             "Reads local game log files automatically",
                             |ui| {
                                 ui.label(
@@ -10612,7 +10615,105 @@ fn render_settings(
                             }
                         }
                     });
-                    ui.add_space(20.0);
+                    ui.add_space(12.0);
+                }
+
+                if show_cat(
+                    SettingsCategory::Overlay,
+                    "overlay popup",
+                    &[
+                        v1::POPUP_FOLD.title,
+                        "Display Duration",
+                        "Opacity",
+                        "Smooth Animation",
+                        "Hide from Recordings",
+                    ],
+                ) {
+                    let ov = &state.snapshot.config.overlay;
+                    let summary = format!(
+                        "{:.1}s · {:.0}%",
+                        ov.duration_ms as f32 / 1000.0,
+                        ((ov.opacity as f32 / 255.0) * 100.0).round()
+                    );
+                    settings_fold(ui, &v1::POPUP_FOLD, &query, Some(summary), None, |ui| {
+                    settings_card(ui, |ui| {
+                        let is_custom = state.snapshot.config.overlay.mode
+                            == rewind::config::OverlayMode::CustomOverlay;
+                        ui.add_enabled_ui(is_custom, |ui| {
+                            settings_row(ui, UiIcon::Clock, text_muted(), "Display Duration", "How long the popup stays on screen", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let mut dur_ms = state.snapshot.config.overlay.duration_ms as f32;
+                                    ui.allocate_ui(Vec2::new(130.0, 18.0), |ui| {
+                                        if custom_slider(ui, "ov_dur_slider", &mut dur_ms, 500.0, 10000.0, accent.color()) {
+                                            state.snapshot.config.overlay.duration_ms =
+                                                ((dur_ms / 250.0).round() as u32 * 250).clamp(500, 10000);
+                                            cfg_changed = true;
+                                        }
+                                    });
+                                    ui.label(RichText::new(format!("{:.1}s", state.snapshot.config.overlay.duration_ms as f32 / 1000.0)).size(12.0).color(text_primary()));
+                                });
+                            });
+
+                            settings_divider(ui);
+
+                            settings_row(ui, UiIcon::Bitrate, text_muted(), "Opacity", "How see-through the popup is", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let mut op_pct = ((state.snapshot.config.overlay.opacity as f32 / 255.0) * 100.0).round();
+                                    ui.allocate_ui(Vec2::new(130.0, 18.0), |ui| {
+                                        if custom_slider(ui, "ov_opacity_slider", &mut op_pct, 40.0, 100.0, accent.color()) {
+                                            state.snapshot.config.overlay.opacity =
+                                                ((op_pct / 100.0) * 255.0).round().clamp(100.0, 255.0) as u8;
+                                            cfg_changed = true;
+                                        }
+                                    });
+                                    ui.label(RichText::new(format!("{:.0}%", (state.snapshot.config.overlay.opacity as f32 / 255.0) * 100.0)).size(12.0).color(text_primary()));
+                                });
+                            });
+
+                            settings_divider(ui);
+
+                            settings_row(
+                                ui,
+                                UiIcon::Play,
+                                accent.color(),
+                                "Smooth Animation",
+                                "Smoothly animate the popup in and out",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "ov_animate_fade_switch",
+                                        &mut state.snapshot.config.overlay.animate_fade,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+
+                            settings_divider(ui);
+                            settings_row(
+                                ui,
+                                UiIcon::Check,
+                                accent.color(),
+                                "Hide from Recordings",
+                                "Keep the popup invisible in your recorded clips and streams",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "ov_exclude_capture_switch",
+                                        &mut state.snapshot.config.overlay.exclude_from_capture,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    });
+                    ui.add_space(12.0);
                 }
 
                 if show_cat(
@@ -10707,88 +10808,6 @@ fn render_settings(
                     }));
                     state.snapshot.config.keystrokes.enabled = on;
                     cfg_changed |= state.snapshot.config.keystrokes != before;
-                }
-
-                if show_advanced(SettingsCategory::Overlay) {
-                    let fold = v1::advanced_fold(SettingsCategory::Overlay);
-                    settings_fold(ui, &fold, &query, None, None, |ui| {
-                    settings_card(ui, |ui| {
-                        let is_custom = state.snapshot.config.overlay.mode
-                            == rewind::config::OverlayMode::CustomOverlay;
-                        ui.add_enabled_ui(is_custom, |ui| {
-                            settings_row(ui, UiIcon::Clock, text_muted(), "Display Duration", "How long the popup stays on screen", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let mut dur_ms = state.snapshot.config.overlay.duration_ms as f32;
-                                    ui.allocate_ui(Vec2::new(130.0, 18.0), |ui| {
-                                        if custom_slider(ui, "ov_dur_slider", &mut dur_ms, 500.0, 10000.0, accent.color()) {
-                                            state.snapshot.config.overlay.duration_ms =
-                                                ((dur_ms / 250.0).round() as u32 * 250).clamp(500, 10000);
-                                            cfg_changed = true;
-                                        }
-                                    });
-                                    ui.label(RichText::new(format!("{:.1}s", state.snapshot.config.overlay.duration_ms as f32 / 1000.0)).size(12.0).color(text_primary()));
-                                });
-                            });
-
-                            settings_divider(ui);
-
-                            settings_row(ui, UiIcon::Bitrate, text_muted(), "Opacity", "How see-through the popup is", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let mut op_pct = ((state.snapshot.config.overlay.opacity as f32 / 255.0) * 100.0).round();
-                                    ui.allocate_ui(Vec2::new(130.0, 18.0), |ui| {
-                                        if custom_slider(ui, "ov_opacity_slider", &mut op_pct, 40.0, 100.0, accent.color()) {
-                                            state.snapshot.config.overlay.opacity =
-                                                ((op_pct / 100.0) * 255.0).round().clamp(100.0, 255.0) as u8;
-                                            cfg_changed = true;
-                                        }
-                                    });
-                                    ui.label(RichText::new(format!("{:.0}%", (state.snapshot.config.overlay.opacity as f32 / 255.0) * 100.0)).size(12.0).color(text_primary()));
-                                });
-                            });
-
-                            settings_divider(ui);
-
-                            settings_row(
-                                ui,
-                                UiIcon::Play,
-                                accent.color(),
-                                "Smooth Animation",
-                                "Smoothly animate the popup in and out",
-                                |ui| {
-                                    if toggle_switch(
-                                        ui,
-                                        "ov_animate_fade_switch",
-                                        &mut state.snapshot.config.overlay.animate_fade,
-                                        accent.color(),
-                                    ) {
-                                        cfg_changed = true;
-                                    }
-                                },
-                            );
-
-                            settings_divider(ui);
-                            settings_row(
-                                ui,
-                                UiIcon::Check,
-                                accent.color(),
-                                "Hide from Recordings",
-                                "Keep the popup invisible in your recorded clips and streams",
-                                |ui| {
-                                    if toggle_switch(
-                                        ui,
-                                        "ov_exclude_capture_switch",
-                                        &mut state.snapshot.config.overlay.exclude_from_capture,
-                                        accent.color(),
-                                    ) {
-                                        cfg_changed = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
-                    });
                 }
 
                 if show_cat(
@@ -14440,6 +14459,8 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                     paint_preload_overlay(ui.painter(), video_rect, preload_pct, ac);
                 }
 
+                v1::player_wheel_volume(ui, state, fs_screen, video_rect, !modal_blocked, now_secs);
+
                 if is_medal_theme() {
                     render_player_controls_overlay(
                         ui,
@@ -14764,6 +14785,14 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
 
                 let mut overlay_ui =
                     ui.new_child(egui::UiBuilder::new().max_rect(controls_bounds));
+                v1::player_wheel_volume(
+                    &overlay_ui,
+                    state,
+                    controls_bounds,
+                    controls_bounds,
+                    !modal_blocked,
+                    now_secs,
+                );
                 render_player_controls_overlay(
                     &mut overlay_ui,
                     state,
@@ -23283,7 +23312,7 @@ mod medal_ui_tests {
         cfg.auto_clip.enabled = true;
         cfg.auto_clip.audio_spike_enabled = true;
         let advanced = v1::advanced_fold(category);
-        for fold in [&v1::COLOR_FOLD, &v1::SOUND_FOLD, &v1::SNIP_FOLD, &v1::KEYSTROKE_FOLD, &advanced] {
+        for fold in [&v1::COLOR_FOLD, &v1::SOUND_FOLD, &v1::SNIP_FOLD, &v1::KEYSTROKE_FOLD, &v1::POPUP_FOLD, &advanced] {
             v1::open_fold(&ctx, fold.id());
         }
         let mut text = Vec::new();
@@ -23355,7 +23384,7 @@ mod medal_ui_tests {
             ("Auto Clip", "Wait Between Clips"),
             ("Auto Clip", "Counter-Strike 2 & Dota 2"),
             ("Auto Clip", "League of Legends"),
-            ("Auto Clip", "Rocket League & Minecraft"),
+            ("Auto Clip", "Minecraft"),
             ("Auto Clip", "Recognized Game Executables"),
             ("Auto Clip", "Ignored Executables & Apps"),
             ("Auto Clip", "Auto-Switch to Game Capture"),
@@ -23540,11 +23569,11 @@ mod medal_ui_tests {
     fn sections_start_closed_and_open_without_a_jump() {
         for theme in THEMES {
             for (category, title, inside) in [
-                (SettingsCategory::Capture, "Colors", "Hue"),
+                (SettingsCategory::Capture, "Picture Adjustments", "Hue"),
                 (SettingsCategory::Audio, "Custom Keybind Sounds", "Record Stop"),
                 (SettingsCategory::Clipping, "Snipping Tool", "Auto-Save Lossless PNG"),
+                (SettingsCategory::Hotkeys, "Customize popup", "Display Duration"),
                 (SettingsCategory::Hotkeys, "Keystrokes", "Also on Desktop"),
-                (SettingsCategory::Capture, "Advanced", "VSync / Refresh Rate"),
             ] {
                 let mut stage = Stage::new(theme, category);
                 stage.height = 5000.0;
@@ -23599,15 +23628,23 @@ mod medal_ui_tests {
     fn with_reduced_motion_a_section_only_fades() {
         v1::set_reduced(true);
         for theme in [UiTheme::Rewind, UiTheme::RewindRefresh, UiTheme::Medal] {
-            let mut stage = Stage::new(theme, SettingsCategory::Capture);
-            stage.height = 1500.0;
+            let mut stage = Stage::new(theme, SettingsCategory::Hotkeys);
+            stage.height = 2000.0;
             stage.wait(0.2, 60.0);
-            let below = stage.at("Advanced").unwrap().top();
-            stage.click(stage.at("Colors").unwrap().center());
+            let popup = stage.at("Customize popup").unwrap();
+            let below = stage.at("Keystrokes").unwrap().top();
+            assert!(popup.top() < below, "{theme:?}: Customize popup must sit above Keystrokes");
+            stage.click(popup.center());
             stage.wait(0.034, 60.0);
-            let early = (stage.at("Hue").map(|r| r.top()), stage.at("Advanced").map(|r| r.top()));
+            let early = (
+                stage.at("Display Duration").map(|r| r.top()),
+                stage.at("Keystrokes").map(|r| r.top()),
+            );
             stage.wait(1.0, 60.0);
-            let done = (stage.at("Hue").map(|r| r.top()), stage.at("Advanced").map(|r| r.top()));
+            let done = (
+                stage.at("Display Duration").map(|r| r.top()),
+                stage.at("Keystrokes").map(|r| r.top()),
+            );
             assert!(done.0.is_some() && done.1.unwrap() > below + 100.0, "{theme:?} did not open");
             assert_eq!(early, done, "{theme:?} moved while opening");
         }
@@ -23714,7 +23751,15 @@ mod medal_ui_tests {
 
     #[test]
     fn auto_clip_reads_from_game_detection_to_advanced() {
-        const ORDER: [&str; 7] = [
+        const V1_ORDER: [&str; 6] = [
+            "Game Detection",
+            "Auto-Switch to Game Capture",
+            "Game Recognition",
+            "When to clip",
+            "Clip Timing",
+            "What gets clipped",
+        ];
+        const MEDAL_ORDER: [&str; 7] = [
             "Game Detection",
             "Auto-Switch to Game Capture",
             "Recognized Game Executables",
@@ -23727,8 +23772,38 @@ mod medal_ui_tests {
             let mut stage = Stage::new(theme, SettingsCategory::AutoClipping);
             stage.height = 9000.0;
             stage.wait(0.5, 60.0);
-            let tops = ORDER.map(|title| stage.at(title).unwrap_or_else(|| panic!("{theme:?} {title}")).top());
+            let order: &[&str] = if theme == UiTheme::Medal { &MEDAL_ORDER } else { &V1_ORDER };
+            let tops: Vec<f32> = order
+                .iter()
+                .map(|title| stage.at(title).unwrap_or_else(|| panic!("{theme:?} {title}")).top())
+                .collect();
             assert!(tops.is_sorted(), "{theme:?} {tops:?}");
+        }
+    }
+
+    #[test]
+    fn renamed_sections_and_disabled_popup_options_stay_searchable() {
+        for theme in [UiTheme::Rewind, UiTheme::RewindRefresh] {
+            let mut stage = Stage::new(theme, SettingsCategory::Hotkeys);
+            stage.height = 3000.0;
+            stage.state.snapshot.config.overlay.mode = rewind::config::OverlayMode::NativeToast;
+            stage.state.settings_search = "Opacity".to_owned();
+            stage.wait(0.5, 60.0);
+            assert!(
+                stage.at("Opacity").is_some(),
+                "{theme:?}: Opacity must stay searchable when not using custom overlay"
+            );
+        }
+        for (cat, query, expected) in [
+            (SettingsCategory::Capture, "Picture Adjustments", "Capture Sharpening (Experimental)"),
+            (SettingsCategory::Overlay, "Customize popup", "Display Duration"),
+        ] {
+            let mut stage = Stage::new(UiTheme::Medal, cat);
+            stage.height = 5000.0;
+            stage.state.settings_search = query.to_owned();
+            stage.wait(0.5, 60.0);
+            assert!(stage.at(query).is_some(), "Medal search missing {query}");
+            assert!(stage.at(expected).is_some(), "Medal search did not open {expected}");
         }
     }
 
@@ -25357,6 +25432,21 @@ mod medal_ui_tests {
     }
 
     #[test]
+    fn medal_top_bar_hides_f10_keycap_when_toggle_recording_is_disabled() {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+        state.snapshot.config.ui_theme = UiTheme::Medal;
+        state.snapshot.config.onboarding_completed = true;
+        state.snapshot.config.hotkey_toggle_recording = "None".to_owned();
+        let mut t = 1.0;
+        let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1280.0, 800.0), 4, vec![]);
+        let texts = shown_texts(&out);
+        assert!(texts.iter().any(|(txt, _)| txt == "Long Recording"));
+        assert!(!texts.iter().any(|(txt, _)| txt == "F10"));
+    }
+
+    #[test]
     fn push_to_talk_ui_renders_and_warns_across_themes_and_languages() {
         use rewind::config::{AppLanguage, MicInputMode};
         let unbound_cfg = AppConfig {
@@ -25985,14 +26075,52 @@ mod medal_ui_tests {
             let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
             state.selected_clip_id = None;
             let out = app_test_run(&ctx, &mut state, &mut t, size, 8, vec![]);
-            let count = shown_texts(&out)
-                .iter()
+            let watched_rects: Vec<Rect> = shown_texts(&out)
+                .into_iter()
                 .filter(|(s, _)| s.contains("Just watched"))
-                .count();
+                .map(|(_, r)| r)
+                .collect();
             assert!(
-                count >= 1,
+                !watched_rects.is_empty(),
                 "{theme:?} {mode:?}: Just watched label missing after closing clip"
             );
+
+            if mode == ViewMode::Grid {
+                let hover_pos = watched_rects[0].center();
+                let out = app_test_run(
+                    &ctx,
+                    &mut state,
+                    &mut t,
+                    size,
+                    12,
+                    vec![egui::Event::PointerMoved(hover_pos)],
+                );
+                fn max_text_alpha(shape: &Shape, needle: &str) -> u8 {
+                    match shape {
+                        Shape::Vec(all) => all
+                            .iter()
+                            .map(|s| max_text_alpha(s, needle))
+                            .max()
+                            .unwrap_or(0),
+                        Shape::Text(t) if t.galley.text().contains(needle) => t
+                            .override_text_color
+                            .or_else(|| t.galley.job.sections.first().map(|s| s.format.color))
+                            .unwrap_or(t.fallback_color)
+                            .a(),
+                        _ => 0,
+                    }
+                }
+                let alpha = out
+                    .shapes
+                    .iter()
+                    .map(|s| max_text_alpha(&s.shape, "Just watched"))
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(
+                    alpha, 255,
+                    "{theme:?}: Just watched text must stay at full opacity on hover"
+                );
+            }
 
             state.open_clip_modal_with_ctx(&ctx, &c1, t);
             assert_eq!(state.last_watched_clip_id, Some(1));

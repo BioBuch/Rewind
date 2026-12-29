@@ -32,12 +32,13 @@ const PRESSED_ON_BUTTON: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 71)
 const TOP_BAR_H: f32 = 64.0;
 const GAP: f32 = 20.0;
 
+pub(super) use clip::wheel_volume as player_wheel_volume;
 pub(super) use motion::{fold, fold_open, fold_turn, follow_id, turn_fold, Follow};
 pub(super) use widgets::{
     arrow, flyout_begin_nav, flyout_close, flyout_finish, flyout_flipped, flyout_is_open,
     flyout_place, flyout_trigger, FlyoutNav,
 };
-pub(super) use settings::{advanced_fold, audio_app_choices, color_sliders, color_value, custom_track_conflict, finish_jump, fit_frame_rate, found, jump_to, land_section, land_setting, mark_top, note_search, keystroke_preview_size, keystroke_sliders, keystroke_wait, push_to_talk_hint, sanitize_custom_track_name, Fold, COLOR_FOLD, COLOR_PREVIEW, KEYSTROKES, KEYSTROKE_FOLD, KEYSTROKE_DESKTOP, KEYSTROKE_MOUSE, KEYSTROKE_PREVIEW, KEYSTROKE_WAIT, PAGES, SHARPEN_HINT, SNIP_FOLD, SOUND_FOLD, SOUND_VOLUME, TAKE_SNIP};
+pub(super) use settings::{advanced_fold, audio_app_choices, color_sliders, color_value, custom_track_conflict, finish_jump, fit_frame_rate, found, jump_to, land_section, land_setting, mark_top, note_search, keystroke_preview_size, keystroke_sliders, keystroke_wait, push_to_talk_hint, sanitize_custom_track_name, Fold, COLOR_FOLD, COLOR_PREVIEW, KEYSTROKES, KEYSTROKE_FOLD, KEYSTROKE_DESKTOP, KEYSTROKE_MOUSE, KEYSTROKE_PREVIEW, KEYSTROKE_WAIT, PAGES, POPUP_FOLD, SHARPEN_HINT, SNIP_FOLD, SOUND_FOLD, SOUND_VOLUME, TAKE_SNIP};
 
 pub(super) fn settings_page(category: SettingsCategory) -> &'static settings::Page {
     &PAGES[settings::page_of(category)]

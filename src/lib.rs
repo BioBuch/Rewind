@@ -20,6 +20,8 @@ pub mod ipc;
 #[cfg(feature = "db")]
 pub mod library;
 pub mod log;
+#[cfg(feature = "media")]
+pub mod minecraft;
 
 #[cfg(feature = "media")]
 pub mod nv12;

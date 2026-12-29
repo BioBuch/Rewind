@@ -114,6 +114,8 @@ fn is_trusted_steamgriddb_url(url: &str) -> bool {
         || host.ends_with(".steamgriddb.com")
         || host == "discord.com"
         || host == "cdn.discordapp.com"
+        || host == "shared.fastly.steamstatic.com"
+        || host == "shared.akamai.steamstatic.com"
 }
 
 fn decode_bounded_image(bytes: &[u8]) -> Option<image::DynamicImage> {
@@ -309,7 +311,7 @@ fn public_fallback_icon_source(game_name: &str) -> Option<PublicIconSource> {
     } else if lower.contains("overwatch") {
         Some(PublicIconSource::DiscordApp("356875221078245376"))
     } else if lower.contains("counter-strike") || lower == "cs2" || lower == "csgo" {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/library_600x900.jpg"))
+        Some(PublicIconSource::DiscordApp("1158877933042143272"))
     } else if lower.contains("dota") {
         Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/library_600x900.jpg"))
     } else if lower.contains("rocket league") {
@@ -348,8 +350,15 @@ pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathB
     if cache_path.exists() {
         return Some(cache_path);
     }
-    let img_url = resolve_game_art_url(game_name, api_key)
-        .or_else(|| public_fallback_icon_url(game_name))?;
+    let prefer_discord = matches!(
+        public_fallback_icon_source(game_name),
+        Some(PublicIconSource::DiscordApp(_))
+    );
+    let img_url = if prefer_discord {
+        public_fallback_icon_url(game_name).or_else(|| resolve_game_art_url(game_name, api_key))
+    } else {
+        resolve_game_art_url(game_name, api_key).or_else(|| public_fallback_icon_url(game_name))
+    }?;
 
     let img_bytes = curl_get_bytes(&img_url, None, "10")?;
     let dyn_img = decode_bounded_image(&img_bytes)?;
@@ -793,5 +802,19 @@ mod tests {
         assert_eq!(pick_real_game_exe(&eac).as_deref(), Some(real.as_path()));
         assert_eq!(find_sibling_anticheat_exe(&real).as_deref(), Some(eac.as_path()));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cs2_uses_official_discord_icon_and_steamstatic_urls_are_trusted() {
+        for name in ["Counter-Strike 2", "CS2", "cs2", "csgo"] {
+            assert!(matches!(
+                public_fallback_icon_source(name),
+                Some(PublicIconSource::DiscordApp("1158877933042143272"))
+            ));
+        }
+        assert!(is_trusted_steamgriddb_url(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/library_600x900.jpg"
+        ));
+        assert!(!is_trusted_steamgriddb_url("https://evil.example/icon.png"));
     }
 }

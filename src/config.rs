@@ -1082,16 +1082,16 @@ pub const AUTO_CLIP_GAMES: &[AutoClipGameSpec] = &[
         name: "Rocket League",
         source_kind: "Logs",
         caps: AutoClipGameCaps {
-            kills: true,
+            kills: false,
             multikills: false,
-            wins: true,
+            wins: false,
             audio: false,
             kill_sounds: false,
             screen: false,
         },
         events: &[
-            event_supported("Goals", AutoClipRuleFlag::Kills),
-            event_supported("Match Wins", AutoClipRuleFlag::Wins),
+            event_soon("Goals"),
+            event_soon("Match Wins"),
             event_soon("Saves"),
             event_soon("Epic Highlights"),
         ],
@@ -1613,11 +1613,6 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if cfg.discord_app_id.trim().is_empty() {
         cfg.discord_app_id = DEFAULT_DISCORD_APP_ID.to_owned();
     }
-    if cfg.hotkey_toggle_recording.trim().is_empty()
-        || cfg.hotkey_toggle_recording.eq_ignore_ascii_case("none")
-    {
-        cfg.hotkey_toggle_recording = default_hotkey_toggle_recording();
-    }
     if cfg.clips_folder.trim().is_empty() {
         cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
     }
@@ -1693,9 +1688,18 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     cfg.custom_sound_bookmark_volume = cfg.custom_sound_bookmark_volume.min(100);
     cfg.custom_sound_replay = cfg.custom_sound_replay.trim().to_owned();
     cfg.custom_sound_replay_volume = cfg.custom_sound_replay_volume.min(100);
-    for hotkey in [&mut cfg.snip_hotkey, &mut cfg.hotkey_push_to_talk] {
+    for hotkey in [
+        &mut cfg.hotkey_save_clip,
+        &mut cfg.hotkey_toggle_mic,
+        &mut cfg.hotkey_add_bookmark,
+        &mut cfg.hotkey_toggle_recording,
+        &mut cfg.hotkey_toggle_replay,
+        &mut cfg.hotkey_push_to_talk,
+        &mut cfg.snip_hotkey,
+    ] {
         *hotkey = match hotkey.trim() {
             "" => "None".to_owned(),
+            combo if combo.eq_ignore_ascii_case("none") => "None".to_owned(),
             combo => combo.to_owned(),
         };
     }
@@ -2440,7 +2444,7 @@ mod tests {
             .collect();
         assert_eq!(
             soon,
-            ["fortnite", "apex", "overwatch2", "r6_siege", "cod", "rust", "pubg", "gta5"]
+            ["rocket_league", "fortnite", "apex", "overwatch2", "r6_siege", "cod", "rust", "pubg", "gta5"]
         );
         let mut cfg = AutoClipConfig::default();
         for game_id in soon {
@@ -2495,7 +2499,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.supports_game_events())
             .count();
-        assert_eq!(event_games, 5);
+        assert_eq!(event_games, 4);
 
         let mut rule = AutoClipGameRule::default();
         AutoClipRuleFlag::Kills.set(&mut rule, false);
@@ -2592,6 +2596,40 @@ mod tests {
             let loaded = normalize_loaded_config(toml::from_str(&raw).unwrap());
             assert_eq!(loaded.mic_input_mode, MicInputMode::PushToTalk);
             assert_eq!(loaded.hotkey_push_to_talk, kept);
+        }
+    }
+
+    #[test]
+    fn disabled_toggle_recording_and_other_hotkeys_stay_disabled_after_reload() {
+        let old: String = toml::to_string(&AppConfig::default())
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("hotkey_toggle_recording"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let migrated = normalize_loaded_config(toml::from_str(&old).unwrap());
+        assert_eq!(migrated.hotkey_toggle_recording, "F10");
+
+        for (typed, kept) in [("None", "None"), ("none", "None"), ("  ", "None"), (" F11 ", "F11")] {
+            let cfg = AppConfig {
+                hotkey_save_clip: typed.to_owned(),
+                hotkey_toggle_mic: typed.to_owned(),
+                hotkey_add_bookmark: typed.to_owned(),
+                hotkey_toggle_recording: typed.to_owned(),
+                hotkey_toggle_replay: typed.to_owned(),
+                hotkey_push_to_talk: typed.to_owned(),
+                snip_hotkey: typed.to_owned(),
+                ..AppConfig::default()
+            };
+            let raw = toml::to_string(&cfg).unwrap();
+            let loaded = normalize_loaded_config(toml::from_str(&raw).unwrap());
+            assert_eq!(loaded.hotkey_save_clip, kept);
+            assert_eq!(loaded.hotkey_toggle_mic, kept);
+            assert_eq!(loaded.hotkey_add_bookmark, kept);
+            assert_eq!(loaded.hotkey_toggle_recording, kept);
+            assert_eq!(loaded.hotkey_toggle_replay, kept);
+            assert_eq!(loaded.hotkey_push_to_talk, kept);
+            assert_eq!(loaded.snip_hotkey, kept);
         }
     }
 

@@ -624,6 +624,8 @@ fn stage(ui: &mut Ui, state: &mut RewindUiState, page: &Page, body: Rect, left: 
     let video = paint_video(ui, state, page, place);
     let video = motion::glide(ui, Id::new("v1_video_place"), editing, video);
     let gap = (video.left() - card.left()).max(card.bottom() - video.bottom());
+    let wheel_ok = !state.edit_discard_prompt_open && !state.rename_editing;
+    wheel_volume(ui, state, video, video, wheel_ok, now_secs);
     let alpha = if editing { 1.0 } else { controls_alpha(ui, state, video, now_secs) };
     let covered = if alpha > 0.01 { CONTROLS_H.min(video.height()) } else { 0.0 };
     video_click(ui, state, video.with_max_y(video.bottom() - covered));
@@ -671,6 +673,9 @@ fn stage(ui: &mut Ui, state: &mut RewindUiState, page: &Page, body: Rect, left: 
 struct Shown {
     open: i64,
     first: usize,
+    target: f32,
+    scroll: motion::Spring,
+    time: f64,
 }
 
 fn next_card_size(row_h: f32) -> Vec2 {
@@ -696,14 +701,58 @@ fn up_next(ui: &mut Ui, state: &mut RewindUiState, page: &Page, area: Rect, leav
         Pos2::new(area.right() - NEXT_GAP, area.bottom()),
     );
     let whole = whole_cards(lane.width(), size.x);
-    let enabled = !state.modal_editor_open;
+    let enabled = !state.modal_editor_open && !state.edit_discard_prompt_open;
     let last = count.saturating_sub(whole);
+    let end = (count as f32 * step - NEXT_GAP - lane.width()).max(0.0);
+    let now = ui.ctx().input(|i| i.time);
     let id = Id::new("v1_up_next");
-    let mut shown = ui
-        .data(|d| d.get_temp::<Shown>(id))
-        .filter(|s| s.open == page.clip.id)
-        .unwrap_or(Shown { open: page.clip.id, first: at });
+    let mut shown = match ui.data(|d| d.get_temp::<Shown>(id)) {
+        Some(prev) if prev.open == page.clip.id => prev,
+        Some(prev) if (now - prev.time) < 0.25 => {
+            let first = at.min(last);
+            let target = (first as f32 * step).min(end);
+            Shown {
+                open: page.clip.id,
+                first,
+                target,
+                scroll: prev.scroll,
+                time: prev.time,
+            }
+        }
+        _ => {
+            let first = at.min(last);
+            let target = (first as f32 * step).min(end);
+            Shown {
+                open: page.clip.id,
+                first,
+                target,
+                scroll: motion::Spring::still(target),
+                time: now,
+            }
+        }
+    };
     shown.first = shown.first.min(last);
+    shown.target = shown.target.clamp(0.0, end);
+
+    let on_strip = enabled
+        && ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+            area.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+        });
+    if on_strip && end > 0.0 {
+        let delta = ui.ctx().input_mut(|i| {
+            let raw = i.raw_scroll_delta;
+            let d = if raw.x.abs() > raw.y.abs() { raw.x } else { raw.y };
+            if d.abs() > 0.01 {
+                i.raw_scroll_delta = Vec2::ZERO;
+                i.smooth_scroll_delta = Vec2::ZERO;
+            }
+            d
+        });
+        if delta.abs() > 0.01 {
+            shown.target = (shown.target - delta * 1.65).clamp(0.0, end);
+            shown.first = ((shown.target / step).round() as usize).min(last);
+        }
+    }
 
     ui.painter().rect_filled(area, Rounding::same(20.0), glass(surface_1()));
     let x = area.left() + 15.0;
@@ -721,30 +770,38 @@ fn up_next(ui: &mut Ui, state: &mut RewindUiState, page: &Page, area: Rect, leav
 
     let first = shown.first;
     let cy = area.bottom() - 25.0;
-    for (n, icon, label, to) in [
-        (0, Icon::ChevronLeft, "Show earlier clips", first.saturating_sub(whole)),
-        (1, Icon::ChevronRight, "Show more clips", (first + whole).min(last)),
+    for (n, icon, label, to, active) in [
+        (0, Icon::ChevronLeft, "Show earlier clips", first.saturating_sub(whole), shown.target > 1.0),
+        (1, Icon::ChevronRight, "Show more clips", (first + whole).min(last), shown.target < end - 1.0),
     ] {
         let rect = Rect::from_center_size(Pos2::new(x + 13.0 + 32.0 * n as f32, cy), Vec2::splat(26.0));
-        let can = to != first && enabled;
+        let can = active && enabled;
         let hit = click(ui, rect, id.with(label), tr_ui(label), can);
-        let dim = if to != first { 1.0 } else { 0.4 };
+        let dim = if active { 1.0 } else { 0.4 };
         let fill = hit.fill(on_card(surface_3())).gamma_multiply(dim);
         ui.painter().circle_filled(rect.center(), 13.0, fill);
         icon_at(ui, rect.center(), 13.0, icon, ink().gamma_multiply(dim));
         if hit.clicked() {
             shown.first = to;
+            shown.target = (to as f32 * step).min(end);
         }
         tip(hit.resp, tr_ui(label), "");
     }
     let place = format!("{} / {count}", at + 1);
     text_fit(ui, x + 68.0, cy, &place, micro_font(), ink_muted(), lane.left() - 6.0 - x - 68.0);
+
+    let dt = ((now - shown.time) as f32)
+        .min(ui.ctx().input(|i| i.stable_dt))
+        .clamp(0.0, 0.05);
+    shown.time = now;
+    if motion::reduced() {
+        shown.scroll = motion::Spring::still(shown.target);
+    } else if shown.scroll.step(shown.target, 0.25, dt) {
+        ui.ctx().request_repaint();
+    }
+    let scrolled = shown.scroll.at.clamp(0.0, end);
     ui.data_mut(|d| d.insert_temp(id, shown));
 
-    let end = (count as f32 * step - NEXT_GAP - lane.width()).max(0.0);
-    let to = (shown.first as f32 * step).min(end);
-    let to = Rect::from_min_size(Pos2::new(to, 0.0), size);
-    let scrolled = motion::glide(ui, id.with("scroll"), shown.first, to).left();
     let from = (scrolled / step).max(0.0) as usize;
     let until = (((scrolled + lane.width()) / step).ceil() as usize).min(count);
     let cards: Vec<ClipRecord> = clips[from.min(until)..until].iter().map(|&c| c.clone()).collect();
@@ -759,6 +816,109 @@ fn up_next(ui: &mut Ui, state: &mut RewindUiState, page: &Page, area: Rect, leav
             ui.multiply_opacity(seen);
             next_card(ui, state, clip, place, clip.id == page.clip.id, enabled);
         });
+    }
+}
+
+pub fn wheel_volume(
+    ui: &Ui,
+    state: &mut RewindUiState,
+    hit: Rect,
+    hud_rect: Rect,
+    enabled: bool,
+    now_secs: f64,
+) {
+    let on_player = enabled
+        && !ui.ctx().is_using_pointer()
+        && ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+            hit.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
+        });
+    if on_player {
+        let mut notches = 0.0_f32;
+        ui.ctx().input_mut(|i| {
+            for ev in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                    if delta.y.abs() <= 0.0001 {
+                        continue;
+                    }
+                    notches += match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y.signum(),
+                        egui::MouseWheelUnit::Point => delta.y / 40.0,
+                    };
+                }
+            }
+            if notches.abs() > 0.0001 {
+                i.raw_scroll_delta.y = 0.0;
+                i.smooth_scroll_delta.y = 0.0;
+            }
+        });
+        let rem_id = Id::new("player_vol_wheel_rem");
+        let steps = if notches.abs() > 0.0001 {
+            ui.ctx().data_mut(|d| {
+                let rem = d.get_temp_mut_or_insert_with(rem_id, || 0.0_f32);
+                if *rem * notches < 0.0 {
+                    *rem = 0.0;
+                }
+                *rem += notches;
+                let s = rem.trunc() as i32;
+                *rem -= s as f32;
+                s
+            })
+        } else {
+            0
+        };
+        if steps != 0 {
+            let base = if state.player_muted { 0.0 } else { state.player_volume };
+            let slot = ((base * 20.0).round() as i32 + steps).clamp(0, 20);
+            state.player_volume = slot as f32 * 0.05;
+            state.player_muted = slot == 0;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(Id::new("v1_controls_used"), now_secs);
+                d.insert_temp(Id::new("player_vol_osd"), (now_secs, slot * 5));
+                if let Some(cid) = state.selected_clip_id {
+                    d.insert_temp(Id::new(("player_hud_active", cid)), now_secs);
+                }
+            });
+        }
+    }
+
+    let osd_id = Id::new("player_vol_osd");
+    if let Some((at, pct)) = ui.ctx().data(|d| d.get_temp::<(f64, i32)>(osd_id)) {
+        let age = (now_secs - at).max(0.0) as f32;
+        if age < 1.15 && hud_rect.width() >= 120.0 && hud_rect.height() >= 80.0 {
+            let fade = if age < 0.85 { 1.0 } else { ((1.15 - age) / 0.30).clamp(0.0, 1.0) };
+            let text = format!("{pct}%");
+            let font = label_font();
+            let tw = text_w(ui, &text, font.clone());
+            let pill = Rect::from_center_size(
+                Pos2::new(hud_rect.center().x, hud_rect.top() + 34.0),
+                Vec2::new(tw + 44.0, 30.0),
+            );
+            ui.painter().rect_filled(pill, Rounding::same(15.0), black(0.76 * fade));
+            ui.painter().rect_stroke(
+                pill,
+                Rounding::same(15.0),
+                Stroke::new(1.0_f32, Color32::WHITE.gamma_multiply(0.14 * fade)),
+            );
+            icon_at(
+                ui,
+                Pos2::new(pill.left() + 18.0, pill.center().y),
+                15.0,
+                if pct == 0 { Icon::SoundOff } else { Icon::SoundOn },
+                ink().gamma_multiply(fade),
+            );
+            text_left(
+                ui,
+                pill.left() + 31.0,
+                pill.center().y,
+                &text,
+                font,
+                ink().gamma_multiply(fade),
+            );
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(
+                if age < 0.85 { (0.85 - age).max(0.016) } else { 0.016 },
+            ));
+        }
     }
 }
 
@@ -2422,6 +2582,126 @@ mod tests {
         click_at(&mut state, Pos2::new(5.0, 5.0));
         click_at(&mut state, third);
         assert_eq!(state.selected_clip_id, Some(7), "the editor is open");
+    }
+
+    #[test]
+    fn up_next_scrolls_smoothly_and_player_wheel_steps_volume_by_five_percent() {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let mut state = RewindUiState::for_tests();
+        state.snapshot.clips = nine_clips();
+        state.selected_clip_id = Some(1);
+        state.player_volume = 0.85;
+        state.player_muted = false;
+        let body = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0));
+        let left = body.with_max_x(body.right() - PANEL_W - GAP);
+        let mut time = 1.0;
+        let run = |state: &mut RewindUiState, time: &mut f64, events: Vec<egui::Event>| {
+            *time += 0.016;
+            let clip = state
+                .snapshot
+                .clips
+                .iter()
+                .find(|c| Some(c.id) == state.selected_clip_id)
+                .unwrap()
+                .clone();
+            let page = Page {
+                clip: &clip,
+                prev: None,
+                next: None,
+                loading: false,
+                audio_loading: false,
+                thumb: None,
+                tracks: &[],
+            };
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(body),
+                    time: Some(*time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        header(ui, state, &page, left, *time);
+                        stage(ui, state, &page, body, left, *time);
+                    });
+                },
+            )
+        };
+
+        let strip_pos = Pos2::new(left.left() + NEXT_NAMES_W + 200.0, body.bottom() - 40.0);
+        let video_pos = Pos2::new(left.center().x, body.top() + HEADER_H + 140.0);
+        for _ in 0..3 {
+            run(&mut state, &mut time, vec![egui::Event::PointerMoved(strip_pos)]);
+        }
+        let wheel = |pos: Pos2, dx: f32, dy: f32| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(dx, dy),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        run(&mut state, &mut time, wheel(strip_pos, 0.0, -1.0));
+        let s1 = ctx.data(|d| d.get_temp::<Shown>(Id::new("v1_up_next"))).unwrap();
+        assert!(s1.target > 0.0, "wheel down on Up Next should advance target right");
+        assert!(s1.scroll.at < s1.target, "Up Next scroll should glide smoothly instead of snapping");
+        assert!((state.player_volume - 0.85).abs() < 0.001, "Up Next wheel must not touch volume");
+        for _ in 0..25 {
+            run(&mut state, &mut time, vec![egui::Event::PointerMoved(strip_pos)]);
+        }
+        let s2 = ctx.data(|d| d.get_temp::<Shown>(Id::new("v1_up_next"))).unwrap();
+        assert!((s2.scroll.at - s2.target).abs() < 2.0, "Up Next spring should settle near target");
+
+        run(&mut state, &mut time, wheel(strip_pos, 0.0, 4.0));
+        let s3 = ctx.data(|d| d.get_temp::<Shown>(Id::new("v1_up_next"))).unwrap();
+        assert_eq!(s3.target, 0.0, "wheel up on Up Next should scroll back left to 0");
+
+        state.selected_clip_id = Some(5);
+        run(&mut state, &mut time, vec![egui::Event::PointerMoved(strip_pos)]);
+        let sw1 = ctx.data(|d| d.get_temp::<Shown>(Id::new("v1_up_next"))).unwrap();
+        assert!(sw1.target > 100.0 && sw1.scroll.at < sw1.target, "clip switch should glide smoothly");
+        for _ in 0..30 {
+            run(&mut state, &mut time, vec![egui::Event::PointerMoved(strip_pos)]);
+        }
+        let sw2 = ctx.data(|d| d.get_temp::<Shown>(Id::new("v1_up_next"))).unwrap();
+        assert!((sw2.scroll.at - sw2.target).abs() < 2.0, "clip switch spring should settle");
+
+        let strip_before = sw2.target;
+        run(&mut state, &mut time, wheel(video_pos, 0.0, 1.0));
+        assert!((state.player_volume - 0.90).abs() < 0.001, "Line 1.0 adds +5%");
+        assert!(!state.player_muted);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Shown>(Id::new("v1_up_next"))).unwrap().target,
+            strip_before,
+            "player wheel must not scroll Up Next"
+        );
+
+        state.player_volume = 0.50;
+        for _ in 0..8 {
+            run(&mut state, &mut time, wheel(video_pos, 0.0, 0.125));
+        }
+        assert!((state.player_volume - 0.55).abs() < 0.001, "8x Line 0.125 adds +5% total");
+
+        run(&mut state, &mut time, wheel(video_pos, 0.0, 2.0));
+        assert!((state.player_volume - 0.65).abs() < 0.001, "Line 2.0 adds +10%");
+
+        for _ in 0..8 {
+            run(&mut state, &mut time, wheel(video_pos, 0.0, 1.0));
+        }
+        assert!((state.player_volume - 1.0).abs() < 0.001, "volume clamps at 100%");
+
+        state.player_volume = 0.05;
+        run(&mut state, &mut time, wheel(video_pos, 0.0, -1.0));
+        assert_eq!(state.player_volume, 0.0);
+        assert!(state.player_muted, "stepping down to 0% mutes player");
+
+        run(&mut state, &mut time, wheel(video_pos, 0.0, 1.0));
+        assert!((state.player_volume - 0.05).abs() < 0.001, "scrolling up from muted restores 5%");
+        assert!(!state.player_muted);
     }
 
     #[test]

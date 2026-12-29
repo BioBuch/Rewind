@@ -48,7 +48,7 @@ use rewind::audio::{
 };
 use rewind::auto_clip::{
     auto_clip_audio_wanted, auto_clip_cues_wanted, auto_clip_event_allowed, auto_clip_sources,
-    ensure_gsi_cfgs, game_log_path_for, kill_marks_possible, poll_game_logs_for_game, start_cs2_gsi_listener,
+    ensure_gsi_cfgs, kill_marks_possible, start_cs2_gsi_listener, GsiHealth, GsiPackets, GsiWatch,
     start_lol_poller, AudioLevelFeed, AudioSpikeDetector, AutoClipBurstEngine,
     AutoClipDiagnostics, AutoClipEvent, AutoClipEventKind, BurstResult, KillCueFeed, LogTailState,
 };
@@ -705,14 +705,12 @@ impl DaemonCore {
                                     note = Some("LoL Live Client API not reachable".to_owned());
                                 }
                             }
-                            "rocket_league" | "minecraft"
-                                if self.config.auto_clip.rule_for_game(gid).enabled =>
+                            "minecraft"
+                                if self.config.auto_clip.rule_for_game(gid).enabled
+                                    && !rewind::minecraft::log_found() =>
                             {
-                                let log_ok = game_log_path_for(gid).is_some_and(|p| p.is_file());
-                                if !log_ok {
-                                    sources.retain(|s| *s != "Game Logs");
-                                    note = Some("Game log file not found".to_owned());
-                                }
+                                sources.retain(|s| *s != "Game Logs");
+                                note = Some("Game log file not found".to_owned());
                             }
                             _ => {}
                         }
@@ -864,13 +862,29 @@ fn watching_for_kills(core: &DaemonCore) -> bool {
     core.config.auto_clip.watching(core.config.replay_on, recording)
 }
 
+const GSI_CFG_CHECK: Duration = Duration::from_secs(300);
+const CS2_SILENT: (&str, &str, &str) = (
+    "Restart CS2 once",
+    "Auto Clip can then see your kills",
+    "Restart CS2 once to enable game events",
+);
+const DOTA2_SILENT: (&str, &str, &str) = (
+    "Restart Dota 2 once",
+    "First add -gamestateintegration to its Steam launch options",
+    "Restart Dota 2 with -gamestateintegration in its Steam launch options",
+);
+
 fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let (tx, rx) = std::sync::mpsc::channel::<AutoClipEvent>();
     let mut cs2_handle: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
     let mut lol_handle: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
     let mut cs2_retry_at: Option<Instant> = None;
     let mut gsi_cfg_checked_for: Option<&'static str> = None;
+    let mut gsi_cfg_due: Option<Instant> = None;
     let mut gsi_cfg_note: Option<String> = None;
+    let gsi_packets = Arc::new(GsiPackets::default());
+    let mut gsi_watch = GsiWatch::default();
+    let mut minecraft_log = rewind::minecraft::MinecraftLog::default();
     let mut gsi_active_note: Option<String> = None;
     let engine = Arc::new(Mutex::new(AutoClipBurstEngine::new()));
     let mut log_state = LogTailState::new();
@@ -901,7 +915,14 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
         let mut loop_enabled = false;
         let mut post_buffer_secs = 5;
+        let (mut gsi_wanted, mut gsi_game_runs) = (false, false);
         let lock_ok = if let Ok(g) = core.lock() {
+            let ac = &g.config.auto_clip;
+            gsi_wanted = ac.enabled
+                && ac.cs2_gsi_enabled
+                && (ac.rule_for_game("cs2").enabled || ac.rule_for_game("dota2").enabled);
+            let playing = g.active_game.as_deref().and_then(AutoClipConfig::match_game_id);
+            gsi_game_runs = matches!(playing, Some("cs2" | "dota2"));
             loop_enabled = watching_for_kills(&g);
             if loop_enabled {
                 if cached_cfg.as_ref() != Some(&g.config.auto_clip) {
@@ -920,7 +941,17 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
+        if !gsi_wanted {
+            gsi_cfg_due = None;
+        } else if gsi_cfg_due.is_none_or(|due| Instant::now() >= due) {
+            gsi_cfg_due = Some(Instant::now() + GSI_CFG_CHECK);
+            if !gsi_game_runs {
+                let _ = ensure_gsi_cfgs();
+            }
+        }
         if !loop_enabled {
+            gsi_watch = GsiWatch::default();
+            minecraft_log = Default::default();
             if let Some((cancel, h)) = cs2_handle.take() {
                 cancel.store(true, Ordering::Release);
                 let _ = h.join();
@@ -994,37 +1025,56 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 Some("dota2") => Some("dota2"),
                 _ => None,
             };
-            if let Some(gid) = active_gsi {
-                if gsi_cfg_checked_for != Some(gid) {
-                    gsi_cfg_checked_for = Some(gid);
+            let mut file_is_new = false;
+            if gsi_cfg_checked_for != active_gsi {
+                gsi_cfg_checked_for = active_gsi;
+                gsi_cfg_note = None;
+                if let Some(gid) = active_gsi {
                     let (cs2_cfg, dota2_cfg) = ensure_gsi_cfgs();
-                    let (label, cfg) = if gid == "dota2" {
-                        ("Dota 2", dota2_cfg)
-                    } else {
-                        ("CS2", cs2_cfg)
-                    };
-                    let note = if !cfg.ok {
-                        Some(
-                            cfg.error
-                                .unwrap_or_else(|| format!("{label} GSI not configured")),
-                        )
-                    } else if cfg.changed {
-                        Some(format!("Restart {label} once to enable game events"))
-                    } else {
-                        None
-                    };
-                    gsi_cfg_note = note.clone();
-                    gsi_active_note = note;
+                    let cfg = if gid == "dota2" { dota2_cfg } else { cs2_cfg };
+                    file_is_new = cfg.ok && cfg.changed;
+                    if !cfg.ok {
+                        let why = cfg.error.unwrap_or_else(|| "GSI not configured".to_owned());
+                        rewind::log::warn("auto_clip", &why);
+                        gsi_cfg_note = Some(why);
+                    }
+                }
+                gsi_active_note = gsi_cfg_note.clone();
+                if let Ok(mut g) = core.lock() {
+                    g.cs2_gsi_note = gsi_active_note.clone();
+                }
+            }
+            let health = if cs2_handle.is_some() || active_gsi.is_none() {
+                gsi_watch.update(active_gsi, file_is_new, &gsi_packets, auto_clip_now_secs())
+            } else {
+                None
+            };
+            match health {
+                Some(GsiHealth::Silent) if gsi_cfg_note.is_none() => {
+                    let (toast, hint, note) = if active_gsi == Some("dota2") { DOTA2_SILENT } else { CS2_SILENT };
+                    rewind::log::warn("auto_clip", "the game runs but sends no game events");
+                    show_overlay_toast(toast, Some(hint.to_owned()), DOT_STOPPED);
+                    gsi_cfg_note = Some(note.to_owned());
+                    gsi_active_note = gsi_cfg_note.clone();
                     if let Ok(mut g) = core.lock() {
                         g.cs2_gsi_note = gsi_active_note.clone();
                     }
                 }
+                Some(GsiHealth::Working) => {
+                    rewind::log::info("auto_clip", "receiving game events");
+                    (gsi_cfg_note, gsi_active_note) = (None, None);
+                    if let Ok(mut g) = core.lock() {
+                        g.cs2_gsi_note = None;
+                    }
+                }
+                _ => {}
             }
 
             if cs2_handle.is_none() && cs2_retry_at.is_none_or(|t| Instant::now() >= t) {
                 let cancel = Arc::new(AtomicBool::new(false));
-                    match start_cs2_gsi_listener(43821, tx.clone(), cancel.clone()) {
+                    match start_cs2_gsi_listener(43821, tx.clone(), gsi_packets.clone(), cancel.clone()) {
                         Ok(h) => {
+                            rewind::log::info("auto_clip", "listening for CS2 and Dota 2 game events");
                             cs2_handle = Some((cancel, h));
                             cs2_retry_at = None;
                             gsi_active_note = gsi_cfg_note.clone();
@@ -1077,15 +1127,13 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             }
         }
 
-        if let Some(log_gid) = active_gid.filter(|gid| {
-            matches!(*gid, "minecraft" | "rocket_league") && ac_cfg.rule_for_game(gid).enabled
-        }) {
-            if last_log_poll.elapsed() >= Duration::from_secs(1) {
-                last_log_poll = Instant::now();
-                let now_secs = auto_clip_now_secs();
-                for ev in poll_game_logs_for_game(&mut log_state, Some(log_gid), now_secs) {
-                    let _ = tx.send(ev);
-                }
+        if active_gid == Some("minecraft")
+            && ac_cfg.rule_for_game("minecraft").enabled
+            && last_log_poll.elapsed() >= Duration::from_secs(1)
+        {
+            last_log_poll = Instant::now();
+            for ev in minecraft_log.poll(&mut log_state, auto_clip_now_secs()) {
+                let _ = tx.send(ev);
             }
         }
 
@@ -4066,8 +4114,6 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                         sink.sync_stats();
                     }
                 }
-                let want = cfg.resolution.resolved_dimensions(dims);
-                let clamped = !cfg.resolution.is_native() && dims != want;
                 if let Ok(mut g) = core.try_lock() {
                     g.capture_dims = dims;
                     g.capture_codec = Some(p.active_codec);
@@ -4086,14 +4132,6 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                         g.push_event(format!(
                             "Recording at {}x{}: the video encoder is too slow for {w}x{h} at {} fps",
                             dims.0, dims.1, p.fps
-                        ));
-                    }
-                    if clamped {
-                        g.push_event(format!(
-                            "Recording at {}x{} — the capture source is smaller than {}",
-                            dims.0,
-                            dims.1,
-                            cfg.resolution.label()
                         ));
                     }
                 }

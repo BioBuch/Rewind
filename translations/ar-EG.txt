@@ -1098,3 +1098,23 @@ Trying {} fps... =>
 Keeping {} fps => 
 French translation => 
 
+
+# === Added in v2.0.6 ===
+Picture Adjustments => 
+Customize popup => 
+Game Recognition => 
+Clip Timing => 
+Integrations => 
+Popup Notifications => 
+Playback & Editing => 
+Performance => 
+Troubleshooting => 
+Default => 
+Always on => 
+Restart CS2 once => 
+Auto Clip can then see your kills => 
+Restart Dota 2 once => 
+First add -gamestateintegration to its Steam launch options => 
+Restart CS2 once to enable game events => 
+Restart Dota 2 with -gamestateintegration in its Steam launch options => 
+Player Kill => 

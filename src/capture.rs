@@ -1064,19 +1064,17 @@ fn turned_like(preset: (u32, u32), source: (u32, u32)) -> (u32, u32) {
     if is_portrait(preset) == is_portrait(source) { preset } else { (preset.1, preset.0) }
 }
 
-fn clamp_output_to_source(want_w: u32, want_h: u32, src_w: u32, src_h: u32) -> (u32, u32) {
-    if src_w == 0 || src_h == 0 || (want_w <= src_w && want_h <= src_h) {
-        return (want_w, want_h);
+fn shrunk_size(
+    native: bool,
+    source: (u32, u32),
+    video: (u32, u32),
+    refused: Option<RefusedSize>,
+) -> Option<(u32, u32)> {
+    if native {
+        (!same_video_size(source, video)).then_some(source)
+    } else {
+        refused.map(|(asked, _)| asked)
     }
-    let scale = f64::min(
-        1.0,
-        f64::min(src_w as f64 / want_w as f64, src_h as f64 / want_h as f64),
-    );
-    let even = |v: u32| (v.max(2)) & !1;
-    (
-        even((want_w as f64 * scale).floor() as u32),
-        even((want_h as f64 * scale).floor() as u32),
-    )
 }
 
 pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
@@ -1381,8 +1379,7 @@ impl GpuCapturePipeline {
             } else if allow_upscale {
                 preset_dims
             } else {
-                let (want_w, want_h) = turned_like(preset_dims, (in_w, in_h));
-                clamp_output_to_source(want_w, want_h, in_w, in_h)
+                turned_like(preset_dims, (in_w, in_h))
             };
             crate::log::info(
                 "capture",
@@ -1651,7 +1648,7 @@ impl GpuCapturePipeline {
 
     pub fn shrunk_from(&self) -> Option<(u32, u32)> {
         let source = (self.in_width, self.in_height);
-        (self.native_mode && !same_video_size(source, (self.width, self.height))).then_some(source)
+        shrunk_size(self.native_mode, source, (self.width, self.height), self.refused_size)
     }
 
     pub fn has_hardware_encoder(&self) -> bool {
@@ -3354,7 +3351,7 @@ unsafe fn configure_hardware_encoder_mft(
         if !minimal_tuning {
             let _ = attrs.SetUINT32(
                 &MF_LOW_LATENCY,
-                u32::from(cfg.rate_control == RateControl::Cqp && !speed_comes_first(vendor, codec, fps)),
+                u32::from(cfg.rate_control == RateControl::Cqp && !speed_comes_first(vendor, codec, load_fps(vendor, w, h, fps))),
             );
         }
     }
@@ -3544,7 +3541,7 @@ unsafe fn configure_hardware_encoder_mft(
         None
     };
 
-    let tuning = tuning_for(vendor, codec, cfg, full_range, fps);
+    let tuning = tuning_for(vendor, codec, cfg, full_range, load_fps(vendor, w, h, fps));
     let pool_count = nv12_pool_size_for(w, h);
     log_encoder_startup(
         vendor,
@@ -3573,6 +3570,14 @@ struct EncoderTuning {
 
 fn is_amd_h264(vendor: GpuVendor, codec: VideoCodec) -> bool {
     vendor == GpuVendor::Amd && codec == VideoCodec::H264
+}
+
+fn load_fps(vendor: GpuVendor, w: u32, h: u32, fps: u32) -> u32 {
+    if vendor != GpuVendor::Amd {
+        return fps;
+    }
+    let at_1080p = w as u64 * h as u64 * fps as u64 / (1920 * 1080);
+    fps.max(at_1080p as u32)
 }
 
 fn speed_comes_first(vendor: GpuVendor, codec: VideoCodec, fps: u32) -> bool {
@@ -3674,7 +3679,8 @@ unsafe fn apply_codec_api_settings(
         let gop_frames = gop_frames_for(fps, cfg.gop_secs);
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
         if !minimal_tuning {
-            let tuning = tuning_for(vendor, codec, cfg, full_range_output, fps);
+            let load = load_fps(vendor, w, h, fps);
+            let tuning = tuning_for(vendor, codec, cfg, full_range_output, load);
             let _ = codec_api.SetValue(
                 &CODECAPI_AVLowLatencyMode,
                 &VARIANT::from(tuning.low_latency),
@@ -3696,7 +3702,7 @@ unsafe fn apply_codec_api_settings(
                 &CODECAPI_AVENC_VIDEO_OUTPUT_COLOR_NOMINAL_RANGE,
                 u32::from(tuning.full_range_output),
             );
-            let qvs = quality_vs_speed_for(vendor, codec, fps, eco_active);
+            let qvs = quality_vs_speed_for(vendor, codec, load, eco_active);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
         }
     }
@@ -5549,15 +5555,49 @@ pub(crate) mod tests {
 
     #[test]
     fn a_portrait_monitor_records_a_portrait_video() {
-        let out = |preset, source| {
-            let (w, h) = turned_like(preset, source);
-            clamp_output_to_source(w, h, source.0, source.1)
-        };
+        let out = turned_like;
         assert_eq!(out((1920, 1080), (1920, 1080)), (1920, 1080));
         assert_eq!(out((1920, 1080), (1080, 1920)), (1080, 1920));
         assert_eq!(out((1280, 720), (1440, 2560)), (720, 1280));
-        assert_eq!(out((3840, 2160), (1440, 2560)), (1440, 2560));
+        assert_eq!(out((3840, 2160), (1440, 2560)), (2160, 3840));
         assert_eq!(out((1920, 1080), (3440, 1440)), (1920, 1080));
+    }
+
+    #[test]
+    fn a_preset_records_its_own_size_even_from_a_smaller_picture() {
+        for source in [(1920, 1080), (1600, 900), (800, 450), (3440, 1440)] {
+            for res in [Resolution::P720, Resolution::P1080, Resolution::P1440, Resolution::K4] {
+                let preset = res.dimensions().unwrap();
+                assert_eq!(turned_like(preset, source), preset, "{source:?}");
+            }
+        }
+        let (full, uhd) = ((1920, 1080), (3840, 2160));
+        assert_eq!(shrunk_size(false, full, uhd, None), None);
+        assert_eq!(shrunk_size(false, full, (2560, 1440), Some((uhd, (2560, 1440)))), Some(uhd));
+        assert_eq!(shrunk_size(true, uhd, full, None), Some(uhd));
+        assert_eq!(shrunk_size(true, full, full, None), None);
+    }
+
+    #[test]
+    fn a_large_picture_gets_the_fast_amd_settings_at_a_low_frame_rate() {
+        let qvs = |vendor, codec, (w, h), fps| {
+            quality_vs_speed_for(vendor, codec, load_fps(vendor, w, h, fps), false)
+        };
+        let (hd, full, qhd, uhd) = ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160));
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            assert_eq!(qvs(GpuVendor::Amd, codec, uhd, 30), 10);
+            assert_eq!(qvs(GpuVendor::Amd, codec, qhd, 60), 10);
+            for size in [hd, full] {
+                for fps in [30, 60, 90, 120] {
+                    assert_eq!(qvs(GpuVendor::Amd, codec, size, fps), quality_vs_speed_for(GpuVendor::Amd, codec, fps, false));
+                }
+            }
+            for vendor in [GpuVendor::Nvidia, GpuVendor::Intel] {
+                assert_eq!(qvs(vendor, codec, uhd, 30), 75);
+                assert_eq!(qvs(vendor, codec, qhd, 60), 75);
+            }
+        }
+        assert_eq!(qvs(GpuVendor::Amd, VideoCodec::H264, (1928, 1088), 60), 50);
     }
 
     #[test]

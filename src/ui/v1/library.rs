@@ -741,26 +741,18 @@ fn clip_card(
                 Rounding::same((picture_round - 1.0).max(0.0)),
                 edge,
             );
-            let lbl_alpha = 1.0 - show * 0.75;
-            if lbl_alpha > 0.05 {
-                let lbl = tr_ui("Just watched");
-                let f = font(14.5, Weight::SemiBold);
-                let c = picture.center();
-                ui.painter().text(
-                    c + Vec2::new(0.0, 1.0),
-                    egui::Align2::CENTER_CENTER,
-                    lbl,
-                    f.clone(),
-                    black(0.6 * lbl_alpha),
-                );
-                ui.painter().text(
-                    c,
-                    egui::Align2::CENTER_CENTER,
-                    lbl,
-                    f,
-                    ink().gamma_multiply(lbl_alpha),
-                );
-            }
+            let lbl = tr_ui("Just watched");
+            let f = font(14.5, Weight::SemiBold);
+            let c = picture.center();
+            ui.painter().text(
+                c + Vec2::new(0.0, 1.0),
+                egui::Align2::CENTER_CENTER,
+                lbl,
+                f.clone(),
+                black(0.6),
+            );
+            ui.painter()
+                .text(c, egui::Align2::CENTER_CENTER, lbl, f, ink());
         }
     }
     if ring > 0.0 && refresh() {

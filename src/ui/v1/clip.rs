@@ -1728,7 +1728,8 @@ fn timeline(
     coming: f32,
     now_secs: f64,
 ) {
-    ui.set_clip_rect(ui.clip_rect().intersect(area));
+    let saved_clip = ui.clip_rect();
+    ui.set_clip_rect(saved_clip.intersect(area));
     let late = |n: usize| 60.0 * coming * n as f32;
     ui.painter().rect_filled(area, Rounding::same(pick(20.0, 15.0)), board());
     let dur = page.dur();
@@ -1874,6 +1875,7 @@ fn timeline(
     if changed {
         send_edits(state, page.tracks.len());
     }
+    ui.set_clip_rect(saved_clip);
 }
 
 fn tools(ui: &mut Ui, state: &mut RewindUiState, page: &Page, inner: Rect) -> bool {

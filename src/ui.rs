@@ -696,8 +696,9 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         || state.force_onboarding_preview
         || state.tour_step.is_some();
 
-    let topbar_blocking = state.edit_discard_prompt_open
-        || state.trim_replace_confirm.is_some()
+    let clip_dialog = state.selected_clip_id.is_some()
+        && (state.edit_discard_prompt_open || state.trim_replace_confirm.is_some());
+    let topbar_blocking = clip_dialog
         || state.rename_modal_clip.is_some()
         || state.show_close_recording_notice
         || state.show_import_modal
@@ -2858,8 +2859,8 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                 .stroke(Stroke::NONE),
         )
         .show(ctx, |ui| {
-            let blocked = state.edit_discard_prompt_open
-                || state.trim_replace_confirm.is_some()
+            let blocked = (state.selected_clip_id.is_some()
+                && (state.edit_discard_prompt_open || state.trim_replace_confirm.is_some()))
                 || state.rename_modal_clip.is_some()
                 || state.show_close_recording_notice
                 || state.show_import_modal
@@ -3153,8 +3154,8 @@ fn render_sidebar(ctx: &egui::Context, state: &mut RewindUiState) {
                     Stroke::new(1.0_f32, border_col()),
                 );
             }
-            let blocked = state.edit_discard_prompt_open
-                || state.trim_replace_confirm.is_some()
+            let blocked = (state.selected_clip_id.is_some()
+                && (state.edit_discard_prompt_open || state.trim_replace_confirm.is_some()))
                 || state.rename_modal_clip.is_some()
                 || state.show_close_recording_notice
                 || state.show_import_modal
@@ -26125,5 +26126,89 @@ mod medal_ui_tests {
             state.open_clip_modal_with_ctx(&ctx, &c1, t);
             assert_eq!(state.last_watched_clip_id, Some(1));
         }
+    }
+
+    #[test]
+    fn refresh_editor_footer_and_medal_chrome_stay_unclipped_and_clickable() {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+        state.snapshot.config.ui_theme = UiTheme::RewindRefresh;
+        state.snapshot.config.onboarding_completed = true;
+        state.snapshot_loaded = true;
+        let c1 = test_clip(1, false);
+        state.snapshot.clips = vec![c1.clone()];
+        let size = Vec2::new(1280.0, 800.0);
+        let mut t = 1.0;
+        state.open_clip_modal_with_ctx(&ctx, &c1, t);
+        state.modal_editor_open = true;
+        let out = app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+        fn visible_texts(out: &egui::FullOutput) -> Vec<String> {
+            fn walk(shape: &Shape, clip: Rect, into: &mut Vec<String>) {
+                match shape {
+                    Shape::Vec(all) => all.iter().for_each(|s| walk(s, clip, into)),
+                    Shape::Text(t) => {
+                        let r = t.galley.rect.translate(t.pos.to_vec2());
+                        if clip.intersects(r) {
+                            into.push(t.galley.text().to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut all = Vec::new();
+            for s in &out.shapes {
+                walk(&s.shape, s.clip_rect, &mut all);
+            }
+            all
+        }
+        let texts = visible_texts(&out);
+        assert!(
+            texts.iter().any(|s| s.contains("Save as Copy")),
+            "Rewind Refresh editor footer 'Save as Copy' was clipped out"
+        );
+        assert!(
+            texts.iter().any(|s| s.contains("Save & Replace")),
+            "Rewind Refresh editor footer 'Save & Replace' was clipped out"
+        );
+
+        state.edit_discard_prompt_open = true;
+        state.trim_replace_confirm = Some(1);
+        state.close_clip_modal();
+        assert!(!state.edit_discard_prompt_open);
+        assert!(state.trim_replace_confirm.is_none());
+
+        state.snapshot.config.ui_theme = UiTheme::Medal;
+        state.active_tab = NavTab::AllClips;
+        state.edit_discard_prompt_open = true;
+        let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+        let home_pos = Pos2::new(26.0, 48.0 + 28.0);
+        let _ = app_test_run(
+            &ctx,
+            &mut state,
+            &mut t,
+            size,
+            2,
+            vec![
+                egui::Event::PointerMoved(home_pos),
+                egui::Event::PointerButton {
+                    pos: home_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: home_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            state.active_tab,
+            NavTab::Home,
+            "Medal left sidebar must stay clickable when no clip modal is open"
+        );
     }
 }

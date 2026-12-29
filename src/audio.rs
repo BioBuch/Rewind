@@ -1388,9 +1388,17 @@ fn convert_raw_to_48k_stereo_i16(
             let fc = read_sample_norm(&frame[bps * 2..bps * 3], fmt.bits_per_sample, fmt.is_float);
             let sl = read_sample_norm(&frame[bps * 4..bps * 5], fmt.bits_per_sample, fmt.is_float);
             let sr = read_sample_norm(&frame[bps * 5..bps * 6], fmt.bits_per_sample, fmt.is_float);
+            let (wl, wr) = if ch >= 8 {
+                (
+                    read_sample_norm(&frame[bps * 6..bps * 7], fmt.bits_per_sample, fmt.is_float),
+                    read_sample_norm(&frame[bps * 7..bps * 8], fmt.bits_per_sample, fmt.is_float),
+                )
+            } else {
+                (0.0, 0.0)
+            };
             (
-                (l + fc * 0.707 + sl * 0.5).clamp(-1.0, 1.0),
-                (r + fc * 0.707 + sr * 0.5).clamp(-1.0, 1.0),
+                (l + fc * 0.707 + (sl + wl) * 0.5).clamp(-1.0, 1.0),
+                (r + fc * 0.707 + (sr + wr) * 0.5).clamp(-1.0, 1.0),
             )
         } else {
             (l, r)
@@ -2466,6 +2474,26 @@ impl Drop for PcmWaveOutPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_channel_of_a_surround_device_is_in_the_clip() {
+        for (channels, side) in [(6_usize, [4, 5]), (8, [4, 5]), (8, [6, 7])] {
+            for (ear, channel) in side.into_iter().enumerate() {
+                let mut frame = vec![0.0_f32; channels];
+                frame[channel] = 0.5;
+                let raw: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let fmt = CaptureFormat {
+                    channels: channels as u16,
+                    sample_rate: 48_000,
+                    bits_per_sample: 32,
+                    is_float: true,
+                };
+                let out = convert_raw_to_48k_stereo_i16(&raw, fmt, 1.0, &mut StreamResampler::default());
+                let heard = [0, 2].map(|at| i16::from_le_bytes([out[at], out[at + 1]]));
+                assert!(heard[ear] > 8_000 && heard[1 - ear] == 0, "{channels} ch, channel {channel}: {heard:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_stream_on_the_windows_default_reopens_only_when_the_default_moves() {

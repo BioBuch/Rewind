@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioClient, IAudioClock, IAudioRenderClient, IAudioStreamVolume,
+    eConsole, eRender, IAudioClient, IAudioClock, IAudioRenderClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -535,11 +535,25 @@ impl Mixer {
     }
 }
 
+type Outcome<T> = Result<T, (&'static str, windows::core::Error)>;
+
+fn call<T>(name: &'static str, result: windows::core::Result<T>) -> Outcome<T> {
+    result.map_err(|e| (name, e))
+}
+
+fn scale_pcm16(pcm: &mut [u8], from: f32, to: f32) {
+    let samples = pcm.as_chunks_mut::<2>().0;
+    let frames = (samples.len() / 2) as f32;
+    for (n, sample) in samples.iter_mut().enumerate() {
+        let gain = from + (to - from) * ((n / 2 + 1) as f32 / frames);
+        *sample = ((i16::from_le_bytes(*sample) as f32 * gain) as i16).to_le_bytes();
+    }
+}
+
 struct Device {
     client: IAudioClient,
     render: IAudioRenderClient,
     clock: IAudioClock,
-    volume: IAudioStreamVolume,
     ticks_per_sec: f64,
     room: usize,
     id: Vec<u16>,
@@ -583,7 +597,6 @@ impl Device {
             }
             Ok(Self {
                 render: client.GetService()?,
-                volume: client.GetService()?,
                 ticks_per_sec: clock.GetFrequency()?.max(1) as f64,
                 room: (client.GetBufferSize()? as usize).min(LEAD_FRAMES),
                 clock,
@@ -598,29 +611,30 @@ impl Device {
         unsafe { default_device() }.is_ok_and(|(_, id)| id == self.id)
     }
 
-    fn free(&self) -> windows::core::Result<usize> {
-        Ok(self.room.saturating_sub(unsafe { self.client.GetCurrentPadding() }? as usize))
+    fn free(&self) -> Outcome<usize> {
+        let waiting = call("GetCurrentPadding", unsafe { self.client.GetCurrentPadding() })?;
+        Ok(self.room.saturating_sub(waiting as usize))
     }
 
-    fn write(&self, pcm: &[u8]) -> windows::core::Result<()> {
+    fn write(&self, pcm: &[u8]) -> Outcome<()> {
         unsafe {
             let frames = (pcm.len() / 4) as u32;
-            let to = self.render.GetBuffer(frames)?;
+            let to = call("GetBuffer", self.render.GetBuffer(frames))?;
             std::ptr::copy_nonoverlapping(pcm.as_ptr(), to, pcm.len());
-            self.render.ReleaseBuffer(frames, 0)
+            call("ReleaseBuffer", self.render.ReleaseBuffer(frames, 0))
         }
     }
 
-    fn silence(&self) -> windows::core::Result<()> {
+    fn silence(&self) -> Outcome<()> {
         unsafe {
-            self.client.Stop()?;
-            self.client.Reset()
+            call("Stop", self.client.Stop())?;
+            call("Reset", self.client.Reset())
         }
     }
 
-    fn played(&self) -> windows::core::Result<Option<(f64, i64)>> {
+    fn played(&self) -> Outcome<Option<(f64, i64)>> {
         let (mut ticks, mut qpc) = (0, 0);
-        unsafe { self.clock.GetPosition(&mut ticks, Some(&mut qpc)) }?;
+        call("GetPosition", unsafe { self.clock.GetPosition(&mut ticks, Some(&mut qpc)) })?;
         Ok((ticks > 0).then_some((ticks as f64 / self.ticks_per_sec, qpc as i64)))
     }
 }
@@ -632,7 +646,7 @@ struct Feed {
     speed: f32,
     stretch: Option<Stretcher>,
     ready: Vec<u8>,
-    gain: f32,
+    gain: Option<f32>,
     started: bool,
     moving: bool,
 }
@@ -647,20 +661,20 @@ impl Feed {
             speed,
             stretch: (speed != 1.0).then(|| Stretcher::new(cursor.max(0) as usize, speed)),
             ready: Vec::new(),
-            gain: -1.0,
+            gain: None,
             started: false,
             moving: false,
         }
     }
 
-    fn fill(&mut self, device: &Device, mixer: &mut Mixer, mix: &Mix) -> windows::core::Result<()> {
+    fn fill(&mut self, device: &Device, mixer: &mut Mixer, plan: &Plan) -> Outcome<()> {
         let want = device.free()? * 4;
         while self.ready.len() < want {
             let part = match &mut self.stretch {
-                Some(s) => s.next(|r| mixer.bytes(r.start as i64..r.end as i64, mix)),
+                Some(s) => s.next(|r| mixer.bytes(r.start as i64..r.end as i64, &plan.mix)),
                 None => {
                     let end = self.cursor + ((want - self.ready.len()) / 4) as i64;
-                    let part = mixer.bytes(self.cursor..end, mix);
+                    let part = mixer.bytes(self.cursor..end, &plan.mix);
                     self.cursor = end;
                     part
                 }
@@ -668,22 +682,20 @@ impl Feed {
             self.ready.extend(part);
         }
         if want > 0 {
+            let before = self.gain.replace(plan.gain).unwrap_or(plan.gain);
+            scale_pcm16(&mut self.ready[..want], before, plan.gain);
             device.write(&self.ready[..want])?;
             self.ready.drain(..want);
         }
         Ok(())
     }
 
-    fn play(&mut self, clock: &Clock, device: &Device, mixer: &mut Mixer, plan: &Plan) -> windows::core::Result<()> {
-        if self.gain != plan.gain {
-            unsafe { device.volume.SetAllVolumes(&[plan.gain; 2]) }?;
-            self.gain = plan.gain;
-        }
+    fn play(&mut self, clock: &Clock, device: &Device, mixer: &mut Mixer, plan: &Plan) -> Outcome<()> {
         if plan.active || plan.warm {
-            self.fill(device, mixer, &plan.mix)?;
+            self.fill(device, mixer, plan)?;
         }
         if plan.active && !self.started {
-            unsafe { device.client.Start() }?;
+            call("Start", unsafe { device.client.Start() })?;
             self.started = true;
         }
         if self.started {
@@ -730,6 +742,7 @@ pub(super) fn run(clock: &Clock, voices: Vec<(usize, Voice)>) {
     let mut mixer = Mixer { voices, part: Vec::new(), sums: Vec::new() };
     let mut device: Option<Device> = None;
     let mut last_look: Option<Instant> = None;
+    let mut last_lost = None;
     let mut feed = Feed::new(u64::MAX, 0.0, 1.0);
     loop {
         let plan = {
@@ -777,8 +790,10 @@ pub(super) fn run(clock: &Clock, voices: Vec<(usize, Voice)>) {
         }
         if let Some(d) = &device {
             let silenced = if fresh { d.silence() } else { Ok(()) };
-            if let Err(e) = silenced.and_then(|()| feed.play(clock, d, &mut mixer, &plan)) {
-                crate::log::warn("player", &format!("sound device lost: {e}"));
+            if let Err((name, e)) = silenced.and_then(|()| feed.play(clock, d, &mut mixer, &plan)) {
+                if last_lost.replace((name, e.code())) != Some((name, e.code())) {
+                    crate::log::warn("player", &format!("sound device lost in {name}: {e}"));
+                }
                 if d.opened.elapsed() >= DEVICE_CHECK {
                     last_look = None;
                 }
@@ -825,6 +840,28 @@ mod tests {
     }
 
     const SEC: i64 = 10_000_000;
+
+    #[test]
+    fn an_error_of_the_sound_device_names_the_call() {
+        let refused = windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
+        assert_eq!(call::<()>("GetBuffer", Err(refused)).unwrap_err().0, "GetBuffer");
+    }
+
+    #[test]
+    fn the_volume_moves_without_a_jump_and_comes_back_after_mute() {
+        let scaled = |sound: [i16; 8], from, to| {
+            let mut pcm: Vec<u8> = sound.iter().flat_map(|s| s.to_le_bytes()).collect();
+            scale_pcm16(&mut pcm, from, to);
+            pcm.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes(*s)).collect::<Vec<_>>()
+        };
+        let loudest = [i16::MAX, i16::MIN, 1, -1, 0, 1_000, -1_000, 7];
+        assert_eq!(scaled(loudest, 1.0, 1.0), loudest);
+        assert_eq!(scaled([1_000; 8], 0.5, 0.5), [500; 8]);
+        assert_eq!(scaled([1_000; 8], 1.0, 0.0), [750, 750, 500, 500, 250, 250, 0, 0]);
+        assert_eq!(scaled([1_000; 8], 0.0, 0.0), [0; 8]);
+        assert_eq!(scaled([1_000; 8], 0.0, 1.0), [250, 250, 500, 500, 750, 750, 1_000, 1_000]);
+        assert_eq!(scaled([1_000; 8], 1.0, 1.0), [1_000; 8]);
+    }
 
     #[test]
     fn the_clock_stands_still_until_the_sound_moves() {

@@ -81,6 +81,9 @@ pub fn build(
         hevc_note,
         hw.encode_budget_pixels_per_sec / 1_000_000
     );
+    for gpu in hw.gpus.iter().filter(|_| hw.gpus.len() > 1) {
+        let _ = writeln!(out, "GPU: {}", redact(gpu, &secrets));
+    }
     for (n, m) in monitors.iter().enumerate() {
         let _ = writeln!(
             out,
@@ -463,6 +466,7 @@ mod tests {
                 encoder_backend: "AMD AMF".to_owned(),
                 vram_mb: 8176,
                 supports_hevc: true,
+                gpus: vec!["Intel(R) UHD Graphics, 1920x1080".to_owned(), "NVIDIA GeForce MX330, no monitor".to_owned()],
                 ..Default::default()
             },
             replay_on: true,
@@ -544,6 +548,8 @@ mod tests {
             "build 10.0.26200",
             "AMD Radeon RX 6600, 8176 MB, AMD AMF, records H.264 HEVC",
             "Monitor 1: 2560x1440 165 Hz, 125 %, HDR on",
+            "GPU: Intel(R) UHD Graphics, 1920x1080",
+            "GPU: NVIDIA GeForce MX330, no monitor",
             "Access is denied. (os error 5)",
             "fps=120 path=direct decoder=\"HEVCVideoExtension\"",
             "mft=amdh265encoder",

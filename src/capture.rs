@@ -124,6 +124,8 @@ pub struct HardwareInfo {
     pub supports_h264: bool,
     #[serde(default)]
     pub encode_budget_pixels_per_sec: u64,
+    #[serde(default)]
+    pub gpus: Vec<String>,
 }
 
 impl Default for HardwareInfo {
@@ -139,11 +141,21 @@ impl Default for HardwareInfo {
             supports_av1: false,
             supports_h264: true,
             encode_budget_pixels_per_sec: 0,
+            gpus: Vec::new(),
         }
     }
 }
 
 impl HardwareInfo {
+    fn name_gpu(&mut self, gpu: &Gpu) {
+        let vendor = classify_vendor(gpu.vendor_id);
+        self.gpu_name = gpu.name.clone();
+        self.vendor_id = gpu.vendor_id;
+        self.vram_mb = gpu.vram_mb;
+        self.vendor = vendor.label().to_owned();
+        self.encoder_backend = vendor.backend_label().to_owned();
+    }
+
     pub fn native_encoder(&self) -> EncoderPreference {
         match self.vendor_id {
             0x10DE => EncoderPreference::Nvenc,
@@ -291,26 +303,217 @@ pub fn detect_hardware() -> HardwareInfo {
         let _com = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         ensure_mf_started();
 
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            if let Ok(adapter) = factory.EnumAdapters1(0) {
-                if let Ok(desc) = adapter.GetDesc1() {
-                    info.gpu_name = from_wide_slice(&desc.Description).trim().to_owned();
-                    info.vendor_id = desc.VendorId;
-                    info.vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u32;
-                    let vendor = classify_vendor(desc.VendorId);
-                    info.vendor = vendor.label().to_owned();
-                    info.encoder_backend = vendor.backend_label().to_owned();
-                }
-            }
-        }
-
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let gpus = real_gpus();
+        info.gpus = gpus.iter().map(Gpu::describe).collect();
         info.supports_hevc = has_hardware_encoder(MFVideoFormat_HEVC);
         info.has_hevc_decoder = has_video_decoder(MFVideoFormat_HEVC);
         info.supports_av1 = has_hardware_encoder(MF_VIDEO_FORMAT_AV1);
         info.supports_h264 = has_hardware_encoder(MFVideoFormat_H264);
+        let order = gpu_order(&gpus.iter().map(|g| (g.luid, g.shows(Some(primary)))).collect::<Vec<_>>(), None);
+        let mut chosen = gpus.first();
+        if gpus.len() > 1 {
+            let codecs = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+            let works = order.iter().map(|&n| &gpus[n]).find_map(|gpu| {
+                let opens = codecs.map(|codec| gpu.opens_encoder(codec));
+                (opens[0] || opens[1]).then_some((gpu, opens))
+            });
+            if let Some((gpu, opens)) = works {
+                [info.supports_h264, info.supports_hevc, info.supports_av1] = opens;
+                chosen = Some(gpu);
+            }
+        }
+        if let Some(gpu) = chosen {
+            info.name_gpu(gpu);
+        }
     }
 
     info
+}
+
+struct Gpu {
+    adapter: Option<IDXGIAdapter1>,
+    luid: i64,
+    name: String,
+    vendor_id: u32,
+    vram_mb: u32,
+    monitors: Vec<(isize, String)>,
+}
+
+impl Gpu {
+    fn shows(&self, monitor: Option<HMONITOR>) -> bool {
+        monitor.is_some_and(|hmon| self.monitors.iter().any(|m| m.0 == hmon.0 as isize))
+    }
+
+    fn describe(&self) -> String {
+        let monitors: Vec<&str> = self.monitors.iter().map(|m| m.1.as_str()).collect();
+        let shows = if monitors.is_empty() { "no monitor".to_owned() } else { monitors.join(", ") };
+        format!("{}, vendor 0x{:04X}, {} MB, {shows}", self.name, self.vendor_id, self.vram_mb)
+    }
+
+    unsafe fn opens_encoder(&self, codec: VideoCodec) -> bool {
+        let Some(adapter) = self.adapter.as_ref().and_then(|a| a.cast::<IDXGIAdapter>().ok()) else {
+            return false;
+        };
+        let Some((device, _)) = create_video_device(Some(&adapter)) else {
+            return false;
+        };
+        let mut token = 0_u32;
+        let mut manager: Option<IMFDXGIDeviceManager> = None;
+        if MFCreateDXGIDeviceManager(&mut token, &mut manager).is_err() {
+            return false;
+        }
+        let Some(manager) = manager.filter(|m| m.ResetDevice(&device, token).is_ok()) else {
+            return false;
+        };
+        let cfg = AppConfig::default();
+        let opened = create_hardware_encoder_mft(codec, 1280, 720, 30, &cfg, &manager, self.vendor_id, false, true);
+        if let Some(shutdown) = opened.as_ref().and_then(|o| o.0.cast::<IMFShutdown>().ok()) {
+            let _ = shutdown.Shutdown();
+        }
+        opened.is_some()
+    }
+}
+
+unsafe fn real_gpus() -> Vec<Gpu> {
+    const MICROSOFT: u32 = 0x1414;
+    const SOFTWARE: u32 = 2;
+    let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+        return Vec::new();
+    };
+    let mut gpus: Vec<Gpu> = Vec::new();
+    for adapter in (0..8_u32).map_while(|n| factory.EnumAdapters1(n).ok()) {
+        let Ok(desc) = adapter.GetDesc1() else {
+            continue;
+        };
+        let luid = ((desc.AdapterLuid.HighPart as i64) << 32) | desc.AdapterLuid.LowPart as i64;
+        if desc.Flags & SOFTWARE != 0 || desc.VendorId == MICROSOFT || gpus.iter().any(|g| g.luid == luid) {
+            continue;
+        }
+        let monitors = (0..8_u32)
+            .map_while(|n| adapter.EnumOutputs(n).ok())
+            .filter_map(|output| output.GetDesc().ok())
+            .map(|d| {
+                let area = d.DesktopCoordinates;
+                let size = format!("{}x{}", area.right - area.left, area.bottom - area.top);
+                (d.Monitor.0 as isize, size)
+            })
+            .collect();
+        gpus.push(Gpu {
+            luid,
+            name: from_wide_slice(&desc.Description).trim().to_owned(),
+            vendor_id: desc.VendorId,
+            vram_mb: (desc.DedicatedVideoMemory / (1024 * 1024)) as u32,
+            monitors,
+            adapter: Some(adapter),
+        });
+    }
+    gpus
+}
+
+fn gpu_order(gpus: &[(i64, bool)], worked: Option<i64>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..gpus.len()).collect();
+    order.sort_by_key(|&n| (Some(gpus[n].0) != worked, !gpus[n].1));
+    order
+}
+
+fn best_opened<T>(opened: impl Iterator<Item = T>, encoder_and_picture: impl Fn(&T) -> (bool, bool)) -> Option<(T, bool)> {
+    let mut spare: Option<T> = None;
+    for one in opened {
+        let (encoder, picture) = encoder_and_picture(&one);
+        if encoder && picture {
+            return Some((one, true));
+        }
+        if spare.as_ref().is_none_or(|s| encoder && !encoder_and_picture(s).0) {
+            spare = Some(one);
+        }
+    }
+    spare.map(|s| (s, false))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sight {
+    Clear,
+    NothingYet,
+    Lost,
+}
+
+#[derive(Default)]
+struct BlindWatch {
+    since: Option<i64>,
+}
+
+impl BlindWatch {
+    const PATIENCE: i64 = 50_000_000;
+
+    fn look(&mut self, now: i64, capture_open: bool, new_picture: bool, seen_any: bool) -> Sight {
+        if !seen_any {
+            return Sight::NothingYet;
+        }
+        if new_picture {
+            self.since = None;
+        }
+        if new_picture || (capture_open && self.since.is_none()) {
+            return Sight::Clear;
+        }
+        if now - *self.since.get_or_insert(now) >= Self::PATIENCE {
+            Sight::Lost
+        } else {
+            Sight::Clear
+        }
+    }
+}
+
+struct WorkingGpu {
+    shown_on: i64,
+    luid: i64,
+    since: std::time::Instant,
+}
+
+impl WorkingGpu {
+    fn luid_for(&self, shown_on: i64, now: std::time::Instant) -> Option<i64> {
+        let fresh = now.duration_since(self.since) < std::time::Duration::from_secs(600);
+        (fresh && self.shown_on == shown_on).then_some(self.luid)
+    }
+}
+
+static WORKING_GPU: Mutex<Option<WorkingGpu>> = Mutex::new(None);
+
+unsafe fn create_video_device(adapter: Option<&IDXGIAdapter>) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut context) = (None, None);
+    D3D11CreateDevice(
+        adapter,
+        if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        Some(&mut context),
+    )
+    .ok()?;
+    let (device, context): (ID3D11Device, ID3D11DeviceContext) = (device?, context?);
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
+    Some((device, context))
+}
+
+fn encoder_vendor_id(text: &str) -> u32 {
+    let id = text.trim().get(..4).filter(|p| p.eq_ignore_ascii_case("VEN_")).map(|_| &text.trim()[4..]);
+    id.and_then(|hex| u32::from_str_radix(hex, 16).ok()).unwrap_or(0)
+}
+
+unsafe fn activate_text(act: &IMFActivate, key: &GUID) -> String {
+    let mut text = windows::core::PWSTR::null();
+    let mut len = 0_u32;
+    if act.GetAllocatedString(key, &mut text, &mut len).is_err() || text.is_null() {
+        return String::new();
+    }
+    let copy = String::from_utf16_lossy(std::slice::from_raw_parts(text.0, len as usize));
+    CoTaskMemFree(Some(text.0.cast()));
+    copy
 }
 
 pub fn has_hevc_decoder() -> bool {
@@ -1033,6 +1236,8 @@ pub struct GpuCapturePipeline {
     pub overload: Option<Overload>,
     native_mode: bool,
     pub reinit_pending: bool,
+    other_gpu: bool,
+    blind: BlindWatch,
     pub reinit_dims: Option<(u32, u32)>,
     pub hdr_active: bool,
     sharpen_strength: f32,
@@ -1237,66 +1442,60 @@ impl GpuCapturePipeline {
         allow_upscale: bool,
         hint_in_dims: Option<(u32, u32)>,
     ) -> Option<Self> {
-        unsafe {
+        let open = |adapter: Option<&IDXGIAdapter1>, other_gpu| {
+            Self::open_on(cfg, hw, target_hwnd, allow_upscale, hint_in_dims, adapter, other_gpu)
+        };
+        let (gpus, monitor) = unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             ensure_mf_started();
+            (real_gpus(), target_monitor(cfg, target_hwnd).1)
+        };
+        if gpus.len() < 2 {
+            return open(None, false);
+        }
+        let seen: Vec<(i64, bool)> = gpus.iter().map(|g| (g.luid, g.shows(monitor))).collect();
+        let shown_on = seen.iter().find(|g| g.1).map_or(seen[0].0, |g| g.0);
+        let now = std::time::Instant::now();
+        let worked = WORKING_GPU.lock().ok().and_then(|w| w.as_ref()?.luid_for(shown_on, now));
+        let opened = gpu_order(&seen, worked).into_iter().filter_map(|n| {
+            let gpu = &gpus[n];
+            Some((gpu, open(gpu.adapter.as_ref(), gpu.luid != shown_on)?))
+        });
+        let ((gpu, pipeline), works) =
+            best_opened(opened, |(_, p)| (p.has_encoder, p.wgc.is_some() || p.duplication.is_some()))?;
+        if pipeline.has_encoder && pipeline.other_gpu {
+            crate::log::warn("capture", &format!("the monitor's GPU cannot record, using {}", gpu.name));
+        }
+        if works && worked != Some(gpu.luid) {
+            if let Ok(mut w) = WORKING_GPU.lock() {
+                *w = Some(WorkingGpu { shown_on, luid: gpu.luid, since: now });
+            }
+        }
+        Some(pipeline)
+    }
 
-            let desktop_mon = if target_hwnd.is_none() {
-                let monitors = crate::win_ffi::enumerate_monitors();
-                monitors
-                    .iter()
-                    .find(|m| m.index == cfg.desktop_monitor_index)
-                    .or_else(|| monitors.iter().find(|m| m.is_primary))
-                    .or_else(|| monitors.first())
-                    .cloned()
-            } else {
-                None
-            };
-            let target_hmon = target_hwnd
-                .and_then(crate::game_detector::monitor_for_hwnd)
-                .or_else(|| desktop_mon.as_ref().map(|m| HMONITOR(m.hmon_raw as *mut _)));
-
-            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            let mut device: Option<ID3D11Device> = None;
-            let mut context: Option<ID3D11DeviceContext> = None;
-            let matched_adapter = find_adapter_for_monitor(target_hmon)
+    fn open_on(
+        cfg: &AppConfig,
+        hw: &HardwareInfo,
+        target_hwnd: Option<isize>,
+        allow_upscale: bool,
+        hint_in_dims: Option<(u32, u32)>,
+        adapter: Option<&IDXGIAdapter1>,
+        other_gpu: bool,
+    ) -> Option<Self> {
+        unsafe {
+            let (desktop_mon, target_hmon) = target_monitor(cfg, target_hwnd);
+            let matched_adapter = adapter
+                .cloned()
+                .or_else(|| find_adapter_for_monitor(target_hmon))
                 .and_then(|a| a.cast::<IDXGIAdapter>().ok());
-            if let Some(adapter) = &matched_adapter {
-                let _ = D3D11CreateDevice(
-                    adapter,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                );
-            }
-            if device.is_none() || context.is_none() {
-                device = None;
-                context = None;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-                .ok()?;
-            }
-
-            let device = device?;
-            let context = context?;
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                let _ = mt.SetMultithreadProtected(true);
-            }
+            let made = matched_adapter.as_ref().and_then(|a| create_video_device(Some(a)));
+            let (device, context) = match made {
+                Some(made) => made,
+                None if adapter.is_some() => return None,
+                None => create_video_device(None)?,
+            };
             if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
                 let _ = dxgi_dev.SetGPUThreadPriority(0);
             }
@@ -1328,7 +1527,7 @@ impl GpuCapturePipeline {
                 target_hwnd.filter(|h| crate::game_detector::capture_mode_token(Some(*h)) == 2);
             let window_capture = window_target.and_then(|h| WgcCapture::open_for_window(&device, h));
             let allow_dup_primary_fallback = target_hwnd.is_none() && cfg.desktop_monitor_index == 0;
-            let duplication = if window_capture.is_some() {
+            let duplication = if window_capture.is_some() || other_gpu {
                 None
             } else {
                 create_desktop_duplication_for_monitor(
@@ -1419,7 +1618,7 @@ impl GpuCapturePipeline {
             }
             'sizes: for (try_w, try_h) in sizes {
                 for candidate_codec in codec_fallback_chain(primary_codec, hw) {
-                    if let Some((mft, nv12, is_async, eg, _name, full_range)) =
+                    if let Some((mft, nv12, is_async, eg, name, full_range)) =
                         create_hardware_encoder_mft_with_fallback(
                             candidate_codec,
                             try_w,
@@ -1431,6 +1630,20 @@ impl GpuCapturePipeline {
                             eco_active,
                         )
                     {
+                        let vendor = classify_vendor(dxgi_vendor_id);
+                        let load = load_fps(vendor, try_w, try_h, fps);
+                        let tuning = tuning_for(vendor, candidate_codec, cfg, full_range, load);
+                        log_encoder_startup(
+                            vendor,
+                            dxgi_vendor_id,
+                            &name,
+                            true,
+                            nv12_pool_size_for(try_w, try_h),
+                            tuning.low_latency,
+                            tuning.b_frames,
+                            tuning.spatial_aq,
+                            full_range,
+                        );
                         if candidate_codec != primary_codec {
                             crate::log::warn(
                                 "capture",
@@ -1627,6 +1840,8 @@ impl GpuCapturePipeline {
                 native_mode,
                 reinit_pending: false,
                 reinit_dims: None,
+                other_gpu,
+                blind: BlindWatch::default(),
                 hdr_active,
                 sharpen_strength: if eco_active {
                     0.0
@@ -1909,6 +2124,12 @@ impl GpuCapturePipeline {
             let mut observed_dims: Option<(u32, u32)> = None;
             let mut direct_nv12: Option<(usize, ID3D11Texture2D)> = None;
 
+            if self.other_gpu && self.wgc.is_none() && qpc_now_100ns() >= self.dup_next_attempt_100ns {
+                self.wgc = WgcCapture::open_for_monitor(&self.device, self.target_hmon);
+                if self.wgc.is_none() {
+                    self.note_dup_failure(qpc_now_100ns());
+                }
+            }
             if self.wgc.is_some() {
                 let mut acquired_slot = self.acquire_free_nv12_slot(self.last_nv12_tex.as_ref().map(|(s, _)| *s));
                 let mut wgc = self.wgc.take();
@@ -1948,21 +2169,28 @@ impl GpuCapturePipeline {
                     self.still_watch.frame();
                 } else {
                     let window = self.target_hwnd;
+                    let other_gpu = self.other_gpu;
                     let next = self.still_watch.nothing(
                         fps,
                         self.has_real_frame,
                         || window.is_none_or(crate::game_detector::is_window_foreground),
-                        || window.is_none_or(crate::game_detector::fills_its_monitor),
+                        || !other_gpu && window.is_none_or(crate::game_detector::fills_its_monitor),
                     );
                     if next == StillPicture::ReopenWindow {
                         self.wgc = None;
-                        self.wgc = window.and_then(|h| WgcCapture::open_for_window(&self.device, h));
+                        self.wgc = if other_gpu && window.is_none_or(crate::game_detector::fills_its_monitor) {
+                            WgcCapture::open_for_monitor(&self.device, self.target_hmon)
+                        } else {
+                            window.and_then(|h| WgcCapture::open_for_window(&self.device, h))
+                        };
                     }
                     if next == StillPicture::UseMonitor || self.wgc.is_none() {
-                        crate::log::warn(
-                            "capture",
-                            "WGC produced no frames; falling back to DXGI desktop duplication",
-                        );
+                        if !other_gpu {
+                            crate::log::warn(
+                                "capture",
+                                "WGC produced no frames; falling back to DXGI desktop duplication",
+                            );
+                        }
                         self.wgc = None;
                         self.still_watch = StillWatch::default();
                         self.dup_fail_ticks = 0;
@@ -1978,7 +2206,7 @@ impl GpuCapturePipeline {
                     self.slot_uses.give_back(slot);
                 }
             } else {
-                if self.duplication.is_none() && qpc_now_100ns() >= self.dup_next_attempt_100ns {
+                if !self.other_gpu && self.duplication.is_none() && qpc_now_100ns() >= self.dup_next_attempt_100ns {
                     let allow_fallback = self.target_hwnd.is_none();
                     match create_desktop_duplication_for_monitor(
                         &self.device,
@@ -2080,7 +2308,23 @@ impl GpuCapturePipeline {
                 self.has_real_frame = true;
             }
 
-            let prepared_tex: Option<(ID3D11Texture2D, Option<usize>)> = if let Some((slot, tex)) = direct_nv12 {
+            let sight = if self.other_gpu {
+                self.blind.look(qpc_now_100ns(), self.wgc.is_some(), got_new_frame, self.has_real_frame)
+            } else {
+                Sight::Clear
+            };
+            if sight == Sight::Lost && !self.reinit_pending {
+                crate::log::warn("capture", "the screen capture on the second GPU is gone for 5 s, opening it again");
+                self.reinit_pending = true;
+                self.reinit_dims = None;
+                if let Ok(mut w) = WORKING_GPU.lock() {
+                    *w = None;
+                }
+            }
+
+            let prepared_tex: Option<(ID3D11Texture2D, Option<usize>)> = if sight != Sight::Clear {
+                None
+            } else if let Some((slot, tex)) = direct_nv12 {
                 self.last_nv12_tex = Some((slot, tex.clone()));
                 self.has_valid_nv12 = true;
                 Some((tex, Some(slot)))
@@ -2150,7 +2394,7 @@ impl GpuCapturePipeline {
                 self.last_bgra_tex.clone().map(|t| (t, None))
             };
 
-            let no_room = prepared_tex.is_none() && self.last_nv12_tex.is_some();
+            let no_room = sight == Sight::Clear && prepared_tex.is_none() && self.last_nv12_tex.is_some();
             let mut queue_full = false;
             let mut skipped = 0;
             if let Some((gpu_tex, used_slot)) = prepared_tex {
@@ -2749,6 +2993,27 @@ fn codec_fallback_chain(primary: VideoCodec, hw: &HardwareInfo) -> Vec<VideoCode
     chain
 }
 
+fn target_monitor(
+    cfg: &AppConfig,
+    target_hwnd: Option<isize>,
+) -> (Option<crate::win_ffi::MonitorInfo>, Option<HMONITOR>) {
+    let desktop = if target_hwnd.is_none() {
+        let monitors = crate::win_ffi::enumerate_monitors();
+        monitors
+            .iter()
+            .find(|m| m.index == cfg.desktop_monitor_index)
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+            .cloned()
+    } else {
+        None
+    };
+    let hmon = target_hwnd
+        .and_then(crate::game_detector::monitor_for_hwnd)
+        .or_else(|| desktop.as_ref().map(|m| HMONITOR(m.hmon_raw as *mut _)));
+    (desktop, hmon)
+}
+
 unsafe fn find_adapter_for_monitor(target_hmon: Option<HMONITOR>) -> Option<IDXGIAdapter1> {
     let hmon = target_hmon?;
     let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
@@ -2847,7 +3112,11 @@ unsafe fn create_desktop_duplication_for_monitor(
             };
             if let Ok(desc) = output.GetDesc() {
                 if desc.Monitor == hmon {
-                    if let Ok(dup) = try_dup(&output) {
+                    let dup = try_dup(&output);
+                    if let Err(e) = &dup {
+                        crate::log::warn("capture", &format!("DuplicateOutput failed for the target monitor: {e}"));
+                    }
+                    if let Ok(dup) = dup {
                         crate::log::info(
                             "capture",
                             &format!(
@@ -2864,13 +3133,13 @@ unsafe fn create_desktop_duplication_for_monitor(
         if !allow_primary_fallback {
             crate::log::warn(
                 "capture",
-                "target monitor HMONITOR not matched on DXGI adapter; refusing wrong-monitor fallback",
+                "target monitor cannot be duplicated on this GPU; refusing wrong-monitor fallback",
             );
             return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
         }
         crate::log::warn(
             "capture",
-            "target monitor HMONITOR not matched on DXGI adapter; falling back to primary output 0",
+            "target monitor cannot be duplicated on this GPU; falling back to primary output 0",
         );
     }
     let output = adapter.EnumOutputs(0)?;
@@ -3237,26 +3506,13 @@ unsafe fn create_hardware_encoder_mft(
     let mut fallback_candidates: Vec<(IMFActivate, String)> = Vec::new();
     for i in 0..count as usize {
         if let Some(act) = (&*activates.add(i)).as_ref() {
-            let attr_vendor = act
-                .GetUINT32(&windows::Win32::Media::MediaFoundation::MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
-                .unwrap_or(0);
+            let attr_vendor = encoder_vendor_id(&activate_text(
+                act,
+                &windows::Win32::Media::MediaFoundation::MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
+            ));
             let luid_matched = dxgi_vendor_id == 0 || attr_vendor == 0 || attr_vendor == dxgi_vendor_id;
-            let mut friendly = String::new();
-            let mut name_ptr = windows::core::PWSTR::null();
-            let mut name_len = 0_u32;
-            if act
-                .GetAllocatedString(
-                    &windows::Win32::Media::MediaFoundation::MFT_FRIENDLY_NAME_Attribute,
-                    &mut name_ptr,
-                    &mut name_len,
-                )
-                .is_ok()
-                && !name_ptr.is_null()
-            {
-                let slice = std::slice::from_raw_parts(name_ptr.0, name_len as usize);
-                friendly = String::from_utf16_lossy(slice).to_ascii_lowercase();
-                CoTaskMemFree(Some(name_ptr.0.cast()));
-            }
+            let friendly = activate_text(act, &windows::Win32::Media::MediaFoundation::MFT_FRIENDLY_NAME_Attribute)
+                .to_ascii_lowercase();
             let matches_pref = match cfg.encoder_preference {
                 EncoderPreference::Auto => match dxgi_vendor_id {
                     0x10DE => friendly.contains("nvidia") || friendly.contains("nvenc"),
@@ -3295,8 +3551,12 @@ unsafe fn create_hardware_encoder_mft(
     }
 
     for (act, mft_name) in preferred_candidates {
-        let Ok(mft) = act.ActivateObject::<IMFTransform>() else {
-            continue;
+        let mft = match act.ActivateObject::<IMFTransform>() {
+            Ok(mft) => mft,
+            Err(e) => {
+                crate::log::warn("capture", &format!("encoder {mft_name} did not start on {}: {e}", vendor.label()));
+                continue;
+            }
         };
         if let Some(res) = configure_hardware_encoder_mft(
             mft,
@@ -3308,7 +3568,6 @@ unsafe fn create_hardware_encoder_mft(
             fps,
             cfg,
             dxgi_mgr,
-            dxgi_vendor_id,
             vendor,
             eco_active,
             minimal_tuning,
@@ -3330,7 +3589,6 @@ unsafe fn configure_hardware_encoder_mft(
     fps: u32,
     cfg: &AppConfig,
     dxgi_mgr: &IMFDXGIDeviceManager,
-    dxgi_vendor_id: u32,
     vendor: GpuVendor,
     eco_active: bool,
     minimal_tuning: bool,
@@ -3357,7 +3615,10 @@ unsafe fn configure_hardware_encoder_mft(
     }
 
     let mgr_raw = dxgi_mgr.as_raw() as usize;
-    let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw);
+    if let Err(e) = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) {
+        crate::log::warn("capture", &format!("encoder {mft_name} refused the {} GPU: {e}", vendor.label()));
+        return None;
+    }
 
     let pre_full_range = encoder_reports_full_range(&mft);
     apply_codec_api_settings(
@@ -3540,20 +3801,6 @@ unsafe fn configure_hardware_encoder_mft(
     } else {
         None
     };
-
-    let tuning = tuning_for(vendor, codec, cfg, full_range, load_fps(vendor, w, h, fps));
-    let pool_count = nv12_pool_size_for(w, h);
-    log_encoder_startup(
-        vendor,
-        dxgi_vendor_id,
-        &mft_name,
-        true,
-        pool_count,
-        tuning.low_latency,
-        tuning.b_frames,
-        tuning.spatial_aq,
-        full_range,
-    );
 
     Some((mft, use_nv12, is_async, ev_gen, mft_name, full_range))
 }
@@ -4629,6 +4876,118 @@ pub(crate) mod tests {
 
     struct SendQueue(windows::Win32::Media::MediaFoundation::IMFMediaEventQueue);
     unsafe impl Send for SendQueue {}
+
+    #[test]
+    fn the_monitors_gpu_comes_first_and_then_the_one_that_worked() {
+        assert_eq!(gpu_order(&[(7, true)], None), [0]);
+        assert_eq!(gpu_order(&[(7, false), (8, true)], None), [1, 0]);
+        assert_eq!(gpu_order(&[(7, true), (8, false), (9, false)], None), [0, 1, 2]);
+        assert_eq!(gpu_order(&[(7, true), (8, false), (9, false)], Some(9)), [2, 0, 1]);
+        assert_eq!(gpu_order(&[(7, false), (8, false)], Some(5)), [0, 1]);
+    }
+
+    #[test]
+    fn a_gpu_works_only_with_an_encoder_and_a_picture() {
+        let best = |gpus: &[(bool, bool)]| {
+            best_opened(gpus.iter().enumerate(), |g| *g.1).map(|((n, _), works)| (n, works))
+        };
+        assert_eq!(best(&[(false, true), (true, false)]), Some((1, false)));
+        assert_eq!(best(&[(false, true), (true, false), (true, true)]), Some((2, true)));
+        assert_eq!(best(&[(true, false), (true, false)]), Some((0, false)));
+        assert_eq!(best(&[(true, false), (false, true)]), Some((0, false)));
+        assert_eq!(best(&[(false, true), (false, false)]), Some((0, false)));
+        assert_eq!(best(&[]), None);
+        let mut tried = 0;
+        best_opened([(true, true), (true, true)].iter().inspect(|_| tried += 1), |g| **g);
+        assert_eq!(tried, 1);
+    }
+
+    #[test]
+    fn a_second_gpu_without_a_picture_records_nothing() {
+        let second = 10_000_000;
+        let mut never = BlindWatch::default();
+        for now in 0..600 {
+            assert_eq!(never.look(now * second, now % 2 == 0, false, false), Sight::NothingYet);
+        }
+        let mut lost = BlindWatch::default();
+        assert_eq!(lost.look(0, true, true, true), Sight::Clear);
+        assert_eq!(lost.look(second, false, false, true), Sight::Clear);
+        assert_eq!(lost.look(6 * second - 1, false, false, true), Sight::Clear);
+        for now in 6..600 {
+            assert_eq!(lost.look(now * second, false, false, true), Sight::Lost);
+        }
+        let mut back = BlindWatch::default();
+        assert_eq!(back.look(second, false, false, true), Sight::Clear);
+        assert_eq!(back.look(5 * second, true, true, true), Sight::Clear);
+        assert_eq!(back.look(7 * second, false, false, true), Sight::Clear);
+        assert_eq!(back.look(11 * second, false, false, true), Sight::Clear);
+    }
+
+    #[test]
+    fn a_capture_that_opens_again_without_a_picture_is_still_lost() {
+        let second = 10_000_000;
+        let mut watch = BlindWatch::default();
+        for now in 0..600 {
+            assert_eq!(watch.look(now * second, true, now == 0, true), Sight::Clear, "a still screen");
+        }
+        assert_eq!(watch.look(600 * second, false, false, true), Sight::Clear);
+        for now in 601..605 {
+            assert_eq!(watch.look(now * second, now % 2 == 0, false, true), Sight::Clear);
+        }
+        for now in 605..700 {
+            assert_eq!(watch.look(now * second, now % 2 == 0, false, true), Sight::Lost);
+        }
+        assert_eq!(watch.look(700 * second, true, true, true), Sight::Clear);
+        assert_eq!(watch.look(900 * second, true, false, true), Sight::Clear);
+    }
+
+    #[test]
+    fn the_monitors_gpu_gets_another_try_after_ten_minutes() {
+        let since = std::time::Instant::now();
+        let after = |secs| since + std::time::Duration::from_secs(secs);
+        let working = WorkingGpu { shown_on: 7, luid: 8, since };
+        assert_eq!(working.luid_for(7, after(599)), Some(8));
+        assert_eq!(working.luid_for(7, after(600)), None);
+        assert_eq!(working.luid_for(9, after(1)), None);
+    }
+
+    #[test]
+    fn the_vendor_of_an_encoder_is_read_from_its_text() {
+        for (text, id) in [
+            ("VEN_8086", 0x8086),
+            ("ven_10de", 0x10DE),
+            (" VEN_1002 ", 0x1002),
+            ("VEN_QCOM", 0),
+            ("8086", 0),
+            ("", 0),
+            ("VEN_", 0),
+            ("\u{e9}\u{e9}\u{e9}", 0),
+        ] {
+            assert_eq!(encoder_vendor_id(text), id, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_shown_gpu_is_the_one_that_records() {
+        let gpu = |name: &str, vendor_id, monitors: &[(isize, &str)]| Gpu {
+            adapter: None,
+            luid: 1,
+            name: name.to_owned(),
+            vendor_id,
+            vram_mb: 128,
+            monitors: monitors.iter().map(|m| (m.0, m.1.to_owned())).collect(),
+        };
+        let intel = gpu("Intel(R) UHD Graphics", 0x8086, &[(5, "1920x1080")]);
+        let nvidia = gpu("NVIDIA GeForce MX330", 0x10DE, &[]);
+        let mut info = HardwareInfo::default();
+        info.name_gpu(&intel);
+        assert_eq!((info.gpu_name.as_str(), info.encoder_backend.as_str()), ("Intel(R) UHD Graphics", "Intel QuickSync"));
+        assert_eq!(info.native_encoder(), EncoderPreference::Qsv);
+        assert_eq!(intel.describe(), "Intel(R) UHD Graphics, vendor 0x8086, 128 MB, 1920x1080");
+        assert!(nvidia.describe().ends_with("no monitor"));
+        let monitor = Some(HMONITOR(5 as *mut _));
+        assert!(intel.shows(monitor) && !nvidia.shows(monitor) && !intel.shows(None));
+    }
 
     #[test]
     fn high_fps_tuning_enables_pipelining_and_speed_preset() {

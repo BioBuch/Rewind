@@ -2094,6 +2094,8 @@ impl RewindUiState {
         self.player_texture = None;
         self.player_playing = false;
         self.modal_editor_open = false;
+        self.edit_discard_prompt_open = false;
+        self.trim_replace_confirm = None;
         self.modal_fullscreen = false;
         self.modal_blur_tex = None;
         self.modal_blur_requested_at = None;

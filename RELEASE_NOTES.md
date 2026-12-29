@@ -1,25 +1,15 @@
-# Rewind v2.0.6
+# Rewind v2.0.7
 
-This update redesigns Settings across all three themes, adds mouse-wheel scrolling in "Up Next" and 5% volume steps over the clip player, lets presets record at their chosen resolution (including 4K 30 fps on smaller screens), improves CS2, Dota 2, and Minecraft Auto Clip, updates the Counter-Strike 2 logo, and fixes the Toggle Recording hotkey resetting to F10 after a restart.
-
-## New
-- **Redesigned Settings**: reorganized all eight Settings pages with icon-header cards and nested feature drawers across Rewind, Refresh, and Medal. Popup customization (`Display Duration`, `Opacity`, `Smooth Animation`, `Hide from Recordings`) now sits directly inside **Popup Notifications**, **Playback & Editing** (`Clip Editor` and `Clip Aspect Ratio`) sits under **Saving clips**, **Capture Sharpening** lives inside **Picture Adjustments**, and **Game Recognition** and **Clip Timing** sit cleanly inside their parent sections.
-- **Clip player mouse-wheel controls**: scroll horizontally through **Up Next** with the mouse wheel, and scroll over the video player (windowed or fullscreen, all three themes) to adjust volume in exact 5% steps with an on-screen percentage badge.
-- **Unrestricted preset resolutions**: selecting 720p, 1080p, 1440p, or 4K now records at that exact resolution even when your screen or game window is smaller (**Native** still follows your screen). On AMD GPUs, high-pixel-load presets such as 4K 30 fps and 1440p 60 fps automatically use faster encoder settings to prevent stutter.
-- **Multi-language, multi-launcher Minecraft Auto Clip**: Minecraft (Java Edition) now discovers the newest `latest.log` across major launchers (`.minecraft`, Prism, PolyMC, Modrinth, CurseForge, ATLauncher, GDLauncher, Technic, FTB, Lunar), filters events to your own player name, and reads Minecraft's own language files for all 144 languages.
+Quick bugfix release fixing silent clip playback on 7.1 / 8-channel surround headsets, recording on hybrid laptops whose discrete GPU has no hardware video encoder, missing Save buttons in the Rewind Refresh clip editor, and Medal's top bar and sidebar locking up after closing a clip.
 
 ## Fixed
-- **Toggle Recording hotkey resetting to F10**: disabling Toggle Recording (`None`) now stays disabled after restarting Rewind, and the Medal top bar no longer shows a fake `F10` keycap when the hotkey is unbound.
-- **"Just watched" text fading on hover**: the "Just watched" label on clip cards now stays crisp at full opacity when hovering over the card across all three themes.
-- **CS2 and Dota 2 Auto Clip**: GSI config files are now pre-written at startup and when Auto Clip is turned on (with Steam registry lookup), Dota 2 writes to `game\dota\cfg\gamestate_integration\`, and if CS2 or Dota 2 runs without sending events for 90 seconds, Rewind shows a one-time on-screen prompt explaining what to restart or add (`-gamestateintegration` for Dota 2).
-- **Counter-Strike 2 logo**: switched to the official orange/blue CT silhouette icon and allowlisted Steam CDN fallback icons.
-- **Rocket League Auto Clip**: marked as "Coming soon" until official Stats API integration is added.
+- **Silent clip playback on surround (7.1 / 8-channel) audio devices**: removed the Windows `IAudioStreamVolume` call that failed with `0x80070057` on 8-channel outputs; Rewind now applies smooth ramped volume in software across any channel count and includes 7.1 side channels (7 and 8) in the stereo clip downmix.
+- **Hybrid / Optimus laptops with a no-encoder discrete GPU (e.g. NVIDIA MX330 + Intel UHD)**: fixed hardware encoder vendor matching (`VEN_xxxx`), rejected encoders that refuse the D3D11 device manager, and added automatic fallback to the secondary GPU using Windows Graphics Capture with bounded recovery (`BlindWatch`) if capture stalls. Problem Reports now list all GPUs and their monitors on multi-GPU PCs.
+- **Rewind Refresh clip editor missing Save buttons**: restored the clip rectangle after drawing the editor timeline so **Save as Copy**, **Save & Replace**, **Copy Video**, **Export**, and **Delete** always stay visible at the bottom.
+- **Medal top bar & left sidebar becoming unclickable**: closing a clip modal now clears pending discard/replace confirmation flags, and top-bar/sidebar blocking only applies while a clip modal is actually open.
 
 ## Good to know
-- **Toggle Recording hotkey**: if you were hit by the F10 reset bug in v2.0.5, `F10` is already saved in your `config.toml` — disable it once more after updating and it will stay off.
-- **4K recording**: 4K requires a capable hardware encoder and produces larger files; if a busy game stutters at 4K, step down to 1440p or 1080p.
-- **Counter-Strike 2 logo**: if you already had the old CS2 icon cached, click **Refresh** next to **SteamGridDB Game Icons** in **Settings → Appearance → Integrations**.
-- **Minecraft limits**: Java Edition only (Bedrock does not write a compatible log); Ender Dragon kills count on first defeat via its advancement; Wither kills are not logged by Minecraft; custom server nicknames or custom death messages may not match.
+- The surround playback and hybrid-GPU fallback fixes are verified by automated tests; if you are on an 8-channel headset or a dual-GPU laptop and still see an issue, please share **Settings → Info → Copy Problem Report** on Discord or GitHub.
 - Windows may show a SmartScreen warning because Rewind is unsigned.
 
 ## Install

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use egui::{Color32, ColorImage, IconData, TextureHandle, TextureOptions, ViewportCommand};
@@ -128,6 +128,7 @@ pub enum ActivePopup {
     Profile,
     SortMenu,
     SettingsClipLength,
+    SettingsSecondaryClipLength,
     SettingsPostClipTail,
     SettingsResolution,
     SettingsFps,
@@ -177,6 +178,7 @@ impl ActivePopup {
             Self::SettingsOverlayMode => 23,
             Self::SettingsOverlayPosition => 24,
             Self::SettingsKeystrokeCorner => 25,
+            Self::SettingsSecondaryClipLength => 26,
             Self::SettingsCustomAudioApp(slot) => 100 + slot as u64,
         }
     }
@@ -186,6 +188,7 @@ impl ActivePopup {
 pub enum RebindTarget {
     None,
     SaveClip,
+    SaveClipSecondary,
     ToggleMic,
     PushToTalk,
     ToggleRecording,
@@ -467,6 +470,8 @@ fn enqueue_game_art_fetch(
 pub struct RewindUiState {
     pub snapshot: DaemonSnapshot,
     pub daemon_connected: bool,
+    pub store_build: bool,
+    pub foreign_daemon: Arc<OnceLock<PathBuf>>,
     pub snapshot_loaded: bool,
     pub daemon_connecting_since: Option<f64>,
     pub last_poll_secs: f64,
@@ -658,14 +663,21 @@ pub struct RewindUiState {
 impl RewindUiState {
     pub fn connect_and_init() -> Self {
         let (connected, initial_snap) = rewind::ipc::try_get_snapshot_once();
+        let foreign_daemon = Arc::new(OnceLock::new());
         if !connected {
-            thread::spawn(|| {
-                let _ = ensure_daemon_running_with_snapshot();
+            let found = Arc::clone(&foreign_daemon);
+            thread::spawn(move || {
+                if !ensure_daemon_running_with_snapshot().0 {
+                    if let Some(path) = rewind::ipc::foreign_daemon() {
+                        let _ = found.set(path);
+                    }
+                }
             });
         }
         let snapshot_loaded = connected && initial_snap.is_some();
         let snapshot = initial_snap.unwrap_or_else(empty_snapshot);
         let mut state = Self::from_initial_snapshot(connected, snapshot, true);
+        state.foreign_daemon = foreign_daemon;
         state.snapshot_loaded = snapshot_loaded;
         state.trigger_update_check(false);
         state
@@ -768,6 +780,8 @@ impl RewindUiState {
         Self {
             snapshot,
             daemon_connected: connected,
+            store_build: rewind::win_ffi::is_packaged(),
+            foreign_daemon: Arc::new(OnceLock::new()),
             snapshot_loaded: false,
             last_poll_secs: 0.0,
             snapshot_inflight,
@@ -1114,6 +1128,9 @@ impl RewindUiState {
     }
 
     pub fn trigger_update_check(&mut self, manual: bool) {
+        if self.store_build {
+            return;
+        }
         self.manual_update_check = manual;
         self.update_status = UpdateStatus::Checking;
         let (tx, rx) = mpsc::channel();
@@ -1124,6 +1141,9 @@ impl RewindUiState {
     }
 
     pub fn start_update_install(&mut self, info: ReleaseInfo) {
+        if self.store_build {
+            return;
+        }
         self.update_status = UpdateStatus::Downloading(info.clone());
         let (tx, rx) = mpsc::channel();
         self.install_rx = Some(rx);
@@ -1655,9 +1675,10 @@ impl RewindUiState {
 
         if preset.requires_encode() {
             thread::spawn(move || {
+                let work_path = rewind::transcoder::export_work_path(&out_path);
                 let res = rewind::transcoder::encode_for_preset_with_mix(
                     &src_path,
-                    &out_path,
+                    &work_path,
                     preset,
                     trim_range,
                     dur_hint,
@@ -1669,7 +1690,10 @@ impl RewindUiState {
                         audio_mute_ranges: &audio_mute_ranges,
                         speed,
                     },
-                );
+                )
+                .and_then(|(_, size)| {
+                    Ok((rewind::transcoder::finish_export(&work_path, &out_path)?, size))
+                });
                 let _ = tx.send(res);
             });
             return;
@@ -1705,9 +1729,10 @@ impl RewindUiState {
                 speed,
                 cancel: Some(&cancel_w),
             };
-            let res = rewind::remuxer::edit_mp4_lossless(&src_path, &out_path, &spec).map(|_| {
-                let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                (out_path.clone(), size)
+            let work_path = rewind::transcoder::export_work_path(&out_path);
+            let res = rewind::remuxer::edit_mp4_lossless(&src_path, &work_path, &spec).and_then(|_| {
+                let size = std::fs::metadata(&work_path).map(|m| m.len()).unwrap_or(0);
+                Ok((rewind::transcoder::finish_export(&work_path, &out_path)?, size))
             });
             if res.is_ok() {
                 prog_w.store(100, Ordering::Release);
@@ -2678,6 +2703,14 @@ impl RewindUiState {
     pub fn apply_rebind(&mut self, combo: String, now_secs: f64) {
         match self.rebind_target {
             RebindTarget::SaveClip => self.snapshot.config.hotkey_save_clip = combo,
+            RebindTarget::SaveClipSecondary => {
+                self.snapshot.config.hotkey_save_clip_secondary =
+                    if combo.eq_ignore_ascii_case("None") {
+                        String::new()
+                    } else {
+                        combo
+                    };
+            }
             RebindTarget::ToggleMic => self.snapshot.config.hotkey_toggle_mic = combo,
             RebindTarget::PushToTalk => self.snapshot.config.hotkey_push_to_talk = combo,
             RebindTarget::ToggleRecording => self.snapshot.config.hotkey_toggle_recording = combo,
@@ -3107,6 +3140,26 @@ mod tests {
         let luma = |c: &Color32| (c.r() as u32 * 2 + c.g() as u32 * 7 + c.b() as u32) / 10;
         assert!(scene.pixels.iter().any(|c| luma(c) < 25));
         assert!(scene.pixels.iter().any(|c| luma(c) > 235));
+    }
+
+    #[test]
+    fn the_store_version_never_checks_for_or_installs_updates_itself() {
+        let mut state = RewindUiState::for_tests();
+        assert!(!state.store_build);
+        state.store_build = true;
+        state.trigger_update_check(true);
+        assert!(state.update_rx.is_none());
+        state.start_update_install(ReleaseInfo {
+            tag_name: String::new(),
+            version: String::new(),
+            html_url: String::new(),
+            installer_url: None,
+            installer_sha256: None,
+            checksum_url: None,
+            notes: String::new(),
+        });
+        assert!(state.install_rx.is_none());
+        assert_eq!(state.update_status, UpdateStatus::Idle);
     }
 
     #[test]

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::{is_inside_exports, reserved_exports_dir};
 use crate::player::extract_mp4_thumbnail_jpg;
 use crate::remuxer::probe_mp4_metadata;
 use crate::win_ffi::unix_now_secs;
@@ -876,6 +877,23 @@ impl ClipLibrary {
         auto_delete_oldest: bool,
         exclude_id: Option<i64>,
     ) -> Result<usize, String> {
+        self.enforce_quota_except(
+            clips_root,
+            max_storage_bytes,
+            auto_delete_oldest,
+            exclude_id,
+            reserved_exports_dir().as_deref(),
+        )
+    }
+
+    fn enforce_quota_except(
+        &self,
+        clips_root: &Path,
+        max_storage_bytes: u64,
+        auto_delete_oldest: bool,
+        exclude_id: Option<i64>,
+        exports: Option<&Path>,
+    ) -> Result<usize, String> {
         if !auto_delete_oldest || max_storage_bytes == 0 {
             return Ok(0);
         }
@@ -918,6 +936,9 @@ impl ClipLibrary {
             }
             let fp_norm = strip_verbatim(&fp);
             if fp_norm != root_norm && !fp_norm.starts_with(&format!("{root_norm}\\")) {
+                continue;
+            }
+            if is_inside_exports(Path::new(&fp), exports) {
                 continue;
             }
             let disk_bytes = fs::metadata(&fp).map(|m| m.len()).ok();
@@ -1060,7 +1081,7 @@ fn query_total_disk_space(path: &Path) -> Option<u64> {
     if ok && total > 0 { Some(total) } else { None }
 }
 
-fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
+fn total_disk_usage_bytes_uncached(root: &Path, skip: Option<&Path>) -> u64 {
     let mut sum = 0_u64;
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -1070,8 +1091,8 @@ fn total_disk_usage_bytes_uncached(root: &Path) -> u64 {
             }
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if name != ".thumbnails" {
-                    sum += total_disk_usage_bytes_uncached(&p);
+                if name != ".thumbnails" && !is_inside_exports(&p, skip) {
+                    sum += total_disk_usage_bytes_uncached(&p, skip);
                 }
             } else if let Ok(meta) = entry.metadata() {
                 sum += meta.len();
@@ -1105,7 +1126,7 @@ pub fn total_disk_usage_bytes(root: &Path) -> u64 {
             }
         }
     }
-    let sum = total_disk_usage_bytes_uncached(root);
+    let sum = total_disk_usage_bytes_uncached(root, reserved_exports_dir().as_deref());
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some((root.to_path_buf(), Instant::now(), sum));
     sum
@@ -1120,8 +1141,12 @@ fn is_reparse_point(p: &Path) -> bool {
 }
 
 fn scan_media_files(root: &Path) -> Vec<PathBuf> {
+    scan_media_files_except(root, reserved_exports_dir().as_deref())
+}
+
+fn scan_media_files_except(root: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if is_reparse_point(root) {
+    if is_reparse_point(root) || is_inside_exports(root, skip) {
         return out;
     }
     if let Ok(entries) = fs::read_dir(root) {
@@ -1132,8 +1157,8 @@ fn scan_media_files(root: &Path) -> Vec<PathBuf> {
             }
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !name.starts_with('.') {
-                    out.extend(scan_media_files(&p));
+                if !name.starts_with('.') && !is_inside_exports(&p, skip) {
+                    out.extend(scan_media_files_except(&p, skip));
                 }
             } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                 let lower = ext.to_ascii_lowercase();
@@ -1626,6 +1651,44 @@ mod tests {
     use super::*;
     use crate::config::VideoCodec;
     use crate::ring_buffer::{EncodedPacket, PacketTrack};
+
+    #[test]
+    fn exports_inside_the_clips_folder_are_not_clips_and_do_not_use_its_storage() {
+        let root = std::env::temp_dir().join(format!("rewind_export_overlap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let exports = root.join("Rewind Exports");
+        fs::create_dir_all(&exports).unwrap();
+        fs::write(root.join("clip.mp4"), b"clip").unwrap();
+        fs::write(exports.join("ace.mp4"), b"exported").unwrap();
+        let typed = root.join("rewind exports");
+        assert_eq!(scan_media_files_except(&root, Some(&typed)), [root.join("clip.mp4")]);
+        assert_eq!(total_disk_usage_bytes_uncached(&root, Some(&typed)), 4);
+        assert!(scan_media_files_except(&exports, Some(&typed)).is_empty());
+        assert_eq!(scan_media_files_except(&root, None).len(), 2);
+        assert_eq!(total_disk_usage_bytes_uncached(&root, None), 12);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_storage_limit_never_deletes_an_export_listed_as_a_clip() {
+        let root = std::env::temp_dir().join(format!("rewind_export_quota_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let exports = root.join("Rewind Exports");
+        fs::create_dir_all(&exports).unwrap();
+        let export = exports.join("ace.mp4");
+        fs::write(&export, b"exported").unwrap();
+        let lib = ClipLibrary::open(&root.join("clips.db")).unwrap();
+        for path in [&export, &root.join("already gone.mp4")] {
+            lib.register_clip(path, &root, "Clip", "Game", 2.0, 640, 360, 30, "H264", 8).unwrap();
+        }
+        assert_eq!(lib.enforce_quota_except(&root, 1, true, None, Some(&exports)).unwrap(), 1);
+        assert!(export.exists());
+        let left = lib.list_active_clips().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(Path::new(&left[0].file_path), export);
+        drop(lib);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn corrupt_mp4_warns_once_mkv_not_unknown_and_import_dedups() {

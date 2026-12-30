@@ -172,6 +172,7 @@ impl eframe::App for RewindApp {
             gl_interop::cleanup(gl_ctx);
         }
         let dir = rewind::config::AppConfig::app_data_dir();
+        let import_pending = rewind::config::import_pending(&dir);
         let mut cfg = if let Some(pending) = self.state.pending_config_update.take() {
             pending
         } else if self.state.snapshot_loaded {
@@ -196,7 +197,9 @@ impl eframe::App for RewindApp {
             }
         }
         cfg.last_tab = Some(self.state.active_tab.as_str().to_owned());
-        let _ = cfg.save_to_dir(&dir);
+        if !import_pending {
+            let _ = cfg.save_to_dir(&dir);
+        }
     }
 }
 

@@ -9390,20 +9390,23 @@ fn render_settings(
                     ui.add_space(20.0);
                 }
 
+                let snip_fold = if state.store_build {
+                    &v1::SNIP_FOLD_STORE
+                } else {
+                    &v1::SNIP_FOLD
+                };
                 if show_cat(
                     SettingsCategory::Snipping,
-                    "snipping tool screenshot capture lossless png clipboard win+shift+s",
-                    &[
-                        v1::TAKE_SNIP.0,
-                        "Snipping Hotkey",
-                        "Replace Windows Snip (Win+Shift+S)",
-                        "Auto-Copy Lossless Image",
-                        "Auto-Save Lossless PNG",
-                    ],
+                    if state.store_build {
+                        "snipping tool screenshot capture lossless png clipboard"
+                    } else {
+                        "snipping tool screenshot capture lossless png clipboard win+shift+s"
+                    },
+                    snip_fold.names,
                 ) {
                     let mut on = state.snapshot.config.snip_enabled;
                     let switch = Some((&mut on, accent.color()));
-                    cfg_changed |= settings_fold(ui, &v1::SNIP_FOLD, &query, None, switch, |ui| settings_card(ui, |ui| {
+                    cfg_changed |= settings_fold(ui, snip_fold, &query, None, switch, |ui| settings_card(ui, |ui| {
                         ui.add_enabled_ui(state.snapshot.config.snip_enabled, |ui| {
                             let (title, hint) = v1::TAKE_SNIP;
                             settings_row(ui, UiIcon::CropFrame, accent.color(), title, hint, |ui| {
@@ -9433,24 +9436,26 @@ fn render_settings(
                                 }
                             });
 
-                            settings_divider(ui);
-                            settings_row(
-                                ui,
-                                UiIcon::Monitor,
-                                accent.color(),
-                                "Replace Windows Snip (Win+Shift+S)",
-                                "Disables Windows' built-in Win+Shift+S shortcut (sign out or restart Explorer once to apply)",
-                                |ui| {
-                                    if toggle_switch(
-                                        ui,
-                                        "snip_replace_win_shift_s_switch",
-                                        &mut state.snapshot.config.snip_replace_win_shift_s,
-                                        accent.color(),
-                                    ) {
-                                        cfg_changed = true;
-                                    }
-                                },
-                            );
+                            if !state.store_build {
+                                settings_divider(ui);
+                                settings_row(
+                                    ui,
+                                    UiIcon::Monitor,
+                                    accent.color(),
+                                    "Replace Windows Snip (Win+Shift+S)",
+                                    "Disables Windows' built-in Win+Shift+S shortcut (sign out or restart Explorer once to apply)",
+                                    |ui| {
+                                        if toggle_switch(
+                                            ui,
+                                            "snip_replace_win_shift_s_switch",
+                                            &mut state.snapshot.config.snip_replace_win_shift_s,
+                                            accent.color(),
+                                        ) {
+                                            cfg_changed = true;
+                                        }
+                                    },
+                                );
+                            }
 
                             let hk_anim = ui.ctx().animate_bool_with_time(
                                 Id::new("snip_custom_hotkey_anim"),
@@ -10583,9 +10588,10 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Hotkeys,
-                    "hotkeys keybind save clip mic toggle push to talk ptt mouse",
+                    "hotkeys keybind save clip second mic toggle push to talk ptt mouse",
                     &[
                         "Save Clip",
+                        "Second Save Clip",
                         "Toggle Microphone",
                         "Push to Talk",
                         "Toggle Recording",
@@ -10604,6 +10610,55 @@ fn render_settings(
                             accent.color(),
                             || state.rebind_target = RebindTarget::SaveClip,
                         );
+                        settings_divider(ui);
+                        let (sec_hint, sec_warn) = v1::secondary_save_clip_hint(&state.snapshot.config);
+                        let sec_len_lbl = v1::secondary_clip_length_label(
+                            state.snapshot.config.replay_length_secondary_secs,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new(tr_ui("Second Save Clip"))
+                                        .font(ui_semibold(13.5))
+                                        .color(text_primary()),
+                                );
+                                ui.label(
+                                    RichText::new(&sec_hint)
+                                        .size(12.0)
+                                        .color(if sec_warn {
+                                            Color32::from_rgb(245, 158, 11)
+                                        } else {
+                                            text_muted()
+                                        }),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                hotkey_pill_button(
+                                    ui,
+                                    &state.snapshot.config.hotkey_save_clip_secondary,
+                                    state.rebind_target == RebindTarget::SaveClipSecondary,
+                                    accent.color(),
+                                    || state.rebind_target = RebindTarget::SaveClipSecondary,
+                                );
+                                let resp = dropdown_pill(
+                                    ui,
+                                    &sec_len_lbl,
+                                    None,
+                                    None,
+                                    state.active_popup == ActivePopup::SettingsSecondaryClipLength,
+                                    108.0,
+                                );
+                                if resp.clicked() {
+                                    state.toggle_popup(ActivePopup::SettingsSecondaryClipLength);
+                                    pop.toggled_this_frame = true;
+                                }
+                                if state.active_popup == ActivePopup::SettingsSecondaryClipLength {
+                                    pop.anchor = Some(resp.rect);
+                                }
+                            });
+                        });
                         settings_divider(ui);
                         hotkey_row(
                             ui,
@@ -11577,7 +11632,7 @@ fn render_settings(
                             UiIcon::Library,
                             accent.color(),
                             "SteamGridDB Game Icons (Optional)",
-                            "Fetches real game cover icons for library cards instead of letter badges",
+                            "Optional key for wide game covers; game icons and Discord status work automatically via Discord and Steam",
                             |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -11604,7 +11659,7 @@ fn render_settings(
                                         .with_clip_rect(kf_rect)
                                         .set(key_bg_idx, Shape::Vec(kf_shapes));
                                     let key_resp = key_frame.inner.on_hover_text(tr_ui(
-                                        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download real game cover icons for Home, Folders, and filter pills. Leave blank for default letter badges.",
+                                        "Optional: paste a free API key from steamgriddb.com/profile/preferences/api to download wide game cover banners. Game icons and Discord status already work automatically via Discord and Steam.",
                                     ));
                                     if key_resp.changed() {
                                         state.clear_game_icon_cache();
@@ -11787,11 +11842,13 @@ fn render_settings(
                     ui.add_space(20.0);
                 }
 
-                if show_cat(
-                    SettingsCategory::Updates,
-                    "updates version github release check install",
-                    &["Check Now", "Releases"],
-                ) {
+                if !state.store_build
+                    && show_cat(
+                        SettingsCategory::Updates,
+                        "updates version github release check install",
+                        &["Check Now", "Releases"],
+                    )
+                {
                     v1::land_section(ui, SettingsCategory::Updates);
                     settings_section_header(ui, "Updates", None);
                     settings_card(ui, |ui| {
@@ -11972,7 +12029,7 @@ fn render_active_popover(
         ActivePopup::Notifications => (296.0, true),
         ActivePopup::Profile => (236.0, true),
         ActivePopup::SortMenu => (132.0, true),
-        ActivePopup::SettingsClipLength => (144.0, true),
+        ActivePopup::SettingsClipLength | ActivePopup::SettingsSecondaryClipLength => (144.0, true),
         ActivePopup::SettingsPostClipTail => (144.0, true),
         ActivePopup::SettingsResolution => (292.0, true),
         ActivePopup::SettingsFps => (228.0, true),
@@ -13099,6 +13156,21 @@ fn render_active_popover(
                                     accent,
                                 ) {
                                     state.snapshot.config.clip_length = len;
+                                    state.push_config_update(now_secs);
+                                    state.active_popup = ActivePopup::None;
+                                }
+                            }
+                        }
+                        ActivePopup::SettingsSecondaryClipLength => {
+                            for &(secs, lbl) in &v1::SECONDARY_CLIP_LENGTHS {
+                                if popover_check_item(
+                                    ui,
+                                    lbl,
+                                    None,
+                                    state.snapshot.config.replay_length_secondary_secs == secs,
+                                    accent,
+                                ) {
+                                    state.snapshot.config.replay_length_secondary_secs = secs;
                                     state.push_config_update(now_secs);
                                     state.active_popup = ActivePopup::None;
                                 }
@@ -16314,7 +16386,10 @@ fn render_daemon_connecting_overlay(
         return;
     }
 
-    let sub_text = if waited < 15.0 {
+    let foreign = state.foreign_daemon.get().is_some();
+    let sub_text = if foreign {
+        tr_ui("Another copy of Rewind is already running. Quit it from its tray icon, then open this one again.")
+    } else if waited < 15.0 {
         tr_ui("Starting the capture engine…")
     } else if waited < 30.0 {
         tr_ui("Still waiting for rewind-daemon…")
@@ -16325,7 +16400,12 @@ fn render_daemon_connecting_overlay(
 
     let ac = ThemeAccent::from_config(&state.snapshot.config).color();
     let screen = ctx.screen_rect();
-    let box_rect = Rect::from_center_size(screen.center(), Vec2::new(260.0, 136.0));
+    let box_size = if foreign {
+        Vec2::new(380.0, 176.0)
+    } else {
+        Vec2::new(260.0, 136.0)
+    };
+    let box_rect = Rect::from_center_size(screen.center(), box_size);
 
     egui::Area::new(Id::new("daemon_connecting_overlay"))
         .order(Order::Foreground)
@@ -16364,8 +16444,12 @@ fn render_daemon_connecting_overlay(
                             .color(text_primary()),
                     );
                     ui.add_space(4.0);
-                    let (sub_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(260.0, 32.0), Sense::hover());
+                    let sub_size = if foreign {
+                        Vec2::new(360.0, 68.0)
+                    } else {
+                        Vec2::new(260.0, 32.0)
+                    };
+                    let (sub_rect, _) = ui.allocate_exact_size(sub_size, Sense::hover());
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sub_rect), |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add(
@@ -16458,6 +16542,9 @@ fn box_hover() -> Color32 {
 }
 
 fn render_mandatory_update_modal(ctx: &egui::Context, state: &mut RewindUiState) {
+    if state.store_build {
+        return;
+    }
     let (info, is_downloading, err_msg) = match &state.update_status {
         UpdateStatus::Available(info) => (info.clone(), false, None),
         UpdateStatus::Downloading(info) => (info.clone(), true, None),
@@ -16978,8 +17065,17 @@ fn export_split_pill(
                         }
                     }
                     ui.add_space(2.0);
+                    let exports_note = if state.store_build {
+                        tr_fill(
+                            "Exports are saved to {} and copied to the clipboard.",
+                            &[&rewind::transcoder::exports_dir().display().to_string()],
+                        )
+                    } else {
+                        tr_ui("Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard.")
+                            .to_owned()
+                    };
                     ui.label(
-                        RichText::new(tr_ui("Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard."))
+                        RichText::new(exports_note)
                             .size(10.0)
                             .color(text_dim()),
                     );
@@ -21710,7 +21806,8 @@ fn render_onboarding_and_tour(ctx: &egui::Context, state: &mut RewindUiState, no
     let out_alpha = (1.0 - raw_step * 1.9).clamp(0.0, 1.0);
     let card_w = 488.0_f32.min(screen.width() - 48.0);
     let target_h = match step {
-        0..=2 => 554.0_f32,
+        0 | 1 => 554.0_f32,
+        2 => 596.0_f32,
         _ => 420.0_f32,
     };
     let card_h = ctx.animate_value_with_time(Id::new("onboarding_card_h"), target_h, 0.24);
@@ -22474,7 +22571,33 @@ fn render_onboarding_step_body(
                                     .size(12.0)
                                     .color(text_muted()),
                                 );
-                                ui.add_space(14.0);
+                                ui.add_space(10.0);
+                                let theme_gap = 8.0_f32;
+                                let theme_w = ((ui.available_width() - theme_gap * 2.0) / 3.0).max(80.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = theme_gap;
+                                    for theme in UiTheme::ALL {
+                                        if onboarding_seg_btn(
+                                            ui,
+                                            theme_w,
+                                            30.0,
+                                            theme.label(),
+                                            state.snapshot.config.ui_theme == theme,
+                                            ac,
+                                        ) && state.snapshot.config.ui_theme != theme
+                                        {
+                                            state.start_theme_reveal(
+                                                ui.min_rect().center(),
+                                                now_secs,
+                                                ac,
+                                                state.snapshot.config.background_brightness,
+                                            );
+                                            state.snapshot.config.ui_theme = theme;
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
 
                                 let bg_path = state.snapshot.config.background_image_path.clone();
                                 let has_bg = !bg_path.trim().is_empty();
@@ -26692,6 +26815,106 @@ mod medal_ui_tests {
                 v1::gpu_fps_limit_for_ui(&ctx, &state).is_none(),
                 "{theme:?}: Native with unknown game dimensions must suppress precise estimate"
             );
+        }
+    }
+
+    #[test]
+    fn store_build_hides_updater_and_win_shift_s_and_shows_foreign_daemon() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.store_build = true;
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::System;
+            let mut t = 1.0;
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 6, vec![]);
+            let texts: Vec<String> = shown_texts(&out).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                !texts.iter().any(|s| s == "Check Now"),
+                "{theme:?}: Store build must hide Check Now button"
+            );
+            state.trigger_update_check(true);
+            assert!(
+                matches!(state.update_status, UpdateStatus::Idle),
+                "{theme:?}: Store build trigger_update_check must stay Idle"
+            );
+
+            state.settings_category = SettingsCategory::Snipping;
+            state.snapshot.config.snip_enabled = true;
+            let out_snip =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 6, vec![]);
+            assert!(
+                !shown_texts(&out_snip)
+                    .iter()
+                    .any(|(s, _)| s.contains("Replace Windows Snip")),
+                "{theme:?}: Store build must hide Replace Windows Snip"
+            );
+
+            state.snapshot_loaded = false;
+            let _ = state
+                .foreign_daemon
+                .set(std::path::PathBuf::from(r"C:\Old\rewind-daemon.exe"));
+            let out_fd =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 900.0), 6, vec![]);
+            assert!(
+                shown_texts(&out_fd)
+                    .iter()
+                    .any(|(s, _)| s.contains("Another copy of Rewind is already running")),
+                "{theme:?}: foreign_daemon must display conflict message"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_save_clip_and_onboarding_theme_picker_work_in_all_themes() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Hotkeys;
+            let mut t = 1.0;
+
+            state.snapshot.config.hotkey_save_clip = "F8".to_owned();
+            state.snapshot.config.hotkey_save_clip_secondary = "F8".to_owned();
+            let out_conflict =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 6, vec![]);
+            let texts_conflict: Vec<String> = shown_texts(&out_conflict).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts_conflict.iter().any(|s| s == "Second Save Clip"),
+                "{theme:?}: missing Second Save Clip row"
+            );
+            assert!(
+                texts_conflict.iter().any(|s| s.contains("Also bound to Save Clip")),
+                "{theme:?}: missing duplicate hotkey conflict warning"
+            );
+
+            state.rebind_target = RebindTarget::SaveClipSecondary;
+            state.apply_rebind("LCtrl".to_owned(), t);
+            assert_eq!(state.snapshot.config.hotkey_save_clip_secondary, "LCtrl");
+            assert!(!v1::secondary_save_clip_hint(&state.snapshot.config).1);
+
+            state.rebind_target = RebindTarget::SaveClipSecondary;
+            state.apply_rebind("None".to_owned(), t);
+            assert_eq!(state.snapshot.config.hotkey_save_clip_secondary, "");
+
+            state.force_onboarding_preview = true;
+            state.onboarding_step = 2;
+            let out_ob =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 900.0), 6, vec![]);
+            let texts_ob: Vec<String> = shown_texts(&out_ob).into_iter().map(|(s, _)| s).collect();
+            for choice in UiTheme::ALL {
+                assert!(
+                    texts_ob.iter().any(|s| s == choice.label()),
+                    "{theme:?}: onboarding step 2 missing theme button {}",
+                    choice.label()
+                );
+            }
         }
     }
 }

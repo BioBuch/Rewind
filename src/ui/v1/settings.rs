@@ -149,6 +149,7 @@ pub static PAGES: [Page; 8] = [
         rows: &[
             "Hotkeys",
             "Save Clip",
+            "Second Save Clip",
             "Toggle Recording",
             "Toggle Instant Replay",
             "Toggle Microphone",
@@ -313,7 +314,7 @@ fn row_icon(title: &str) -> Option<Icon> {
         | "Custom Audio Tracks"
         | "Volume" => Icon::Audio,
         "Take Snip" | "Replace Windows Snip (Win+Shift+S)" => Icon::Snipping,
-        "Snipping Hotkey" => Icon::Hotkeys,
+        "Snipping Hotkey" | "Second Save Clip" => Icon::Hotkeys,
         "HEVC Playback Extension Missing" => Icon::Info,
         "Auto-Copy Lossless Image" | "Problem Report" => Icon::Copy,
         "Auto-Save Lossless PNG" | "Audio Diagnostics Log" | "Clips Folder" => Icon::Folder,
@@ -349,20 +350,32 @@ pub fn found(text: &str, query: &str) -> bool {
     !query.is_empty() && (hit(text) || hit(rewind::i18n::tr_search(ui_lang(), text)))
 }
 
-fn page_matches(page: &Page, query: &str) -> bool {
-    query.trim().is_empty()
-        || found(page.title, query)
-        || page.rows.iter().chain(page.advanced).any(|r| found(r, query))
+fn hidden_in_store(row: &str) -> bool {
+    matches!(
+        row,
+        "Updates" | "Check Now" | "Releases" | "Replace Windows Snip (Win+Shift+S)"
+    )
 }
 
-fn shown_page(category: SettingsCategory, query: &str) -> usize {
+fn page_matches(page: &Page, query: &str, store_build: bool) -> bool {
+    query.trim().is_empty()
+        || found(page.title, query)
+        || page
+            .rows
+            .iter()
+            .chain(page.advanced)
+            .filter(|r| !store_build || !hidden_in_store(r))
+            .any(|r| found(r, query))
+}
+
+fn shown_page(category: SettingsCategory, query: &str, store_build: bool) -> usize {
     let current = page_of(category);
-    if page_matches(&PAGES[current], query) {
+    if page_matches(&PAGES[current], query, store_build) {
         return current;
     }
     PAGES
         .iter()
-        .position(|p| page_matches(p, query))
+        .position(|p| page_matches(p, query, store_build))
         .unwrap_or(current)
 }
 
@@ -532,6 +545,17 @@ pub const SNIP_FOLD: Fold = Fold {
     category: Some(SettingsCategory::Snipping),
 };
 
+pub const SNIP_FOLD_STORE: Fold = Fold {
+    title: "Snipping Tool",
+    names: &[
+        "Take Snip",
+        "Snipping Hotkey",
+        "Auto-Copy Lossless Image",
+        "Auto-Save Lossless PNG",
+    ],
+    category: Some(SettingsCategory::Snipping),
+};
+
 pub const KEYSTROKE_FOLD: Fold = Fold {
     title: "Keystrokes",
     names: &[
@@ -587,7 +611,7 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
     let area = ui.available_rect_before_wrap();
     let query = state.settings_search.trim().to_lowercase();
     note_search(ui.ctx(), &query);
-    let place = shown_page(state.settings_category, &query);
+    let place = shown_page(state.settings_category, &query, state.store_build);
     let (nav_left, nav_right) = pick((40.0, 252.0), (23.0, 250.0));
     let nav = Rect::from_min_max(
         Pos2::new(area.left() + nav_left, area.top()),
@@ -667,7 +691,7 @@ fn menu(ui: &mut Ui, state: &mut RewindUiState, current: usize) {
     let mark = ui.painter().add(Shape::Noop);
     let mut group = "";
     for (i, page) in PAGES.iter().enumerate() {
-        if !page_matches(page, &state.settings_search) {
+        if !page_matches(page, &state.settings_search, state.store_build) {
             continue;
         }
         if group != page.group {
@@ -723,7 +747,7 @@ fn refresh_menu(ui: &mut Ui, state: &mut RewindUiState, current: usize) {
     let mark = ui.painter().add(Shape::Noop);
     let mut group = "";
     for (i, page) in PAGES.iter().enumerate() {
-        if !page_matches(page, &state.settings_search) {
+        if !page_matches(page, &state.settings_search, state.store_build) {
             continue;
         }
         if group != page.group {
@@ -1885,6 +1909,11 @@ pub(crate) fn push_to_talk_shared_with(cfg: &AppConfig) -> Option<&'static str> 
     let snip_active = cfg.snip_enabled && !cfg.snip_replace_win_shift_s;
     let others = [
         ("Save Clip", cfg.hotkey_save_clip.as_str(), true),
+        (
+            "Second Save Clip",
+            cfg.hotkey_save_clip_secondary.as_str(),
+            cfg.secondary_save_hotkey().is_some(),
+        ),
         ("Toggle Microphone", cfg.hotkey_toggle_mic.as_str(), true),
         ("Toggle Recording", cfg.hotkey_toggle_recording.as_str(), true),
         ("Toggle Instant Replay", cfg.hotkey_toggle_replay.as_str(), true),
@@ -2894,54 +2923,138 @@ fn hotkey_button_id(ui: &mut Ui, id_key: &str, title: &str, combo: &str) -> bool
     clicked
 }
 
-fn hotkeys_and_overlay(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
-    hotkeys(ui, state);
-    overlay(ui, state, now_secs)
+pub(crate) const SECONDARY_CLIP_LENGTHS: [(u32, &str); 8] = [
+    (5, "5 seconds"),
+    (10, "10 seconds"),
+    (15, "15 seconds"),
+    (30, "30 seconds"),
+    (60, "1 minute"),
+    (120, "2 minutes"),
+    (180, "3 minutes"),
+    (300, "5 minutes"),
+];
+
+pub(crate) fn secondary_clip_length_label(secs: u32) -> String {
+    if let Some((_, lbl)) = SECONDARY_CLIP_LENGTHS.iter().find(|&&(s, _)| s == secs) {
+        tr_ui(lbl).to_owned()
+    } else {
+        format!("{secs}s")
+    }
 }
 
-fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) {
-    let cfg = &state.snapshot.config;
-    let (ptt_hint, _) = push_to_talk_hint(cfg);
-    let rows = [
-        (
-            "Save Clip",
-            "Save the last minute of gameplay right away",
-            &cfg.hotkey_save_clip,
-            RebindTarget::SaveClip,
-        ),
-        (
-            "Toggle Recording",
-            "Start or stop continuous manual game/screen recording",
-            &cfg.hotkey_toggle_recording,
-            RebindTarget::ToggleRecording,
-        ),
-        (
-            "Toggle Instant Replay",
-            "Turn instant replay buffer on or off",
-            &cfg.hotkey_toggle_replay,
-            RebindTarget::ToggleReplay,
-        ),
-        (
-            "Toggle Microphone",
-            "Mute or unmute microphone recording globally",
-            &cfg.hotkey_toggle_mic,
-            RebindTarget::ToggleMic,
-        ),
-        (
-            "Push to Talk",
-            ptt_hint.as_str(),
-            &cfg.hotkey_push_to_talk,
-            RebindTarget::PushToTalk,
-        ),
-        (
-            "Snipping Tool",
-            "Launch lossless on-demand screenshot overlay",
-            &cfg.snip_hotkey,
-            RebindTarget::Snip,
-        ),
+pub(crate) fn secondary_save_clip_hint(cfg: &AppConfig) -> (String, bool) {
+    let Some(sec) = rewind::win_ffi::parse_hotkey_combo(&cfg.hotkey_save_clip_secondary) else {
+        return (
+            tr_ui("Optional second hotkey with its own clip length").to_owned(),
+            false,
+        );
+    };
+    let snip_active = cfg.snip_enabled && !cfg.snip_replace_win_shift_s;
+    let ptt_active = cfg.mic_input_mode == MicInputMode::PushToTalk;
+    let others = [
+        ("Save Clip", cfg.hotkey_save_clip.as_str(), true),
+        ("Toggle Recording", cfg.hotkey_toggle_recording.as_str(), true),
+        ("Toggle Instant Replay", cfg.hotkey_toggle_replay.as_str(), true),
+        ("Toggle Microphone", cfg.hotkey_toggle_mic.as_str(), true),
+        ("Push to Talk", cfg.hotkey_push_to_talk.as_str(), ptt_active),
+        ("Snipping Tool", cfg.snip_hotkey.as_str(), snip_active),
     ];
+    if let Some((other, _, _)) = others
+        .into_iter()
+        .filter(|&(_, _, active)| active)
+        .find(|(_, combo, _)| rewind::win_ffi::parse_hotkey_combo(combo) == Some(sec))
+    {
+        return (
+            format!("{} {}", tr_ui("Also bound to"), tr_ui(other)),
+            true,
+        );
+    }
+    (
+        tr_ui("Optional second hotkey with its own clip length").to_owned(),
+        false,
+    )
+}
+
+fn hotkeys_and_overlay(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    let mut changed = hotkeys(ui, state);
+    changed |= overlay(ui, state, now_secs);
+    changed
+}
+
+fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) -> bool {
+    let mut changed = false;
+    let (ptt_hint, _) = push_to_talk_hint(&state.snapshot.config);
+    let (sec_hint, _) = secondary_save_clip_hint(&state.snapshot.config);
     let mut target = None;
     section_card(ui, Icon::Hotkeys, "Hotkeys", None, |ui| {
+        if row(
+            ui,
+            "Save Clip",
+            "Save the last minute of gameplay right away",
+            |ui| hotkey_button(ui, "Save Clip", &state.snapshot.config.hotkey_save_clip),
+        ) {
+            target = Some(RebindTarget::SaveClip);
+        }
+        row(ui, "Second Save Clip", &sec_hint, |ui| {
+            if hotkey_button(
+                ui,
+                "Second Save Clip",
+                &state.snapshot.config.hotkey_save_clip_secondary,
+            ) {
+                target = Some(RebindTarget::SaveClipSecondary);
+            }
+            let cur = state.snapshot.config.replay_length_secondary_secs;
+            let cur_lbl = secondary_clip_length_label(cur);
+            let list = || {
+                SECONDARY_CLIP_LENGTHS
+                    .iter()
+                    .map(|&(_, l)| Opt::from(tr_ui(l)))
+                    .collect()
+            };
+            if let Some(i) = select(
+                ui,
+                "secondary_clip_length",
+                &cur_lbl,
+                None,
+                list,
+                |i| SECONDARY_CLIP_LENGTHS[i].0 == cur,
+            ) {
+                state.snapshot.config.replay_length_secondary_secs = SECONDARY_CLIP_LENGTHS[i].0;
+                changed = true;
+            }
+        });
+        let rows = [
+            (
+                "Toggle Recording",
+                "Start or stop continuous manual game/screen recording",
+                state.snapshot.config.hotkey_toggle_recording.as_str(),
+                RebindTarget::ToggleRecording,
+            ),
+            (
+                "Toggle Instant Replay",
+                "Turn instant replay buffer on or off",
+                state.snapshot.config.hotkey_toggle_replay.as_str(),
+                RebindTarget::ToggleReplay,
+            ),
+            (
+                "Toggle Microphone",
+                "Mute or unmute microphone recording globally",
+                state.snapshot.config.hotkey_toggle_mic.as_str(),
+                RebindTarget::ToggleMic,
+            ),
+            (
+                "Push to Talk",
+                ptt_hint.as_str(),
+                state.snapshot.config.hotkey_push_to_talk.as_str(),
+                RebindTarget::PushToTalk,
+            ),
+            (
+                "Snipping Tool",
+                "Launch lossless on-demand screenshot overlay",
+                state.snapshot.config.snip_hotkey.as_str(),
+                RebindTarget::Snip,
+            ),
+        ];
         for (title, hint, combo, rebind) in rows {
             if row(ui, title, hint, |ui| hotkey_button(ui, title, combo)) {
                 target = Some(rebind);
@@ -2951,6 +3064,7 @@ fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) {
     if let Some(target) = target {
         state.rebind_target = target;
     }
+    changed
 }
 
 fn snipping(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
@@ -2967,7 +3081,8 @@ fn snipping(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
         let keys = key_labels(&cfg.snip_hotkey);
         if keys.is_empty() { tr_ui("On").to_owned() } else { keys.join(" + ") }
     };
-    let switched = folding(ui, Icon::Snipping, &SNIP_FOLD, Some(snip_status), Some(&mut enabled), |ui| card(ui, |ui| {
+    let snip_fold = if state.store_build { &SNIP_FOLD_STORE } else { &SNIP_FOLD };
+    let switched = folding(ui, Icon::Snipping, snip_fold, Some(snip_status), Some(&mut enabled), |ui| card(ui, |ui| {
         let on = cfg.snip_enabled;
         let (title, hint) = TAKE_SNIP;
         row_if(ui, on, title, hint, |ui| {
@@ -2977,11 +3092,13 @@ fn snipping(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
         row_if(ui, on, title, "Custom shortcut to open the snipping overlay", |ui| {
             rebind = hotkey_button(ui, title, &cfg.snip_hotkey);
         });
-        let title = "Replace Windows Snip (Win+Shift+S)";
-        let hint = "Disables the built-in Windows shortcut (sign out or restart Explorer once to apply)";
-        row_if(ui, on, title, hint, |ui| {
-            changed |= toggle(ui, title, tr_ui(title), &mut cfg.snip_replace_win_shift_s);
-        });
+        if !state.store_build {
+            let title = "Replace Windows Snip (Win+Shift+S)";
+            let hint = "Disables the built-in Windows shortcut (sign out or restart Explorer once to apply)";
+            row_if(ui, on, title, hint, |ui| {
+                changed |= toggle(ui, title, tr_ui(title), &mut cfg.snip_replace_win_shift_s);
+            });
+        }
         let title = "Auto-Copy Lossless Image";
         let hint = "Copy pixel-exact PNG + DIB to clipboard when snipping";
         row_if(ui, on, title, hint, |ui| {
@@ -3379,7 +3496,7 @@ fn appearance(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             "Displays active game and Instant Replay status on your Discord profile",
             &mut state.snapshot.config.discord_rich_presence,
         );
-        let hint = "Fetches real game cover icons for library cards instead of letter badges";
+        let hint = "Optional key for wide game covers; game icons and Discord status work automatically via Discord and Steam";
         row(ui, "SteamGridDB Game Icons (Optional)", hint, |ui| {
             if button(ui, Look::OnCard, NO_ICON, tr_ui("Refresh")).clicked() {
                 state.refresh_all_game_assets();
@@ -3483,6 +3600,9 @@ fn about(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
 }
 
 fn update_card(ui: &mut Ui, state: &mut RewindUiState) {
+    if state.store_build {
+        return;
+    }
     section_card(ui, Icon::Update, "Updates", Some(SettingsCategory::Updates), |ui| {
         let title = format!("Rewind v{CURRENT_VERSION}");
         let hint = match state.update_status {
@@ -3549,6 +3669,7 @@ fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
 fn target_hotkey(cfg: &AppConfig, target: RebindTarget) -> (&'static str, &str) {
     match target {
         RebindTarget::SaveClip => ("Save Clip", &cfg.hotkey_save_clip),
+        RebindTarget::SaveClipSecondary => ("Second Save Clip", &cfg.hotkey_save_clip_secondary),
         RebindTarget::ToggleMic => ("Toggle Microphone", &cfg.hotkey_toggle_mic),
         RebindTarget::PushToTalk => ("Push to Talk", &cfg.hotkey_push_to_talk),
         RebindTarget::ToggleRecording => ("Toggle Recording", &cfg.hotkey_toggle_recording),
@@ -3591,7 +3712,10 @@ pub fn render_hotkey_screen(ctx: &egui::Context, state: &mut RewindUiState, now_
     } else if held.is_empty() {
         (tr_ui("Press a key").to_owned(), "Keyboard or Mouse 3/4/5 · Esc for no hotkey")
     } else {
-        (format!("{} +", held.join(" + ")), "Now press another key")
+        (
+            format!("{} +", held.join(" + ")),
+            "Release to bind alone, or press another key",
+        )
     };
     let screen = ctx.screen_rect();
     egui::Area::new(id)
@@ -3626,7 +3750,7 @@ mod tests {
 
     #[test]
     fn search_moves_to_the_first_matching_page() {
-        let shown = |q| PAGES[shown_page(SettingsCategory::Capture, q)].title;
+        let shown = |q| PAGES[shown_page(SettingsCategory::Capture, q, false)].title;
         assert_eq!(shown(""), "Video");
         assert_eq!(shown("codec"), "Video");
         assert_eq!(shown("keystroke"), "Hotkeys & Overlay");
@@ -3830,7 +3954,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| render(ui, &mut state, n as f64));
                 });
             }
-            let page = &PAGES[shown_page(category, query)];
+            let page = &PAGES[shown_page(category, query, false)];
             let scroll = Id::new(("smooth_bounce_scroll", page.title));
             ctx.data(|d| d.get_temp::<BounceScrollState>(scroll)).map_or(-1.0, |s| s.current_y)
         };

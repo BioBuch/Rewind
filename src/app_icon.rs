@@ -310,6 +310,9 @@ fn write_ico_atomic(path: &Path, bytes: &[u8]) {
 }
 
 pub fn export_ico_to_install_dir(target: Color32) {
+    if crate::win_ffi::is_packaged() {
+        return;
+    }
     let bytes = render_ico_bytes(target);
     if bytes.is_empty() {
         return;

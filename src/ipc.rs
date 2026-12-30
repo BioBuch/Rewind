@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +19,9 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -325,10 +328,12 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
         }
     };
 
-    if !already_running {
-        if let Some(daemon_exe) = &sibling_daemon {
-            let _ = Command::new(daemon_exe).spawn();
+    if already_running {
+        if foreign_daemon().is_some() {
+            return (false, None);
         }
+    } else if let Some(daemon_exe) = &sibling_daemon {
+        let _ = crate::win_ffi::spawn_rewind_program(daemon_exe);
     }
 
     for _ in 0..150 {
@@ -416,15 +421,9 @@ impl Drop for PipeSecurity {
     }
 }
 
-fn is_trusted_pipe_client(handle: HANDLE) -> bool {
-    let mut pid = 0_u32;
+fn process_path(pid: u32) -> Option<PathBuf> {
     unsafe {
-        if GetNamedPipeClientProcessId(handle, &mut pid).is_err() || pid == 0 {
-            return false;
-        }
-        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0_u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
@@ -435,25 +434,60 @@ fn is_trusted_pipe_client(handle: HANDLE) -> bool {
         )
         .is_ok();
         let _ = CloseHandle(proc_h);
-        if !ok || len == 0 {
+        (ok && len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+fn is_in_folder_of(path: &Path, exe: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    exe.parent()
+        .is_some_and(|dir| canonical(path).parent() == Some(canonical(dir).as_path()))
+}
+
+fn daemon_from_another_folder(
+    running: impl IntoIterator<Item = PathBuf>,
+    my_exe: &Path,
+) -> Option<PathBuf> {
+    running.into_iter().find(|path| !is_in_folder_of(path, my_exe))
+}
+
+pub fn foreign_daemon() -> Option<PathBuf> {
+    let my_exe = std::env::current_exe().ok()?;
+    let mut running = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = Process32FirstW(snapshot, &mut entry).is_ok();
+        while found {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("rewind-daemon.exe") {
+                running.extend(process_path(entry.th32ProcessID));
+            }
+            found = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    daemon_from_another_folder(running, &my_exe)
+}
+
+fn is_trusted_pipe_client(handle: HANDLE) -> bool {
+    let mut pid = 0_u32;
+    unsafe {
+        if GetNamedPipeClientProcessId(handle, &mut pid).is_err() || pid == 0 {
             return false;
         }
-        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
-        let client_path = std::path::Path::new(&path_str);
+        let Some(client_path) = process_path(pid) else {
+            return false;
+        };
         let name = client_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let client_canon =
-            std::fs::canonicalize(client_path).unwrap_or_else(|_| client_path.to_path_buf());
-        let same_dir = std::env::current_exe()
-            .ok()
-            .and_then(|me| {
-                me.parent()
-                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
-            })
-            .is_some_and(|my_dir| client_canon.parent() == Some(my_dir.as_path()));
+        let same_dir = std::env::current_exe().is_ok_and(|me| is_in_folder_of(&client_path, &me));
         if same_dir {
             matches!(
                 name.as_str(),
@@ -740,4 +774,19 @@ fn write_pipe_all(handle: HANDLE, mut data: &[u8]) -> bool {
         }
     }
     ok_all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_daemon_from_another_folder_is_reported() {
+        let me = std::env::current_exe().unwrap();
+        let mine = me.clone();
+        let other = PathBuf::from(r"C:\Other\Rewind\rewind-daemon.exe");
+        assert_eq!(daemon_from_another_folder([], &me), None);
+        assert_eq!(daemon_from_another_folder([mine.clone()], &me), None);
+        assert_eq!(daemon_from_another_folder([mine, other.clone()], &me), Some(other));
+    }
 }

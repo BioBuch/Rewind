@@ -2,9 +2,12 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
 
+use crate::auto_clip::{read_capped_text, steam_library_roots, vdf_value};
 use crate::config::AppConfig;
 
 pub const STEAMGRIDDB_API_KEY_URL: &str = "https://www.steamgriddb.com/profile/preferences/api";
@@ -254,7 +257,7 @@ pub fn fetch_discord_app_icon_url(app_id: &str) -> Option<String> {
     ))
 }
 
-pub fn resolve_game_art_url(game_name: &str, api_key: &str) -> Option<String> {
+fn resolve_game_art_url(game_name: &str, api_key: &str) -> Option<String> {
     if !is_fetchable_game(game_name) {
         return None;
     }
@@ -291,55 +294,202 @@ pub fn resolve_game_art_url(game_name: &str, api_key: &str) -> Option<String> {
     None
 }
 
+const DISCORD_ICONS_EXACT: [(&str, &str); 23] = [
+    ("lol", "401518684763586560"),
+    ("cs2", "1158877933042143272"),
+    ("csgo", "1158877933042143272"),
+    ("gtav", "1402418714716143646"),
+    ("gtavlegacy", "1402418714716143646"),
+    ("grandtheftautov", "1402418714716143646"),
+    ("grandtheftautovlegacy", "1402418714716143646"),
+    ("gtavenhanced", "1421192030440263791"),
+    ("grandtheftautovenhanced", "1421192030440263791"),
+    ("apex", "542075586886107149"),
+    ("siege", "356876590342340608"),
+    ("rust", "1402418594532298837"),
+    ("cod", "1539812812854132867"),
+    ("tft", "1549082450502623313"),
+    ("bg3", "1137125502985961543"),
+    ("osu", "1402418239342120960"),
+    ("repo", "1344368447928401961"),
+    ("peak", "1384276457596911676"),
+    ("smite2", "1334654007884517509"),
+    ("subnautica", "1402418337052622949"),
+    ("hollowknight", "363431029484027904"),
+    ("theforest", "363409179668512788"),
+    ("dayz", "385538724592746496"),
+];
+
+const DISCORD_ICONS_CONTAINED: [(&str, &str); 71] = [
+    ("teamfighttactics", "1549082450502623313"),
+    ("leagueoflegends", "401518684763586560"),
+    ("valorant", "700136079562375258"),
+    ("fortnite", "432980957394370572"),
+    ("overwatch", "356875221078245376"),
+    ("counterstrike", "1158877933042143272"),
+    ("dota", "356875988589740042"),
+    ("rocketleague", "356877880938070016"),
+    ("apexlegends", "542075586886107149"),
+    ("r5apex", "542075586886107149"),
+    ("rainbowsix", "356876590342340608"),
+    ("callofduty", "1539812812854132867"),
+    ("warzone", "1539812812854132867"),
+    ("pubg", "1402418717781921935"),
+    ("playerunknownsbattlegrounds", "1402418717781921935"),
+    ("minecraftdungeons", "1124352351269048370"),
+    ("minecraftlegends", "1124356402102685828"),
+    ("minecraft", "1402418491272986635"),
+    ("roblox", "363445589247131668"),
+    ("worldofwarcraft", "356875762940379136"),
+    ("hearthstone", "356875890958925834"),
+    ("starcraftii", "358425800766128128"),
+    ("marvelrivals", "1314395942253756416"),
+    ("deadlock", "1276737795012165766"),
+    ("helldivers2", "1205090671527071784"),
+    ("escapefromtarkov", "406637848297472017"),
+    ("genshinimpact", "762434991303950386"),
+    ("teamfortress2", "356888577310851072"),
+    ("deadbydaylight", "357607133254254632"),
+    ("warframe", "1402418586244612216"),
+    ("phasmophobia", "1402418103702524046"),
+    ("terraria", "1402418344912752671"),
+    ("geometrydash", "356942674672091136"),
+    ("eldenring", "1402418436809953330"),
+    ("cyberpunk2077", "787443973538971748"),
+    ("baldursgate3", "1137125502985961543"),
+    ("palworld", "1197827812623650866"),
+    ("seaofthieves", "1505323737749127248"),
+    ("destiny2", "372438022647578634"),
+    ("lethalcompany", "1167674267748540516"),
+    ("brawlhalla", "356944273133928458"),
+    ("fallguys", "742897755160313986"),
+    ("thefinals", "1182713227491147776"),
+    ("wutheringwaves", "1247227126416146462"),
+    ("zenlesszonezero", "1257819671114289184"),
+    ("diabloiv", "1113966530531704943"),
+    ("battlefield6", "1425690433018925056"),
+    ("battlefield2042", "1162076274622222346"),
+    ("haloinfinite", "1402416946796036258"),
+    ("arcraiders", "1432419613165228174"),
+    ("pathofexile2", "1328876348361412619"),
+    ("pathofexile", "356888453796986880"),
+    ("monsterhunterwilds", "1344912009807794256"),
+    ("garrysmod", "356879032584896512"),
+    ("left4dead2", "356954277803065354"),
+    ("stardewvalley", "359509387670192128"),
+    ("silksong", "1413176957381771337"),
+    ("easportsfc26", "1421154726023532544"),
+    ("easportsfc25", "1334672060328443984"),
+    ("blackmythwukong", "1272842103910699040"),
+    ("forzahorizon5", "905961880789590076"),
+    ("amongus", "1402418440685486130"),
+    ("valheim", "1124358970618953818"),
+    ("trackmania", "1129504266848051290"),
+    ("lostark", "940810636273795162"),
+    ("deltaforce", "1314682894106497096"),
+    ("reddeadredemption2", "1402418648332898466"),
+    ("warthunder", "357607478105604096"),
+    ("sonsoftheforest", "1080279445153263686"),
+    ("readyornot", "1174041358995042375"),
+    ("satisfactory", "1402416959819350078"),
+];
+
+fn compact_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn discord_app_for_game(game_name: &str) -> Option<&'static str> {
+    let name = compact_name(game_name);
+    DISCORD_ICONS_EXACT
+        .iter()
+        .find(|(key, _)| name == *key)
+        .or_else(|| DISCORD_ICONS_CONTAINED.iter().find(|(key, _)| name.contains(key)))
+        .map(|(_, app_id)| *app_id)
+}
+
+struct SteamApp {
+    id: u32,
+    name: String,
+    folder: String,
+}
+
+const MAX_STEAM_MANIFESTS: usize = 4096;
+const MAX_STEAM_MANIFEST_BYTES: u64 = 256 * 1024;
+const STEAM_RESCAN_AFTER: Duration = Duration::from_secs(600);
+
+fn parse_steam_manifest(text: &str) -> Option<SteamApp> {
+    let first = |key: &str| text.lines().find_map(|line| vdf_value(line, key));
+    Some(SteamApp {
+        id: first("appid")?.parse().ok().filter(|id| *id != 0)?,
+        name: compact_name(&first("name")?),
+        folder: compact_name(&first("installdir").unwrap_or_default()),
+    })
+}
+
+fn steam_apps_in(roots: &[PathBuf]) -> Vec<SteamApp> {
+    roots
+        .iter()
+        .filter_map(|root| fs::read_dir(root.join("steamapps")).ok())
+        .flat_map(|dir| dir.flatten())
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("appmanifest_") && name.ends_with(".acf")
+        })
+        .take(MAX_STEAM_MANIFESTS)
+        .filter_map(|entry| read_capped_text(&entry.path(), MAX_STEAM_MANIFEST_BYTES))
+        .filter_map(|text| parse_steam_manifest(&text))
+        .collect()
+}
+
+fn steam_app_named(apps: &[SteamApp], game_name: &str) -> Option<u32> {
+    let wanted = compact_name(game_name);
+    if wanted.is_empty() {
+        return None;
+    }
+    apps.iter()
+        .find(|app| app.name == wanted)
+        .or_else(|| apps.iter().find(|app| app.folder == wanted))
+        .map(|app| app.id)
+}
+
+fn steam_art_url(app_id: u32) -> String {
+    format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg")
+}
+
+static STEAM_APPS: Mutex<Option<(Instant, Vec<SteamApp>)>> = Mutex::new(None);
+
+fn installed_steam_app(game_name: &str) -> Option<u32> {
+    let mut apps = STEAM_APPS.lock().unwrap_or_else(|e| e.into_inner());
+    if apps.as_ref().is_none_or(|(at, _)| at.elapsed() > STEAM_RESCAN_AFTER) {
+        *apps = Some((Instant::now(), steam_apps_in(&steam_library_roots())));
+    }
+    steam_app_named(&apps.as_ref()?.1, game_name)
+}
+
 pub fn has_public_icon_fallback(game_name: &str) -> bool {
-    public_fallback_icon_source(game_name).is_some()
-}
-
-enum PublicIconSource {
-    DiscordApp(&'static str),
-    DirectUrl(&'static str),
-}
-
-fn public_fallback_icon_source(game_name: &str) -> Option<PublicIconSource> {
-    let lower = game_name.trim().to_ascii_lowercase();
-    if lower.contains("league of legends") || lower == "lol" {
-        Some(PublicIconSource::DiscordApp("401518684763586560"))
-    } else if lower.contains("valorant") {
-        Some(PublicIconSource::DiscordApp("700136079562375258"))
-    } else if lower.contains("fortnite") {
-        Some(PublicIconSource::DiscordApp("432980957394370572"))
-    } else if lower.contains("overwatch") {
-        Some(PublicIconSource::DiscordApp("356875221078245376"))
-    } else if lower.contains("counter-strike") || lower == "cs2" || lower == "csgo" {
-        Some(PublicIconSource::DiscordApp("1158877933042143272"))
-    } else if lower.contains("dota") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/library_600x900.jpg"))
-    } else if lower.contains("rocket league") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/252950/library_600x900.jpg"))
-    } else if lower.contains("apex") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1172470/library_600x900.jpg"))
-    } else if lower.contains("rainbow six") || lower.contains("siege") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/359550/library_600x900.jpg"))
-    } else if lower.contains("call of duty") || lower.contains("warzone") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1938090/library_600x900.jpg"))
-    } else if lower == "rust" || lower.contains("rust ") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/252490/library_600x900.jpg"))
-    } else if lower.contains("pubg") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/578080/library_600x900.jpg"))
-    } else if lower.contains("grand theft auto") || lower.contains("gta") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/271590/library_600x900.jpg"))
-    } else if lower.contains("minecraft") {
-        Some(PublicIconSource::DirectUrl("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1672970/library_600x900.jpg"))
-    } else {
-        None
+    static FIRST_SCAN: Once = Once::new();
+    if discord_app_for_game(game_name).is_some() {
+        return true;
     }
+    FIRST_SCAN.call_once(|| {
+        std::thread::spawn(|| installed_steam_app(""));
+    });
+    STEAM_APPS.try_lock().is_ok_and(|apps| {
+        apps.as_ref().is_some_and(|(_, apps)| steam_app_named(apps, game_name).is_some())
+    })
 }
 
-pub fn public_fallback_icon_url(game_name: &str) -> Option<String> {
-    match public_fallback_icon_source(game_name)? {
-        PublicIconSource::DiscordApp(id) => fetch_discord_app_icon_url(id),
-        PublicIconSource::DirectUrl(url) => Some(url.to_owned()),
+pub fn game_icon_url(game_name: &str, api_key: &str) -> Option<String> {
+    if !is_fetchable_game(game_name) {
+        return None;
     }
+    discord_app_for_game(game_name)
+        .and_then(fetch_discord_app_icon_url)
+        .or_else(|| resolve_game_art_url(game_name, api_key))
+        .or_else(|| {
+            let url = steam_art_url(installed_steam_app(game_name)?);
+            curl_get_bytes(&url, None, "8").map(|_| url)
+        })
 }
 
 pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathBuf> {
@@ -350,15 +500,7 @@ pub fn fetch_and_cache_game_icon(game_name: &str, api_key: &str) -> Option<PathB
     if cache_path.exists() {
         return Some(cache_path);
     }
-    let prefer_discord = matches!(
-        public_fallback_icon_source(game_name),
-        Some(PublicIconSource::DiscordApp(_))
-    );
-    let img_url = if prefer_discord {
-        public_fallback_icon_url(game_name).or_else(|| resolve_game_art_url(game_name, api_key))
-    } else {
-        resolve_game_art_url(game_name, api_key).or_else(|| public_fallback_icon_url(game_name))
-    }?;
+    let img_url = game_icon_url(game_name, api_key)?;
 
     let img_bytes = curl_get_bytes(&img_url, None, "10")?;
     let dyn_img = decode_bounded_image(&img_bytes)?;
@@ -691,8 +833,7 @@ pub fn queue_local_game_icon(game_name: &str, hwnd: isize) {
         return;
     }
     use std::collections::HashMap;
-    use std::sync::{mpsc, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::sync::{mpsc, OnceLock};
 
     static SEEN: OnceLock<Mutex<HashMap<(String, isize), Instant>>> = OnceLock::new();
     {
@@ -807,14 +948,76 @@ mod tests {
     #[test]
     fn cs2_uses_official_discord_icon_and_steamstatic_urls_are_trusted() {
         for name in ["Counter-Strike 2", "CS2", "cs2", "csgo"] {
-            assert!(matches!(
-                public_fallback_icon_source(name),
-                Some(PublicIconSource::DiscordApp("1158877933042143272"))
-            ));
+            assert_eq!(discord_app_for_game(name), Some("1158877933042143272"));
         }
         assert!(is_trusted_steamgriddb_url(
             "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/library_600x900.jpg"
         ));
         assert!(!is_trusted_steamgriddb_url("https://evil.example/icon.png"));
+    }
+
+    #[test]
+    fn popular_games_have_an_icon_without_a_key() {
+        for (name, app_id) in [
+            ("Roblox", "363445589247131668"),
+            ("Minecraft 1.21.4 - Multiplayer", "1402418491272986635"),
+            ("Minecraft Dungeons", "1124352351269048370"),
+            ("HELLDIVERS\u{2122} 2", "1205090671527071784"),
+            ("Baldur's Gate 3 (1920x1080) - (Vulkan)", "1137125502985961543"),
+            ("eldenring", "1402418436809953330"),
+            ("R.E.P.O.", "1344368447928401961"),
+            ("osu!", "1402418239342120960"),
+            ("Path of Exile 2", "1328876348361412619"),
+            ("Path of Exile", "356888453796986880"),
+            ("Sons Of The Forest", "1080279445153263686"),
+            ("GTA V", "1402418714716143646"),
+            ("Rust", "1402418594532298837"),
+        ] {
+            assert_eq!(discord_app_for_game(name), Some(app_id), "{name}");
+        }
+        for name in ["Trusty Tales", "Peaky Blinders", "Grand Theft Auto: Vice City", "FiveM", "", "!!!"] {
+            assert_eq!(discord_app_for_game(name), None, "{name}");
+        }
+        for (_, app_id) in DISCORD_ICONS_EXACT.iter().chain(&DISCORD_ICONS_CONTAINED) {
+            assert!(app_id.len() >= 17 && app_id.bytes().all(|b| b.is_ascii_digit()));
+        }
+        assert_eq!(game_icon_url("Desktop", ""), None);
+    }
+
+    #[test]
+    fn installed_steam_games_resolve_from_their_manifests() {
+        assert_eq!(vdf_value(r#"  "path"  "D:\\Steam \"X\"" "#, "path").as_deref(), Some(r#"D:\Steam "X""#));
+        for broken in ["", "\"path\"", r#""path" "cut"#, r#""path" "cut\"#, r#""paths" "x""#, "\"path\" {"] {
+            assert_eq!(vdf_value(broken, "path"), None, "{broken}");
+        }
+
+        let root = std::env::temp_dir().join(format!("rewind_steam_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let steamapps = root.join("steamapps");
+        fs::create_dir_all(&steamapps).unwrap();
+        let manifest = |id: &str, name: &str, folder: &str| {
+            format!("\"AppState\"\r\n{{\r\n\t\"appid\"\t\t\"{id}\"\r\n\t\"name\"\t\t\"{name}\"\r\n\t\"installdir\"\t\t\"{folder}\"\r\n\t\"UserConfig\"\r\n\t{{\r\n\t\t\"name\"\t\t\"other\"\r\n\t}}\r\n}}\r\n")
+        };
+        let padded = format!("{}{}", "\n".repeat(MAX_STEAM_MANIFEST_BYTES as usize), manifest("9", "Too Big", "Big"));
+        for (file, text) in [
+            ("appmanifest_1.acf", manifest("620", "Portal\u{2122} 2", "Portal Two")),
+            ("appmanifest_2.acf", manifest("../7", "Bad Number", "Bad")),
+            ("appmanifest_3.acf", padded),
+            ("appmanifest_4.acf", manifest("0", "Zero", "Zero")),
+            ("appmanifest_5.txt", manifest("8", "Not A Manifest", "Nope")),
+        ] {
+            fs::write(steamapps.join(file), text).unwrap();
+        }
+        fs::write(steamapps.join("appmanifest_6.acf"), [0xFF, 0xFE, 0x00]).unwrap();
+
+        let apps = steam_apps_in(&[root.clone(), root.join("missing")]);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(steam_app_named(&apps, "portal 2"), Some(620));
+        assert_eq!(steam_app_named(&apps, "PortalTwo"), Some(620));
+        for name in ["Portal", "other", "Too Big", "Not A Manifest", "!!!"] {
+            assert_eq!(steam_app_named(&apps, name), None, "{name}");
+        }
+        assert!(is_trusted_steamgriddb_url(&steam_art_url(620)));
     }
 }

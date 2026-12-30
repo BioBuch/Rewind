@@ -11,7 +11,8 @@ use crate::enhance::{GpuColorAdjuster, GpuHdrToneMapper, GpuSharpener, GpuUprigh
 
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -1070,6 +1071,26 @@ impl StillWatch {
     }
 }
 
+fn ask_to_hide_capture_border() {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    if !crate::win_ffi::is_packaged() {
+        return;
+    }
+    ASKED.call_once(|| {
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let access = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+                .and_then(|request| request.get());
+            let _ = done.send(access);
+        });
+        match answer.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(status)) => crate::log::info("capture", &format!("borderless access: {status:?}")),
+            Ok(Err(e)) => crate::log::warn("capture", &format!("borderless access failed: {e}")),
+            Err(_) => crate::log::warn("capture", "borderless access: no answer yet"),
+        }
+    });
+}
+
 struct WgcCapture {
     _item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
@@ -1107,6 +1128,7 @@ impl WgcCapture {
             )
             .ok()?;
             let session = frame_pool.CreateCaptureSession(&item).ok()?;
+            ask_to_hide_capture_border();
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(true);
             let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 });
@@ -1149,6 +1171,7 @@ impl WgcCapture {
             )
             .ok()?;
             let session = frame_pool.CreateCaptureSession(&item).ok()?;
+            ask_to_hide_capture_border();
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(true);
             let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 });
@@ -5894,13 +5917,58 @@ pub(crate) mod tests {
             }
             assert!(painter.draw_frame(&src, &b.pool[0].0, whole, true, (colors, strength)));
             let new = b.read(&spots);
-            let mut worst = [0_u8; 3];
-            for (a, b) in old.iter().zip(&new) {
-                for i in 0..3 {
-                    worst[i] = worst[i].max(a[i].abs_diff(b[i]));
+            let mixed: Vec<[f32; 2]> = b.mapped(sharp, |at| {
+                spots.iter().map(|&(x, y)| {
+                    let (mut sum, mut total) = ([0.0_f32; 3], 0.0);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let bgr = [0, 1, 2].map(|i| at((x + dx) * 4 + i, y + dy) as f32 / 255.0);
+                        let weight = bgr[0].max(bgr[1]).max(bgr[2]) + 0.25;
+                        total += weight;
+                        for i in 0..3 {
+                            sum[i] += bgr[i] * weight;
+                        }
+                    }
+                    let [blue, green, red] = sum.map(|c| c / total);
+                    let y = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+                    [128.0 + 224.0 * (blue - y) / 1.8556, 128.0 + 224.0 * (red - y) / 1.5748]
+                }).collect()
+            });
+            for (((old, new), mixed), spot) in old.iter().zip(&new).zip(&mixed).zip(&spots) {
+                assert!(old[0].abs_diff(new[0]) <= 2, "{spot:?} {old:?} {new:?}");
+                for i in 0..2 {
+                    assert!((new[i + 1] as f32 - mixed[i]).abs() <= 2.0, "{spot:?} {new:?} {mixed:?}");
                 }
             }
-            assert!(worst.iter().all(|w| *w <= 2), "{worst:?}");
+        }
+    }
+
+    #[test]
+    fn a_bright_line_with_a_black_outline_keeps_its_color_on_both_edges() {
+        let Some(b) = Bench::new(256) else {
+            return;
+        };
+        let mut painter = VideoFramePainter::new(&b.device, &b.context, false).unwrap();
+        let whole = Area { from: (0, 0), to: (0, 0), size: (256, 256) };
+        for upright in [true, false] {
+            for (start, width) in [(100, 2), (100, 3), (101, 2), (101, 3)] {
+                let line = start..start + width;
+                let pixels: Vec<u8> = (0..256 * 256_u32)
+                    .flat_map(|i| {
+                        let across = if upright { i % 256 } else { i / 256 };
+                        if line.contains(&across) { [255, 255, 0, 255] }
+                        else if (start - 1..=start + width).contains(&across) { [0, 0, 0, 255] }
+                        else { [140, 140, 140, 255] }
+                    })
+                    .collect();
+                let src = b.texture(256, &pixels);
+                assert!(painter.draw_frame(&src, &b.pool[0].0, whole, true, (ColorAdjust::default(), 0.0)));
+                let spots: Vec<(usize, usize)> =
+                    line.map(|at| if upright { (at as usize, 60) } else { (60, at as usize) }).collect();
+                for (yuv, spot) in b.read(&spots).iter().zip(&spots) {
+                    let red = (yuv[0] as f32 - 16.0) / 219.0 + 1.5748 * (yuv[2] as f32 - 128.0) / 224.0;
+                    assert!(red < 0.2, "{spot:?} of a line at {start}, {width} wide: red {red:.2}");
+                }
+            }
         }
     }
 

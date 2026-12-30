@@ -734,6 +734,10 @@ pub struct AppConfig {
     pub voice_clip_phrase: String,
 
     pub hotkey_save_clip: String,
+    #[serde(default)]
+    pub hotkey_save_clip_secondary: String,
+    #[serde(default = "default_replay_length_secondary_secs")]
+    pub replay_length_secondary_secs: u32,
     pub hotkey_toggle_mic: String,
     pub hotkey_add_bookmark: String,
     #[serde(default = "default_hotkey_toggle_recording")]
@@ -1492,6 +1496,8 @@ impl Default for AppConfig {
             voice_clip_enabled: false,
             voice_clip_phrase: default_voice_clip_phrase(),
             hotkey_save_clip: "F8".to_owned(),
+            hotkey_save_clip_secondary: String::new(),
+            replay_length_secondary_secs: default_replay_length_secondary_secs(),
             hotkey_toggle_mic: "Ctrl+M".to_owned(),
             hotkey_add_bookmark: "F9".to_owned(),
             hotkey_toggle_recording: default_hotkey_toggle_recording(),
@@ -1653,6 +1659,14 @@ fn default_voice_clip_phrase() -> String {
     "Rewind, clip that".to_owned()
 }
 
+fn default_replay_length_secondary_secs() -> u32 {
+    60
+}
+
+fn clamp_secondary_length(secs: u32) -> u32 {
+    secs.clamp(5, 300)
+}
+
 pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if !cfg.audio_tracks_v2_migrated {
         cfg.separate_audio_tracks = false;
@@ -1668,6 +1682,7 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     if cfg.clips_folder.trim().is_empty() {
         cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
     }
+    keep_clips_out_of_exports(&mut cfg, reserved_exports_dir().as_deref());
     if cfg.max_storage_gb != 0 && cfg.max_storage_gb < 10 {
         cfg.max_storage_gb = 10;
     }
@@ -1756,6 +1771,11 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
             combo => combo.to_owned(),
         };
     }
+    cfg.hotkey_save_clip_secondary = match cfg.hotkey_save_clip_secondary.trim() {
+        combo if combo.eq_ignore_ascii_case("none") => String::new(),
+        combo => combo.to_owned(),
+    };
+    cfg.replay_length_secondary_secs = clamp_secondary_length(cfg.replay_length_secondary_secs);
     cfg.snip_folder = cfg.snip_folder.trim().to_owned();
     cfg.overlay = cfg.overlay.normalized();
     cfg
@@ -1819,6 +1839,9 @@ impl AppConfig {
             if cfg!(debug_assertions) && is_cargo_test_exe(&exe) {
                 return std::env::temp_dir().join("rewind-tests");
             }
+            if let Some(dir) = crate::win_ffi::package_local_state_dir() {
+                return dir;
+            }
             if let Some(dir) = exe.parent() {
                 if dir.join("portable.flag").exists() {
                     return dir.join("data");
@@ -1841,6 +1864,7 @@ impl AppConfig {
     }
 
     pub fn load_from_dir(dir: &Path) -> Self {
+        let import_pending = import_pending(dir);
         let toml_path = dir.join("config.toml");
         let mut toml_err: Option<String> = None;
         match fs::read_to_string(&toml_path) {
@@ -1903,7 +1927,9 @@ impl AppConfig {
         }
 
         let cfg = salvaged.map_or_else(Self::default, normalize_loaded_config);
-        let _ = cfg.save_to_dir(dir);
+        if !import_pending {
+            let _ = cfg.save_to_dir(dir);
+        }
         cfg
     }
 
@@ -1952,12 +1978,29 @@ impl AppConfig {
         ((effective_mbps * total_secs) / 8.0).round() as u32
     }
 
+    pub fn secondary_save_hotkey(&self) -> Option<(u32, u32)> {
+        let combo = crate::win_ffi::parse_hotkey_combo(&self.hotkey_save_clip_secondary)?;
+        (crate::win_ffi::parse_hotkey_combo(&self.hotkey_save_clip) != Some(combo)).then_some(combo)
+    }
+
+    pub fn clip_secs(&self, secondary: bool) -> u32 {
+        if secondary {
+            clamp_secondary_length(self.replay_length_secondary_secs)
+        } else {
+            self.clip_length.seconds()
+        }
+    }
+
     pub fn total_replay_window_secs(&self) -> u32 {
+        self.replay_window_secs(false)
+    }
+
+    pub fn replay_window_secs(&self, secondary: bool) -> u32 {
         let post = match self.clip_post_buffer_secs {
             5 | 10 | 15 => self.clip_post_buffer_secs,
             _ => 0,
         };
-        self.clip_length.seconds().saturating_add(post)
+        self.clip_secs(secondary).saturating_add(post)
     }
 
     /// Extra ring-buffer retention so a multi-kill burst (which waits for the merge
@@ -1974,6 +2017,7 @@ impl AppConfig {
     pub fn replay_retention_secs(&self) -> u32 {
         let base = self
             .total_replay_window_secs()
+            .max(self.secondary_save_hotkey().map_or(0, |_| self.replay_window_secs(true)))
             .saturating_add(self.auto_clip_retention_slack_secs());
         if self.auto_clip.screen_kills_on("valorant") && !self.auto_clip.mark_only {
             base.max(SCREEN_DETECTION_RETENTION_SECS)
@@ -2089,6 +2133,255 @@ impl AppConfig {
         } else {
             self.custom_accent_rgb = rgb;
         }
+    }
+}
+
+fn classic_data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Rewind"))
+}
+
+const CLASSIC_FILES: [&str; 3] = ["config.toml", "clips.db", "clips.db-wal"];
+const DESKTOP_FILES: [&str; 4] = ["config.toml", "config.json", "clips.db", "clips.db-wal"];
+
+fn staged_import_dir(dir: &Path) -> PathBuf {
+    dir.join("desktop-import")
+}
+
+fn needs_classic_import(classic: &Path, dir: &Path) -> bool {
+    staged_import_dir(dir).join("ready").exists()
+        || (classic.join("config.toml").exists()
+            && !dir.join("config.toml").exists()
+            && !dir.join("clips.db").exists())
+}
+
+fn stage_classic_data(classic: &Path, dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    fs::create_dir_all(&staged)?;
+    copy_data_files(classic, &staged, &CLASSIC_FILES)?;
+    fs::File::create(staged.join("ready"))?.sync_all()
+}
+
+fn copy_data_files(from: &Path, to: &Path, names: &[&str]) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for name in names {
+        if from.join(name).exists() {
+            fs::copy(from.join(name), to.join(name))?;
+            fs::OpenOptions::new().write(true).open(to.join(name))?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_staged_data(dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    for name in CLASSIC_FILES {
+        if staged.join(name).exists() {
+            fs::rename(staged.join(name), dir.join(name))?;
+        }
+    }
+    if staged.join("previous").exists() {
+        fs::rename(staged.join("previous"), backup_dir(dir, "desktop"))?;
+    }
+    fs::remove_file(staged.join("ready"))?;
+    let _ = fs::remove_dir_all(staged);
+    Ok(())
+}
+
+fn run_classic_import(classic: &Path, dir: &Path) -> std::io::Result<()> {
+    if !staged_import_dir(dir).join("ready").exists() {
+        stage_classic_data(classic, dir)?;
+    }
+    publish_staged_data(dir)
+}
+
+const STORE_FAMILY_NAME: &str = "Biobuch.Rewind-GameClipper_24bswqhywsp5g";
+const STORE_ANSWERED: &str = "store-import.done";
+
+fn store_data_dir(dir: &Path) -> Option<PathBuf> {
+    if crate::win_ffi::is_packaged() || classic_data_dir().as_deref() != Some(dir) {
+        return None;
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local).join("Packages").join(STORE_FAMILY_NAME).join("LocalState"))
+}
+
+fn has_own_data(dir: &Path) -> bool {
+    ["config.toml", "config.json", "clips.db"].iter().any(|name| dir.join(name).exists())
+}
+
+fn has_new_store_data(store: &Path, dir: &Path) -> bool {
+    store.join("config.toml").exists()
+        && store.join("clips.db").exists()
+        && !staged_import_dir(store).join("ready").exists()
+        && !staged_import_dir(dir).join("ready").exists()
+        && !dir.join(STORE_ANSWERED).exists()
+}
+
+fn needs_store_import(store: &Path, dir: &Path) -> bool {
+    staged_import_dir(dir).join("ready").exists()
+        || (has_new_store_data(store, dir) && !has_own_data(dir))
+}
+
+fn backup_dir(dir: &Path, version: &str) -> PathBuf {
+    dir.join(format!("backup-{version}-{}", crate::win_ffi::unix_now_secs()))
+}
+
+fn copy_store_data(store: &Path, to: &Path) -> std::io::Result<()> {
+    let had_log = store.join("clips.db-wal").exists();
+    copy_data_files(store, to, &CLASSIC_FILES)?;
+    let complete = |dir: &Path| {
+        dir.join("config.toml").exists()
+            && dir.join("clips.db").exists()
+            && dir.join("clips.db-wal").exists() == had_log
+    };
+    if complete(to) && complete(store) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "The files of the Microsoft Store version are no longer complete.",
+    ))
+}
+
+fn stage_store_data(store: &Path, dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    if has_own_data(dir) {
+        copy_data_files(dir, &staged.join("previous"), &DESKTOP_FILES)?;
+    }
+    copy_store_data(store, &staged)?;
+    if !staged.join("clips.db-wal").exists() {
+        fs::File::create(staged.join("clips.db-wal"))?.sync_all()?;
+    }
+    fs::File::create(staged.join("ready"))?.sync_all()
+}
+
+fn run_store_import(store: &Path, dir: &Path) -> std::io::Result<bool> {
+    if staged_import_dir(dir).join("undo").exists() {
+        undo_store_import(dir)?;
+        return Ok(false);
+    }
+    if !staged_import_dir(dir).join("ready").exists() {
+        stage_store_data(store, dir)?;
+    }
+    fs::write(dir.join(STORE_ANSWERED), "")?;
+    publish_staged_data(dir)?;
+    Ok(true)
+}
+
+fn undo_store_import(dir: &Path) -> std::io::Result<()> {
+    let staged = staged_import_dir(dir);
+    let previous = staged.join("previous");
+    if staged.join("ready").exists() {
+        let undoing = staged.join("undo").exists();
+        if !undoing && !previous.exists() && CLASSIC_FILES.iter().all(|name| !staged.join(name).exists()) {
+            return fs::remove_dir_all(staged);
+        }
+        if !undoing {
+            fs::File::create(staged.join("undo"))?.sync_all()?;
+        }
+        if previous.exists() {
+            copy_data_files(&previous, dir, &DESKTOP_FILES)?;
+        }
+        for name in DESKTOP_FILES {
+            if !previous.join(name).exists() && dir.join(name).exists() {
+                fs::remove_file(dir.join(name))?;
+            }
+        }
+        if dir.join(STORE_ANSWERED).exists() {
+            fs::remove_file(dir.join(STORE_ANSWERED))?;
+        }
+        fs::remove_file(staged.join("ready"))?;
+    }
+    if staged.exists() {
+        fs::remove_dir_all(staged)?;
+    }
+    Ok(())
+}
+
+fn decline_store_data(store: &Path, dir: &Path) -> std::io::Result<()> {
+    copy_store_data(store, &backup_dir(dir, "store"))?;
+    fs::write(dir.join(STORE_ANSWERED), "")
+}
+
+pub fn must_choose_store_data(dir: &Path) -> bool {
+    store_data_dir(dir).is_some_and(|store| has_new_store_data(&store, dir) && has_own_data(dir))
+}
+
+pub fn import_store_data(dir: &Path) -> std::io::Result<bool> {
+    let Some(store) = store_data_dir(dir) else {
+        return Ok(false);
+    };
+    let imported = run_store_import(&store, dir)?;
+    if imported {
+        crate::log::info("config", "copied settings and clip list from the Microsoft Store version");
+    }
+    Ok(imported)
+}
+
+pub fn keep_desktop_data(dir: &Path) -> std::io::Result<()> {
+    store_data_dir(dir).map_or(Ok(()), |store| decline_store_data(&store, dir))
+}
+
+pub fn import_pending(dir: &Path) -> bool {
+    if crate::win_ffi::is_packaged() {
+        classic_data_dir().is_some_and(|classic| needs_classic_import(&classic, dir))
+    } else {
+        store_data_dir(dir).is_some_and(|store| needs_store_import(&store, dir))
+    }
+}
+
+pub fn import_other_version(dir: &Path) -> std::io::Result<bool> {
+    if !import_pending(dir) {
+        return Ok(false);
+    }
+    if !crate::win_ffi::is_packaged() {
+        return import_store_data(dir);
+    }
+    let Some(classic) = classic_data_dir() else {
+        return Ok(false);
+    };
+    run_classic_import(&classic, dir)?;
+    crate::log::info("config", "copied settings and clip list from the desktop version");
+    Ok(true)
+}
+
+pub fn skip_import(dir: &Path) -> std::io::Result<()> {
+    if !crate::win_ffi::is_packaged() {
+        return undo_store_import(dir);
+    }
+    let staged = staged_import_dir(dir);
+    if staged.exists() {
+        fs::remove_dir_all(staged)?;
+    }
+    AppConfig::default().save_to_dir(dir)
+}
+
+pub fn store_exports_dir() -> PathBuf {
+    default_clips_folder().with_file_name("Rewind Exports")
+}
+
+pub fn reserved_exports_dir() -> Option<PathBuf> {
+    crate::win_ffi::is_packaged().then(store_exports_dir)
+}
+
+pub fn is_inside_exports(path: &Path, exports: Option<&Path>) -> bool {
+    let comparable = |path: &Path| {
+        let full = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = full.to_string_lossy().replace('/', "\\").to_lowercase();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    };
+    exports.is_some_and(|exports| comparable(path).starts_with(comparable(exports)))
+}
+
+fn keep_clips_out_of_exports(cfg: &mut AppConfig, exports: Option<&Path>) {
+    if is_inside_exports(Path::new(&cfg.clips_folder), exports) {
+        cfg.clips_folder = default_clips_folder().to_string_lossy().into_owned();
     }
 }
 
@@ -2940,5 +3233,417 @@ mod tests {
         let secs = cfg.replay_retention_secs() as usize;
         let more = cfg.ring_buffer_budget_bytes() - before;
         assert!(more + (2 << 20) > secs * 2 * 192_000, "{more} more bytes for {secs} s");
+    }
+
+    #[test]
+    fn imported_settings_cannot_keep_clips_in_the_exports_folder() {
+        let exports = store_exports_dir();
+        let folder_after = |folder: &Path, exports: Option<&Path>| {
+            let mut cfg = AppConfig {
+                clips_folder: folder.to_string_lossy().into_owned(),
+                ..AppConfig::default()
+            };
+            keep_clips_out_of_exports(&mut cfg, exports);
+            PathBuf::from(cfg.clips_folder)
+        };
+        let typed = PathBuf::from(exports.to_string_lossy().to_uppercase().replace('\\', "/"));
+        for folder in [exports.clone(), exports.join("Valorant"), typed] {
+            assert_eq!(folder_after(&folder, Some(&exports)), default_clips_folder());
+            assert_eq!(folder_after(&folder, None), folder);
+        }
+        for folder in [default_clips_folder(), exports.with_file_name("Rewind Exports 2")] {
+            assert_eq!(folder_after(&folder, Some(&exports)), folder);
+        }
+    }
+
+    #[test]
+    fn a_second_save_key_is_off_by_default_and_only_then_costs_nothing() {
+        let old: String = toml::to_string(&AppConfig::default())
+            .unwrap()
+            .lines()
+            .filter(|line| !line.contains("secondary"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut cfg = normalize_loaded_config(toml::from_str(&old).unwrap());
+        assert_eq!((cfg.hotkey_save_clip_secondary.as_str(), cfg.replay_length_secondary_secs), ("", 60));
+        cfg.auto_clip.enabled = false;
+        cfg.clip_length = ClipLength::Sec30;
+        cfg.replay_length_secondary_secs = 120;
+        for unused in ["", "None", "F8"] {
+            cfg.hotkey_save_clip_secondary = unused.to_owned();
+            assert_eq!(cfg.replay_retention_secs(), 30, "{unused}");
+        }
+        cfg.hotkey_save_clip_secondary = "LCtrl".to_owned();
+        assert_eq!(cfg.replay_retention_secs(), 120);
+        assert_eq!((cfg.replay_window_secs(false), cfg.replay_window_secs(true)), (30, 120));
+        cfg.clip_post_buffer_secs = 10;
+        assert_eq!((cfg.replay_window_secs(true), cfg.replay_retention_secs()), (130, 130));
+        cfg.clip_length = ClipLength::Min5;
+        assert_eq!(cfg.replay_retention_secs(), 310);
+
+        cfg.hotkey_save_clip_secondary = " none ".to_owned();
+        cfg.replay_length_secondary_secs = 9000;
+        let cfg = normalize_loaded_config(cfg);
+        assert_eq!((cfg.hotkey_save_clip_secondary.as_str(), cfg.replay_length_secondary_secs), ("", 300));
+    }
+
+    fn import_folders(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("rewind_import_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (classic, store) = (root.join("classic"), root.join("store"));
+        fs::create_dir_all(&classic).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        (root, classic, store)
+    }
+
+    fn write_classic_data(classic: &Path) {
+        for name in CLASSIC_FILES {
+            fs::write(classic.join(name), format!("desktop {name}")).unwrap();
+        }
+    }
+
+    fn assert_imported(classic: &Path, store: &Path) {
+        for name in CLASSIC_FILES {
+            assert_eq!(fs::read(classic.join(name)).unwrap(), fs::read(store.join(name)).unwrap());
+        }
+        assert_eq!(fs::read_dir(store).unwrap().count(), CLASSIC_FILES.len());
+        assert!(!needs_classic_import(classic, store));
+    }
+
+    #[test]
+    fn the_store_version_copies_the_desktop_settings_and_clips_once() {
+        let (root, classic, store) = import_folders("once");
+        assert!(!needs_classic_import(&classic, &store));
+        write_classic_data(&classic);
+        assert!(needs_classic_import(&classic, &store));
+        run_classic_import(&classic, &store).unwrap();
+        assert_imported(&classic, &store);
+
+        fs::remove_file(store.join("config.toml")).unwrap();
+        assert!(!needs_classic_import(&classic, &store), "the Store clip list must never be replaced");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_publishes_nothing_and_is_tried_again() {
+        let (root, classic, store) = import_folders("copy");
+        fs::write(classic.join("config.toml"), "desktop config.toml").unwrap();
+        fs::create_dir(classic.join("clips.db")).unwrap();
+        assert!(run_classic_import(&classic, &store).is_err());
+        assert!(!store.join("config.toml").exists() && !store.join("clips.db").exists());
+        assert!(needs_classic_import(&classic, &store));
+
+        fs::remove_dir(classic.join("clips.db")).unwrap();
+        write_classic_data(&classic);
+        run_classic_import(&classic, &store).unwrap();
+        assert_imported(&classic, &store);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_import_stopped_halfway_is_finished_on_the_next_start() {
+        for already_moved in 0..=CLASSIC_FILES.len() {
+            let (root, classic, store) = import_folders(&format!("restart{already_moved}"));
+            write_classic_data(&classic);
+            stage_classic_data(&classic, &store).unwrap();
+            for name in &CLASSIC_FILES[..already_moved] {
+                fs::rename(staged_import_dir(&store).join(name), store.join(name)).unwrap();
+            }
+            assert!(needs_classic_import(&classic, &store), "{already_moved} files moved");
+            run_classic_import(&classic, &store).unwrap();
+            assert_imported(&classic, &store);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_put_in_place_keeps_the_import_open() {
+        for blocked in CLASSIC_FILES {
+            let (root, classic, store) = import_folders(&format!("blocked_{blocked}"));
+            write_classic_data(&classic);
+            stage_classic_data(&classic, &store).unwrap();
+            fs::create_dir(store.join(blocked)).unwrap();
+            assert!(run_classic_import(&classic, &store).is_err());
+            assert!(needs_classic_import(&classic, &store), "{blocked}");
+            fs::remove_dir(store.join(blocked)).unwrap();
+            run_classic_import(&classic, &store).unwrap();
+            assert_imported(&classic, &store);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    fn write_data(dir: &Path, owner: &str, names: &[&str]) {
+        for name in names {
+            fs::write(dir.join(name), format!("{owner} {name}")).unwrap();
+        }
+    }
+
+    fn assert_data(dir: &Path, owner: &str) {
+        for name in CLASSIC_FILES {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), format!("{owner} {name}"));
+        }
+    }
+
+    fn only_backup(dir: &Path, version: &str) -> PathBuf {
+        let mut found = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).filter(|path| {
+            path.file_name().unwrap().to_string_lossy().starts_with(&format!("backup-{version}-"))
+        });
+        let backup = found.next().expect("a backup folder");
+        assert!(found.next().is_none());
+        backup
+    }
+
+    #[test]
+    fn a_new_desktop_install_takes_over_the_store_data_once() {
+        let (root, desktop, store) = import_folders("back_new");
+        write_data(&store, "store", &["config.toml"]);
+        assert!(!needs_store_import(&store, &desktop), "the Store clip list is missing");
+        write_data(&store, "store", &CLASSIC_FILES);
+        assert!(needs_store_import(&store, &desktop));
+        run_store_import(&store, &desktop).unwrap();
+        assert_data(&desktop, "store");
+        assert_data(&store, "store");
+        assert!(!needs_store_import(&store, &desktop) && !has_new_store_data(&store, &desktop));
+        assert_eq!(fs::read_dir(&desktop).unwrap().count(), CLASSIC_FILES.len() + 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn desktop_data_is_never_replaced_without_an_answer_and_is_backed_up() {
+        let (root, desktop, store) = import_folders("back_ask");
+        write_data(&store, "store", &CLASSIC_FILES[..2]);
+        write_data(&desktop, "desktop", &CLASSIC_FILES);
+        assert!(!needs_store_import(&store, &desktop) && has_new_store_data(&store, &desktop));
+        run_store_import(&store, &desktop).unwrap();
+        assert_eq!(fs::read_to_string(desktop.join("clips.db")).unwrap(), "store clips.db");
+        assert_eq!(fs::metadata(desktop.join("clips.db-wal")).unwrap().len(), 0);
+        assert_data(&only_backup(&desktop, "desktop"), "desktop");
+        assert!(!has_new_store_data(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn keeping_the_desktop_data_saves_a_copy_of_the_store_data() {
+        let (root, desktop, store) = import_folders("back_keep");
+        write_data(&store, "store", &CLASSIC_FILES);
+        write_data(&desktop, "desktop", &CLASSIC_FILES);
+        decline_store_data(&store, &desktop).unwrap();
+        assert_data(&desktop, "desktop");
+        assert_data(&only_backup(&desktop, "store"), "store");
+        assert!(!has_new_store_data(&store, &desktop) && !needs_store_import(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_store_import_stopped_halfway_is_finished_or_undone() {
+        for undo in [false, true] {
+            for already_moved in 0..=CLASSIC_FILES.len() {
+                let (root, desktop, store) = import_folders(&format!("back_{undo}_{already_moved}"));
+                write_data(&store, "store", &CLASSIC_FILES);
+                write_data(&desktop, "desktop", &CLASSIC_FILES);
+                stage_store_data(&store, &desktop).unwrap();
+                fs::write(desktop.join(STORE_ANSWERED), "").unwrap();
+                for name in &CLASSIC_FILES[..already_moved] {
+                    fs::rename(staged_import_dir(&desktop).join(name), desktop.join(name)).unwrap();
+                }
+                assert!(needs_store_import(&store, &desktop));
+                if undo {
+                    undo_store_import(&desktop).unwrap();
+                    assert_data(&desktop, "desktop");
+                    assert!(has_new_store_data(&store, &desktop), "it asks again next time");
+                } else {
+                    run_store_import(&store, &desktop).unwrap();
+                    assert_data(&desktop, "store");
+                    assert_data(&only_backup(&desktop, "desktop"), "desktop");
+                }
+                assert!(!needs_store_import(&store, &desktop));
+                assert!(!staged_import_dir(&desktop).exists());
+                fs::remove_dir_all(&root).unwrap();
+            }
+        }
+    }
+
+    fn assert_desktop_is_back(desktop: &Path, store: &Path, had: &[&str]) {
+        for name in DESKTOP_FILES {
+            let expected = had.contains(&name).then(|| format!("desktop {name}"));
+            assert_eq!(fs::read_to_string(desktop.join(name)).ok(), expected, "{name}");
+        }
+        assert!(!needs_store_import(store, desktop) || had.is_empty());
+        assert!(has_new_store_data(store, desktop), "it asks again next time");
+        assert!(!staged_import_dir(desktop).exists());
+    }
+
+    #[test]
+    fn an_undo_stopped_after_any_file_is_finished_on_the_next_start() {
+        for had in [&DESKTOP_FILES[..], &DESKTOP_FILES[1..2], &[]] {
+            for published in 0..=CLASSIC_FILES.len() {
+                for restored in 0..=DESKTOP_FILES.len() {
+                    if had.is_empty() && published == CLASSIC_FILES.len() {
+                        continue;
+                    }
+                    let (root, desktop, store) =
+                        import_folders(&format!("undo_{}_{published}_{restored}", had.len()));
+                    write_data(&store, "store", &CLASSIC_FILES);
+                    write_data(&desktop, "desktop", had);
+                    stage_store_data(&store, &desktop).unwrap();
+                    let staged = staged_import_dir(&desktop);
+                    for name in &CLASSIC_FILES[..published] {
+                        fs::rename(staged.join(name), desktop.join(name)).unwrap();
+                    }
+                    fs::write(staged.join("undo"), "").unwrap();
+                    for name in &DESKTOP_FILES[..restored] {
+                        let _ = fs::remove_file(desktop.join(name));
+                        let _ = fs::copy(staged.join("previous").join(name), desktop.join(name));
+                    }
+                    assert!(needs_store_import(&store, &desktop));
+                    assert!(!run_store_import(&store, &desktop).unwrap());
+                    assert_desktop_is_back(&desktop, &store, had);
+                    fs::remove_dir_all(&root).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_undo_that_fails_on_a_file_never_turns_back_into_an_import() {
+        for blocked in DESKTOP_FILES {
+            let (root, desktop, store) = import_folders(&format!("undo_blocked_{blocked}"));
+            write_data(&store, "store", &CLASSIC_FILES);
+            write_data(&desktop, "desktop", &DESKTOP_FILES);
+            stage_store_data(&store, &desktop).unwrap();
+            fs::rename(staged_import_dir(&desktop).join("config.toml"), desktop.join("config.toml")).unwrap();
+            fs::remove_file(desktop.join(blocked)).unwrap();
+            fs::create_dir(desktop.join(blocked)).unwrap();
+            assert!(undo_store_import(&desktop).is_err());
+            assert!(needs_store_import(&store, &desktop), "{blocked}");
+            fs::remove_dir(desktop.join(blocked)).unwrap();
+            assert!(!run_store_import(&store, &desktop).unwrap());
+            assert_desktop_is_back(&desktop, &store, &DESKTOP_FILES);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn store_files_that_are_gone_stop_the_import_before_it_changes_anything() {
+        for missing in [&CLASSIC_FILES[..1], &CLASSIC_FILES[1..2], &CLASSIC_FILES[..]] {
+            let (root, desktop, store) = import_folders(&format!("gone_{}_{}", missing[0], missing.len()));
+            write_data(&store, "store", &CLASSIC_FILES);
+            write_data(&desktop, "desktop", &DESKTOP_FILES);
+            assert!(has_new_store_data(&store, &desktop));
+            for name in missing {
+                fs::remove_file(store.join(name)).unwrap();
+            }
+            assert!(run_store_import(&store, &desktop).is_err());
+            assert!(!staged_import_dir(&desktop).join("ready").exists());
+            assert!(decline_store_data(&store, &desktop).is_err());
+            undo_store_import(&desktop).unwrap();
+            assert_data(&desktop, "desktop");
+            assert!(!desktop.join(STORE_ANSWERED).exists());
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn old_json_settings_are_in_the_backup() {
+        let (root, desktop, store) = import_folders("back_json");
+        write_data(&store, "store", &CLASSIC_FILES);
+        write_data(&desktop, "desktop", &["config.json"]);
+        assert!(!needs_store_import(&store, &desktop));
+        assert!(run_store_import(&store, &desktop).unwrap());
+        assert_data(&desktop, "store");
+        let backup = only_backup(&desktop, "desktop");
+        assert_eq!(fs::read_to_string(backup.join("config.json")).unwrap(), "desktop config.json");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn undo_keeps_an_import_that_was_already_complete() {
+        let (root, desktop, store) = import_folders("back_complete");
+        write_data(&store, "store", &CLASSIC_FILES);
+        run_store_import(&store, &desktop).unwrap();
+        fs::create_dir_all(staged_import_dir(&desktop)).unwrap();
+        fs::write(staged_import_dir(&desktop).join("ready"), "").unwrap();
+        undo_store_import(&desktop).unwrap();
+        assert_data(&desktop, "store");
+        assert!(!needs_store_import(&store, &desktop) && !has_new_store_data(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_copy_from_the_store_leaves_the_desktop_data_alone() {
+        let (root, desktop, store) = import_folders("back_fail");
+        write_data(&desktop, "desktop", &CLASSIC_FILES);
+        write_data(&store, "store", &["config.toml"]);
+        fs::create_dir(store.join("clips.db")).unwrap();
+        assert!(run_store_import(&store, &desktop).is_err());
+        assert_data(&desktop, "desktop");
+        undo_store_import(&desktop).unwrap();
+        assert_data(&desktop, "desktop");
+        assert!(!needs_store_import(&store, &desktop) && has_new_store_data(&store, &desktop));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_installed_desktop_version_looks_for_store_data() {
+        let classic = classic_data_dir().unwrap();
+        let store = store_data_dir(&classic).unwrap();
+        assert!(store.ends_with(Path::new("Packages").join(STORE_FAMILY_NAME).join("LocalState")));
+        assert_eq!(store_data_dir(Path::new("D:\\Rewind\\data")), None);
+        let manifest = fs::read_to_string("packaging/msix/AppxManifest.xml").unwrap_or_default();
+        let name = STORE_FAMILY_NAME.split('_').next().unwrap();
+        assert!(manifest.is_empty() || manifest.contains(&format!("Name=\"{name}\"")));
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_replaced_clip_list_does_not_mix_with_the_old_log() {
+        let (root, desktop, store) = import_folders("back_wal");
+        let fill = |dir: &Path, title: &str| {
+            write_data(dir, title, &["config.toml"]);
+            let db = rusqlite::Connection::open(dir.join("clips.db")).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; CREATE TABLE clips (title TEXT); INSERT INTO clips VALUES ('{title}');"
+            ))
+            .unwrap();
+            db
+        };
+        drop(fill(&store, "store"));
+        assert!(!store.join("clips.db-wal").exists());
+        let live = fill(&desktop, "desktop");
+        let (kept, old_log) = (root.join("kept"), desktop.join("clips.db-wal"));
+        copy_data_files(&desktop, &kept, &CLASSIC_FILES).unwrap();
+        drop(live);
+        fs::copy(kept.join("clips.db"), desktop.join("clips.db")).unwrap();
+        fs::copy(kept.join("clips.db-wal"), &old_log).unwrap();
+        assert!(fs::metadata(&old_log).unwrap().len() > 0);
+        run_store_import(&store, &desktop).unwrap();
+        let title = |dir: &Path| -> String {
+            let db = rusqlite::Connection::open(dir.join("clips.db")).unwrap();
+            db.query_row("SELECT title FROM clips", [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(title(&desktop), "store");
+        assert_eq!(title(&only_backup(&desktop, "desktop")), "desktop");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn clips_not_yet_merged_into_the_database_file_are_copied_too() {
+        let root = std::env::temp_dir().join(format!("rewind_store_wal_{}", std::process::id()));
+        let (classic, store) = (root.join("classic"), root.join("store"));
+        fs::create_dir_all(&classic).unwrap();
+        fs::write(classic.join("config.toml"), "settings").unwrap();
+        let open = rusqlite::Connection::open(classic.join("clips.db")).unwrap();
+        open.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE clips (title TEXT); INSERT INTO clips VALUES ('ace');",
+        )
+        .unwrap();
+        assert!(fs::metadata(classic.join("clips.db-wal")).unwrap().len() > 0);
+        run_classic_import(&classic, &store).unwrap();
+        let copy = rusqlite::Connection::open(store.join("clips.db")).unwrap();
+        let title: String = copy.query_row("SELECT title FROM clips", [], |row| row.get(0)).unwrap();
+        assert_eq!(title, "ace");
+        drop((open, copy));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

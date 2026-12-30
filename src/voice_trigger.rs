@@ -28,7 +28,7 @@ use windows::Win32::System::Threading::{
 
 use crate::audio::WasapiTrackStream;
 use crate::config::{AppConfig, AppLanguage};
-use crate::win_ffi::to_wide_null;
+use crate::win_ffi::{is_packaged, to_wide_null};
 
 const SHERPA_RUNTIME_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MT-MinSizeRel-no-tts-lib.tar.bz2";
 const SHERPA_RUNTIME_SHA256: &str = "9cc076103d8d9fbf2d6b50c1fbb084080efc076fc6a2cf45f54c5a02e9eab9a2";
@@ -510,11 +510,14 @@ impl Drop for SherpaKwsApi {
     }
 }
 
-fn kws_paths() -> (PathBuf, PathBuf) {
-    let base = AppConfig::app_data_dir().join("kws");
-    let rt = base.join(SHERPA_RUNTIME_DIR);
+fn runtime_dll(exe_dir: &Path, kws_root: &Path, packaged: bool) -> PathBuf {
+    let bundled = exe_dir.join("sherpa-onnx").join("sherpa-onnx-c-api.dll");
+    if packaged || bundled.is_file() {
+        return bundled;
+    }
+    let rt = kws_root.join(SHERPA_RUNTIME_DIR);
     let lib_dll = rt.join("lib").join("sherpa-onnx-c-api.dll");
-    let dll = if lib_dll.is_file() {
+    if lib_dll.is_file() {
         lib_dll
     } else {
         let bin_dll = rt.join("bin").join("sherpa-onnx-c-api.dll");
@@ -523,9 +526,15 @@ fn kws_paths() -> (PathBuf, PathBuf) {
         } else {
             lib_dll
         }
-    };
+    }
+}
+
+fn kws_paths() -> (PathBuf, PathBuf) {
+    let base = AppConfig::app_data_dir().join("kws");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let exe_dir = exe.parent().unwrap_or(Path::new(""));
     let model_dir = base.join(SHERPA_MODEL_DIR);
-    (dll, model_dir)
+    (runtime_dll(exe_dir, &base, is_packaged()), model_dir)
 }
 
 fn model_files_ready(model_dir: &Path) -> bool {
@@ -687,11 +696,16 @@ fn ensure_sherpa_kws_assets(
     if stop.load(Ordering::Acquire) {
         return None;
     }
+    if is_packaged() && !dll.is_file() {
+        crate::log::error("voice_trigger", &format!("bundled speech engine missing: {}", dll.display()));
+        set_status(status, "The speech engine is missing from this copy of Rewind. Reinstall Rewind from the Microsoft Store.");
+        return None;
+    }
 
     let _ = std::fs::create_dir_all(&kws_root);
     set_status(status, "Downloading neural speech model (~40 MB)...");
 
-    if !dll.is_file() {
+    if !is_packaged() && !dll.is_file() {
         let rt_tar = kws_root.join("runtime.tar.bz2");
         if !stop.load(Ordering::Acquire) {
             let _ = download_and_extract_tar_bz2(
@@ -1424,5 +1438,22 @@ mod tests {
             assert!(!path.exists(), "{} is not used", path.display());
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_bundled_speech_engine_wins_and_a_store_build_uses_nothing_else() {
+        let root = std::env::temp_dir().join(format!("rewind_kws_bundled_{}", std::process::id()));
+        let (exe_dir, kws_root) = (root.join("app"), root.join("kws"));
+        let bundled = exe_dir.join("sherpa-onnx").join("sherpa-onnx-c-api.dll");
+        let downloaded = kws_root.join(SHERPA_RUNTIME_DIR).join("lib").join("sherpa-onnx-c-api.dll");
+        for dll in [&bundled, &downloaded] {
+            std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&downloaded, b"x").unwrap();
+        assert_eq!(runtime_dll(&exe_dir, &kws_root, false), downloaded);
+        assert_eq!(runtime_dll(&exe_dir, &kws_root, true), bundled);
+        std::fs::write(&bundled, b"x").unwrap();
+        assert_eq!(runtime_dll(&exe_dir, &kws_root, false), bundled);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

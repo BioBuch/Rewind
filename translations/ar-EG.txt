@@ -1127,3 +1127,5 @@ Match {} Hz =>
 Your GPU may struggle with {} using {}. Try a lower resolution. => 
 This display runs at {} Hz. Higher frame rates make bigger files, not smoother clips. => 
 Above display refresh rate => 
+Another copy of Rewind is already running. Quit it from its tray icon, then open this one again. => 
+Exports are saved to {} and copied to the clipboard. => 

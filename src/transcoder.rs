@@ -30,10 +30,10 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::config::{AppConfig, ContainerFormat, VideoCodec};
+use crate::config::{store_exports_dir, AppConfig, ContainerFormat, VideoCodec};
 use crate::library::sanitize_filename;
 use crate::remuxer::build_kept_intervals;
-use crate::win_ffi::to_wide_null;
+use crate::win_ffi::{is_packaged, to_wide_null};
 
 pub const DISCORD_LIMIT_BYTES: u64 = 20_000_000;
 
@@ -391,13 +391,23 @@ pub fn preview_discord_export(
 /// Keep this path out of the clips tree: if `clips_folder` were an ancestor,
 /// the quota scan would count files it can never delete.
 pub fn exports_dir() -> PathBuf {
-    AppConfig::app_data_dir().join("exports")
+    exports_dir_for(is_packaged())
+}
+
+fn exports_dir_for(packaged: bool) -> PathBuf {
+    if packaged {
+        store_exports_dir()
+    } else {
+        AppConfig::app_data_dir().join("exports")
+    }
 }
 
 pub fn export_path(title: &str, clip_id: i64, preset: ExportPreset) -> PathBuf {
     let dir = exports_dir();
     let _ = fs::create_dir_all(&dir);
-    prune_old_exports(&dir, 8);
+    if !is_packaged() {
+        prune_old_exports(&dir, 8);
+    }
     let safe = sanitize_filename(title);
     let stem = if safe.is_empty() {
         format!("clip_{clip_id}")
@@ -415,6 +425,59 @@ pub fn export_path(title: &str, clip_id: i64, preset: ExportPreset) -> PathBuf {
         ExportPresetKind::OriginalQuality => "original".to_owned(),
     };
     dir.join(format!("{stem}_{suffix}.mp4"))
+}
+
+pub fn export_work_path(out_path: &Path) -> PathBuf {
+    if is_packaged() {
+        unique_work_path(out_path)
+    } else {
+        out_path.to_path_buf()
+    }
+}
+
+fn unique_work_path(out_path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    out_path.with_extension(format!("{}-{seq}.part.mp4", std::process::id()))
+}
+
+pub fn finish_export(work_path: &Path, out_path: &Path) -> Result<PathBuf, String> {
+    if work_path == out_path {
+        return Ok(out_path.to_path_buf());
+    }
+    move_without_replacing(work_path, out_path).map_err(|e| {
+        let _ = fs::remove_file(work_path);
+        format!("finalize export file: {e}")
+    })
+}
+
+fn move_without_replacing(from: &Path, wanted: &Path) -> windows::core::Result<PathBuf> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+    let source = to_wide_null(&from.to_string_lossy());
+    let mut copy = 1_u32;
+    loop {
+        let target = if copy == 1 {
+            wanted.to_path_buf()
+        } else {
+            wanted.with_file_name(format!("{stem} ({copy}).mp4"))
+        };
+        let target_wide = to_wide_null(&target.to_string_lossy());
+        let moved = unsafe {
+            MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target_wide.as_ptr()), MOVE_FILE_FLAGS(0))
+        };
+        match moved {
+            Ok(()) => return Ok(target),
+            Err(e)
+                if e.code() == ERROR_ALREADY_EXISTS.to_hresult()
+                    || e.code() == ERROR_FILE_EXISTS.to_hresult() =>
+            {
+                copy += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub fn discord_export_path(title: &str, clip_id: i64) -> PathBuf {
@@ -1947,6 +2010,44 @@ fn bgra_to_nv12(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_exports_go_to_videos_but_not_into_the_clips_folder() {
+        let store = exports_dir_for(true);
+        let clips = crate::config::default_clips_folder();
+        assert_eq!(store.parent(), clips.parent());
+        assert!(!store.starts_with(&clips) && !clips.starts_with(&store));
+        assert_eq!(exports_dir_for(false), AppConfig::app_data_dir().join("exports"));
+    }
+
+    #[test]
+    fn store_exports_with_the_same_name_never_replace_each_other() {
+        let dir = std::env::temp_dir().join(format!("rewind_export_names_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wanted = dir.join("Ace v1.2_discord.mp4");
+        fs::write(&wanted, "the user's own file").unwrap();
+        let saved: Vec<PathBuf> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|i| {
+                    let wanted = &wanted;
+                    scope.spawn(move || {
+                        let work = unique_work_path(wanted);
+                        fs::write(&work, format!("export {i}")).unwrap();
+                        finish_export(&work, wanted).unwrap()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(fs::read(&wanted).unwrap(), b"the user's own file");
+        for (i, path) in saved.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), format!("export {i}").as_bytes());
+        }
+        assert!(saved.contains(&dir.join("Ace v1.2_discord (2).mp4")));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 9);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn export_30s_clip_under_20mb() {

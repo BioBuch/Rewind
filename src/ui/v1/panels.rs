@@ -817,10 +817,11 @@ pub fn updates_button(ui: &mut Ui, state: &mut RewindUiState, rect: Rect) {
     let fill = if open { open_fill() } else { hit.fill(Color32::TRANSPARENT) };
     ui.painter().rect_filled(rect, Rounding::same(10.0), fill);
     icon_at(ui, rect.center(), 20.0, Icon::Update, ink());
-    let available = matches!(
-        state.update_status,
-        UpdateStatus::Available(_) | UpdateStatus::Error(..)
-    );
+    let available = !state.store_build
+        && matches!(
+            state.update_status,
+            UpdateStatus::Available(_) | UpdateStatus::Error(..)
+        );
     if available {
         let pin = rect.left_top() + Vec2::new(25.0, 8.0);
         ui.painter()
@@ -832,33 +833,37 @@ pub fn updates_button(ui: &mut Ui, state: &mut RewindUiState, rect: Rect) {
     if !open {
         if available {
             tip(hit.resp, tr_ui("New update available"), tr_ui("Click to see what changed"));
+        } else if state.store_build {
+            tip(hit.resp, tr_ui("Recent Events"), "");
         } else {
             tip(hit.resp, tr_ui("Updates and recent events"), "");
         }
     }
     let anchor = rect.translate(Vec2::new(-8.0, 3.0));
     popup(ui.ctx(), id, anchor, 360.0, true, true, |ui| {
-        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
-        let label = tr_ui(if matches!(state.update_status, UpdateStatus::Checking) {
-            "Checking..."
-        } else {
-            "Check Now"
-        });
-        let w = button_w(ui, NO_ICON, label);
-        let check = Rect::from_min_size(
-            Pos2::new(head.right() - w, head.center().y - 20.0),
-            Vec2::new(w, 40.0),
-        );
-        let room = head.width() - w - 12.0;
-        let title = small_title(ui, tr_ui("Updates"), room);
-        paint_galley(ui, head.left(), head.top() + 13.0, title);
-        let text = update_text(&state.update_status);
-        let shown = text_fit(ui, head.left(), head.top() + 38.0, &text, caption_font(), ink_muted(), room);
-        ui.interact(shown, id.with("status"), Sense::hover()).on_hover_text(&text);
-        if button_at(ui, check, id.with("check"), Look::Primary, NO_ICON, label, true).clicked() {
-            check_now(state);
+        if !state.store_build {
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
+            let label = tr_ui(if matches!(state.update_status, UpdateStatus::Checking) {
+                "Checking..."
+            } else {
+                "Check Now"
+            });
+            let w = button_w(ui, NO_ICON, label);
+            let check = Rect::from_min_size(
+                Pos2::new(head.right() - w, head.center().y - 20.0),
+                Vec2::new(w, 40.0),
+            );
+            let room = head.width() - w - 12.0;
+            let title = small_title(ui, tr_ui("Updates"), room);
+            paint_galley(ui, head.left(), head.top() + 13.0, title);
+            let text = update_text(&state.update_status);
+            let shown = text_fit(ui, head.left(), head.top() + 38.0, &text, caption_font(), ink_muted(), room);
+            ui.interact(shown, id.with("status"), Sense::hover()).on_hover_text(&text);
+            if button_at(ui, check, id.with("check"), Look::Primary, NO_ICON, label, true).clicked() {
+                check_now(state);
+            }
+            ui.add_space(16.0);
         }
-        ui.add_space(16.0);
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
         let name = text_left(ui, row.left(), row.center().y, tr_ui("Recent Events"), caption_font(), ink_muted());
         ui.painter().hline(
@@ -1036,15 +1041,22 @@ pub fn export_button(
             }
         }
         ui.add_space(8.0);
+        let exports_note = if state.store_build {
+            tr_fill(
+                "Exports are saved to {} and copied to the clipboard.",
+                &[&rewind::transcoder::exports_dir().display().to_string()],
+            )
+        } else {
+            tr_ui("Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard.")
+                .to_owned()
+        };
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new(tr_ui(
-                        "Exports are saved to %APPDATA%\\Rewind\\exports and copied to the clipboard.",
-                    ))
-                    .font(caption_font())
-                    .color(ink_muted()),
+                    RichText::new(exports_note)
+                        .font(caption_font())
+                        .color(ink_muted()),
                 )
                 .wrap(),
             );

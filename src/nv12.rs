@@ -82,9 +82,15 @@ void main(uint3 id : SV_DispatchThreadID)
         rgb[i] = saturate(float3(dot(Rows[0], c), dot(Rows[1], c), dot(Rows[2], c)));
         Luma[To + block + SPOTS[i]] = Black + LumaSpan * dot(rgb[i], WEIGHTS);
     }
-    float3 left = (rgb[0] + rgb[1]) / 2.0f;
-    float y = dot(left, WEIGHTS);
-    float2 color = float2((left.b - y) / 1.8556f, (left.r - y) / 1.5748f);
+    float4 mixed = 0.0f;
+    for (uint n = 0; n < 4; n++)
+    {
+        float weight = max(rgb[n].r, max(rgb[n].g, rgb[n].b)) + 0.25f;
+        mixed += float4(rgb[n] * weight, weight);
+    }
+    float3 average = mixed.rgb / mixed.w;
+    float y = dot(average, WEIGHTS);
+    float2 color = float2((average.b - y) / 1.8556f, (average.r - y) / 1.5748f);
     Chroma[To / 2 + int2(id.xy)] = MIDDLE + ChromaSpan * color;
 }
 "#;

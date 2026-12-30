@@ -47,7 +47,7 @@ Rewind runs on **Windows 11 (x64)** with any **NVIDIA (NVENC)**, **AMD (AMF)**, 
 | RAM ring buffer | Keeps `15 s` to `5 min` in RAM with an automatic budget (`48 MB` to `4 GB`, `270 MB` at the default 1080p60 HEVC 30 s setting) to avoid constant SSD writes. Optional `+5s`, `+10s`, or `+15s` post-clip reaction buffer captures reactions after you hit save. |
 | Manual recording | Start or stop continuous game and screen recording from the top bar (`Rec`), global hotkey (`F10`), or tray menu. Packets spool straight to disk so long recordings keep RAM flat, and manual game recordings stop and save automatically 8 seconds after the game closes. |
 | Hook-free game detection | Tracks active games through foreground window titles, classes, and process names (`SetWinEventHook`) only. Includes a Running apps picker (with UWP support) for Recognized and Ignored lists, Auto-Switch to Game (clearing pre-switch Desktop buffers), and full-monitor Desktop capture with multi-monitor selection. |
-| Voice and auto clipping | Optional offline voice trigger (`"Rewind, clip that"`) with adaptive noise-floor detection, speech gain, and accent-tolerant matching. Optional Auto Clipping (Alpha) reads Valorant kills (16:9 and 4:3) and round score from already-recorded frames (no game memory reads), plus local audio excitement spikes, Valve GSI (CS2 and Dota 2), Riot Live Client API (League of Legends), game log watchers (Rocket League and Minecraft), and a Mark Kills Only mode that places markers without auto-saving separate clips. |
+| Voice and auto clipping | Optional offline voice trigger (`"Rewind, clip that"`) with adaptive noise-floor detection, speech gain, and accent-tolerant matching. Optional Auto Clipping (Alpha) reads Valorant kills (16:9 and 4:3) and round score from already-recorded frames (no game memory reads), plus local audio excitement spikes, Valve GSI (CS2 and Dota 2), Riot Live Client API (League of Legends), game log watcher (Minecraft; Rocket League coming soon), and a Mark Kills Only mode that places markers without auto-saving separate clips. |
 
 ### Editing, audio, and export
 
@@ -59,10 +59,10 @@ Rewind runs on **Windows 11 (x64)** with any **NVIDIA (NVENC)**, **AMD (AMF)**, 
 ### Overlay, snipping, and library
 
 - External layered-window toast overlay with zero DLL injection or game hooks, compact pill popups in the Rewind themes, slide pills in the Medal theme, Hotkeys & Overlay settings controls, and Windows notification fallback. Optional experimental keystrokes overlay can render pressed keys and mouse buttons into new recordings.
-- Separate on-demand snipping tool (`rewind-snip.exe`) that stays at `0 MB` RAM until you press `Ctrl+Shift+S` (or enable `Win+Shift+S` replacement). Opens a VSync Region, Window, or Display overlay with instant lossless PNG clipboard copy and optional auto-save to `Pictures\Rewind`.
+- Separate on-demand snipping tool (`rewind-snip.exe`) that stays at `0 MB` RAM until you press `Ctrl+Shift+S` (or enable `Win+Shift+S` replacement). Opens a VSync overlay where you hover to highlight a window or display, click to capture it, or drag a custom region, with instant lossless PNG clipboard copy and optional auto-save to `Pictures\Rewind`.
 - Split native Rust tray daemon and ephemeral `egui` interface. Closing the window shuts down the UI process completely (`0 MB` UI RAM) while the daemon stays in the tray.
 - SQLite clip library with per-game folders, auto-generated thumbnails, search, sorting, favorites, collections, bulk export/favorite/delete, an 8-second Undo Delete via the Windows Recycle Bin, and Unlimited storage by default (with an optional `50` to `500 GB` cap).
-- Three built-in themes (Rewind with translucent glass cards over your background picture, Rewind Refresh, and Medal) with cascading Quick Settings side menus, library scroll position preservation, a "Just watched" clip highlight, 8 folding Settings pages, and jump-to-setting search. Set a custom wallpaper image or looping video with blur/brightness and auto-extracted accent colors, upload custom game covers or pull official SteamGridDB covers and icons, bind layout-independent Win32 hotkeys (Save Clip, Manual Recording, Toggle Instant Replay, Push to Talk, Mouse 3/4/5, international layouts, Numpad, media keys) with optional custom keybind sounds, switch UI language (English, Deutsch, Greek, Egyptian Arabic with RTL, Russian, French), display the running game on Discord Rich Presence (requires a free SteamGridDB API key in Settings -> Appearance), and update in one click from GitHub Releases.
+- Three built-in themes (Rewind with translucent glass cards over your background picture, Rewind Refresh, and Medal) with cascading Quick Settings side menus, library scroll position preservation, a "Just watched" clip highlight, 8 folding Settings pages, and jump-to-setting search. Set a custom wallpaper image or looping video with blur/brightness and auto-extracted accent colors, upload custom game covers or pull official SteamGridDB covers and icons, bind layout-independent Win32 hotkeys (Save Clip, optional Second Save Clip with its own length, Left/Right solo modifiers, Manual Recording, Toggle Instant Replay, Push to Talk, Mouse 3/4/5, international layouts, Numpad, media keys) with optional custom keybind sounds, switch UI language (English, Deutsch, Greek, Egyptian Arabic with RTL, Russian, French), display the running game on Discord Rich Presence (game icons work automatically via Discord and Steam; an optional free SteamGridDB API key in Settings -> Appearance adds wide game covers), and update in one click from GitHub Releases.
 
 <p align="center">
   <img src="docs/screenshots/settings.png" alt="Rewind Settings and Info screen" width="55.5%" />
@@ -86,7 +86,7 @@ OBS Studio                     ████████████████�
 <sub>Rewind measured on AMD Ryzen 5 5600X and Radeon RX 580X, Windows 11 IoT Enterprise build 26200, 1080p60 HEVC, 30 s ring buffer full (`77.5 MB` working set, `83.2 MB` private, `1.10%` of one core; UI = `0 MB` when closed). Competitor figures are user-reported idle and background ranges and vary with buffer settings and plugins.</sub>
 
 <details>
-<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.8)</summary>
+<summary>Measured benchmarks (v1.4.1) and release binary sizes (v2.0.9)</summary>
 
 <br />
 
@@ -101,7 +101,7 @@ Measured on `AMD Ryzen 5 5600X` (12 threads), `AMD Radeon RX 580X` (8135 MB VRAM
 
 - Ring buffer budget formula: `clip_mb * 3.00` (CQP) or `1.15` (CBR) + audio + `16 MB`, clamped to `48 MB` to `4 GB`, at default 1080p60 HEVC CQP 19.
 - Encoder probe (`AMD Radeon RX 580X`): `282.0 MP/s` (`HEVC` and `H.264` supported, `AV1` unsupported; 1080p120 supported; 4K120 not verified on this machine).
-- Release binaries (`v2.0.8`): built by GitHub Actions on release (`rewind.exe`, `rewind-daemon.exe`, `rewind-snip.exe`, `Rewind-Setup-x64.exe`).
+- Release binaries (`v2.0.9`): built by GitHub Actions on release (`rewind.exe`, `rewind-daemon.exe`, `rewind-snip.exe`, `Rewind-Setup-x64.exe`).
 
 </details>
 
@@ -129,6 +129,8 @@ Measured on `AMD Ryzen 5 5600X` (12 threads), `AMD Radeon RX 580X` (8135 MB VRAM
 > Installing, updating, and enabling **Start with Windows** do not require administrator rights or a UAC prompt.
 >
 > Windows SmartScreen may show an unknown-publisher warning on `Rewind-Setup-x64.exe` because release binaries are not yet code-signed. In-app updates are verified by SHA-256 digest.
+>
+> Switching from the Microsoft Store version to the desktop version? Install and open the desktop version once before uninstalling the Store version, so your settings, favorites, and clip list move over automatically.
 
 ## Build from source
 

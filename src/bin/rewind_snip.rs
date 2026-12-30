@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use rewind::audio::{play_sound_cue, SoundCueKind};
 use rewind::config::AppConfig;
-use rewind::i18n::{native, native_is_rtl, set_native_lang};
 use rewind::snip::{bgra_to_dib_bytes, encode_bgra_to_png_lossless, save_lossless_png, SnipRect};
 use rewind::win_ffi::{copy_lossless_image_to_clipboard, enable_per_monitor_dpi_awareness, to_wide_null};
 use windows::core::PCWSTR;
@@ -18,8 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     EnumDisplayMonitors, GetDC, InvalidateRect, LineTo, MoveToEx, ReleaseDC, RoundRect,
     SelectObject, SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, HBITMAP,
+    BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBITMAP,
     HDC, HFONT, HGDIOBJ, MONITORINFO, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,11 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindowVisible,
     KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WaitMessage,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, MSG,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, IDC_CROSS, MSG,
     PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SWP_SHOWWINDOW, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 #[link(name = "dwmapi")]
@@ -52,68 +50,35 @@ const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 const DWMWA_CLOAKED: u32 = 14;
 const TIMER_INTRO: usize = 1;
 const INTRO_DURATION_SECS: f32 = 0.14;
+const DRAG_THRESHOLD: i32 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SnipMode {
-    Region,
-    Window,
-    Display,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BtnAction {
-    ModeRegion,
-    ModeWindow,
-    ModeDisplay,
-    Close,
-}
-
-const TOOLBAR: [(&str, i32, BtnAction, i32); 4] = [
-    ("Region", 72, BtnAction::ModeRegion, 4),
-    ("Window", 74, BtnAction::ModeWindow, 4),
-    ("Display", 72, BtnAction::ModeDisplay, 8),
-    ("X", 34, BtnAction::Close, 0),
-];
-
-fn toolbar_layout(font: HFONT, rtl: bool) -> (i32, [(i32, i32); 4]) {
-    let mut at = 6;
-    let mut places = TOOLBAR.map(|(label, min_w, _, gap)| {
-        let w = min_w.max(label_width(font, native(label)) + 20);
-        let x = at;
-        at += w + gap;
-        (x, w)
-    });
-    let bar_w = at + 2;
-    if rtl {
-        places = places.map(|(x, w)| (bar_w - x - w, w));
-    }
-    (bar_w, places)
-}
-
-fn label_width(font: HFONT, label: &str) -> i32 {
-    let mut wide = to_wide_null(label);
-    let len = wide.len().saturating_sub(1);
-    let mut r = RECT::default();
-    unsafe {
-        let dc = CreateCompatibleDC(HDC::default());
-        let old = SelectObject(dc, HGDIOBJ(font.0));
-        let _ = DrawTextW(dc, &mut wide[..len], &mut r, DT_CALCRECT | DT_SINGLELINE);
-        let _ = SelectObject(dc, old);
-        let _ = DeleteDC(dc);
-    }
-    r.right
-}
-
-fn toolbar_font() -> HFONT {
+fn badge_font() -> HFONT {
     let font_name = to_wide_null("Segoe UI");
     unsafe { CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0, PCWSTR(font_name.as_ptr())) }
 }
 
-struct ToolbarBtn {
-    rect: SnipRect,
-    label: &'static str,
-    action: BtnAction,
-    active: bool,
+fn pick_hover_target(windows: &[SnipRect], monitors: &[SnipRect], x: i32, y: i32) -> Option<SnipRect> {
+    windows
+        .iter()
+        .copied()
+        .find(|w| w.contains(x, y))
+        .or_else(|| monitors.iter().copied().find(|m| m.contains(x, y)))
+}
+
+fn resolve_release_rect(
+    dragging: bool,
+    drag_start: (i32, i32),
+    drag_end: (i32, i32),
+    hover_target: Option<SnipRect>,
+    windows: &[SnipRect],
+    monitors: &[SnipRect],
+) -> Option<SnipRect> {
+    if dragging {
+        let rect = SnipRect::from_points(drag_start.0, drag_start.1, drag_end.0, drag_end.1);
+        rect.is_valid().then_some(rect)
+    } else {
+        hover_target.or_else(|| pick_hover_target(windows, monitors, drag_end.0, drag_end.1))
+    }
 }
 
 struct SnipApp {
@@ -134,16 +99,13 @@ struct SnipApp {
     font: HFONT,
     monitors: Vec<SnipRect>,
     windows: Vec<SnipRect>,
-    toolbar_rect: SnipRect,
-    buttons: Vec<ToolbarBtn>,
 
-    mode: SnipMode,
     hover_target: Option<SnipRect>,
     prev_active_rect: Option<SnipRect>,
+    pressing: bool,
     dragging_select: bool,
     drag_start: (i32, i32),
     drag_end: (i32, i32),
-    hovered_btn: Option<BtnAction>,
     intro_start: Instant,
     intro_done: bool,
     dirty_rect: Option<RECT>,
@@ -174,38 +136,19 @@ impl SnipApp {
         })?;
 
         let monitors = enumerate_monitors(vx, vy);
-        let windows = enumerate_visible_windows(vx, vy, vw as i32, vh as i32);
+        let windows = enumerate_visible_windows(vx, vy, vw as i32, vh as i32, monitors.len());
 
         let mut cursor = POINT::default();
         let _ = unsafe { GetCursorPos(&mut cursor) };
         let cx = cursor.x - vx;
         let cy = cursor.y - vy;
-        let active_mon = monitors
-            .iter()
-            .copied()
-            .find(|m| m.contains(cx, cy))
-            .or_else(|| monitors.first().copied())
-            .unwrap_or(SnipRect {
-                x: 0,
-                y: 0,
-                w: vw as i32,
-                h: vh as i32,
-            });
+        let hover_target = pick_hover_target(&windows, &monitors, cx, cy);
 
-        let font = toolbar_font();
-        let (bar_w, _) = toolbar_layout(font, native_is_rtl());
-        let bar_h = 40_i32;
-        let toolbar_rect = SnipRect {
-            x: active_mon.x + (active_mon.w - bar_w) / 2,
-            y: active_mon.y + 18,
-            w: bar_w,
-            h: bar_h,
-        };
-
+        let font = badge_font();
         let [r, g, b] = cfg.effective_accent_rgb();
         let accent_bgr = ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
 
-        let mut app = Self {
+        Some(Self {
             cfg,
             accent_bgr,
             vx,
@@ -223,42 +166,20 @@ impl SnipApp {
             font,
             monitors,
             windows,
-            toolbar_rect,
-            buttons: Vec::new(),
-            mode: SnipMode::Region,
-            hover_target: None,
+            hover_target,
             prev_active_rect: None,
+            pressing: false,
             dragging_select: false,
             drag_start: (0, 0),
             drag_end: (0, 0),
-            hovered_btn: None,
             intro_start: Instant::now(),
             intro_done: false,
             dirty_rect: None,
-        };
-        app.rebuild_toolbar();
-        Some(app)
+        })
     }
 
-    fn rebuild_toolbar(&mut self) {
-        let y = self.toolbar_rect.y + 5;
-        let h = self.toolbar_rect.h - 10;
-        let active = match self.mode {
-            SnipMode::Region => BtnAction::ModeRegion,
-            SnipMode::Window => BtnAction::ModeWindow,
-            SnipMode::Display => BtnAction::ModeDisplay,
-        };
-        let (_, places) = toolbar_layout(self.font, native_is_rtl());
-        self.buttons = TOOLBAR
-            .into_iter()
-            .zip(places)
-            .map(|((label, _, action, _), (x, w))| ToolbarBtn {
-                rect: SnipRect { x: self.toolbar_rect.x + x, y, w, h },
-                label: native(label),
-                action,
-                active: action == active,
-            })
-            .collect();
+    fn hover_target_at(&self, x: i32, y: i32) -> Option<SnipRect> {
+        pick_hover_target(&self.windows, &self.monitors, x, y)
     }
 
     fn commit(&self, hwnd: HWND, sel: SnipRect) {
@@ -314,29 +235,6 @@ impl SnipApp {
         }
     }
 
-    fn handle_action(&mut self, hwnd: HWND, action: BtnAction) {
-        match action {
-            BtnAction::ModeRegion => {
-                self.mode = SnipMode::Region;
-                self.hover_target = None;
-                self.rebuild_toolbar();
-            }
-            BtnAction::ModeWindow => {
-                self.mode = SnipMode::Window;
-                self.dragging_select = false;
-                self.rebuild_toolbar();
-            }
-            BtnAction::ModeDisplay => {
-                self.mode = SnipMode::Display;
-                self.dragging_select = false;
-                self.rebuild_toolbar();
-            }
-            BtnAction::Close => unsafe {
-                let _ = DestroyWindow(hwnd);
-            },
-        }
-    }
-
     fn intro_ease(&self) -> f32 {
         if self.intro_done {
             return 1.0;
@@ -381,7 +279,6 @@ impl SnipApp {
 
     fn paint(&mut self, hdc: HDC, paint_rc: RECT) {
         let ease = self.intro_ease();
-        let pill_dy = ((1.0 - ease) * -12.0).round() as i32;
         let rx = paint_rc.left.max(0);
         let ry = paint_rc.top.max(0);
         let rw = (paint_rc.right.min(self.vw as i32) - rx).max(0);
@@ -501,66 +398,6 @@ impl SnipApp {
                 }
             }
 
-            // Modern rounded floating pill toolbar
-            draw_round_rect(
-                self.back_dc,
-                self.toolbar_rect.x,
-                self.toolbar_rect.y + pill_dy,
-                self.toolbar_rect.x + self.toolbar_rect.w,
-                self.toolbar_rect.y + self.toolbar_rect.h + pill_dy,
-                20,
-                0x00171313,
-                0x00322E2E,
-            );
-
-            let _ = SetBkMode(self.back_dc, TRANSPARENT);
-            let old_f = SelectObject(self.back_dc, HGDIOBJ(self.font.0));
-            let reading_order = if native_is_rtl() { DT_RTLREADING } else { DT_LEFT };
-            for b in &self.buttons {
-                let fill_col = if b.active {
-                    self.accent_bgr
-                } else if self.hovered_btn == Some(b.action) {
-                    0x00262121
-                } else {
-                    0x00171313
-                };
-                let stroke_col = if b.active { self.accent_bgr } else { fill_col };
-                draw_round_rect(
-                    self.back_dc,
-                    b.rect.x,
-                    b.rect.y + pill_dy,
-                    b.rect.x + b.rect.w,
-                    b.rect.y + b.rect.h + pill_dy,
-                    14,
-                    fill_col,
-                    stroke_col,
-                );
-
-                let text_col = if b.active {
-                    contrasting_bgr(self.accent_bgr)
-                } else if self.hovered_btn == Some(b.action) {
-                    0x00F6F4F4
-                } else {
-                    0x00B4B0AC
-                };
-                let _ = SetTextColor(self.back_dc, COLORREF(text_col));
-                let mut wide = to_wide_null(b.label);
-                let wlen = wide.len().saturating_sub(1);
-                let mut br = RECT {
-                    left: b.rect.x,
-                    top: b.rect.y + pill_dy,
-                    right: b.rect.x + b.rect.w,
-                    bottom: b.rect.y + b.rect.h + pill_dy,
-                };
-                let _ = DrawTextW(
-                    self.back_dc,
-                    &mut wide[..wlen],
-                    &mut br,
-                    DT_CENTER | reading_order | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-            let _ = SelectObject(self.back_dc, old_f);
-
             let _ = BitBlt(
                 hdc,
                 rx,
@@ -629,18 +466,6 @@ unsafe fn draw_round_rect(
     let _ = SelectObject(hdc, old_p);
     let _ = DeleteObject(HGDIOBJ(brush.0));
     let _ = DeleteObject(HGDIOBJ(pen.0));
-}
-
-fn contrasting_bgr(bgr: u32) -> u32 {
-    let b = (bgr >> 16) & 0xFF;
-    let g = (bgr >> 8) & 0xFF;
-    let r = bgr & 0xFF;
-    let lum = (r * 299 + g * 587 + b * 114) / 1000;
-    if lum > 175 {
-        0x00161210
-    } else {
-        0x00FFFFFF
-    }
 }
 
 fn create_32bpp_dib(dc: HDC, vw: u32, vh: u32) -> Option<HBITMAP> {
@@ -872,14 +697,39 @@ fn enumerate_monitors(vx: i32, vy: i32) -> Vec<SnipRect> {
     state.2
 }
 
-fn enumerate_visible_windows(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<SnipRect> {
+fn should_include_window(
+    r: SnipRect,
+    bounds: SnipRect,
+    monitor_count: usize,
+    ex_style: u32,
+) -> bool {
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+        return false;
+    }
+    if r.w < 24 || r.h < 24 {
+        return false;
+    }
+    if monitor_count > 1 && r.w == bounds.w && r.h == bounds.h {
+        return false;
+    }
+    true
+}
+
+fn enumerate_visible_windows(
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    monitor_count: usize,
+) -> Vec<SnipRect> {
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
-        let (vx, vy, bounds, out) = &mut *(lparam.0 as *mut (i32, i32, SnipRect, Vec<SnipRect>));
+        let (vx, vy, bounds, monitor_count, out) =
+            &mut *(lparam.0 as *mut (i32, i32, SnipRect, usize, Vec<SnipRect>));
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return true.into();
         }
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
             return true.into();
         }
         let mut cloaked: u32 = 0;
@@ -909,17 +759,17 @@ fn enumerate_visible_windows(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<SnipRect
             h: rect.bottom - rect.top,
         }
         .clamp_to(*bounds);
-        if r.w >= 24 && r.h >= 24 && !(r.w == bounds.w && r.h == bounds.h) {
+        if should_include_window(r, *bounds, *monitor_count, ex_style) {
             out.push(r);
         }
         true.into()
     }
     let bounds = SnipRect { x: 0, y: 0, w: vw, h: vh };
-    let mut state = (vx, vy, bounds, Vec::new());
+    let mut state = (vx, vy, bounds, monitor_count, Vec::new());
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut _ as isize));
     }
-    state.3
+    state.4
 }
 
 thread_local! {
@@ -981,63 +831,44 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut over_toolbar = false;
             APP_CELL.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
-                    over_toolbar = app.toolbar_rect.contains(x, y);
-                    let prev_hov = app.hovered_btn;
-                    app.hovered_btn = app
-                        .buttons
-                        .iter()
-                        .find(|b| b.rect.contains(x, y))
-                        .map(|b| b.action);
-
-                    if app.dragging_select {
+                    if app.pressing {
                         app.drag_end = (x, y);
-                        let prev = app.prev_active_rect.map(selection_dirty_bounds);
-                        let cur = app.active_selection_rect().map(selection_dirty_bounds);
-                        if let Some(p) = prev {
-                            app.queue_dirty(Some(p));
+                        if !app.dragging_select
+                            && ((x - app.drag_start.0).abs() >= DRAG_THRESHOLD
+                                || (y - app.drag_start.1).abs() >= DRAG_THRESHOLD)
+                        {
+                            app.dragging_select = true;
                         }
-                        if let Some(c) = cur {
-                            app.queue_dirty(Some(c));
+                        if app.dragging_select {
+                            let prev = app.prev_active_rect.map(selection_dirty_bounds);
+                            let cur = app.active_selection_rect().map(selection_dirty_bounds);
+                            if let Some(p) = prev {
+                                app.queue_dirty(Some(p));
+                            }
+                            if let Some(c) = cur {
+                                app.queue_dirty(Some(c));
+                            }
+                            if prev.is_none() && cur.is_none() {
+                                app.queue_dirty(None);
+                            }
                         }
-                        if prev.is_none() && cur.is_none() {
-                            app.queue_dirty(None);
-                        }
-                    } else if !over_toolbar {
+                    } else {
                         let old_target = app.hover_target;
-                        match app.mode {
-                            SnipMode::Window => {
-                                app.hover_target =
-                                    app.windows.iter().copied().find(|w| w.contains(x, y));
-                            }
-                            SnipMode::Display => {
-                                app.hover_target =
-                                    app.monitors.iter().copied().find(|m| m.contains(x, y));
-                            }
-                            SnipMode::Region => {
-                                app.hover_target = None;
-                            }
-                        }
-                        if old_target != app.hover_target || prev_hov != app.hovered_btn {
+                        app.hover_target = app.hover_target_at(x, y);
+                        if old_target != app.hover_target {
                             if let Some(o) = old_target {
                                 app.queue_dirty(Some(selection_dirty_bounds(o)));
                             }
                             if let Some(n) = app.hover_target {
                                 app.queue_dirty(Some(selection_dirty_bounds(n)));
                             }
-                            if prev_hov != app.hovered_btn {
-                                app.queue_dirty(Some(selection_dirty_bounds(app.toolbar_rect)));
-                            }
                         }
-                    } else if prev_hov != app.hovered_btn {
-                        app.queue_dirty(Some(selection_dirty_bounds(app.toolbar_rect)));
                     }
                 }
             });
-            let cur_id = if over_toolbar { IDC_ARROW } else { IDC_CROSS };
-            if let Ok(cur) = LoadCursorW(None, cur_id) {
+            if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
                 let _ = SetCursor(cur);
             }
             LRESULT(0)
@@ -1045,49 +876,20 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut clicked_action = None;
-            let mut quick_commit = None;
             APP_CELL.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.toolbar_rect.contains(x, y) {
-                        if let Some(btn) = app.buttons.iter().find(|b| b.rect.contains(x, y)) {
-                            clicked_action = Some(btn.action);
-                        }
-                        return;
+                    if !app.intro_done {
+                        app.intro_done = true;
+                        let _ = KillTimer(hwnd, TIMER_INTRO);
                     }
-                    match app.mode {
-                        SnipMode::Region => {
-                            if !app.intro_done {
-                                app.intro_done = true;
-                                let _ = KillTimer(hwnd, TIMER_INTRO);
-                            }
-                            app.dragging_select = true;
-                            app.drag_start = (x, y);
-                            app.drag_end = (x, y);
-                            let _ = SetCapture(hwnd);
-                        }
-                        SnipMode::Window => {
-                            quick_commit = app.windows.iter().copied().find(|w| w.contains(x, y));
-                        }
-                        SnipMode::Display => {
-                            quick_commit = app.monitors.iter().copied().find(|m| m.contains(x, y));
-                        }
-                    }
+                    app.pressing = true;
+                    app.dragging_select = false;
+                    app.drag_start = (x, y);
+                    app.drag_end = (x, y);
+                    app.hover_target = app.hover_target_at(x, y);
+                    let _ = SetCapture(hwnd);
                 }
             });
-            if let Some(action) = clicked_action {
-                APP_CELL.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.handle_action(hwnd, action);
-                    }
-                });
-            } else if let Some(target) = quick_commit {
-                APP_CELL.with(|cell| {
-                    if let Some(app) = cell.borrow().as_ref() {
-                        app.commit(hwnd, target);
-                    }
-                });
-            }
             invalidate(hwnd);
             LRESULT(0)
         }
@@ -1098,18 +900,21 @@ unsafe extern "system" fn wnd_proc(
             let mut commit_rect = None;
             APP_CELL.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.dragging_select {
+                    if app.pressing {
+                        app.pressing = false;
+                        let dragging = app.dragging_select
+                            || (x - app.drag_start.0).abs() >= DRAG_THRESHOLD
+                            || (y - app.drag_start.1).abs() >= DRAG_THRESHOLD;
                         app.dragging_select = false;
                         app.drag_end = (x, y);
-                        let rect = SnipRect::from_points(
-                            app.drag_start.0,
-                            app.drag_start.1,
-                            app.drag_end.0,
-                            app.drag_end.1,
+                        commit_rect = resolve_release_rect(
+                            dragging,
+                            app.drag_start,
+                            app.drag_end,
+                            app.hover_target,
+                            &app.windows,
+                            &app.monitors,
                         );
-                        if rect.is_valid() {
-                            commit_rect = Some(rect);
-                        }
                     }
                 }
             });
@@ -1165,7 +970,6 @@ fn main() {
     };
 
     let cfg = AppConfig::load_from_dir(&AppConfig::app_data_dir());
-    set_native_lang(cfg.language);
     let Some(app) = SnipApp::new(cfg) else {
         rewind::log::error("snip", "SnipApp::new failed; aborting overlay startup");
         if let Some(h) = mutex_h {
@@ -1281,26 +1085,51 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rewind::config::AppLanguage;
 
     #[test]
-    fn toolbar_buttons_fit_their_labels_in_every_language() {
-        let font = toolbar_font();
-        let english = toolbar_layout(font, false);
-        assert_eq!(english, (276, [(6, 72), (82, 74), (160, 72), (240, 34)]));
-        for lang in AppLanguage::ALL {
-            set_native_lang(lang);
-            let (bar_w, mut places) = toolbar_layout(font, native_is_rtl());
-            for ((label, ..), (_, w)) in TOOLBAR.iter().zip(places) {
-                assert!(label_width(font, native(label)) + 20 <= w, "{lang:?} {label}");
-            }
-            places.sort();
-            assert_eq!(places[0].0 + bar_w - places[3].0 - places[3].1, 8, "{lang:?}");
-            assert!(places.windows(2).all(|p| p[0].0 + p[0].1 < p[1].0), "{lang:?}");
-        }
-        set_native_lang(AppLanguage::English);
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        }
+    fn unified_snip_hover_prefers_window_then_display() {
+        let monitors = [
+            SnipRect { x: 0, y: 0, w: 1920, h: 1080 },
+            SnipRect { x: 1920, y: 0, w: 2560, h: 1440 },
+        ];
+        let windows = [
+            SnipRect { x: 200, y: 150, w: 800, h: 600 },
+        ];
+        assert_eq!(pick_hover_target(&windows, &monitors, 400, 300), Some(windows[0]));
+        assert_eq!(pick_hover_target(&windows, &monitors, 50, 50), Some(monitors[0]));
+        assert_eq!(pick_hover_target(&windows, &monitors, 2200, 500), Some(monitors[1]));
+    }
+
+    #[test]
+    fn unified_snip_click_captures_hover_and_drag_captures_region() {
+        let monitors = [SnipRect { x: 0, y: 0, w: 1920, h: 1080 }];
+        let windows = [SnipRect { x: 100, y: 100, w: 600, h: 400 }];
+        let hovered = pick_hover_target(&windows, &monitors, 250, 250);
+        assert_eq!(
+            resolve_release_rect(false, (250, 250), (252, 251), hovered, &windows, &monitors),
+            Some(windows[0])
+        );
+        assert_eq!(
+            resolve_release_rect(true, (200, 200), (520, 440), hovered, &windows, &monitors),
+            Some(SnipRect { x: 200, y: 200, w: 320, h: 240 })
+        );
+    }
+
+    #[test]
+    fn window_filter_keeps_fullscreen_on_single_monitor_and_skips_transparent_and_desktop() {
+        let single = SnipRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let discord_behind = SnipRect { x: 200, y: 120, w: 1000, h: 700 };
+        assert!(should_include_window(single, single, 1, 0));
+        assert!(!should_include_window(single, single, 1, WS_EX_TRANSPARENT.0));
+        assert!(!should_include_window(single, single, 1, WS_EX_TOOLWINDOW.0));
+        let filtered_single: Vec<SnipRect> = [single, discord_behind]
+            .into_iter()
+            .filter(|&r| should_include_window(r, single, 1, 0))
+            .collect();
+        assert_eq!(pick_hover_target(&filtered_single, &[single], 400, 300), Some(single));
+
+        let dual = SnipRect { x: 0, y: 0, w: 3840, h: 1080 };
+        assert!(!should_include_window(dual, dual, 2, 0));
+        assert!(should_include_window(single, dual, 2, 0));
     }
 }

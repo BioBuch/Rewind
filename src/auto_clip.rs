@@ -914,7 +914,26 @@ fn steam_folder_from_registry() -> Option<PathBuf> {
     (code == 0 && len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len]).replace('/', "\\")))
 }
 
-fn steam_library_roots() -> Vec<PathBuf> {
+pub(crate) fn vdf_value(line: &str, key: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix('"')?.strip_prefix(key)?.strip_prefix('"')?;
+    let mut chars = rest.trim_start().strip_prefix('"')?.chars();
+    let mut value = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => value.push(chars.next()?),
+            c => value.push(c),
+        }
+    }
+}
+
+pub(crate) fn read_capped_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn steam_library_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut base_candidates: Vec<PathBuf> = steam_folder_from_registry().into_iter().collect();
     base_candidates.extend([
@@ -945,22 +964,11 @@ fn steam_library_roots() -> Vec<PathBuf> {
         }
     }
     for vdf in vdf_paths {
-        let Ok(content) = std::fs::read_to_string(&vdf) else {
+        let Some(content) = read_capped_text(&vdf, 1024 * 1024) else {
             continue;
         };
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("\"path\"") {
-                continue;
-            }
-            let parts: Vec<&str> = trimmed
-                .split('"')
-                .filter(|p| !p.trim().is_empty())
-                .collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let path = PathBuf::from(parts[1].replace("\\\\", "\\"));
+        for path in content.lines().filter_map(|line| vdf_value(line, "path")) {
+            let path = PathBuf::from(path);
             if path.is_dir()
                 && !roots
                     .iter()

@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -31,9 +30,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
+    DispatchMessageW, GetCursorPos, GetMessageTime, GetMessageW, KillTimer, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK,
+    TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_STRING, MSG, RI_KEY_BREAK, RI_KEY_E0,
     RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
     RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT,
@@ -335,10 +334,11 @@ fn apply_encode_budget(
     stop_rec
 }
 
+use rewind::config::{is_inside_exports, reserved_exports_dir};
 use rewind::ring_buffer::{CompressedRingBuffer, EncodedPacket, PacketTrack};
 use rewind::win_ffi::{
     create_hicon_from_rgba, current_process_ram_mb, destroy_hicon, is_mouse_vk, is_rewind_ui_open,
-    is_start_with_windows_enabled, parse_hotkey_combo, pick_folder_dialog, qpc_now_100ns,
+    is_packaged, is_solo_modifier_vk, is_start_with_windows_enabled, parse_hotkey_combo, pick_folder_dialog, qpc_now_100ns,
     set_start_with_windows, set_win_shift_s_disabled, to_wide_null, unix_now_secs, HighResTimer,
 };
 
@@ -372,6 +372,7 @@ const HK_ID_TOGGLE_RECORDING: i32 = 4;
 const HK_ID_TOGGLE_REPLAY: i32 = 5;
 const HK_ID_SNIP: i32 = 6;
 const HK_ID_SNIP_WIN: i32 = 7;
+const HK_ID_SAVE_SECONDARY: i32 = 8;
 const MENU_OPEN_UI: usize = 1001;
 const MENU_SAVE_CLIP: usize = 1002;
 const MENU_TOGGLE_REPLAY: usize = 1003;
@@ -869,6 +870,114 @@ fn kill_marking_status(ac_cfg: &AutoClipConfig, game: Option<&str>, note: Option
         _ if !kill_marks_possible(ac_cfg, game) => format!("No kill marks for {game}"),
         Some(note) => format!("Marking kills ({game}) - {note}"),
         None => format!("Marking kills ({game})"),
+    }
+}
+
+fn wants_store_data(dir: &Path) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDNO, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNOCANCEL,
+    };
+    if !rewind::config::must_choose_store_data(dir) {
+        return false;
+    }
+    let text = to_wide_null(&format!(
+        "Rewind found settings and a clip list from the Microsoft Store version. Do you want to use them here?\n\nYes: use the ones from the Store version.\nNo: keep the ones you have here.\nCancel: decide next time.\n\nYour clips are not changed. The settings and clip list you do not choose are saved in {}.",
+        dir.display()
+    ));
+    let title = to_wide_null("Rewind");
+    let answer = unsafe {
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND,
+        )
+    };
+    if answer == IDNO {
+        if let Err(e) = rewind::config::keep_desktop_data(dir) {
+            rewind::log::warn("config", &format!("saving a copy of the Store version's data failed: {e}"));
+        }
+    }
+    answer == IDYES
+}
+
+fn import_other_version_or_ask(dir: &Path) -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDIGNORE, IDRETRY, MB_ABORTRETRYIGNORE, MB_ICONWARNING, MB_SETFOREGROUND,
+    };
+    let (source, ignore) = if is_packaged() {
+        ("desktop", "start with new settings. Your clips and the desktop version stay as they are.")
+    } else {
+        ("Microsoft Store", "start without them. Your clips and the Store version stay as they are.")
+    };
+    let import = if wants_store_data(dir) {
+        rewind::config::import_store_data
+    } else {
+        rewind::config::import_other_version
+    };
+    loop {
+        let error = match import(dir) {
+            Ok(imported) => return Some(imported),
+            Err(e) => e,
+        };
+        rewind::log::error("config", &format!("copying from the {source} version failed: {error}"));
+        let text = to_wide_null(&format!(
+            "Rewind could not copy your settings and clip list from the {source} version.\n\n{error}\n\nAbort: close Rewind and try again next time.\nRetry: try again now.\nIgnore: {ignore}"
+        ));
+        let title = to_wide_null("Rewind");
+        let answer = unsafe {
+            MessageBoxW(
+                HWND::default(),
+                PCWSTR(text.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_ABORTRETRYIGNORE | MB_ICONWARNING | MB_SETFOREGROUND,
+            )
+        };
+        if answer == IDIGNORE {
+            match rewind::config::skip_import(dir) {
+                Ok(()) => return Some(false),
+                Err(e) => rewind::log::error("config", &format!("starting without the import failed: {e}")),
+            }
+        } else if answer != IDRETRY {
+            return None;
+        }
+    }
+}
+
+const EXPORTS_FOLDER_REFUSED: &str =
+    "That folder is used for exports. Choose another folder for clips.";
+
+fn use_picked_clips_folder(
+    core: &Mutex<DaemonCore>,
+    picked: String,
+    exports: Option<&Path>,
+) -> IpcResponse {
+    let Ok(mut g) = core.lock() else {
+        return IpcResponse::err("Daemon lock failed");
+    };
+    if is_inside_exports(Path::new(&picked), exports) {
+        return IpcResponse::ok_snapshot(g.snapshot(), Some(EXPORTS_FOLDER_REFUSED.to_owned()));
+    }
+    g.config.clips_folder = picked.clone();
+    let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+    g.clips_dirty = true;
+    drop(g);
+    sync_library_folder(Path::new(&picked));
+    let Ok(mut g) = core.lock() else {
+        return IpcResponse::err("Daemon lock failed");
+    };
+    let mut resp = IpcResponse::ok_snapshot(g.snapshot(), Some("Clips folder updated".to_owned()));
+    resp.picked_folder = Some(picked);
+    resp
+}
+
+fn store_windows_startup_state(core: &Mutex<DaemonCore>) {
+    let enabled = is_start_with_windows_enabled();
+    if let Ok(mut g) = core.lock() {
+        if g.config.start_with_windows != enabled {
+            g.config.start_with_windows = enabled;
+            let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
+        }
     }
 }
 
@@ -1376,7 +1485,7 @@ fn spawn_ui_host() {
     if let Ok(cur) = std::env::current_exe() {
         let ui_exe = cur.with_file_name("rewind.exe");
         if ui_exe.exists() {
-            let _ = Command::new(ui_exe).spawn();
+            let _ = rewind::win_ffi::spawn_rewind_program(&ui_exe);
         }
     }
 }
@@ -1630,6 +1739,7 @@ const NON_MANUAL_COOLDOWN_MS: u64 = 1_750;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipTriggerSource {
     Hotkey,
+    SecondaryHotkey,
     VoiceTrigger,
     AutoClip,
     ManualUi,
@@ -1640,6 +1750,7 @@ impl ClipTriggerSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Hotkey => "Hotkey",
+            Self::SecondaryHotkey => "SecondaryHotkey",
             Self::VoiceTrigger => "VoiceTrigger",
             Self::AutoClip => "AutoClip",
             Self::ManualUi => "ManualUi",
@@ -1667,6 +1778,11 @@ fn check_trigger_source_allowed(
         ClipTriggerSource::Hotkey => {
             if rewind::win_ffi::parse_hotkey_combo(&cfg.hotkey_save_clip).is_none() {
                 return Err("Save-clip hotkey is unbound".to_owned());
+            }
+        }
+        ClipTriggerSource::SecondaryHotkey => {
+            if cfg.secondary_save_hotkey().is_none() {
+                return Err("Second save-clip hotkey is unbound".to_owned());
             }
         }
         ClipTriggerSource::VoiceTrigger => {
@@ -1925,7 +2041,8 @@ fn save_clip_immediate_with_meta(
         )
     };
 
-    let window_secs = cfg.total_replay_window_secs();
+    let secondary = source == ClipTriggerSource::SecondaryHotkey;
+    let window_secs = cfg.replay_window_secs(secondary);
     let (packets, instant_idr_ok, mark) = {
         let mut sink = packet_sink
             .lock()
@@ -1968,7 +2085,7 @@ fn save_clip_immediate_with_meta(
                 .zip(packets.iter().map(|p| p.pts_100ns).min())
                 .map(|(hi, lo)| ((hi - lo).max(0) as f64 / 10_000_000.0).round() as u64)
                 .filter(|&d| d > 0)
-                .unwrap_or_else(|| cfg.clip_length.seconds() as u64);
+                .unwrap_or_else(|| cfg.clip_secs(secondary) as u64);
             show_overlay_toast(&format_medal_saved_title(dur), None, DOT_SAVED);
         } else {
             show_overlay_toast("Clip Saved", Some(game_name.clone()), DOT_SAVED);
@@ -2147,7 +2264,7 @@ fn save_clip_immediate_with_meta(
                     let mut cfg_secs = 30_u64;
                     if let Ok(g) = core_bg.lock() {
                         is_medal = g.config.ui_theme == rewind::config::UiTheme::Medal;
-                        cfg_secs = g.config.clip_length.seconds() as u64;
+                        cfg_secs = g.config.clip_secs(secondary) as u64;
                         if chime {
                             play_cfg_sound(&g.config, SoundCueKind::Clip);
                         }
@@ -2938,6 +3055,10 @@ fn handle_ipc_request(
                 return IpcResponse::err("Daemon lock failed");
             };
             new_cfg.replay_on = g.config.replay_on;
+            if is_inside_exports(Path::new(&new_cfg.clips_folder), reserved_exports_dir().as_deref()) {
+                new_cfg.clips_folder = g.config.clips_folder.clone();
+                g.push_event(EXPORTS_FOLDER_REFUSED.to_owned());
+            }
             let prev_auto = g.config.auto_start_capture;
             let prev_accent = g.config.effective_accent_color();
             let prev_start_win = g.config.start_with_windows;
@@ -2963,6 +3084,7 @@ fn handle_ipc_request(
                 None
             };
             let hotkeys_changed = g.config.hotkey_save_clip != new_cfg.hotkey_save_clip
+                || g.config.hotkey_save_clip_secondary != new_cfg.hotkey_save_clip_secondary
                 || g.config.hotkey_toggle_mic != new_cfg.hotkey_toggle_mic
                 || g.config.hotkey_toggle_recording != new_cfg.hotkey_toggle_recording
                 || g.config.hotkey_toggle_replay != new_cfg.hotkey_toggle_replay
@@ -3068,6 +3190,9 @@ fn handle_ipc_request(
             if prev_start_win != new_start_win {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Err(e) = set_start_with_windows(new_start_win, &exe) {
+                        if is_packaged() {
+                            store_windows_startup_state(core);
+                        }
                         if let Ok(mut g) = core.lock() {
                             g.push_event(e);
                         }
@@ -3450,20 +3575,7 @@ fn handle_ipc_request(
                     .unwrap_or_default()
             };
             if let Some(picked) = pick_folder_dialog(&initial) {
-                let Ok(mut g) = core.lock() else {
-                    return IpcResponse::err("Daemon lock failed");
-                };
-                g.config.clips_folder = picked.clone();
-                let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
-                g.clips_dirty = true;
-                drop(g);
-                sync_library_folder(Path::new(&picked));
-                let Ok(mut g) = core.lock() else {
-                    return IpcResponse::err("Daemon lock failed");
-                };
-                let mut resp = IpcResponse::ok_snapshot(g.snapshot(), Some("Clips folder updated".to_owned()));
-                resp.picked_folder = Some(picked);
-                resp
+                use_picked_clips_folder(core, picked, reserved_exports_dir().as_deref())
             } else {
                 let Ok(mut g) = core.lock() else {
                     return IpcResponse::err("Daemon lock failed");
@@ -4389,7 +4501,8 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 static RAW_HOTKEY_BINDINGS: OnceLock<Mutex<Vec<(i32, u32, u32)>>> = OnceLock::new();
 static RAW_KEY_STATE: OnceLock<Mutex<RawKeyState>> = OnceLock::new();
 static HOTKEY_EPOCH: OnceLock<Instant> = OnceLock::new();
-static LAST_HOTKEY_MS: [AtomicU64; 5] = [
+static LAST_HOTKEY_MS: [AtomicU64; 6] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -4410,9 +4523,8 @@ fn launch_snip_in_dir(dir: &std::path::Path) -> Result<u32, String> {
                 .to_owned(),
         );
     }
-    match std::process::Command::new(&snip_exe).spawn() {
-        Ok(child) => {
-            let pid = child.id();
+    match rewind::win_ffi::spawn_rewind_program(&snip_exe) {
+        Ok(pid) => {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
             }
@@ -4527,6 +4639,7 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         HK_ID_TOGGLE_REPLAY,
         HK_ID_SNIP,
         HK_ID_SNIP_WIN,
+        HK_ID_SAVE_SECONDARY,
     ] {
         let _ = UnregisterHotKey(hwnd, id);
     }
@@ -4539,6 +4652,9 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         (HK_ID_TOGGLE_RECORDING, cfg.hotkey_toggle_recording.as_str()),
         (HK_ID_TOGGLE_REPLAY, cfg.hotkey_toggle_replay.as_str()),
     ];
+    if cfg.secondary_save_hotkey().is_some() {
+        pairs.push((HK_ID_SAVE_SECONDARY, cfg.hotkey_save_clip_secondary.as_str()));
+    }
     if cfg.snip_enabled {
         if cfg.snip_replace_win_shift_s {
             pairs.push((HK_ID_SNIP_WIN, "Win+Shift+S"));
@@ -4553,7 +4669,7 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
             }
             let clean_mods = mods & mod_mask;
             raw_list.push((id, clean_mods, vk));
-            if is_mouse_vk(vk) {
+            if is_mouse_vk(vk) || is_solo_modifier_vk(vk) {
                 continue;
             }
             if let Err(e) = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk) {
@@ -4568,6 +4684,10 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     let talk = push_to_talk_bind(cfg);
     PUSH_TO_TALK.bind(talk);
     let mouse = raw_list.iter().any(|&(_, _, vk)| is_mouse_vk(vk)) || talk.is_some_and(|(_, vk)| is_mouse_vk(vk));
+    MOUSE_BOUND.store(mouse, Ordering::Release);
+    if let Ok(mut tap) = SOLO_TAP.lock() {
+        *tap = SoloTap::new();
+    }
     if !listen_to_raw_input(hwnd, RAW_MOUSE, mouse) && mouse {
         rewind::log::warn("hotkeys", "mouse buttons cannot be used as hotkeys: raw input was refused");
     }
@@ -4597,6 +4717,81 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     } else {
         let _ = KillTimer(hwnd, TIMER_HOTKEY_POLL);
     }
+}
+
+const SOLO_TAP_MS: u32 = 400;
+const ALT_GR_GAP_MS: u32 = 15;
+const MOUSE_PRESS_OR_WHEEL: u16 = 0x0D55;
+static SOLO_TAP: Mutex<SoloTap> = Mutex::new(SoloTap::new());
+static MOUSE_BOUND: AtomicBool = AtomicBool::new(false);
+
+struct SoloTap {
+    down: [bool; 256],
+    pressed: Option<(u32, u32)>,
+}
+
+impl SoloTap {
+    const fn new() -> Self {
+        Self { down: [false; 256], pressed: None }
+    }
+
+    fn key(&mut self, vk: u32, down: bool, now_ms: u32, held: impl Fn(u32) -> bool) -> Option<u32> {
+        let was_down = std::mem::replace(&mut self.down[vk as usize], down);
+        if !down {
+            let (_, since) = self.pressed.take_if(|(pressed, _)| *pressed == vk)?;
+            return (now_ms.wrapping_sub(since) < SOLO_TAP_MS).then_some(vk);
+        }
+        if was_down {
+            return None;
+        }
+        let alt_gr = vk == VK_RMENU.0 as u32
+            && self.pressed.is_some_and(|(pressed, since)| {
+                pressed == VK_LCONTROL.0 as u32 && now_ms.wrapping_sub(since) <= ALT_GR_GAP_MS
+            });
+        let other_modifier = || {
+            (0..256_u32).any(|other| {
+                let modifier = is_solo_modifier_vk(other) || other == VK_LWIN.0 as u32 || other == VK_RWIN.0 as u32;
+                other != vk && modifier && self.down[other as usize] && held(other)
+            })
+        };
+        let alone = is_solo_modifier_vk(vk) && (alt_gr || !other_modifier());
+        self.pressed = alone.then_some((vk, now_ms));
+        None
+    }
+
+    fn mouse(&mut self, flags: u16, now_ms: u32) {
+        self.pressed.take_if(|(_, since)| {
+            flags & MOUSE_PRESS_OR_WHEEL != 0 || now_ms.wrapping_sub(*since) >= SOLO_TAP_MS
+        });
+    }
+}
+
+fn left_or_right(vk: u32, make_code: u16, extended: bool) -> Option<u32> {
+    let side = |left: u16, right: u16, is_right: bool| Some(if is_right { right } else { left } as u32);
+    match vk as u16 {
+        x if x == VK_SHIFT.0 && extended => None,
+        x if x == VK_SHIFT.0 => side(VK_LSHIFT.0, VK_RSHIFT.0, make_code == 0x36),
+        x if x == VK_CONTROL.0 => side(VK_LCONTROL.0, VK_RCONTROL.0, extended),
+        x if x == VK_MENU.0 => side(VK_LMENU.0, VK_RMENU.0, extended),
+        _ => Some(vk),
+    }
+}
+
+fn solo_hotkey_for(vk: u32) -> Option<i32> {
+    let bindings = RAW_HOTKEY_BINDINGS.get()?.lock().ok()?;
+    bindings.iter().find(|&&(_, mods, bound)| mods == 0 && bound == vk).map(|&(id, _, _)| id)
+}
+
+unsafe fn with_solo_tap<T>(hwnd: HWND, change: impl FnOnce(&mut SoloTap, u32) -> T) -> Option<T> {
+    let watching = |tap: &SoloTap| tap.pressed.is_some_and(|(vk, _)| solo_hotkey_for(vk).is_some());
+    let mut tap = SOLO_TAP.lock().ok()?;
+    let before = watching(&tap);
+    let result = change(&mut tap, GetMessageTime() as u32);
+    let after = watching(&tap);
+    if before != after && !MOUSE_BOUND.load(Ordering::Acquire) {
+        listen_to_raw_input(hwnd, RAW_MOUSE, after);
+    }
+    Some(result)
 }
 
 fn hotkey_for(bindings: &[(i32, u32, u32)], mods: u32, vk: u32) -> Option<i32> {
@@ -4667,6 +4862,7 @@ fn dispatch_hotkey_action(id: i32) {
         HK_ID_TOGGLE_RECORDING => 2,
         HK_ID_TOGGLE_REPLAY => 3,
         HK_ID_SNIP | HK_ID_SNIP_WIN => 4,
+        HK_ID_SAVE_SECONDARY => 5,
         _ => return,
     };
     let epoch = HOTKEY_EPOCH.get_or_init(Instant::now);
@@ -4683,19 +4879,27 @@ fn dispatch_hotkey_action(id: i32) {
     }
 
     match id {
-        HK_ID_SAVE => {
+        HK_ID_SAVE | HK_ID_SAVE_SECONDARY => {
             let trigger_at = Instant::now();
+            let source = if id == HK_ID_SAVE {
+                ClipTriggerSource::Hotkey
+            } else {
+                ClipTriggerSource::SecondaryHotkey
+            };
             if let Some(core) = TRAY_CORE.get() {
                 let core_c = core.clone();
                 thread::spawn(move || {
                     let hk_label = core_c
                         .lock()
                         .ok()
-                        .map(|g| g.config.hotkey_save_clip.clone())
+                        .map(|g| match source {
+                            ClipTriggerSource::SecondaryHotkey => g.config.hotkey_save_clip_secondary.clone(),
+                            _ => g.config.hotkey_save_clip.clone(),
+                        })
                         .unwrap_or_else(|| "F8".to_owned());
                     if let Err(err) = trigger_save_clip_with_source(
                         &core_c,
-                        ClipTriggerSource::Hotkey,
+                        source,
                         Some(hk_label),
                         trigger_at,
                     ) {
@@ -4817,6 +5021,7 @@ unsafe fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
     }
     if raw.header.dwType == RIM_TYPEMOUSE.0 {
         let flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
+        let _ = with_solo_tap(hwnd, |tap, now| tap.mouse(flags, now));
         if flags != 0 {
             handle_mouse_buttons(hwnd, flags);
         }
@@ -4833,6 +5038,16 @@ unsafe fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
     let is_up = (kb.Flags as u32 & RI_KEY_BREAK) != 0;
     keystrokes::note_key(vk, kb.MakeCode, !is_up);
     note_push_to_talk(hwnd, vk, !is_up);
+    if let Some(sided) = left_or_right(vk, kb.MakeCode, kb.Flags as u32 & RI_KEY_E0 != 0) {
+        if sided != vk {
+            note_push_to_talk(hwnd, sided, !is_up);
+        }
+        let held = |vk: u32| GetAsyncKeyState(vk as i32) < 0;
+        let tapped = with_solo_tap(hwnd, |tap, now| tap.key(sided, !is_up, now, held)).flatten();
+        if let Some(id) = tapped.and_then(solo_hotkey_for) {
+            dispatch_hotkey_action(id);
+        }
+    }
     let mod_bit = if vk == VK_SHIFT.0 as u32 || vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32 {
         Some(MOD_SHIFT.0)
     } else if vk == VK_CONTROL.0 as u32 || vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32 {
@@ -5116,6 +5331,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         return LRESULT(0);
     } else if msg == WM_HOTKEY {
+        let _ = with_solo_tap(hwnd, |tap, _| tap.pressed = None);
         dispatch_hotkey_action(wparam.0 as i32);
         return LRESULT(0);
     } else if msg == WM_INPUT {
@@ -5173,6 +5389,9 @@ fn main() {
     rewind::log::install_panic_hook("rewind-daemon");
     rewind::log::info("daemon", "rewind-daemon starting");
 
+    let Some(imported_data) = import_other_version_or_ask(&AppConfig::app_data_dir()) else {
+        return;
+    };
     let core = Arc::new(Mutex::new(DaemonCore::new()));
     if let Ok(g) = core.lock() {
         set_native_lang(g.config.language);
@@ -5234,7 +5453,14 @@ fn main() {
                 )
             })
             .unwrap_or((false, false));
-        let _ = set_start_with_windows(start_win, &exe);
+        if !is_packaged() || (imported_data && start_win) {
+            if let Err(e) = set_start_with_windows(start_win, &exe) {
+                rewind::log::warn("startup", &e);
+            }
+        }
+        if is_packaged() {
+            store_windows_startup_state(&core);
+        }
         if snip_win_override {
             let _ = set_win_shift_s_disabled(true);
         }
@@ -5432,6 +5658,7 @@ fn main() {
             HK_ID_TOGGLE_REPLAY,
             HK_ID_SNIP,
             HK_ID_SNIP_WIN,
+            HK_ID_SAVE_SECONDARY,
         ] {
             let _ = UnregisterHotKey(hwnd, id);
         }
@@ -5494,7 +5721,7 @@ fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut start_unix = unix_now_secs();
     let mut current_source: Option<String> = None;
     let mut last_key: Option<(bool, String, Option<String>, bool, String, u32)> = None;
-    let mut art_cache: std::collections::HashMap<String, Option<String>> =
+    let mut art_cache: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut art_rejected: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut badge_cache: Option<Option<String>> = None;
@@ -5545,15 +5772,14 @@ fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                     let art_url = match game.as_deref() {
                         Some(g)
                             if !art_rejected.contains(g)
-                                && !api_key.is_empty()
                                 && rewind::game_icons::is_fetchable_game(g) =>
                         {
-                            art_cache
-                                .entry(g.to_owned())
-                                .or_insert_with(|| {
-                                    rewind::game_icons::resolve_game_art_url(g, &api_key)
-                                })
-                                .clone()
+                            if !art_cache.contains_key(g) {
+                                if let Some(url) = rewind::game_icons::game_icon_url(g, &api_key) {
+                                    art_cache.insert(g.to_owned(), url);
+                                }
+                            }
+                            art_cache.get(g).cloned()
                         }
                         _ => None,
                     };
@@ -5732,6 +5958,9 @@ mod tests {
         assert!(check_trigger_source_allowed(ClipTriggerSource::ManualUi, &cfg, true).is_ok());
         assert!(check_trigger_source_allowed(ClipTriggerSource::Ipc, &cfg, true).is_ok());
 
+        assert!(check_trigger_source_allowed(ClipTriggerSource::SecondaryHotkey, &cfg, true).is_err());
+        cfg.hotkey_save_clip_secondary = "RShift".to_owned();
+        assert!(check_trigger_source_allowed(ClipTriggerSource::SecondaryHotkey, &cfg, true).is_ok());
         cfg.hotkey_save_clip = "None".to_owned();
         assert!(check_trigger_source_allowed(ClipTriggerSource::Hotkey, &cfg, true).is_err());
 
@@ -5898,9 +6127,59 @@ mod tests {
             }
             register_all_hotkeys(hwnd, &save);
             assert_eq!(*RAW_HOTKEY_BINDINGS.get().unwrap().lock().unwrap(), [(HK_ID_SAVE, MOD_CONTROL.0, 6)]);
+            let ctrl = VK_LCONTROL.0 as u32;
+            let solo = AppConfig { hotkey_save_clip_secondary: "LCtrl".to_owned(), ..cfg.clone() };
+            register_all_hotkeys(hwnd, &solo);
+            assert_eq!(solo_hotkey_for(ctrl), Some(HK_ID_SAVE_SECONDARY));
+            assert!(TAKEN_HOTKEYS.get().unwrap().lock().unwrap().is_empty());
+            let press = |down| with_solo_tap(hwnd, |tap, _| tap.key(ctrl, down, 0, |_| true)).flatten();
+            assert!(!listening().contains(&(1, RAW_MOUSE)));
+            assert_eq!(press(true), None);
+            assert!(listening().contains(&(1, RAW_MOUSE)), "clicks are watched only during a tap");
+            assert_eq!(press(false), Some(ctrl));
+            assert!(!listening().contains(&(1, RAW_MOUSE)));
             register_all_hotkeys(hwnd, &cfg);
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn a_lone_modifier_fires_only_on_a_short_clean_tap() {
+        let [ctrl, right_ctrl, shift, alt_gr] =
+            [VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RMENU].map(|vk| vk.0 as u32);
+        let (w, c) = (0x57, 0x43);
+        let run = |events: &[(u32, bool, u32)]| -> Vec<u32> {
+            let mut tap = SoloTap::new();
+            events.iter().filter_map(|&(vk, down, at)| tap.key(vk, down, at, |_| true)).collect()
+        };
+        assert_eq!(run(&[(ctrl, true, 0), (ctrl, false, 399)]), [ctrl]);
+        assert_eq!(run(&[(right_ctrl, true, u32::MAX - 50), (right_ctrl, false, 50)]), [right_ctrl]);
+        assert!(run(&[(ctrl, true, 0), (ctrl, false, 400)]).is_empty());
+        assert!(run(&[(ctrl, true, 0), (ctrl, true, 300), (ctrl, true, 330), (ctrl, false, 600)]).is_empty());
+        assert!(run(&[(ctrl, true, 0), (c, true, 50), (c, false, 90), (ctrl, false, 120)]).is_empty());
+        assert!(run(&[(ctrl, true, 0), (c, true, 50), (ctrl, false, 60), (c, false, 90)]).is_empty());
+        assert!(run(&[(shift, true, 0), (ctrl, true, 50), (ctrl, false, 90), (shift, false, 120)]).is_empty());
+        let while_walking = [(w, true, 0), (w, true, 500), (ctrl, true, 510), (w, true, 530), (ctrl, false, 600)];
+        assert_eq!(run(&while_walking), [ctrl]);
+        let alt_gr_tap = [(ctrl, true, 0), (alt_gr, true, 0), (ctrl, false, 80), (alt_gr, false, 80)];
+        assert_eq!(run(&alt_gr_tap), [alt_gr]);
+
+        let mut tap = SoloTap::new();
+        tap.key(shift, true, 0, |_| true);
+        tap.key(ctrl, true, 1000, |_| false);
+        assert_eq!(tap.key(ctrl, false, 1100, |_| false), Some(ctrl), "a missed release must not block it");
+        for (flags, fires) in [(0, true), (0x0002, true), (0x0001, false), (0x0400, false), (0x0100, false)] {
+            let mut tap = SoloTap::new();
+            tap.key(ctrl, true, 0, |_| true);
+            tap.mouse(flags, 50);
+            assert_eq!(tap.key(ctrl, false, 100, |_| true).is_some(), fires, "{flags:#x}");
+        }
+        assert_eq!(left_or_right(VK_SHIFT.0 as u32, 0x36, false), Some(VK_RSHIFT.0 as u32));
+        assert_eq!(left_or_right(VK_SHIFT.0 as u32, 0x2A, false), Some(shift));
+        assert_eq!(left_or_right(VK_SHIFT.0 as u32, 0x2A, true), None);
+        assert_eq!(left_or_right(VK_CONTROL.0 as u32, 0x1D, true), Some(right_ctrl));
+        assert_eq!(left_or_right(VK_MENU.0 as u32, 0x38, false), Some(VK_LMENU.0 as u32));
+        assert_eq!(left_or_right(c, 0x2E, false), Some(c));
     }
 
     #[test]
@@ -6284,6 +6563,33 @@ mod tests {
                 assert_eq!(of(true), before);
             }
         }
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_folder_picker_refuses_the_exports_folder() {
+        let dir = std::env::temp_dir().join(format!("rewind_pick_exports_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (clips, exports) = (dir.join("clips"), dir.join("Rewind Exports"));
+        for folder in [clips.clone(), exports.join("sub")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(exports.join("ace.mp4"), b"exported").unwrap();
+        let mut core = DaemonCore::new();
+        core.config.clips_folder = clips.to_string_lossy().into_owned();
+        core.library = ClipLibrary::open(&dir.join("clips.db")).unwrap();
+        let core = Mutex::new(core);
+        for refused in [exports.clone(), exports.join("sub")] {
+            let picked = refused.to_string_lossy().into_owned();
+            let resp = use_picked_clips_folder(&core, picked, Some(&exports));
+            assert_eq!(resp.message.as_deref(), Some(EXPORTS_FOLDER_REFUSED));
+            assert_eq!(resp.picked_folder, None);
+            let snapshot = resp.snapshot.unwrap();
+            assert_eq!(Path::new(&snapshot.config.clips_folder), clips);
+            assert!(snapshot.clips.is_empty());
+        }
+        assert!(exports.join("ace.mp4").exists());
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
     }

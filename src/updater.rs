@@ -1,6 +1,6 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
@@ -72,8 +72,23 @@ pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
     }
 }
 
+fn github_curl(packaged: bool) -> Result<Command, String> {
+    if packaged {
+        return Err("The Microsoft Store updates this version of Rewind.".to_owned());
+    }
+    Ok(Command::new(crate::win_ffi::system_exe("curl.exe")))
+}
+
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let output = Command::new(crate::win_ffi::system_exe("curl.exe"))
+    check_latest_release_with(crate::win_ffi::is_packaged(), Command::output)
+}
+
+fn check_latest_release_with(
+    packaged: bool,
+    send: impl FnOnce(&mut Command) -> std::io::Result<Output>,
+) -> Result<Option<ReleaseInfo>, String> {
+    let mut request = github_curl(packaged)?;
+    request
         .args([
             "-fsSL",
             "--proto",
@@ -88,9 +103,8 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
             "Rewind-Updater",
             RELEASES_API_URL,
         ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to check updates: {e}"))?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = send(&mut request).map_err(|e| format!("Failed to check updates: {e}"))?;
 
     if !output.status.success() {
         return Err("Unable to reach GitHub Releases".to_owned());
@@ -306,7 +320,7 @@ fn fetch_expected_sha256_from_url(url: &str, installer_name: &str) -> Result<Str
     if !is_trusted_github_url(url) {
         return Err("Untrusted checksum URL".to_owned());
     }
-    let out = Command::new(crate::win_ffi::system_exe("curl.exe"))
+    let out = github_curl(crate::win_ffi::is_packaged())?
         .args([
             "-fsSL",
             "--proto",
@@ -474,6 +488,7 @@ pub fn remove_old_installers(updates_dir: &std::path::Path, min_age: std::time::
 }
 
 pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, String> {
+    github_curl(crate::win_ffi::is_packaged())?;
     let Some(url) = &info.installer_url else {
         open_url(&info.html_url);
         return Err("No installer .exe found on release; opened Releases page.".to_owned());
@@ -503,7 +518,7 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
     let _ = std::fs::remove_file(&dst);
 
     let dst_str = dst.to_string_lossy().into_owned();
-    let status = Command::new(crate::win_ffi::system_exe("curl.exe"))
+    let status = github_curl(crate::win_ffi::is_packaged())?
         .args([
             "-fSL",
             "--proto",
@@ -633,6 +648,22 @@ pub fn open_url(url: &str) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_store_build_sends_nothing_to_github() {
+        let requests_sent = |packaged: bool| {
+            let mut sent = Vec::new();
+            let result = check_latest_release_with(packaged, |request| {
+                sent.extend(request.get_args().map(|arg| arg.to_string_lossy().into_owned()));
+                Err(std::io::Error::other("offline test"))
+            });
+            assert!(result.is_err());
+            sent
+        };
+        assert!(requests_sent(false).contains(&RELEASES_API_URL.to_owned()));
+        assert_eq!(requests_sent(true), Vec::<String>::new());
+        assert!(github_curl(true).is_err());
+    }
 
     #[test]
     fn only_old_installers_are_removed() {

@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap11="http://schemas.microsoft.com/appx/manifest/uap/windows10/11"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap11 desktop rescap">
+
+  <Identity
+    Name="Biobuch.Rewind-GameClipper"
+    Publisher="CN=C7CEBB33-0125-44E3-9265-A719FA5027DF"
+    Version="2.0.9.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Rewind - Game Clipper</DisplayName>
+    <PublisherDisplayName>Biobuch</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-US" />
+    <Resource Language="de-DE" />
+    <Resource Language="el-GR" />
+    <Resource Language="ar-EG" />
+    <Resource Language="ru-RU" />
+    <Resource Language="fr-FR" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="Rewind"
+      Executable="rewind.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Rewind - Game Clipper"
+        Description="Lightweight Windows 11 instant-replay game clipper and screen recorder."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask" Executable="rewind-daemon.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="RewindDaemonStartup" Enabled="false" DisplayName="Rewind Capture Daemon" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <uap11:Capability Name="graphicsCaptureWithoutBorder" />
+  </Capabilities>
+</Package>

@@ -892,8 +892,11 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         }
     }
 
-    let always_live = (state.bg_video.is_some() && !state.bg_video_paused)
-        || !state.thumb_inflight.is_empty();
+    let bg_playing = state.bg_video.is_some() && !state.bg_video_paused;
+    let always_live = !state.thumb_inflight.is_empty();
+    if bg_playing {
+        ctx.request_repaint_after(std::time::Duration::from_millis(83));
+    }
     if state.selected_clip_id.is_none() {
         let quiet = quiet_secs(ctx, now_secs) >= UI_QUIET_SECS;
         if quiet && std::mem::take(&mut state.memory_trim_due) {
@@ -4172,9 +4175,10 @@ fn render_medal_card(
                     }
                 }
             }
-            ui.ctx().request_repaint();
-        } else {
-            ui.ctx().request_repaint();
+        } else if !grid.selection_active {
+            let remain = (0.55 - (grid.now_secs - state.card_hover_since)).max(0.01);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(remain));
         }
     }
     let preview_tex = if preview_active {
@@ -4785,7 +4789,7 @@ fn render_medal_library(
     now_secs: f64,
 ) {
     let now_unix = rewind::win_ffi::unix_now_secs();
-    let clips: Vec<ClipRecord> = state.filtered_clips().into_iter().cloned().collect();
+    let clips = state.filtered_clips_arc();
     let heading = if state.active_tab == NavTab::Favorites {
         tr_ui("Favorites")
     } else if state.active_tab == NavTab::Home {
@@ -5377,7 +5381,7 @@ fn render_home(
 
             render_filter_bar(ui, state, pop);
             ui.add_space(16.0);
-            let home_clips: Vec<ClipRecord> = state.filtered_clips().into_iter().cloned().collect();
+            let home_clips = state.filtered_clips_arc();
             render_clips_collection(ui, state, &home_clips, now_secs);
         });
 }
@@ -5550,7 +5554,7 @@ fn render_library(
                     "All Clips"
                 },
             );
-            let clips: Vec<ClipRecord> = state.filtered_clips().into_iter().cloned().collect();
+            let clips = state.filtered_clips_arc();
             let visible_count = clips.len();
             let medal = is_medal_theme();
             ui.label(
@@ -7457,29 +7461,200 @@ fn render_settings(
                                         pop.anchor = Some(res_resp.rect);
                                     }
 
-                                    let fps_resp = dropdown_pill(
-                                        ui,
-                                        state.snapshot.config.fps.label(),
-                                        None,
-                                        None,
-                                        state.active_popup == ActivePopup::SettingsFps,
-                                        82.0,
-                                    );
-                                    if fps_resp.clicked() {
-                                        state.toggle_popup(ActivePopup::SettingsFps);
-                                        pop.toggled_this_frame = true;
-                                    }
-                                    if state.active_popup == ActivePopup::SettingsFps {
-                                        pop.anchor = Some(fps_resp.rect);
+                                    let medal_fps_id = Id::new("custom_fps_edit");
+                                    let editing_fps = ui
+                                        .ctx()
+                                        .data(|d| d.get_temp::<Option<(String, bool)>>(medal_fps_id))
+                                        .flatten();
+                                    if let Some((mut buf, focus)) = editing_fps {
+                                        let max_fps = v1::effective_max_fps(ui.ctx(), state);
+                                        let min_fps = rewind::config::MIN_FPS;
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut buf)
+                                                .id(medal_fps_id.with("input"))
+                                                .desired_width(56.0)
+                                                .hint_text(format!("{min_fps}–{max_fps}")),
+                                        );
+                                        buf.retain(|c| c.is_ascii_digit());
+                                        buf.truncate(3);
+                                        if focus {
+                                            resp.request_focus();
+                                        }
+                                        let ok_clicked = modal_action_pill(
+                                            ui,
+                                            UiIcon::Check,
+                                            "OK",
+                                            contrasting_fg(accent.color()),
+                                            accent.color(),
+                                            accent.color(),
+                                            contrasting_fg(accent.color()),
+                                        );
+                                        let cancel = (resp.has_focus() || resp.lost_focus())
+                                            && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        let enter = (resp.has_focus() || resp.lost_focus())
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        if cancel {
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(
+                                                    medal_fps_id,
+                                                    Option::<(String, bool)>::None,
+                                                );
+                                            });
+                                        } else if enter || ok_clicked {
+                                            if let Ok(raw) = buf.parse::<u32>() {
+                                                let clamped = raw.clamp(min_fps, max_fps);
+                                                if clamped == state.snapshot.config.effective_fps() {
+                                                    if state.snapshot.encoder_fps.is_some() {
+                                                        state.retry_encoder_fps(now_secs);
+                                                    }
+                                                } else {
+                                                    state.snapshot.config.set_effective_fps(clamped);
+                                                    cfg_changed = true;
+                                                }
+                                            }
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(
+                                                    medal_fps_id,
+                                                    Option::<(String, bool)>::None,
+                                                );
+                                            });
+                                        } else {
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(medal_fps_id, Some((buf, false)));
+                                            });
+                                        }
+                                    } else {
+                                        let fps_lbl =
+                                            format!("{} fps", state.snapshot.config.effective_fps());
+                                        let fps_resp = dropdown_pill(
+                                            ui,
+                                            &fps_lbl,
+                                            None,
+                                            None,
+                                            state.active_popup == ActivePopup::SettingsFps,
+                                            88.0,
+                                        );
+                                        if fps_resp.clicked() {
+                                            state.toggle_popup(ActivePopup::SettingsFps);
+                                            pop.toggled_this_frame = true;
+                                        }
+                                        if state.active_popup == ActivePopup::SettingsFps {
+                                            pop.anchor = Some(fps_resp.rect);
+                                        }
                                     }
                                     encoder_load_badge(
                                         ui,
-                                        state.snapshot.hardware.encode_budget_pixels_per_sec,
+                                        state
+                                            .snapshot
+                                            .hardware
+                                            .encode_budget_for(state.snapshot.config.codec),
                                         &state.snapshot.config,
                                     );
                                 });
                             },
                         );
+
+                        {
+                            if let Some(max_gpu) = v1::gpu_fps_limit_for_ui(ui.ctx(), state) {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(44.0);
+                                    if max_gpu >= rewind::config::MIN_FPS {
+                                        let note = tr_fill(
+                                            "Your GPU can record up to ~{} fps at {} with {}. Higher rates may drop frames.",
+                                            &[
+                                                &max_gpu.to_string(),
+                                                tr_ui(state.snapshot.config.resolution.label()),
+                                                state.snapshot.config.codec.short_name(),
+                                            ],
+                                        );
+                                        let use_fps =
+                                            max_gpu.min(v1::effective_max_fps(ui.ctx(), state));
+                                        let use_lbl =
+                                            tr_fill("Use {} fps", &[&use_fps.to_string()]);
+                                        ui.label(
+                                            RichText::new(note)
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(245, 190, 90)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if modal_action_pill(
+                                                    ui,
+                                                    UiIcon::Check,
+                                                    &use_lbl,
+                                                    text_primary(),
+                                                    box_fill(),
+                                                    border_col(),
+                                                    text_primary(),
+                                                ) {
+                                                    state.snapshot.config.set_effective_fps(use_fps);
+                                                    cfg_changed = true;
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        let note = tr_fill(
+                                            "Your GPU may struggle with {} using {}. Try a lower resolution.",
+                                            &[
+                                                tr_ui(state.snapshot.config.resolution.label()),
+                                                state.snapshot.config.codec.short_name(),
+                                            ],
+                                        );
+                                        ui.label(
+                                            RichText::new(note)
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(245, 190, 90)),
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                            let (capture_hz, hz_from_capture) =
+                                v1::display_hz_for_ui(ui.ctx(), state);
+                            if capture_hz >= rewind::config::MIN_FPS
+                                && state.snapshot.config.effective_fps() > capture_hz + 1
+                            {
+                                let note = tr_fill(
+                                    if hz_from_capture {
+                                        "Your display runs at {} Hz. Higher frame rates make bigger files, not smoother clips."
+                                    } else {
+                                        "This display runs at {} Hz. Higher frame rates make bigger files, not smoother clips."
+                                    },
+                                    &[&capture_hz.to_string()],
+                                );
+                                let match_lbl =
+                                    tr_fill("Match {} Hz", &[&capture_hz.to_string()]);
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(44.0);
+                                    ui.label(RichText::new(note).size(11.5).color(text_muted()));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if modal_action_pill(
+                                                ui,
+                                                UiIcon::Check,
+                                                &match_lbl,
+                                                text_primary(),
+                                                box_fill(),
+                                                border_col(),
+                                                text_primary(),
+                                            ) {
+                                                let clamped = capture_hz.clamp(
+                                                    rewind::config::MIN_FPS,
+                                                    v1::effective_max_fps(ui.ctx(), state),
+                                                );
+                                                state.snapshot.config.set_effective_fps(clamped);
+                                                cfg_changed = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                            }
+                        }
 
                         settings_divider(ui);
 
@@ -7580,13 +7755,26 @@ fn render_settings(
                                         }
                                     } else {
                                         let mut qp = state.snapshot.config.cqp_qp as f32;
-                                        if custom_slider(ui, "cqp_slider", &mut qp, 14.0, 28.0, accent.color()) {
+                                        if custom_slider(ui, "cqp_slider", &mut qp, 10.0, 28.0, accent.color()) {
                                             state.snapshot.config.cqp_qp = qp.round() as u32;
                                             cfg_changed = true;
                                         }
                                     }
                                 });
                             });
+                            if !show_cbr && state.snapshot.config.cqp_qp < 14 {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(44.0);
+                                    ui.label(
+                                        RichText::new(tr_ui(
+                                            "Larger files and higher replay memory use",
+                                        ))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(245, 190, 90)),
+                                    );
+                                });
+                            }
                         });
                         ui.add_space(6.0);
                     });
@@ -7650,8 +7838,8 @@ fn render_settings(
                         {
                             let next = with_h264(state);
                             let mut btn_label = tr_ui("Switch to H.264").to_owned();
-                            if next.fps != state.snapshot.config.fps {
-                                btn_label = format!("{btn_label} ({} fps)", next.fps.as_u32());
+                            if next.effective_fps() != state.snapshot.config.effective_fps() {
+                                btn_label = format!("{btn_label} ({} fps)", next.effective_fps());
                             }
                             settings_divider(ui);
                             settings_row(
@@ -12316,7 +12504,7 @@ fn render_active_popover(
                             let quality_val = format!(
                                 "{} {} FPS",
                                 tr_ui(state.snapshot.config.resolution.label()),
-                                state.snapshot.config.fps.as_u32()
+                                state.snapshot.config.effective_fps()
                             );
                             let qual_open = v1::flyout_is_open(ui.ctx(), fly_parent, MedalRecorderSub::Quality.id());
                             let (qual_row_resp, qual_rect) = draw_row_shell(
@@ -12617,11 +12805,13 @@ fn render_active_popover(
                             settings_divider(ui);
                             ui.add_space(4.0);
                             popover_section_title(ui, "FRAME RATE");
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                let current_fps = state.snapshot.config.effective_fps();
+                                let max_fps = v1::effective_max_fps(ui.ctx(), state);
                                 for fps in FrameRate::ALL {
-                                    let codec_ok = true;
-                                    let active = state.snapshot.config.fps == fps;
+                                    let codec_ok = fps.as_u32() <= max_fps;
+                                    let active = current_fps == fps.as_u32();
                                     let bg = if active {
                                         accent.soft_bg()
                                     } else {
@@ -12657,19 +12847,56 @@ fn render_active_popover(
                                                 state.retry_encoder_fps(now_secs);
                                             }
                                         } else {
-                                            state.snapshot.config.fps = fps;
+                                            state.snapshot.config.set_effective_fps(fps.as_u32());
                                             state.push_config_update(now_secs);
                                         }
                                         state.active_popup = ActivePopup::None;
                                     }
                                 }
+                                if let Some(custom) = state.snapshot.config.custom_fps {
+                                    let btn = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{custom}fps"))
+                                                .size(12.0)
+                                                .color(accent.color()),
+                                        )
+                                        .fill(accent.soft_bg())
+                                        .stroke(Stroke::new(1.0_f32, accent.color()))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(58.0, 26.0)),
+                                    );
+                                    if btn.clicked() {
+                                        if state.snapshot.encoder_fps.is_some() {
+                                            state.retry_encoder_fps(now_secs);
+                                        }
+                                        state.active_popup = ActivePopup::None;
+                                    }
+                                }
+                                let custom_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(tr_ui("Custom..."))
+                                            .size(12.0)
+                                            .color(text_muted()),
+                                    )
+                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                                    .stroke(Stroke::new(1.0_f32, border_col()))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(66.0, 26.0)),
+                                );
+                                if custom_btn.clicked() {
+                                    state.active_popup = ActivePopup::None;
+                                    state.settings_search.clear();
+                                    state.settings_category = SettingsCategory::Capture;
+                                    state.active_tab = NavTab::Settings;
+                                    v1::open_custom_fps_editor(ui.ctx(), current_fps);
+                                }
                             });
                             ui.add_space(4.0);
-                            let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
-                            let h264_warn = state.snapshot.config.codec == VideoCodec::H264
-                                && state.snapshot.config.fps == FrameRate::Fps120
-                                && budget > 0
-                                && !state.snapshot.config.h264_120fps_ok;
+                            let budget = state
+                                .snapshot
+                                .hardware
+                                .encode_budget_for(state.snapshot.config.codec);
+                            let h264_warn = state.snapshot.config.h264_fps_blocked() && budget > 0;
                             let over_budget = budget > 0
                                 && !state.snapshot.config.fits_encode_budget(budget);
                             if h264_warn || over_budget {
@@ -12898,7 +13125,6 @@ fn render_active_popover(
                             }
                         }
                         ActivePopup::SettingsResolution => {
-                            let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
                             for res in Resolution::ALL {
                                 if popover_check_item(
                                     ui,
@@ -12908,82 +13134,72 @@ fn render_active_popover(
                                     accent,
                                 ) {
                                     state.snapshot.config.resolution = res;
-                                    if budget > 0 && !state.snapshot.config.fits_encode_budget(budget)
-                                    {
-                                        let mut matched = false;
-                                        for candidate in [
-                                            FrameRate::Fps120,
-                                            FrameRate::Fps90,
-                                            FrameRate::Fps60,
-                                            FrameRate::Fps30,
-                                        ] {
-                                            if state.snapshot.config.codec == VideoCodec::H264
-                                                && candidate == FrameRate::Fps120
-                                            {
-                                                continue;
-                                            }
-                                            let mut probe = state.snapshot.config.clone();
-                                            probe.fps = candidate;
-                                            if probe.fits_encode_budget(budget) {
-                                                state.snapshot.config.fps = candidate;
-                                                matched = true;
-                                                break;
-                                            }
-                                        }
-                                        if !matched {
-                                            state.snapshot.config.fps = FrameRate::Fps30;
-                                        }
-                                    }
                                     state.push_config_update(now_secs);
                                     state.active_popup = ActivePopup::None;
                                 }
                             }
                         }
                         ActivePopup::SettingsFps => {
-                            let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
+                            let current_fps = state.snapshot.config.effective_fps();
+                            let max_fps = v1::effective_max_fps(ui.ctx(), state);
+                            let min_fps = rewind::config::MIN_FPS;
+                            let medal_fps_id = Id::new("custom_fps_edit");
                             for fps in FrameRate::ALL {
-                                let h264_120 = state.snapshot.config.codec == VideoCodec::H264
-                                    && fps == FrameRate::Fps120;
-                                let sub = h264_120.then_some("Requires HEVC or AV1");
+                                let blocked = fps.as_u32() > max_fps;
+                                let sub = blocked.then_some(
+                                    if fps.as_u32() > v1::custom_fps_max(&state.snapshot.config) {
+                                        "Requires HEVC or AV1"
+                                    } else {
+                                        "Above display refresh rate"
+                                    },
+                                );
+                                let selected = current_fps == fps.as_u32();
                                 if popover_check_item_enabled(
                                     ui,
                                     fps.label(),
                                     sub,
-                                    state.snapshot.config.fps == fps,
+                                    selected,
                                     accent,
-                                    !h264_120,
+                                    !blocked,
                                 ) {
-                                    if state.snapshot.config.fps == fps {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(
+                                            medal_fps_id,
+                                            Option::<(String, bool)>::None,
+                                        );
+                                    });
+                                    if selected {
                                         if state.snapshot.encoder_fps.is_some() {
                                             state.retry_encoder_fps(now_secs);
                                         }
                                     } else {
-                                        state.snapshot.config.fps = fps;
-                                        if budget > 0
-                                            && !state.snapshot.config.fits_encode_budget(budget)
-                                        {
-                                            let mut matched = false;
-                                            for candidate in [
-                                                Resolution::P1440,
-                                                Resolution::P1080,
-                                                Resolution::P720,
-                                            ] {
-                                                let mut probe = state.snapshot.config.clone();
-                                                probe.resolution = candidate;
-                                                if probe.fits_encode_budget(budget) {
-                                                    state.snapshot.config.resolution = candidate;
-                                                    matched = true;
-                                                    break;
-                                                }
-                                            }
-                                            if !matched {
-                                                state.snapshot.config.resolution = Resolution::P720;
-                                            }
-                                        }
+                                        state.snapshot.config.set_effective_fps(fps.as_u32());
                                         state.push_config_update(now_secs);
                                     }
                                     state.active_popup = ActivePopup::None;
                                 }
+                            }
+                            let custom_sub = state
+                                .snapshot
+                                .config
+                                .custom_fps
+                                .map(|v| format!("{v} fps"))
+                                .unwrap_or_else(|| format!("{min_fps}–{max_fps}"));
+                            if popover_check_item_enabled(
+                                ui,
+                                "Custom...",
+                                Some(custom_sub.as_str()),
+                                state.snapshot.config.custom_fps.is_some(),
+                                accent,
+                                true,
+                            ) {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(
+                                        medal_fps_id,
+                                        Some((current_fps.to_string(), true)),
+                                    );
+                                });
+                                state.active_popup = ActivePopup::None;
                             }
                         }
                         ActivePopup::SettingsCodec => {
@@ -13007,10 +13223,11 @@ fn render_active_popover(
                                     supported,
                                 ) && supported
                                 {
-                                    if codec == VideoCodec::H264 {
-                                        state.snapshot.config = with_h264(state);
-                                    } else {
-                                        state.snapshot.config.codec = codec;
+                                    state.snapshot.config.codec = codec;
+                                    if state.snapshot.config.h264_fps_blocked() {
+                                        state.snapshot.config.set_effective_fps(
+                                            rewind::config::FASTEST_UNPROBED_H264_FPS,
+                                        );
                                     }
                                     state.push_config_update(now_secs);
                                     state.active_popup = ActivePopup::None;
@@ -13539,25 +13756,50 @@ fn render_medal_recorder_flyout(
                                     settings_divider(ui);
                                     ui.add_space(4.0);
                                     popover_section_title(ui, "FRAME RATE");
+                                    let current_fps = state.snapshot.config.effective_fps();
+                                    let max_fps = v1::effective_max_fps(ui.ctx(), state);
                                     for fps in FrameRate::ALL {
-                                        let sel = state.snapshot.config.fps == fps;
+                                        if fps.as_u32() > max_fps {
+                                            continue;
+                                        }
+                                        let sel = current_fps == fps.as_u32();
                                         if item_pick(ui, &mut nav, fps.compact_label(), None, sel) {
                                             if sel {
                                                 if state.snapshot.encoder_fps.is_some() {
                                                     state.retry_encoder_fps(now_secs);
                                                 }
                                             } else {
-                                                state.snapshot.config.fps = fps;
+                                                state
+                                                    .snapshot
+                                                    .config
+                                                    .set_effective_fps(fps.as_u32());
                                                 state.push_config_update(now_secs);
                                             }
                                             closed_inside = true;
                                         }
                                     }
-                                    let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
-                                    let h264_warn = state.snapshot.config.codec == VideoCodec::H264
-                                        && state.snapshot.config.fps == FrameRate::Fps120
-                                        && budget > 0
-                                        && !state.snapshot.config.h264_120fps_ok;
+                                    if let Some(custom) = state.snapshot.config.custom_fps {
+                                        let label = format!("{custom}fps");
+                                        if item_pick(ui, &mut nav, &label, None, true) {
+                                            if state.snapshot.encoder_fps.is_some() {
+                                                state.retry_encoder_fps(now_secs);
+                                            }
+                                            closed_inside = true;
+                                        }
+                                    }
+                                    if item_pick(ui, &mut nav, tr_ui("Custom..."), None, false) {
+                                        state.settings_search.clear();
+                                        state.settings_category = SettingsCategory::Capture;
+                                        state.active_tab = NavTab::Settings;
+                                        v1::open_custom_fps_editor(ui.ctx(), current_fps);
+                                        closed_inside = true;
+                                    }
+                                    let budget = state
+                                        .snapshot
+                                        .hardware
+                                        .encode_budget_for(state.snapshot.config.codec);
+                                    let h264_warn =
+                                        state.snapshot.config.h264_fps_blocked() && budget > 0;
                                     let over_budget = budget > 0
                                         && !state.snapshot.config.fits_encode_budget(budget);
                                     if h264_warn || over_budget {
@@ -17259,10 +17501,13 @@ fn request_problem_report(ctx: &egui::Context, state: &mut RewindUiState, now_se
 fn with_h264(state: &RewindUiState) -> rewind::config::AppConfig {
     let mut cfg = state.snapshot.config.clone();
     cfg.codec = VideoCodec::H264;
-    if cfg.fps == FrameRate::Fps120 && !cfg.h264_120fps_ok {
-        cfg.fps = FrameRate::Fps90;
+    if cfg.h264_fps_blocked() {
+        cfg.set_effective_fps(rewind::config::FASTEST_UNPROBED_H264_FPS);
     }
-    v1::fit_frame_rate(&mut cfg, state.snapshot.hardware.encode_budget_pixels_per_sec);
+    v1::fit_frame_rate(
+        &mut cfg,
+        state.snapshot.hardware.encode_budget_for(VideoCodec::H264),
+    );
     cfg
 }
 
@@ -17303,8 +17548,8 @@ fn render_steady_fps_banner(
     let keep_label = tr_fill("Keep {} fps", &[&advice.active_fps.to_string()]);
     let h264 = with_h264(state);
     let mut h264_label = tr_ui("Try H.264").to_owned();
-    if h264.fps != state.snapshot.config.fps {
-        h264_label = format!("{h264_label} ({} fps)", h264.fps.as_u32());
+    if h264.effective_fps() != state.snapshot.config.effective_fps() {
+        h264_label = format!("{h264_label} ({} fps)", h264.effective_fps());
     }
     let max_w = (ctx.screen_rect().width() - 40.0).clamp(320.0, 680.0);
     let mut picked: Option<&'static str> = None;
@@ -17449,12 +17694,20 @@ fn render_encoder_capacity_alert(ctx: &egui::Context, state: &mut RewindUiState)
     let alert_id = Id::new("encoder_capacity_alert");
     let seen_id = Id::new("encoder_capacity_alert_seen");
     let hover_id = Id::new("encoder_capacity_alert_hover");
-    let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
+    if state.active_tab == NavTab::Settings
+        && state.settings_category == SettingsCategory::Capture
+    {
+        return;
+    }
+    let budget = state
+        .snapshot
+        .hardware
+        .encode_budget_for(state.snapshot.config.codec);
     let overloaded = budget > 0 && !state.snapshot.config.fits_encode_budget(budget);
     let signature = format!(
-        "{}|{}|{}",
+        "{}|{}fps|{}",
         state.snapshot.config.resolution.label(),
-        state.snapshot.config.fps.compact_label(),
+        state.snapshot.config.effective_fps(),
         state.snapshot.config.codec.short_name()
     );
     if !overloaded {
@@ -21913,7 +22166,7 @@ fn render_onboarding_step_body(
                                         ("Max", "Native · 120", Resolution::Native, FrameRate::Fps120, 60, 16),
                                     ] {
                                         let sel = state.snapshot.config.resolution == res
-                                            && state.snapshot.config.fps == fps;
+                                            && state.snapshot.config.effective_fps() == fps.as_u32();
                                         let (pr, presp) = ui.allocate_exact_size(
                                             Vec2::new(preset_w, 46.0),
                                             Sense::click(),
@@ -21958,7 +22211,7 @@ fn render_onboarding_step_body(
                                         );
                                         if presp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                             state.snapshot.config.resolution = res;
-                                            state.snapshot.config.fps = fps;
+                                            state.snapshot.config.set_effective_fps(fps.as_u32());
                                             state.snapshot.config.bitrate_mbps = mbps;
                                             state.snapshot.config.cqp_qp = qp;
                                             state.push_config_update(now_secs);
@@ -26210,5 +26463,235 @@ mod medal_ui_tests {
             NavTab::Home,
             "Medal left sidebar must stay clickable when no clip modal is open"
         );
+    }
+
+    #[test]
+    fn custom_fps_and_cq10_work_across_themes_and_respect_limits() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.codec = VideoCodec::Hevc;
+            state.snapshot.config.cqp_qp = 10;
+            state.snapshot.config.set_effective_fps(144);
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 8, vec![]);
+            let texts: Vec<String> = shown_texts(&out).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts.iter().any(|s| s == "144 fps"),
+                "{theme:?}: expected '144 fps' label, got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|s| s.contains("CQP 10")),
+                "{theme:?}: expected 'CQP 10' label"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|s| s.contains("Larger files and higher replay memory use")),
+                "{theme:?}: expected CQ<14 amber warning"
+            );
+
+            assert!(
+                v1::quality_label(&state.snapshot.config).contains("144fps"),
+                "{theme:?}: quality_label must show 144fps, got {}",
+                v1::quality_label(&state.snapshot.config)
+            );
+            v1::open_custom_fps_editor(&ctx, 144);
+            let _ = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 2, vec![]);
+            assert!(
+                ctx.data(|d| d.get_temp::<Option<(String, bool)>>(Id::new("custom_fps_edit")))
+                    .flatten()
+                    .is_some(),
+                "{theme:?}: custom FPS editor should be open before Escape"
+            );
+            let _ = app_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                Vec2::new(1120.0, 1400.0),
+                2,
+                vec![
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(state.snapshot.config.effective_fps(), 144, "{theme:?}: Escape must keep 144");
+            assert!(
+                ctx.data(|d| d.get_temp::<Option<(String, bool)>>(Id::new("custom_fps_edit")))
+                    .flatten()
+                    .is_none(),
+                "{theme:?}: Escape must close custom FPS editor"
+            );
+
+            state.snapshot.config.codec = VideoCodec::H264;
+            state.snapshot.config.h264_120fps_ok = false;
+            state.snapshot.config.encode_budgets = rewind::config::EncodeBudgets::default();
+            assert_eq!(v1::custom_fps_max(&state.snapshot.config), 90);
+            state.snapshot.config.h264_120fps_ok = true;
+            assert_eq!(v1::custom_fps_max(&state.snapshot.config), 240);
+
+            let budgets = rewind::config::EncodeBudgets {
+                h264: 250_000_000,
+                hevc: 475_000_000,
+                av1: 0,
+            };
+            state.snapshot.hardware.set_encode_budgets(budgets);
+            state.snapshot.config.encode_budgets = budgets;
+            state.snapshot.config.codec = VideoCodec::Hevc;
+            state.snapshot.config.resolution = Resolution::P1080;
+            state.snapshot.config.set_effective_fps(240);
+            state.snapshot.capture_monitor_hz = 240;
+            let out_warn = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 6, vec![]);
+            let warn_items = shown_texts(&out_warn);
+            assert!(
+                warn_items.iter().any(|(s, _)| s.contains("Your GPU can record up to ~183 fps at 1080p with HEVC")),
+                "{theme:?}: expected GPU ceiling notice, got {warn_items:?}"
+            );
+            let use_pos = warn_items
+                .iter()
+                .find(|(s, _)| s.contains("Use 183 fps"))
+                .expect("expected 'Use 183 fps' button")
+                .1
+                .center();
+            assert_eq!(
+                state.snapshot.config.resolution,
+                Resolution::P1080,
+                "{theme:?}: resolution must never silently drop"
+            );
+            let _ = app_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                Vec2::new(1120.0, 1400.0),
+                2,
+                vec![
+                    egui::Event::PointerMoved(use_pos),
+                    egui::Event::PointerButton {
+                        pos: use_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: use_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(state.snapshot.config.effective_fps(), 183, "{theme:?}: Use 183 fps click");
+            assert_eq!(state.snapshot.config.resolution, Resolution::P1080, "{theme:?}: keep 1080p");
+
+            state.snapshot.capture_monitor_hz = 165;
+            assert_eq!(v1::effective_max_fps(&ctx, &state), 165, "{theme:?}: cap to 165 Hz");
+            let out_hz = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 4, vec![]);
+            assert!(
+                shown_texts(&out_hz).iter().any(|(s, _)| s.contains("Your display runs at 165 Hz")),
+                "{theme:?}: expected monitor Hz notice"
+            );
+            let match_pos = shown_texts(&out_hz)
+                .into_iter()
+                .find(|(s, _)| s.contains("Match 165 Hz"))
+                .expect("expected 'Match 165 Hz' button")
+                .1
+                .center();
+            let _ = app_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                Vec2::new(1120.0, 1400.0),
+                2,
+                vec![
+                    egui::Event::PointerMoved(match_pos),
+                    egui::Event::PointerButton {
+                        pos: match_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: match_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(state.snapshot.config.effective_fps(), 165, "{theme:?}: Match 165 Hz click");
+            assert_eq!(state.snapshot.config.resolution, Resolution::P1080, "{theme:?}: keep 1080p");
+
+            state.snapshot.capture_monitor_hz = 59;
+            assert_eq!(v1::effective_max_fps(&ctx, &state), 60, "{theme:?}: 59 Hz must allow 60 fps");
+            state.snapshot.config.set_effective_fps(60);
+            let out_59 = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 4, vec![]);
+            assert!(
+                !shown_texts(&out_59).iter().any(|(s, _)| s.contains("Match 59 Hz")),
+                "{theme:?}: 59 Hz with 60 fps must not show monitor notice"
+            );
+
+            let tiny = rewind::config::EncodeBudgets {
+                h264: 20_000_000,
+                hevc: 20_000_000,
+                av1: 0,
+            };
+            state.snapshot.hardware.set_encode_budgets(tiny);
+            state.snapshot.config.encode_budgets = tiny;
+            let out_tiny = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 4, vec![]);
+            let tiny_texts: Vec<String> = shown_texts(&out_tiny).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                tiny_texts.iter().any(|s| s.contains("Try a lower resolution")),
+                "{theme:?}: expected lower-resolution hint for <15 fps ceiling"
+            );
+            assert!(
+                !tiny_texts.iter().any(|s| s.contains("Use 9 fps")),
+                "{theme:?}: must not show impossible Use 9 fps button"
+            );
+
+            state.recorder_monitors.clear();
+            state.snapshot.active_game = None;
+            state.snapshot.hardware.set_encode_budgets(budgets);
+            state.snapshot.config.encode_budgets = budgets;
+            state.snapshot.config.resolution = Resolution::Native;
+            state.snapshot.config.codec = VideoCodec::Hevc;
+            state.snapshot.config.set_effective_fps(240);
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new("cached_ui_monitor_sizes"),
+                    vec![(true, 1920_u32, 1080_u32)],
+                );
+            });
+            let out_native =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 4, vec![]);
+            assert!(
+                shown_texts(&out_native)
+                    .iter()
+                    .any(|(s, _)| s.contains("Your GPU can record up to ~183 fps")),
+                "{theme:?}: Native with empty recorder_monitors must still show GPU notice"
+            );
+            state.snapshot.active_game = Some("Valorant".to_owned());
+            state.snapshot.manual_source = None;
+            assert!(
+                v1::gpu_fps_limit_for_ui(&ctx, &state).is_none(),
+                "{theme:?}: Native with unknown game dimensions must suppress precise estimate"
+            );
+        }
     }
 }

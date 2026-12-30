@@ -71,15 +71,25 @@ pub fn build(
     } else {
         ""
     };
+    let speed = if hw.encode_budgets.measured() {
+        [("H.264", hw.encode_budgets.h264), ("HEVC", hw.encode_budgets.hevc), ("AV1", hw.encode_budgets.av1)]
+            .into_iter()
+            .filter(|(_, speed)| *speed > 0)
+            .map(|(name, speed)| format!("{name} {} Mpix/s", speed / 1_000_000))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        format!("{} Mpix/s", hw.encode_budget_pixels_per_sec / 1_000_000)
+    };
     let _ = writeln!(
         out,
-        "Graphics: {}, {} MB, {}, records {}{}, {} Mpix/s",
+        "Graphics: {}, {} MB, {}, records {}{}, {}",
         redact(&hw.gpu_name, &secrets),
         hw.vram_mb,
         redact(&hw.encoder_backend, &secrets),
         codecs.join(" "),
         hevc_note,
-        hw.encode_budget_pixels_per_sec / 1_000_000
+        speed
     );
     for gpu in hw.gpus.iter().filter(|_| hw.gpus.len() > 1) {
         let _ = writeln!(out, "GPU: {}", redact(gpu, &secrets));
@@ -102,9 +112,9 @@ pub fn build(
     };
     let _ = writeln!(
         out,
-        "Recording: {} {} {}, {quality}, encoder {:?}, key frame {} s, {:?}, sharpen {:?}, eco {:?}",
+        "Recording: {} {} fps {}, {quality}, encoder {:?}, key frame {} s, {:?}, sharpen {:?}, eco {:?}",
         cfg.resolution.label(),
-        cfg.fps.label(),
+        cfg.effective_fps(),
         cfg.codec.short_name(),
         cfg.encoder_preference,
         cfg.gop_secs,
@@ -466,6 +476,7 @@ mod tests {
                 encoder_backend: "AMD AMF".to_owned(),
                 vram_mb: 8176,
                 supports_hevc: true,
+                encode_budgets: crate::config::EncodeBudgets { h264: 250_000_000, hevc: 380_000_000, av1: 0 },
                 gpus: vec!["Intel(R) UHD Graphics, 1920x1080".to_owned(), "NVIDIA GeForce MX330, no monitor".to_owned()],
                 ..Default::default()
             },
@@ -497,6 +508,7 @@ mod tests {
             auto_clip_diag: None,
             encoder_fps: None,
             mic_ptt_active: false,
+            capture_monitor_hz: 0,
         }
     }
 
@@ -546,7 +558,7 @@ mod tests {
         for useful in [
             "Rewind 2.0.3",
             "build 10.0.26200",
-            "AMD Radeon RX 6600, 8176 MB, AMD AMF, records H.264 HEVC",
+            "AMD Radeon RX 6600, 8176 MB, AMD AMF, records H.264 HEVC, H.264 250 Mpix/s, HEVC 380 Mpix/s",
             "Monitor 1: 2560x1440 165 Hz, 125 %, HDR on",
             "GPU: Intel(R) UHD Graphics, 1920x1080",
             "GPU: NVIDIA GeForce MX330, no monitor",

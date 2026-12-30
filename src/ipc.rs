@@ -104,6 +104,8 @@ pub struct DaemonSnapshot {
     pub encoder_fps: Option<EncoderFpsStatus>,
     #[serde(default)]
     pub mic_ptt_active: bool,
+    #[serde(default)]
+    pub capture_monitor_hz: u32,
 }
 
 #[allow(clippy::large_enum_variant)]

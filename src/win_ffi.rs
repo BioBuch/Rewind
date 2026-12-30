@@ -1070,37 +1070,30 @@ pub fn own_monitor_logical_height() -> Option<f32> {
     }
 }
 
+pub fn monitor_refresh_hz(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::MONITORINFOEXW;
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        GetMonitorInfoW(monitor, &mut mi.monitorInfo as *mut _)
+            .as_bool()
+            .then(|| current_refresh_hz(PCWSTR(mi.szDevice.as_ptr())))?
+    }
+}
+
+unsafe fn current_refresh_hz(device: PCWSTR) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let got = EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
+    Some(dm.dmDisplayFrequency).filter(|hz| got && (24..=1000).contains(hz))
+}
+
 pub fn display_refresh_hz() -> u32 {
     unsafe {
-        use windows::Win32::Graphics::Gdi::{
-            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW,
-        };
-        let mut dm = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        let mut got = false;
-        if let Some(hwnd) = find_own_main_hwnd() {
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFOEXW::default();
-            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(mon, &mut mi.monitorInfo as *mut _).as_bool() {
-                got = EnumDisplaySettingsW(
-                    PCWSTR(mi.szDevice.as_ptr()),
-                    ENUM_CURRENT_SETTINGS,
-                    &mut dm,
-                )
-                .as_bool();
-            }
-        }
-        if !got {
-            got = EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
-        }
-        if got && dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 1000 {
-            dm.dmDisplayFrequency
-        } else {
-            60
-        }
+        find_own_main_hwnd()
+            .and_then(|hwnd| monitor_refresh_hz(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)))
+            .or_else(|| current_refresh_hz(PCWSTR::null()))
+            .unwrap_or(60)
     }
 }
 

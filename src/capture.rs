@@ -88,7 +88,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::config::{
-    AppConfig, ColorAdjust, EncoderPreference, FrameRate, KeystrokeConfig, RateControl, Resolution,
+    AppConfig, ColorAdjust, EncodeBudgets, EncoderPreference, KeystrokeConfig, RateControl, Resolution,
     VideoCodec,
 };
 use crate::nv12::{Area, VideoFramePainter};
@@ -125,6 +125,8 @@ pub struct HardwareInfo {
     #[serde(default)]
     pub encode_budget_pixels_per_sec: u64,
     #[serde(default)]
+    pub encode_budgets: EncodeBudgets,
+    #[serde(default)]
     pub gpus: Vec<String>,
 }
 
@@ -141,6 +143,7 @@ impl Default for HardwareInfo {
             supports_av1: false,
             supports_h264: true,
             encode_budget_pixels_per_sec: 0,
+            encode_budgets: EncodeBudgets::default(),
             gpus: Vec::new(),
         }
     }
@@ -188,6 +191,38 @@ impl HardwareInfo {
 
     pub fn fits_pixel_rate(&self, pixels_per_sec: u64) -> bool {
         crate::config::fits_encode_budget(pixels_per_sec, self.encode_budget_pixels_per_sec)
+    }
+
+    pub fn set_encode_budgets(&mut self, budgets: EncodeBudgets) {
+        let main = if self.can_play_hevc() { VideoCodec::Hevc } else { VideoCodec::H264 };
+        self.encode_budgets = budgets;
+        self.encode_budget_pixels_per_sec = [main, VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+            .into_iter()
+            .map(|codec| budgets.get(codec))
+            .find(|&speed| speed > 0)
+            .unwrap_or(0);
+    }
+
+    pub fn limit_encode_budget(&mut self, pixels_per_sec: u64) {
+        self.encode_budgets = EncodeBudgets::default();
+        self.encode_budget_pixels_per_sec = pixels_per_sec;
+    }
+
+    pub fn encode_budget_for(&self, codec: VideoCodec) -> u64 {
+        if self.encode_budgets.measured() {
+            self.encode_budgets.get(codec)
+        } else {
+            self.encode_budget_pixels_per_sec
+        }
+    }
+
+    pub fn max_budget_fps_for(&self, res: Resolution, codec: VideoCodec, source: (u32, u32)) -> Option<u32> {
+        const SPEED_LEFT_WHILE_IN_USE_PCT: u64 = 80;
+        const MEASURING_ERROR_PCT: u64 = 2;
+        let budget = self.encode_budget_for(codec);
+        let fps_at = |percent: u64| budget.saturating_mul(percent) / 100 / res.resolved_pixel_count(source).max(1);
+        let fps = fps_at(SPEED_LEFT_WHILE_IN_USE_PCT).max(fps_at(100 + MEASURING_ERROR_PCT).min(120));
+        (budget > 0).then_some(fps.min(crate::config::MAX_FPS as u64) as u32)
     }
 }
 
@@ -278,11 +313,11 @@ pub fn is_eco_active(cfg: &AppConfig, hw: &HardwareInfo) -> bool {
         crate::config::EcoMode::On => true,
         crate::config::EcoMode::Off => false,
         crate::config::EcoMode::Auto => {
+            let speed = hw.encode_budget_for(cfg.codec);
             crate::win_ffi::is_on_battery_or_power_saver()
                 || crate::win_ffi::logical_cpu_count() <= 4
                 || (hw.vram_mb > 0 && hw.vram_mb <= 2048)
-                || (hw.encode_budget_pixels_per_sec > 0
-                    && hw.encode_budget_pixels_per_sec < 140_000_000)
+                || (speed > 0 && speed < 140_000_000)
         }
     }
 }
@@ -585,6 +620,14 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
 const WGC_FRAME_POOL_SIZE: i32 = 2;
 const NV12_VRAM_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
 
+fn rates_to_open(fps: u32) -> Vec<u32> {
+    let mut rates = vec![fps];
+    while let Some(&last) = rates.last().filter(|&&last| fps > 120 && last > 60) {
+        rates.push(FpsControl::below(fps, last));
+    }
+    rates
+}
+
 fn nv12_pool_size_for(w: u32, h: u32) -> usize {
     let bytes_per_surface = ((w.max(1) as u64) * (h.max(1) as u64) * 3) / 2;
     ((NV12_VRAM_BUDGET_BYTES / bytes_per_surface.max(1)) as usize).clamp(6, 12)
@@ -762,6 +805,7 @@ impl FrameClock {
 
 #[derive(Debug, Default)]
 pub struct FpsControl {
+    asked: u32,
     requested: u32,
     active: u32,
     fallback: u32,
@@ -795,22 +839,29 @@ impl FpsControl {
 
     fn below(requested: u32, active: u32) -> u32 {
         match (requested, active) {
+            (_, 145..) => 144,
+            (_, 121..) => 120,
             (90, 60) => 45,
             (61.., now) if now > 60 => 60,
             _ => active,
         }
     }
 
-    pub fn opened(&mut self, requested: u32, now: i64) {
+    pub fn asked_fps(&self) -> u32 {
+        self.asked
+    }
+
+    pub fn opened(&mut self, asked: u32, requested: u32, now: i64) {
+        self.asked = asked;
         if self.requested != requested {
-            *self = Self { requested, active: requested, ..Self::default() };
+            *self = Self { asked, requested, active: requested, ..Self::default() };
         }
         self.set_active(self.active, now);
         self.quiet_until = now + Self::SETTLE;
     }
 
     pub fn reset(&mut self) {
-        *self = Self { requested: self.requested, active: self.requested, ..Self::default() };
+        *self = Self { asked: self.asked, requested: self.requested, active: self.requested, ..Self::default() };
     }
 
     pub fn retry(&mut self, now: i64) -> bool {
@@ -929,7 +980,7 @@ impl KeyTimer {
 }
 
 fn gop_frames_for(fps: u32, gop_secs: u32) -> u32 {
-    fps.min(60).saturating_mul(gop_secs.max(1)).max(15)
+    fps.min((fps / 2).max(60)).saturating_mul(gop_secs.max(1)).max(15)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1237,6 +1288,7 @@ pub struct GpuCapturePipeline {
     native_mode: bool,
     pub reinit_pending: bool,
     other_gpu: bool,
+    pub asked_fps: u32,
     blind: BlindWatch,
     pub reinit_dims: Option<(u32, u32)>,
     pub hdr_active: bool,
@@ -1282,65 +1334,88 @@ fn shrunk_size(
     }
 }
 
-pub fn probe_encode_budget(hw: &HardwareInfo) -> u64 {
-    probe_encode_budget_and_h264_120(hw).0
+pub fn probe_encode_budgets(hw: &HardwareInfo, cancelled: &dyn Fn() -> bool) -> EncodeBudgets {
+    let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
+    let mut budgets = EncodeBudgets::default();
+    for codec in VideoCodec::ALL {
+        if hw.is_codec_supported(codec) {
+            budgets.set(codec, probe_codec_speed(hw, codec, cancelled));
+        }
+    }
+    if cancelled() {
+        return EncodeBudgets::default();
+    }
+    let mpix = |codec| budgets.get(codec) / 1_000_000;
+    crate::log::info(
+        "capture",
+        &format!(
+            "encoder speed: H.264 {}, HEVC {}, AV1 {} Mpix/s",
+            mpix(VideoCodec::H264),
+            mpix(VideoCodec::Hevc),
+            mpix(VideoCodec::Av1)
+        ),
+    );
+    budgets
 }
 
-pub fn probe_encode_budget_and_h264_120(hw: &HardwareInfo) -> (u64, bool) {
-    const PROBE_SECS: f32 = 1.2;
-    let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
+fn probe_codec_speed(hw: &HardwareInfo, codec: VideoCodec, cancelled: &dyn Fn() -> bool) -> u64 {
+    const WARM_UP_FRAMES: u32 = 20;
+    const MEASURE: std::time::Duration = std::time::Duration::from_millis(800);
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_millis(2500);
     let timer = crate::win_ffi::HighResTimer::new();
     let mut best = 0_u64;
-    let primary_codec = if hw.can_play_hevc() {
-        VideoCodec::Hevc
-    } else {
-        VideoCodec::H264
-    };
-    let cascade = [
-        Resolution::K4,
-        Resolution::P1440,
-        Resolution::P1080,
-        Resolution::P720,
-    ];
-    for res in cascade {
-        let (rw, rh) = res.dimensions().unwrap_or((1920, 1080));
-        let px = (rw as u64) * (rh as u64);
-        let cfg = AppConfig {
-            codec: primary_codec,
+    let mut kept_up = false;
+    for res in [Resolution::P1080, Resolution::K4, Resolution::P720] {
+        if (res == Resolution::K4 && !kept_up) || (res == Resolution::P720 && best > 0) {
+            continue;
+        }
+        if cancelled() {
+            return 0;
+        }
+        let mut cfg = AppConfig {
+            codec,
             encoder_preference: hw.native_encoder(),
             rate_control: RateControl::Cqp,
             cqp_qp: 22,
             resolution: res,
-            fps: FrameRate::Fps120,
             capture_sharpen: crate::config::SharpenLevel::Off,
             ..AppConfig::default()
         };
-        let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true, None) else {
+        cfg.set_effective_fps(crate::config::MAX_FPS);
+        let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true, None)
+            .filter(|p| p.has_encoder && p.active_codec == codec)
+        else {
             continue;
         };
-        let _ = pipe.capture_and_encode_frame();
-        let start = std::time::Instant::now();
+        let interval = std::time::Duration::from_nanos(1_000_000_000 / pipe.fps.max(1) as u64);
+        let opened = std::time::Instant::now();
+        let mut next = opened;
+        let mut warm_up = 0_u32;
+        let mut measuring: Option<std::time::Instant> = None;
         let mut frames = 0_u64;
-        let mut next = start;
-        let interval = std::time::Duration::from_nanos(1_000_000_000 / 120);
-        while start.elapsed().as_secs_f32() < PROBE_SECS {
-            for p in pipe.capture_and_encode_frame() {
-                if p.track == PacketTrack::Video {
-                    frames += 1;
+        while opened.elapsed() < GIVE_UP && measuring.is_none_or(|from| from.elapsed() < MEASURE) {
+            if cancelled() {
+                return 0;
+            }
+            let got = pipe
+                .capture_and_encode_frame()
+                .iter()
+                .filter(|p| p.track == PacketTrack::Video)
+                .count();
+            if measuring.is_some() {
+                frames += got as u64;
+            } else {
+                warm_up += got as u32;
+                if warm_up >= WARM_UP_FRAMES {
+                    measuring = Some(std::time::Instant::now());
                 }
             }
             next += interval;
             let now = std::time::Instant::now();
             if next > now {
                 let rem = (next - now).as_nanos() as i64 / 100;
-                if rem > 2_500 {
-                    if let Some(t) = &timer {
-                        t.wait_100ns(rem - 2_000);
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_nanos(
-                            ((rem - 2_000) * 100) as u64,
-                        ));
-                    }
+                if let Some(t) = timer.as_ref().filter(|_| rem > 2_500) {
+                    t.wait_100ns(rem - 2_000);
                 }
                 while std::time::Instant::now() < next {
                     std::hint::spin_loop();
@@ -1349,68 +1424,18 @@ pub fn probe_encode_budget_and_h264_120(hw: &HardwareInfo) -> (u64, bool) {
                 next = now;
             }
         }
-        let secs = start.elapsed().as_secs_f32().max(0.001);
-        if frames == 0 {
+        let Some(from) = measuring else {
             continue;
-        }
-        let achieved = frames as f64 / secs as f64;
-        let rate = (achieved * px as f64).round() as u64;
-        best = best.max(rate);
-        if achieved >= 100.0 || res == Resolution::P720 {
-            break;
-        }
+        };
+        let achieved = frames as f64 / from.elapsed().as_secs_f64().max(0.001);
+        kept_up = achieved >= pipe.fps as f64 * 0.9;
+        best = best.max((achieved * pipe.width as f64 * pipe.height as f64).round() as u64);
     }
+    best
+}
 
-    let mut h264_120_ok = false;
-    if hw.supports_h264 && best >= 1080 * 720 * 110 {
-        let probe_res = if best >= 1920 * 1080 * 114 {
-            Resolution::P1080
-        } else {
-            Resolution::P720
-        };
-        let cfg = AppConfig {
-            codec: VideoCodec::H264,
-            encoder_preference: hw.native_encoder(),
-            rate_control: RateControl::Cqp,
-            cqp_qp: 22,
-            resolution: probe_res,
-            fps: FrameRate::Fps120,
-            capture_sharpen: crate::config::SharpenLevel::Off,
-            ..AppConfig::default()
-        };
-        if let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true, None) {
-            let _ = pipe.capture_and_encode_frame();
-            let start = std::time::Instant::now();
-            let mut frames = 0_u64;
-            let mut next = start;
-            let interval = std::time::Duration::from_nanos(1_000_000_000 / 120);
-            while start.elapsed().as_secs_f32() < 0.6 {
-                for p in pipe.capture_and_encode_frame() {
-                    if p.track == PacketTrack::Video {
-                        frames += 1;
-                    }
-                }
-                next += interval;
-                let now = std::time::Instant::now();
-                if next > now {
-                    let rem = (next - now).as_nanos() as i64 / 100;
-                    if rem > 2_500 {
-                        if let Some(t) = &timer {
-                            t.wait_100ns(rem - 2_000);
-                        }
-                    }
-                    while std::time::Instant::now() < next {
-                        std::hint::spin_loop();
-                    }
-                } else {
-                    next = now;
-                }
-            }
-            let achieved = frames as f64 / start.elapsed().as_secs_f32().max(0.001) as f64;
-            h264_120_ok = achieved >= 110.0;
-        }
-    }
-    (best, h264_120_ok)
+pub fn captured_monitor_hz(cfg: &AppConfig, target_hwnd: Option<isize>) -> u32 {
+    target_monitor(cfg, target_hwnd).1.and_then(crate::win_ffi::monitor_refresh_hz).unwrap_or(0)
 }
 
 impl GpuCapturePipeline {
@@ -1572,8 +1597,8 @@ impl GpuCapturePipeline {
             let (mut out_w, mut out_h) = if native_mode {
                 Resolution::native_size_for(
                     (in_w, in_h),
-                    cfg.fps.as_u32(),
-                    hw.encode_budget_pixels_per_sec,
+                    cfg.effective_fps(),
+                    hw.encode_budget_for(choose_supported_codec(cfg.codec, hw)),
                 )
             } else if allow_upscale {
                 preset_dims
@@ -1607,7 +1632,8 @@ impl GpuCapturePipeline {
                     }
                 }
             }
-            let fps = cfg.fps.as_u32();
+            let asked_fps = cfg.effective_fps();
+            let mut fps = asked_fps;
             let eco_active = is_eco_active(cfg, hw);
             let primary_codec = choose_supported_codec(cfg.codec, hw);
             let mut selected_encoder = None;
@@ -1618,18 +1644,27 @@ impl GpuCapturePipeline {
             }
             'sizes: for (try_w, try_h) in sizes {
                 for candidate_codec in codec_fallback_chain(primary_codec, hw) {
-                    if let Some((mft, nv12, is_async, eg, name, full_range)) =
+                    let opened = rates_to_open(asked_fps).into_iter().find_map(|try_fps| {
                         create_hardware_encoder_mft_with_fallback(
                             candidate_codec,
                             try_w,
                             try_h,
-                            fps,
+                            try_fps,
                             cfg,
                             &dxgi_manager,
                             dxgi_vendor_id,
                             eco_active,
                         )
-                    {
+                        .map(|encoder| (try_fps, encoder))
+                    });
+                    if let Some((try_fps, (mft, nv12, is_async, eg, name, full_range))) = opened {
+                        fps = try_fps;
+                        if fps != asked_fps {
+                            crate::log::warn(
+                                "capture",
+                                &format!("the encoder refused {asked_fps} fps, recording {fps} fps"),
+                            );
+                        }
                         let vendor = classify_vendor(dxgi_vendor_id);
                         let load = load_fps(vendor, try_w, try_h, fps);
                         let tuning = tuning_for(vendor, candidate_codec, cfg, full_range, load);
@@ -1751,9 +1786,9 @@ impl GpuCapturePipeline {
                 let idr_ref = force_idr.clone();
                 let lost_ref = lost_pictures.clone();
                 let gop_frames = gop_frames_for(fps, cfg.gop_secs);
-                let base_qp = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
+                let base_qp = encoder_qp(cfg);
                 let is_cqp = cfg.rate_control == RateControl::Cqp;
-                let cap_bps = scaled_cqp_cap_bps(out_w, out_h, fps, cfg.bitrate_mbps);
+                let cap_bps = scaled_cqp_cap_bps(out_w, out_h, fps, cfg);
                 let handle = thread::spawn(move || {
                     run_encode_worker(
                         send_mft,
@@ -1830,17 +1865,18 @@ impl GpuCapturePipeline {
                 behind: Behind::default(),
                 fps_control: (!allow_upscale).then(|| {
                     let mut control = FpsControl::default();
-                    control.opened(fps, now_start);
+                    control.opened(asked_fps, fps, now_start);
                     Arc::new(Mutex::new(control))
                 }),
                 strain: Strain::default(),
-                encode_budget: hw.encode_budget_pixels_per_sec,
+                encode_budget: hw.encode_budget_for(chosen_codec),
                 refused_size,
                 overload: None,
                 native_mode,
                 reinit_pending: false,
                 reinit_dims: None,
                 other_gpu,
+                asked_fps,
                 blind: BlindWatch::default(),
                 hdr_active,
                 sharpen_strength: if eco_active {
@@ -1873,7 +1909,7 @@ impl GpuCapturePipeline {
     pub fn share_fps_control(&mut self, control: SharedFpsControl) {
         if self.fps_control.is_some() {
             if let Ok(mut c) = control.lock() {
-                c.opened(self.fps, qpc_now_100ns());
+                c.opened(self.asked_fps, self.fps, qpc_now_100ns());
             }
             self.fps_control = Some(control);
         }
@@ -2530,7 +2566,7 @@ impl GpuCapturePipeline {
         self.vp_in_views.clear();
         self.has_valid_nv12 = false;
         if self.native_mode {
-            let target = Resolution::native_size_for((in_w, in_h), self.fps, self.encode_budget);
+            let target = Resolution::native_size_for((in_w, in_h), self.asked_fps, self.encode_budget);
             let target = size_after_refusal(target, self.refused_size);
             if !same_video_size(target, (self.width, self.height)) {
                 self.reinit_pending = true;
@@ -2877,24 +2913,14 @@ fn run_encode_worker(
                         && cur_bps < (cap_bps as u64 * 45) / 100
                         && in_flight.len() <= 2
                     {
-                        base_qp.saturating_sub(1).max(12)
+                        base_qp.saturating_sub(1).max(base_qp.min(12))
                     } else {
                         base_qp
                     };
                     if target_qp != cur_qp {
                         cur_qp = target_qp;
                         if let Some(api) = &codec_api {
-                            let qp_i = cur_qp.saturating_sub(2).max(1) as u64;
-                            let qp_p = cur_qp as u64;
-                            let qp_b = (cur_qp + 1).min(51) as u64;
-                            let packed = qp_i | (qp_p << 16) | (qp_b << 32);
-                            if api
-                                .SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(packed))
-                                .is_err()
-                            {
-                                let _ = api
-                                    .SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(cur_qp));
-                            }
+                            set_encoder_qp(api, cur_qp);
                         }
                     }
                     window_bytes = 0;
@@ -3641,7 +3667,7 @@ unsafe fn configure_hardware_encoder_mft(
     out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).ok()?;
     out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2).ok()?;
     let target_mbps = if cfg.rate_control == RateControl::Cqp {
-        scaled_cqp_cap_bps(w, h, fps, cfg.bitrate_mbps) / 1_000_000
+        scaled_cqp_cap_bps(w, h, fps, cfg) / 1_000_000
     } else {
         cfg.bitrate_mbps.clamp(5, 150)
     };
@@ -3868,11 +3894,40 @@ fn apply_optional_codec_value(api: &ICodecAPI, key: &GUID, value: u32) -> bool {
     unsafe { api.SetValue(key, &VARIANT::from(value)).is_ok() }
 }
 
-fn scaled_cqp_cap_bps(w: u32, h: u32, fps: u32, cfg_mbps: u32) -> u32 {
+fn encoder_qp(cfg: &AppConfig) -> u32 {
+    cfg.cqp_qp.saturating_sub(2).clamp(8, 32)
+}
+
+fn packed_qp(qp: u32) -> u64 {
+    let (default, i, p, b) = (qp, qp.saturating_sub(2).max(1), qp, (qp + 1).min(51));
+    default as u64 | (i as u64) << 16 | (p as u64) << 32 | (b as u64) << 48
+}
+
+unsafe fn set_encoder_qp(api: &ICodecAPI, qp: u32) {
+    static REFUSED: Mutex<Option<u32>> = Mutex::new(None);
+    let in_use = || {
+        let value = api.GetValue(&CODECAPI_AVEncVideoEncodeQP).ok()?;
+        u64::try_from(&value).ok().map(|v| (v & 0xFFFF) as u32)
+    };
+    let took = |value: VARIANT| {
+        api.SetValue(&CODECAPI_AVEncVideoEncodeQP, &value).is_ok() && in_use().is_none_or(|used| used == qp)
+    };
+    if took(VARIANT::from(packed_qp(qp))) || took(VARIANT::from(qp as u64)) || took(VARIANT::from(qp)) {
+        return;
+    }
+    if let Ok(mut refused) = REFUSED.lock() {
+        if refused.replace(qp) != Some(qp) {
+            crate::log::warn("capture", &format!("the encoder did not take quality {qp}, it uses {:?}", in_use()));
+        }
+    }
+}
+
+fn scaled_cqp_cap_bps(w: u32, h: u32, fps: u32, cfg: &AppConfig) -> u32 {
     let base_px = (w.max(640) as f64 * h.max(360) as f64) / (1920.0 * 1080.0);
-    let fps_mul = (fps.max(30) as f64 / 60.0).clamp(0.55, 1.85);
-    let mbps = (60.0 * base_px.sqrt() * fps_mul).round().clamp(35.0, 220.0) as u32;
-    mbps.max(cfg_mbps.clamp(20, 180)).saturating_mul(1_000_000)
+    let fps_mul = (fps.max(30) as f64 / 60.0).clamp(0.55, 1.85) * (fps as f64 / 120.0).max(1.0).powf(0.6);
+    let finer = 2.0_f64.powf(12_u32.saturating_sub(encoder_qp(cfg)) as f64 / 6.0);
+    let mbps = ((60.0 * base_px.sqrt() * fps_mul).round().clamp(35.0, 220.0) * finer).round() as u32;
+    mbps.max(cfg.bitrate_mbps.clamp(20, 180)).saturating_mul(1_000_000)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3895,22 +3950,11 @@ unsafe fn apply_codec_api_settings(
         };
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(rc_mode));
         if cfg.rate_control == RateControl::Cqp {
-            let qp_p_u32 = cfg.cqp_qp.saturating_sub(2).clamp(12, 32);
-            let qp_i_u32 = qp_p_u32.saturating_sub(2).max(1);
-            let qp_b_u32 = (qp_p_u32 + 1).min(51);
-            let quality = (100_u32).saturating_sub(qp_p_u32 * 2).clamp(35, 95);
+            let qp = encoder_qp(cfg);
+            let quality = (100_u32).saturating_sub(qp * 2).clamp(35, 95);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(quality));
-            let qp_i = qp_i_u32 as u64;
-            let qp_p = qp_p_u32 as u64;
-            let qp_b = qp_b_u32 as u64;
-            let packed_qp = qp_i | (qp_p << 16) | (qp_b << 32);
-            if codec_api
-                .SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(packed_qp))
-                .is_err()
-            {
-                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(qp_p_u32));
-            }
-            let cap_bps = scaled_cqp_cap_bps(w, h, fps, cfg.bitrate_mbps);
+            set_encoder_qp(&codec_api, qp);
+            let cap_bps = scaled_cqp_cap_bps(w, h, fps, cfg);
             let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(cap_bps));
             if !minimal_tuning {
                 let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(cap_bps));
@@ -4326,6 +4370,7 @@ unsafe fn output_format(mt: &IMFMediaType) -> (Option<GUID>, Option<u64>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::config::FrameRate;
     use windows::core::HRESULT;
     use windows::Win32::Foundation::{E_FAIL, S_OK};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -4878,6 +4923,83 @@ pub(crate) mod tests {
     unsafe impl Send for SendQueue {}
 
     #[test]
+    fn automatic_eco_mode_looks_at_the_speed_of_the_chosen_codec() {
+        let mut hw = HardwareInfo { supports_hevc: true, ..Default::default() };
+        hw.set_encode_budgets(EncodeBudgets { h264: 250_000_000, hevc: 100_000_000, av1: 0 });
+        let eco = |codec, hw: &HardwareInfo| is_eco_active(&AppConfig { codec, ..Default::default() }, hw);
+        assert!(eco(VideoCodec::Hevc, &hw));
+        assert_eq!(eco(VideoCodec::H264, &hw), eco(VideoCodec::H264, &HardwareInfo::default()));
+    }
+
+    #[test]
+    fn the_highest_rate_comes_from_the_speed_of_the_chosen_codec() {
+        use VideoCodec::*;
+        let mut hw = HardwareInfo { supports_hevc: true, encode_budget_pixels_per_sec: 246_000_000, ..Default::default() };
+        let most = |hw: &HardwareInfo, res, codec| hw.max_budget_fps_for(res, codec, (1920, 1080));
+        assert_eq!([H264, Hevc].map(|codec| hw.encode_budget_for(codec)), [246_000_000; 2]);
+        hw.set_encode_budgets(EncodeBudgets { h264: 250_000_000, hevc: 380_000_000, av1: 0 });
+        assert_eq!(hw.encode_budget_pixels_per_sec, 380_000_000);
+        assert_eq!([H264, Hevc, Av1].map(|codec| most(&hw, Resolution::P1080, codec)), [Some(120), Some(146), None]);
+        assert_eq!([H264, Hevc].map(|codec| most(&hw, Resolution::P720, codec)), [Some(217), Some(240)]);
+        assert_eq!(most(&hw, Resolution::Native, H264), Some(120));
+        hw.set_encode_budgets(EncodeBudgets { h264: 247_800_000, hevc: 417_916_702, av1: 1_000_000_000 });
+        assert_eq!([H264, Hevc, Av1].map(|codec| most(&hw, Resolution::P1080, codec)), [Some(120), Some(161), Some(240)]);
+        hw.set_encode_budgets(EncodeBudgets { h264: 110 * 1920 * 1080, hevc: 380_000_000, av1: 0 });
+        assert_eq!(most(&hw, Resolution::P1080, H264), Some(112));
+        hw.set_encode_budgets(EncodeBudgets { h264: 250_000_000, hevc: 380_000_000, av1: 0 });
+        hw.has_hevc_decoder = false;
+        hw.set_encode_budgets(hw.encode_budgets);
+        assert_eq!(hw.encode_budget_pixels_per_sec, 250_000_000);
+        hw.limit_encode_budget(20_000_000);
+        assert_eq!((hw.encode_budget_for(Hevc), most(&hw, Resolution::P1080, Hevc)), (20_000_000, Some(9)));
+        assert_eq!(most(&HardwareInfo::default(), Resolution::P1080, H264), None);
+    }
+
+    #[test]
+    fn the_chosen_quality_reaches_the_encoder() {
+        let qp = |cqp_qp| encoder_qp(&AppConfig { cqp_qp, ..AppConfig::default() });
+        assert_eq!([10, 11, 12, 13, 14, 19, 32].map(qp), [8, 9, 10, 11, 12, 17, 30]);
+        assert_eq!(packed_qp(17), 17 | 15 << 16 | 17 << 32 | 18 << 48);
+        assert_eq!(packed_qp(17) as u16, 17);
+        let cap = |cqp_qp, w, h, fps| {
+            scaled_cqp_cap_bps(w, h, fps, &AppConfig { cqp_qp, ..AppConfig::default() }) / 1_000_000
+        };
+        assert_eq!([14, 19, 28].map(|qp| cap(qp, 1920, 1080, 60)), [60; 3]);
+        assert_eq!([30, 60, 120].map(|fps| cap(19, 1920, 1080, fps)), [35, 60, 111]);
+        assert_eq!((cap(19, 1920, 1080, 240), cap(19, 3840, 2160, 240)), (168, 220));
+        assert_eq!(cap(10, 1920, 1080, 60), 95);
+    }
+
+    #[test]
+    fn a_custom_rate_steps_down_in_stages_and_keeps_key_frames_close() {
+        let steps = |fps: u32| {
+            let mut all = vec![fps];
+            while FpsControl::below(fps, all[all.len() - 1]) != all[all.len() - 1] {
+                all.push(FpsControl::below(fps, all[all.len() - 1]));
+            }
+            all
+        };
+        for fps in [240, 180, 165, 145] {
+            assert_eq!(steps(fps), [fps, 144, 120, 60]);
+            assert_eq!(rates_to_open(fps), [fps, 144, 120, 60]);
+        }
+        for fps in [144, 121] {
+            assert_eq!(steps(fps), [fps, 120, 60]);
+            assert_eq!(rates_to_open(fps), [fps, 120, 60]);
+        }
+        assert_eq!((steps(120), steps(90), steps(75)), (vec![120, 60], vec![90, 60, 45], vec![75, 60]));
+        for fps in [15, 24, 50, 60] {
+            assert_eq!(steps(fps), [fps]);
+        }
+        assert_eq!([15, 60, 90, 120].map(rates_to_open), [[15], [60], [90], [120]]);
+        assert_eq!([15, 24, 60, 90, 120, 144, 240].map(|fps| gop_frames_for(fps, 2)), [30, 48, 120, 120, 120, 144, 240]);
+        let mut control = FpsControl::default();
+        control.opened(240, 240, 0);
+        let rates: Vec<u32> = (3..19).filter_map(|s| control.note(s * FpsControl::SECOND, 100)).map(|_| 0).collect();
+        assert_eq!((rates.len(), control.active_fps()), (3, 60));
+    }
+
+    #[test]
     fn the_monitors_gpu_comes_first_and_then_the_one_that_worked() {
         assert_eq!(gpu_order(&[(7, true)], None), [0]);
         assert_eq!(gpu_order(&[(7, false), (8, true)], None), [1, 0]);
@@ -5038,7 +5160,7 @@ pub(crate) mod tests {
     #[ignore]
     fn live_native_picture_keeps_its_frame_rate_at_every_screen_size() {
         let mut hw = detect_hardware();
-        hw.encode_budget_pixels_per_sec = probe_encode_budget(&hw);
+        hw.set_encode_budgets(probe_encode_budgets(&hw, &|| false));
         println!("budget {} Mpix/s", hw.encode_budget_pixels_per_sec / 1_000_000);
         let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
         crate::win_ffi::boost_current_thread_priority();
@@ -5063,7 +5185,7 @@ pub(crate) mod tests {
             while start.elapsed().as_secs_f32() < 11.0 {
                 if let Some(Overload { reached_pixels_per_sec: rate, .. }) = pipe.overload.take() {
                     println!("  {}x{} was too much, reached {} Mpix/s", pipe.width, pipe.height, rate / 1_000_000);
-                    hw.encode_budget_pixels_per_sec = rate;
+                    hw.limit_encode_budget(rate);
                     drop(pipe);
                     pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(size))
                         .expect("capture did not open");
@@ -5626,7 +5748,7 @@ pub(crate) mod tests {
     impl Load {
         fn new(fps: u32) -> Self {
             let mut control = FpsControl::default();
-            control.opened(fps, 0);
+            control.opened(fps, fps, 0);
             Self(control, 0)
         }
 
@@ -5716,9 +5838,9 @@ pub(crate) mod tests {
         load.run(4, 50);
         let second = load.status().unwrap();
         assert!(second.episode != first.episode && second.state == EncoderFpsState::Reduced);
-        load.0.opened(90, load.1);
+        load.0.opened(90, 90, load.1);
         assert_eq!(load.status().unwrap().episode, second.episode);
-        load.0.opened(120, load.1);
+        load.0.opened(120, 120, load.1);
         assert_eq!((load.0.active_fps(), load.status()), (120, None));
     }
 

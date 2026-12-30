@@ -4,7 +4,7 @@ use rewind::ipc::DaemonSnapshot;
 use rewind::config::{
     AppLanguage, AutoClipGameSpec, AutoClipSensitivity, ColorAdjust, CustomAudioTrack, EcoMode,
     KeystrokeConfig, MicInputMode, OverlayMode, OverlayPosition, SharpenLevel,
-    MAX_CUSTOM_AUDIO_TRACKS,
+    FASTEST_UNPROBED_H264_FPS, MAX_CUSTOM_AUDIO_TRACKS, MAX_FPS, MIN_FPS,
 };
 
 pub struct Page {
@@ -1063,33 +1063,131 @@ fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
     all.iter().position(|v| *v == value).unwrap_or(0)
 }
 
-pub fn fit_frame_rate(cfg: &mut AppConfig, budget: u64) {
-    if budget == 0 || cfg.fits_encode_budget(budget) {
-        return;
+pub fn custom_fps_max(cfg: &AppConfig) -> u32 {
+    if cfg.codec == VideoCodec::H264 && !cfg.h264_speed_known() {
+        FASTEST_UNPROBED_H264_FPS
+    } else {
+        MAX_FPS
     }
-    let mut probe = cfg.clone();
-    cfg.fps = [FrameRate::Fps120, FrameRate::Fps90, FrameRate::Fps60, FrameRate::Fps30]
-        .into_iter()
-        .filter(|fps| cfg.codec != VideoCodec::H264 || *fps != FrameRate::Fps120)
-        .find(|fps| {
-            probe.fps = *fps;
-            probe.fits_encode_budget(budget)
-        })
-        .unwrap_or(FrameRate::Fps30);
 }
 
-fn fit_resolution(cfg: &mut AppConfig, budget: u64) {
+fn normalized_display_hz(hz: u32) -> u32 {
+    match hz {
+        59 => 60,
+        119 => 120,
+        143 => 144,
+        164 => 165,
+        179 => 180,
+        239 => 240,
+        other => other,
+    }
+}
+
+pub fn effective_max_fps(ctx: &egui::Context, state: &RewindUiState) -> u32 {
+    let codec_cap = custom_fps_max(&state.snapshot.config);
+    let (hz, from_capture) = display_hz_for_ui(ctx, state);
+    if from_capture && hz >= MIN_FPS {
+        codec_cap.min(normalized_display_hz(hz).clamp(MIN_FPS, MAX_FPS))
+    } else {
+        codec_cap
+    }
+}
+
+pub fn open_custom_fps_editor(ctx: &egui::Context, current_fps: u32) {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("custom_fps_edit"), Some((current_fps.to_string(), true)));
+    });
+}
+
+pub fn gpu_fps_limit_for_ui(ctx: &egui::Context, state: &RewindUiState) -> Option<u32> {
+    let cfg = &state.snapshot.config;
+    let source = if cfg.resolution == Resolution::Native {
+        let desktop_forced = state.snapshot.manual_source.as_deref() == Some("Desktop");
+        if state.snapshot.active_game.is_some() && !desktop_forced {
+            return None;
+        }
+        let from_live = state
+            .recorder_monitors
+            .get(cfg.desktop_monitor_index)
+            .or_else(|| state.recorder_monitors.iter().find(|m| m.is_primary))
+            .or_else(|| state.recorder_monitors.first())
+            .map(|m| {
+                let (l, t, r, b) = m.rect;
+                ((r - l).max(0) as u32, (b - t).max(0) as u32)
+            })
+            .filter(|&(w, h)| w > 0 && h > 0);
+        if let Some(dim) = from_live {
+            dim
+        } else {
+            let cache_id = Id::new("cached_ui_monitor_sizes");
+            let cached = ctx
+                .data(|d| d.get_temp::<Vec<(bool, u32, u32)>>(cache_id))
+                .unwrap_or_else(|| {
+                    let list: Vec<(bool, u32, u32)> = rewind::win_ffi::enumerate_monitors()
+                        .into_iter()
+                        .filter_map(|m| {
+                            let (l, t, r, b) = m.rect;
+                            let (w, h) = ((r - l).max(0) as u32, (b - t).max(0) as u32);
+                            (w > 0 && h > 0).then_some((m.is_primary, w, h))
+                        })
+                        .collect();
+                    ctx.data_mut(|d| d.insert_temp(cache_id, list.clone()));
+                    list
+                });
+            let (_, w, h) = cached
+                .get(cfg.desktop_monitor_index)
+                .or_else(|| cached.iter().find(|m| m.0))
+                .or_else(|| cached.first())
+                .copied()?;
+            (w, h)
+        }
+    } else {
+        (1920, 1080)
+    };
+    state
+        .snapshot
+        .hardware
+        .max_budget_fps_for(cfg.resolution, cfg.codec, source)
+        .filter(|&m| m < cfg.effective_fps())
+}
+
+pub fn display_hz_for_ui(ctx: &egui::Context, state: &RewindUiState) -> (u32, bool) {
+    if state.snapshot.capture_monitor_hz > 0 {
+        return (state.snapshot.capture_monitor_hz, true);
+    }
+    let meter_hz = ctx
+        .data(|d| d.get_temp::<(f64, u32, f32, u32, bool)>(Id::new("ui_vsync_fps_meter")))
+        .map(|(_, _, _, hz, _)| hz)
+        .unwrap_or(0);
+    if meter_hz > 0 {
+        return (meter_hz, false);
+    }
+    let cache_id = Id::new("cached_ui_display_hz");
+    if let Some(hz) = ctx.data(|d| d.get_temp::<u32>(cache_id)) {
+        return (hz, false);
+    }
+    let hz = rewind::win_ffi::display_refresh_hz();
+    ctx.data_mut(|d| d.insert_temp(cache_id, hz));
+    (hz, false)
+}
+
+pub fn fit_frame_rate(cfg: &mut AppConfig, budget: u64) {
+    if cfg.h264_fps_blocked() {
+        cfg.set_effective_fps(FASTEST_UNPROBED_H264_FPS);
+    }
     if budget == 0 || cfg.fits_encode_budget(budget) {
         return;
     }
     let mut probe = cfg.clone();
-    cfg.resolution = [Resolution::P1440, Resolution::P1080, Resolution::P720]
+    let fallback = cfg.effective_fps().min(30);
+    let picked = [120, 90, 60, 30]
         .into_iter()
-        .find(|res| {
-            probe.resolution = *res;
-            probe.fits_encode_budget(budget)
+        .find(|&fps| {
+            probe.set_effective_fps(fps);
+            !probe.h264_fps_blocked() && probe.fits_encode_budget(budget)
         })
-        .unwrap_or(Resolution::P720);
+        .unwrap_or(fallback);
+    cfg.set_effective_fps(picked);
 }
 
 pub fn resolution_choices() -> Vec<(Resolution, Opt)> {
@@ -1100,23 +1198,19 @@ pub fn resolution_choices() -> Vec<(Resolution, Opt)> {
 }
 
 pub fn set_resolution(state: &mut RewindUiState, res: Resolution) {
-    let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
     state.snapshot.config.resolution = res;
-    fit_frame_rate(&mut state.snapshot.config, budget);
 }
 
-pub fn frame_rate_choices(state: &RewindUiState) -> Vec<(FrameRate, bool)> {
-    let h264 = state.snapshot.config.codec == VideoCodec::H264;
+pub fn frame_rate_choices(ctx: &egui::Context, state: &RewindUiState) -> Vec<(FrameRate, bool)> {
+    let max_fps = effective_max_fps(ctx, state);
     FrameRate::ALL
         .iter()
-        .map(|fps| (*fps, !(h264 && *fps == FrameRate::Fps120)))
+        .map(|fps| (*fps, fps.as_u32() <= max_fps))
         .collect()
 }
 
 pub fn set_frame_rate(state: &mut RewindUiState, fps: FrameRate) {
-    let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
-    state.snapshot.config.fps = fps;
-    fit_resolution(&mut state.snapshot.config, budget);
+    state.snapshot.config.set_effective_fps(fps.as_u32());
 }
 
 fn opt(label: &str, detail: Option<&str>, enabled: bool) -> Opt {
@@ -1155,7 +1249,9 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut retry_fps = false;
     let fps_reduced = state.snapshot.encoder_fps.is_some();
     let hw = state.snapshot.hardware.clone();
-    let budget = hw.encode_budget_pixels_per_sec;
+    let max_gpu_fps = gpu_fps_limit_for_ui(ui.ctx(), state);
+    let (capture_hz, hz_from_capture) = display_hz_for_ui(ui.ctx(), state);
+    let max_fps = effective_max_fps(ui.ctx(), state);
     let cfg = &mut state.snapshot.config;
     section_card(ui, Icon::Capture, "Quality", None, |ui| {
         row(ui, "Resolution & Frame Rate", "Synced live with the recorder pop-up", |ui| {
@@ -1170,35 +1266,175 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                 Resolution::ALL[i] == current
             }) {
                 cfg.resolution = Resolution::ALL[i];
-                fit_frame_rate(cfg, budget);
                 changed = true;
             }
-            let (current, h264) = (cfg.fps, cfg.codec == VideoCodec::H264);
-            let list = || {
-                FrameRate::ALL
-                    .iter()
-                    .map(|fps| {
-                        let blocked = h264 && *fps == FrameRate::Fps120;
-                        let why = blocked.then(|| tr_ui("Requires HEVC or AV1"));
-                        opt(fps.label(), why, !blocked)
-                    })
-                    .collect()
-            };
-            if let Some(i) = select(ui, "fps", current.label(), None, list, |i| {
-                FrameRate::ALL[i] == current
-            }) {
-                let picked = FrameRate::ALL[i];
-                if picked == current {
-                    if fps_reduced {
-                        retry_fps = true;
+            let current_fps = cfg.effective_fps();
+            let edit_id = Id::new("custom_fps_edit");
+            let editing = ui
+                .ctx()
+                .data(|d| d.get_temp::<Option<(String, bool)>>(edit_id))
+                .flatten();
+            if let Some((mut buf, focus)) = editing {
+                let ok_clicked = button(ui, Look::Primary, NO_ICON, "OK").clicked();
+                ui.add_space(4.0);
+                let range_hint = format!("{MIN_FPS}–{max_fps}");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut buf)
+                        .id(edit_id.with("input"))
+                        .desired_width(56.0)
+                        .hint_text(range_hint),
+                );
+                buf.retain(|c| c.is_ascii_digit());
+                buf.truncate(3);
+                if focus {
+                    resp.request_focus();
+                }
+                let cancel = (resp.has_focus() || resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let enter = (resp.has_focus() || resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if cancel {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(edit_id, Option::<(String, bool)>::None);
+                    });
+                } else if enter || ok_clicked {
+                    if let Ok(raw) = buf.parse::<u32>() {
+                        let clamped = raw.clamp(MIN_FPS, max_fps);
+                        if clamped == current_fps {
+                            if fps_reduced {
+                                retry_fps = true;
+                            }
+                        } else {
+                            cfg.set_effective_fps(clamped);
+                            changed = true;
+                        }
                     }
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(edit_id, Option::<(String, bool)>::None);
+                    });
                 } else {
-                    cfg.fps = picked;
-                    fit_resolution(cfg, budget);
-                    changed = true;
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(edit_id, Some((buf, false)));
+                    });
+                }
+            } else {
+                let current_label = format!("{current_fps} fps");
+                let is_custom = cfg.custom_fps.is_some();
+                let custom_detail = cfg
+                    .custom_fps
+                    .map(|v| format!("{v} fps"))
+                    .unwrap_or_else(|| format!("{MIN_FPS}–{max_fps}"));
+                let list = || {
+                    let mut opts: Vec<Opt> = FrameRate::ALL
+                        .iter()
+                        .map(|fps| {
+                            let blocked = fps.as_u32() > max_fps;
+                            let why = blocked.then(|| {
+                                if fps.as_u32() > custom_fps_max(cfg) {
+                                    tr_ui("Requires HEVC or AV1")
+                                } else {
+                                    tr_ui("Above display refresh rate")
+                                }
+                            });
+                            opt(fps.label(), why, !blocked)
+                        })
+                        .collect();
+                    opts.push(Opt {
+                        label: tr_ui("Custom...").to_owned(),
+                        detail: Some(custom_detail.clone()),
+                        enabled: true,
+                    });
+                    opts
+                };
+                if let Some(i) = select(ui, "fps", &current_label, None, list, |i| {
+                    if i < FrameRate::ALL.len() {
+                        !is_custom && FrameRate::ALL[i].as_u32() == current_fps
+                    } else {
+                        is_custom
+                    }
+                }) {
+                    if i < FrameRate::ALL.len() {
+                        let picked = FrameRate::ALL[i].as_u32();
+                        if picked == current_fps {
+                            if fps_reduced {
+                                retry_fps = true;
+                            }
+                        } else {
+                            cfg.set_effective_fps(picked);
+                            changed = true;
+                        }
+                    } else {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                edit_id,
+                                Some((current_fps.min(max_fps).to_string(), true)),
+                            );
+                        });
+                    }
                 }
             }
         });
+        if let Some(max_gpu) = max_gpu_fps {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if max_gpu >= MIN_FPS {
+                    let note = tr_fill(
+                        "Your GPU can record up to ~{} fps at {} with {}. Higher rates may drop frames.",
+                        &[
+                            &max_gpu.to_string(),
+                            tr_ui(cfg.resolution.label()),
+                            cfg.codec.short_name(),
+                        ],
+                    );
+                    let use_fps = max_gpu.min(max_fps);
+                    let use_lbl = tr_fill("Use {} fps", &[&use_fps.to_string()]);
+                    ui.label(
+                        RichText::new(note)
+                            .font(caption_font())
+                            .color(Color32::from_rgb(245, 190, 90)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, Look::OnCard, NO_ICON, &use_lbl).clicked() {
+                            cfg.set_effective_fps(use_fps);
+                            changed = true;
+                        }
+                    });
+                } else {
+                    let note = tr_fill(
+                        "Your GPU may struggle with {} using {}. Try a lower resolution.",
+                        &[tr_ui(cfg.resolution.label()), cfg.codec.short_name()],
+                    );
+                    ui.label(
+                        RichText::new(note)
+                            .font(caption_font())
+                            .color(Color32::from_rgb(245, 190, 90)),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if capture_hz >= MIN_FPS && cfg.effective_fps() > capture_hz + 1 {
+            let note = tr_fill(
+                if hz_from_capture {
+                    "Your display runs at {} Hz. Higher frame rates make bigger files, not smoother clips."
+                } else {
+                    "This display runs at {} Hz. Higher frame rates make bigger files, not smoother clips."
+                },
+                &[&capture_hz.to_string()],
+            );
+            let match_lbl = tr_fill("Match {} Hz", &[&capture_hz.to_string()]);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(note).font(caption_font()).color(ink_muted()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(ui, Look::OnCard, NO_ICON, &match_lbl).clicked() {
+                        cfg.set_effective_fps(capture_hz.clamp(MIN_FPS, max_fps));
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
         let megabytes = cfg.estimated_clip_mb();
         let size_note = |ui: &mut Ui, note: String| {
             ui.add_space(6.0);
@@ -1220,13 +1456,21 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             let hint = "Lower QP means higher visual fidelity (~18–20 recommended)";
             row(ui, "CQP Quality Target", hint, |ui| {
                 let mut v = cfg.cqp_qp as f32;
-                if slider_row(ui, "CQP Quality Target", &mut v, 14.0..=28.0, 1.0, |v| {
+                if slider_row(ui, "CQP Quality Target", &mut v, 10.0..=28.0, 1.0, |v| {
                     format!("CQP {v:.0}")
                 }) {
                     cfg.cqp_qp = v as u32;
                     changed = true;
                 }
                 size_note(ui, format!("~{megabytes} MB ({})", tr_ui("motion")));
+                if cfg.cqp_qp < 14 {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(tr_ui("Larger files and higher replay memory use"))
+                            .font(caption_font())
+                            .color(Color32::from_rgb(245, 190, 90)),
+                    );
+                }
             });
         }
     });
@@ -1254,9 +1498,8 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
                 VideoCodec::ALL[i] == current
             }) {
                 cfg.codec = VideoCodec::ALL[i];
-                if cfg.codec == VideoCodec::H264 && cfg.fps == FrameRate::Fps120 {
-                    cfg.fps = FrameRate::Fps90;
-                    fit_frame_rate(cfg, budget);
+                if cfg.h264_fps_blocked() {
+                    cfg.set_effective_fps(FASTEST_UNPROBED_H264_FPS);
                 }
                 changed = true;
             }
@@ -1271,13 +1514,13 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
         if cfg.codec == VideoCodec::Hevc && !hw.has_hevc_decoder && hw.supports_h264 {
             let mut next = cfg.clone();
             next.codec = VideoCodec::H264;
-            if next.fps == FrameRate::Fps120 && !next.h264_120fps_ok {
-                next.fps = FrameRate::Fps90;
+            if next.h264_fps_blocked() {
+                next.set_effective_fps(FASTEST_UNPROBED_H264_FPS);
             }
-            fit_frame_rate(&mut next, budget);
+            fit_frame_rate(&mut next, hw.encode_budget_for(VideoCodec::H264));
             let mut label = tr_ui("Switch to H.264").to_owned();
-            if next.fps != cfg.fps {
-                label = format!("{label} ({} fps)", next.fps.as_u32());
+            if next.effective_fps() != cfg.effective_fps() {
+                label = format!("{label} ({} fps)", next.effective_fps());
             }
             let warn = "Windows needs HEVC Video Extensions to play H.265 clips. New clips in H.264 play without them.";
             row(ui, "HEVC Playback Extension Missing", warn, |ui| {

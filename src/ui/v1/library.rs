@@ -36,7 +36,7 @@ pub fn clips(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64, salt: &'stat
     if !state.snapshot_loaded {
         return;
     }
-    let clips: Vec<ClipRecord> = state.filtered_clips().into_iter().cloned().collect();
+    let clips = state.filtered_clips_arc();
     if let FilterPill::Game(game) = state.filter_pill.clone() {
         if salt != "home" {
             game_header(ui, state, &game, &clips, now_secs);
@@ -652,7 +652,6 @@ fn update_preview(
             }
         }
     }
-    ui.ctx().request_repaint();
     state
         .card_preview_tex
         .as_ref()

@@ -141,7 +141,7 @@ impl Resolution {
         std::iter::once(native)
             .chain(sizes.iter().copied())
             .find(|&(w, h)| {
-                fits_encode_budget(w as u64 * h as u64 * fps as u64, budget_pixels_per_sec)
+                fits_encode_budget(w as u64 * h as u64 * fps.min(120) as u64, budget_pixels_per_sec)
             })
             .or(sizes.last().copied())
             .unwrap_or(native)
@@ -194,6 +194,10 @@ impl FrameRate {
         }
     }
 
+    pub fn nearest(fps: u32) -> Self {
+        Self::ALL.into_iter().min_by_key(|rate| rate.as_u32().abs_diff(fps)).unwrap_or(FrameRate::Fps60)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             FrameRate::Fps30 => "30 fps",
@@ -221,8 +225,50 @@ impl FrameRate {
     }
 }
 
+pub const MIN_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 240;
+pub const FASTEST_UNPROBED_H264_FPS: u32 = 90;
+
+fn size_factor_of_fps(fps: u32) -> f32 {
+    const KNOWN: [(f32, f32); 6] = [(15.0, 0.4), (30.0, 0.65), (60.0, 1.0), (90.0, 1.3), (120.0, 1.55), (240.0, 2.4)];
+    let fps = (fps as f32).clamp(KNOWN[0].0, KNOWN[5].0);
+    let at = KNOWN.iter().position(|k| k.0 >= fps).unwrap_or(5).max(1);
+    let ((slow, small), (fast, big)) = (KNOWN[at - 1], KNOWN[at]);
+    small + (big - small) * (fps - slow) / (fast - slow)
+}
+
 pub const ENCODE_BUDGET_TOLERANCE_PCT: u64 = 110;
 pub const SCREEN_DETECTION_RETENTION_SECS: u32 = 180;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncodeBudgets {
+    pub h264: u64,
+    pub hevc: u64,
+    pub av1: u64,
+}
+
+impl EncodeBudgets {
+    pub fn get(&self, codec: VideoCodec) -> u64 {
+        match codec {
+            VideoCodec::H264 => self.h264,
+            VideoCodec::Hevc => self.hevc,
+            VideoCodec::Av1 => self.av1,
+        }
+    }
+
+    pub fn set(&mut self, codec: VideoCodec, pixels_per_sec: u64) {
+        match codec {
+            VideoCodec::H264 => self.h264 = pixels_per_sec,
+            VideoCodec::Hevc => self.hevc = pixels_per_sec,
+            VideoCodec::Av1 => self.av1 = pixels_per_sec,
+        }
+    }
+
+    pub fn measured(&self) -> bool {
+        *self != Self::default()
+    }
+}
 
 pub fn fits_encode_budget(pixels_per_sec: u64, budget_pixels_per_sec: u64) -> bool {
     budget_pixels_per_sec == 0
@@ -641,6 +687,8 @@ pub struct AppConfig {
     pub buffer_mode: BufferMode,
     pub resolution: Resolution,
     pub fps: FrameRate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_fps: Option<u32>,
     pub codec: VideoCodec,
     pub encoder_preference: EncoderPreference,
     pub rate_control: RateControl,
@@ -743,6 +791,8 @@ pub struct AppConfig {
     pub hidden_game_covers: Vec<String>,
     #[serde(default)]
     pub encode_budget_pixels_per_sec: u64,
+    #[serde(default)]
+    pub encode_budgets: EncodeBudgets,
     #[serde(default)]
     pub encode_budget_gpu: String,
     #[serde(default)]
@@ -1413,6 +1463,7 @@ impl Default for AppConfig {
             buffer_mode: BufferMode::SystemRam,
             resolution: Resolution::Native,
             fps: FrameRate::Fps60,
+            custom_fps: None,
             codec: VideoCodec::Hevc,
             encoder_preference: EncoderPreference::Auto,
             rate_control: RateControl::Cqp,
@@ -1479,6 +1530,7 @@ impl Default for AppConfig {
             custom_game_covers: std::collections::BTreeMap::new(),
             hidden_game_covers: Vec::new(),
             encode_budget_pixels_per_sec: 0,
+            encode_budgets: EncodeBudgets::default(),
             encode_budget_gpu: String::new(),
             language: AppLanguage::English,
             window_width: None,
@@ -1660,7 +1712,8 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
         }
     }
     cfg.excluded_apps = dedup_excluded;
-    cfg.cqp_qp = cfg.cqp_qp.clamp(12, 32);
+    cfg.cqp_qp = cfg.cqp_qp.clamp(10, 32);
+    cfg.set_effective_fps(cfg.effective_fps());
     cfg.custom_export_cap_mb = cfg.custom_export_cap_mb.clamp(5, 500);
     cfg.auto_clip.cooldown_secs = cfg.auto_clip.cooldown_secs.clamp(5, 120);
     cfg.auto_clip.merge_window_secs = cfg.auto_clip.merge_window_secs.clamp(3, 30);
@@ -1725,6 +1778,29 @@ fn is_cargo_test_exe(exe: &Path) -> bool {
 }
 
 impl AppConfig {
+    pub fn effective_fps(&self) -> u32 {
+        self.custom_fps
+            .map(|fps| fps.clamp(MIN_FPS, MAX_FPS))
+            .filter(|&fps| FrameRate::nearest(fps) == self.fps)
+            .unwrap_or(self.fps.as_u32())
+    }
+
+    pub fn set_effective_fps(&mut self, fps: u32) {
+        let fps = fps.clamp(MIN_FPS, MAX_FPS);
+        self.fps = FrameRate::nearest(fps);
+        self.custom_fps = (self.fps.as_u32() != fps).then_some(fps);
+    }
+
+    pub fn h264_fps_blocked(&self) -> bool {
+        self.codec == VideoCodec::H264
+            && self.effective_fps() > FASTEST_UNPROBED_H264_FPS
+            && !self.h264_speed_known()
+    }
+
+    pub fn h264_speed_known(&self) -> bool {
+        self.h264_120fps_ok || self.encode_budgets.h264 > 0
+    }
+
     pub fn effective_overlay_config(&self) -> OverlayConfig {
         let mut ov = self.overlay.clone().normalized();
         ov.medal_style = self.ui_theme == UiTheme::Medal;
@@ -1860,20 +1936,15 @@ impl AppConfig {
                         (px / (1920.0 * 1080.0)).clamp(0.45, 3.0)
                     }
                 };
-                let fps_scale = match self.fps {
-                    FrameRate::Fps30 => 0.65,
-                    FrameRate::Fps60 => 1.0,
-                    FrameRate::Fps90 => 1.3,
-                    FrameRate::Fps120 => 1.55,
-                };
+                let fps_scale = size_factor_of_fps(self.effective_fps());
                 let codec_scale = match self.codec {
                     VideoCodec::Hevc => 1.0,
                     VideoCodec::Av1 => 0.80,
                     VideoCodec::H264 => 1.35,
                 };
-                let qp = self.cqp_qp.clamp(14, 28) as f32;
+                let qp = self.cqp_qp.clamp(10, 28) as f32;
                 let qp_scale = 2.0_f32.powf((20.0 - qp) / 6.0);
-                (18.0 * res_scale * fps_scale * codec_scale * qp_scale).clamp(4.0, 120.0)
+                (18.0 * res_scale * fps_scale * codec_scale * qp_scale).clamp(4.0, 240.0)
             }
             RateControl::Cbr => self.bitrate_mbps as f32,
         };
@@ -1946,13 +2017,13 @@ impl AppConfig {
 
     pub fn fits_encode_budget_for(&self, source: (u32, u32), budget_pixels_per_sec: u64) -> bool {
         crate::config::fits_encode_budget(
-            self.fps.pixel_rate_for(self.resolution, source),
+            self.resolution.resolved_pixel_count(source) * self.effective_fps() as u64,
             budget_pixels_per_sec,
         )
     }
 
     pub fn downgrade_to_encode_budget(&mut self, budget_pixels_per_sec: u64) -> bool {
-        let h264_120_ok = self.h264_120fps_ok || budget_pixels_per_sec == 0;
+        let h264_120_ok = self.h264_speed_known() || budget_pixels_per_sec == 0;
         self.downgrade_to_encode_budget_for((1920, 1080), budget_pixels_per_sec, h264_120_ok)
     }
 
@@ -1962,62 +2033,27 @@ impl AppConfig {
         budget_pixels_per_sec: u64,
         h264_120_ok: bool,
     ) -> bool {
-        let mut changed = false;
-        if self.codec == VideoCodec::H264 && self.fps == FrameRate::Fps120 && !h264_120_ok {
-            self.fps = FrameRate::Fps90;
-            changed = true;
-        }
-        if budget_pixels_per_sec > 0 && !self.fits_encode_budget_for(source, budget_pixels_per_sec) {
-            let max_px = self.resolution.resolved_pixel_count(source);
-            let candidates: &[(Resolution, FrameRate)] = if self.fps == FrameRate::Fps120 {
-                &[
-                    (Resolution::P1080, FrameRate::Fps120),
-                    (Resolution::P720, FrameRate::Fps120),
-                    (Resolution::P1440, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps60),
-                    (Resolution::P720, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps30),
-                    (Resolution::P720, FrameRate::Fps30),
-                ]
-            } else if self.fps == FrameRate::Fps90 {
-                &[
-                    (Resolution::P1440, FrameRate::Fps90),
-                    (Resolution::P1080, FrameRate::Fps90),
-                    (Resolution::P720, FrameRate::Fps90),
-                    (Resolution::P1440, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps60),
-                    (Resolution::P720, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps30),
-                    (Resolution::P720, FrameRate::Fps30),
-                ]
-            } else {
-                &[
-                    (Resolution::P1440, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps60),
-                    (Resolution::P720, FrameRate::Fps60),
-                    (Resolution::P1080, FrameRate::Fps30),
-                    (Resolution::P720, FrameRate::Fps30),
-                ]
-            };
-            let picked = candidates
-                .iter()
-                .copied()
-                .find(|&(res, fps)| {
-                    res.pixel_count() <= max_px
-                        && !(self.codec == VideoCodec::H264 && fps == FrameRate::Fps120 && !h264_120_ok)
-                        && crate::config::fits_encode_budget(
-                            fps.pixel_rate(res),
-                            budget_pixels_per_sec,
-                        )
-                })
-                .unwrap_or((Resolution::P720, FrameRate::Fps30));
-            if picked != (self.resolution, self.fps) {
-                self.resolution = picked.0;
-                self.fps = picked.1;
-                changed = true;
-            }
-        }
-        changed
+        let before = (self.resolution, self.effective_fps());
+        let h264_too_fast =
+            |fps| self.codec == VideoCodec::H264 && fps > FASTEST_UNPROBED_H264_FPS && !h264_120_ok;
+        let wanted = if h264_too_fast(before.1) { FASTEST_UNPROBED_H264_FPS } else { before.1 };
+        let max_px = self.resolution.resolved_pixel_count(source);
+        let fits = |pixels: u64, fps: u32| {
+            crate::config::fits_encode_budget(pixels * fps as u64, budget_pixels_per_sec)
+        };
+        let picked = if fits(max_px, wanted) {
+            (self.resolution, wanted)
+        } else {
+            std::iter::once(wanted)
+                .chain([120, 60, 30].into_iter().filter(|&fps| fps < wanted && !h264_too_fast(fps)))
+                .flat_map(|fps| [Resolution::P1440, Resolution::P1080, Resolution::P720].map(|res| (res, fps)))
+                .filter(|&(res, fps)| res.pixel_count() <= max_px && (fps <= 120 || res != Resolution::P720))
+                .find(|&(res, fps)| fits(res.pixel_count(), fps))
+                .unwrap_or((Resolution::P720, wanted.min(30)))
+        };
+        self.resolution = picked.0;
+        self.set_effective_fps(picked.1);
+        picked != before
     }
 
     pub fn effective_accent_rgb(&self) -> [u8; 3] {
@@ -2187,6 +2223,103 @@ mod tests {
         assert!(mb(FrameRate::Fps60) < mb(FrameRate::Fps90) && mb(FrameRate::Fps90) < mb(FrameRate::Fps120));
         let text = toml::to_string(&fits).unwrap();
         assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().fps, FrameRate::Fps90);
+    }
+
+    #[test]
+    fn any_frame_rate_from_15_to_240_can_be_chosen_and_an_older_rewind_still_reads_the_file() {
+        let mut cfg = AppConfig::default();
+        for (asked, fps, preset, custom) in [
+            (15, 15, FrameRate::Fps30, Some(15)),
+            (60, 60, FrameRate::Fps60, None),
+            (75, 75, FrameRate::Fps60, Some(75)),
+            (144, 144, FrameRate::Fps120, Some(144)),
+            (240, 240, FrameRate::Fps120, Some(240)),
+            (1, 15, FrameRate::Fps30, Some(15)),
+            (999, 240, FrameRate::Fps120, Some(240)),
+            (120, 120, FrameRate::Fps120, None),
+        ] {
+            cfg.set_effective_fps(asked);
+            assert_eq!((cfg.effective_fps(), cfg.fps, cfg.custom_fps), (fps, preset, custom), "{asked}");
+            let text = toml::to_string_pretty(&cfg).unwrap();
+            assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().effective_fps(), fps);
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            let old: FrameRate = table["fps"].clone().try_into().unwrap();
+            assert_eq!((old, table.contains_key("custom_fps")), (preset, custom.is_some()));
+        }
+        cfg.set_effective_fps(144);
+        cfg.fps = FrameRate::Fps60;
+        assert_eq!(cfg.effective_fps(), 60);
+        assert_eq!(normalize_loaded_config(cfg).custom_fps, None);
+        let read = |text: &str| normalize_loaded_config(toml::from_str(text).unwrap());
+        let odd = read("fps = \"Fps120\"\ncustom_fps = 5000\ncqp_qp = 3\n");
+        assert_eq!((odd.effective_fps(), odd.cqp_qp), (240, 10));
+    }
+
+    #[test]
+    fn a_custom_frame_rate_obeys_the_same_limits_as_a_preset() {
+        let after = |codec, resolution, fps, budget: u64, h264_ok| {
+            let mut cfg = AppConfig { codec, resolution, ..AppConfig::default() };
+            cfg.set_effective_fps(fps);
+            let changed = cfg.downgrade_to_encode_budget_for((1920, 1080), budget * 1_000_000, h264_ok);
+            assert_eq!(changed, (cfg.resolution, cfg.effective_fps()) != (resolution, fps));
+            (cfg.resolution, cfg.effective_fps())
+        };
+        use Resolution::*;
+        use VideoCodec::*;
+        assert_eq!(after(H264, P1080, 144, 0, false), (P1080, 90));
+        assert_eq!(after(H264, P1080, 100, 900, false), (P1080, 90));
+        assert_eq!(after(H264, P1080, 144, 900, true), (P1080, 144));
+        assert_eq!(after(Hevc, P1080, 240, 900, false), (P1080, 240));
+        assert_eq!(after(Hevc, P1080, 240, 250, false), (P1080, 120));
+        assert_eq!(after(Hevc, P1080, 165, 250, false), (P1080, 120));
+        assert_eq!(after(Hevc, P1080, 240, 130, false), (P720, 120));
+        assert_eq!(after(Hevc, K4, 30, 150, false), (P1440, 30));
+        assert_eq!(after(Hevc, K4, 24, 210, false), (K4, 24));
+        assert_eq!(after(Hevc, P1080, 24, 20, false), (P720, 24));
+        assert_eq!(after(Hevc, P720, 15, 1, false), (P720, 15));
+        let mut fast = AppConfig { codec: H264, ..AppConfig::default() };
+        fast.set_effective_fps(144);
+        assert!(fast.h264_fps_blocked());
+        fast.h264_120fps_ok = true;
+        assert!(!fast.h264_fps_blocked());
+    }
+
+    #[test]
+    fn each_codec_keeps_its_own_measured_speed_and_older_files_still_load() {
+        let mut cfg = AppConfig { codec: VideoCodec::H264, encode_budget_pixels_per_sec: 246, ..AppConfig::default() };
+        cfg.set_effective_fps(144);
+        assert!(cfg.h264_fps_blocked());
+        for (codec, speed) in [(VideoCodec::H264, 250), (VideoCodec::Hevc, 380), (VideoCodec::Av1, 500)] {
+            cfg.encode_budgets.set(codec, speed);
+            assert_eq!(cfg.encode_budgets.get(codec), speed);
+        }
+        assert!(!cfg.h264_fps_blocked());
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().encode_budgets, cfg.encode_budgets);
+        let mut older: toml::Table = toml::from_str(&text).unwrap();
+        older.remove("encode_budgets").unwrap();
+        let older: AppConfig = older.try_into().unwrap();
+        assert_eq!((older.encode_budgets.measured(), older.encode_budget_pixels_per_sec), (false, 246));
+    }
+
+    #[test]
+    fn a_rate_above_120_never_makes_the_native_picture_smaller() {
+        let size = |fps, speed: u64| Resolution::native_size_for((1920, 1080), fps, speed * 1_000_000);
+        assert_eq!([120, 144, 240].map(|fps| size(fps, 250)), [(1920, 1080); 3]);
+        assert_eq!([120, 240].map(|fps| size(fps, 130)), [(1280, 720); 2]);
+    }
+
+    #[test]
+    fn the_size_estimate_follows_quality_and_every_frame_rate() {
+        let mb = |qp, fps| {
+            let mut cfg = AppConfig { cqp_qp: qp, codec: VideoCodec::Hevc, ..AppConfig::default() };
+            cfg.set_effective_fps(fps);
+            (cfg.estimated_clip_mb_for((1920, 1080)), cfg.ring_buffer_budget_bytes_for((1920, 1080)))
+        };
+        let sizes = |all: [(u32, usize); 6]| assert!(all.windows(2).all(|w| w[0] < w[1]), "{all:?}");
+        sizes([15, 24, 30, 60, 144, 240].map(|fps| mb(20, fps)));
+        sizes([20, 14, 13, 12, 11, 10].map(|qp| mb(qp, 60)));
+        assert_eq!([30, 60, 90, 120].map(size_factor_of_fps), [0.65, 1.0, 1.3, 1.55]);
     }
 
     #[test]

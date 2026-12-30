@@ -57,7 +57,7 @@ use rewind::push_to_talk::PUSH_TO_TALK;
 use rewind::voice_trigger::VoiceTriggerManager;
 use rewind::capture::{detect_hardware, GpuCapturePipeline, HardwareInfo, SharedFpsControl};
 use rewind::config::{
-    AppConfig, AutoClipConfig, BufferMode, EncoderPreference, MicInputMode, VideoCodec,
+    AppConfig, AutoClipConfig, BufferMode, EncodeBudgets, EncoderPreference, MicInputMode, VideoCodec,
 };
 use rewind::game_detector::{
     detect_foreground_game, install_foreground_hook, is_window_alive, is_window_foreground,
@@ -142,8 +142,8 @@ fn apply_first_run_codec_default(cfg: &mut AppConfig, hw: &HardwareInfo, is_firs
         && hw.supports_h264
     {
         cfg.codec = VideoCodec::H264;
-        if cfg.fps == rewind::config::FrameRate::Fps120 && !cfg.h264_120fps_ok {
-            cfg.fps = rewind::config::FrameRate::Fps90;
+        if cfg.h264_fps_blocked() {
+            cfg.set_effective_fps(rewind::config::FASTEST_UNPROBED_H264_FPS);
         }
     }
 }
@@ -152,7 +152,8 @@ fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
     if !hw.is_encoder_supported(cfg.encoder_preference) {
         cfg.encoder_preference = EncoderPreference::Auto;
     }
-    if !hw.is_codec_supported(cfg.codec) {
+    let codec_replaced = !hw.is_codec_supported(cfg.codec);
+    if codec_replaced {
         cfg.codec = if hw.can_play_hevc() {
             VideoCodec::Hevc
         } else {
@@ -160,11 +161,15 @@ fn sanitize_config_for_hardware(cfg: &mut AppConfig, hw: &HardwareInfo) {
         };
     }
     cfg.buffer_mode = BufferMode::SystemRam;
-    cfg.downgrade_to_encode_budget(hw.encode_budget_pixels_per_sec);
+    cfg.set_effective_fps(cfg.effective_fps());
+    if codec_replaced || !cfg.onboarding_completed {
+        cfg.downgrade_to_encode_budget(hw.encode_budget_for(cfg.codec));
+    }
 }
 
 static PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROBE_CAPTURE_IDLE: AtomicBool = AtomicBool::new(false);
+static PROBE_RUNNING: Mutex<()> = Mutex::new(());
 
 struct ProbePauseGuard;
 
@@ -174,35 +179,103 @@ impl Drop for ProbePauseGuard {
     }
 }
 
-fn pause_capture_and_probe(hardware: &mut HardwareInfo, config: &mut AppConfig) -> bool {
-    PROBE_ACTIVE.store(true, Ordering::Release);
+fn probe_may_run(g: &DaemonCore, at_start: bool) -> bool {
+    let live = g.config.replay_on && g.manual_source.as_deref() == Some("Desktop");
+    g.active_game.is_none() && !g.recording_active.load(Ordering::Relaxed) && (at_start || !live)
+}
+
+fn pause_capture_and_probe(
+    hardware: &mut HardwareInfo,
+    config: &mut AppConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    let _one_at_a_time = PROBE_RUNNING.lock();
     let _guard = ProbePauseGuard;
+    if cancelled() {
+        return false;
+    }
+    PROBE_ACTIVE.store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_millis(1500);
-    while !PROBE_CAPTURE_IDLE.load(Ordering::Acquire) && Instant::now() < deadline {
+    while !PROBE_CAPTURE_IDLE.load(Ordering::Acquire) && !cancelled() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
-    measure_encode_budget(hardware, config)
+    measure_encode_budget(hardware, config, cancelled)
 }
 
 fn apply_cached_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) {
     if config.encode_budget_pixels_per_sec > 0 && config.encode_budget_gpu == hardware.gpu_name {
         hardware.encode_budget_pixels_per_sec = config.encode_budget_pixels_per_sec;
+        hardware.encode_budgets = config.encode_budgets;
+    } else {
+        config.encode_budgets = EncodeBudgets::default();
     }
 }
 
-fn measure_encode_budget(hardware: &mut HardwareInfo, config: &mut AppConfig) -> bool {
-    let prev_budget = hardware.encode_budget_pixels_per_sec;
-    hardware.encode_budget_pixels_per_sec = 0;
-    let (measured, h264_120_ok) = rewind::capture::probe_encode_budget_and_h264_120(hardware);
-    if measured == 0 {
-        hardware.encode_budget_pixels_per_sec = prev_budget;
+fn measure_encode_budget(
+    hardware: &mut HardwareInfo,
+    config: &mut AppConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    let mut unlimited = hardware.clone();
+    unlimited.limit_encode_budget(0);
+    let budgets = rewind::capture::probe_encode_budgets(&unlimited, cancelled);
+    if !budgets.measured() {
         return false;
     }
-    hardware.encode_budget_pixels_per_sec = measured;
-    config.encode_budget_pixels_per_sec = measured;
+    hardware.set_encode_budgets(budgets);
+    config.encode_budget_pixels_per_sec = hardware.encode_budget_pixels_per_sec;
+    config.encode_budgets = budgets;
     config.encode_budget_gpu = hardware.gpu_name.clone();
-    config.h264_120fps_ok = h264_120_ok;
+    config.h264_120fps_ok = budgets.h264 >= 1920 * 1080 * 110;
     true
+}
+
+fn run_initial_probe(core: &Arc<Mutex<DaemonCore>>, stop: &AtomicBool) {
+    let mut at_start = true;
+    let mut failures = 0;
+    while failures < 3 && !stop.load(Ordering::Acquire) {
+        let may_run = || !stop.load(Ordering::Acquire) && core.try_lock().map_or(true, |g| probe_may_run(&g, at_start));
+        let mut idle_ticks = if at_start { 4 } else { 0 };
+        while idle_ticks < 4 {
+            thread::sleep(Duration::from_millis(500));
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            idle_ticks = if may_run() { idle_ticks + 1 } else { 0 };
+        }
+        let (mut hardware, mut config) = {
+            let Ok(g) = core.lock() else {
+                PROBE_ACTIVE.store(false, Ordering::Release);
+                return;
+            };
+            if g.hardware.encode_budgets.measured() {
+                return;
+            }
+            (g.hardware.clone(), g.config.clone())
+        };
+        let gave_way = std::cell::Cell::new(false);
+        let cancelled = || {
+            gave_way.set(gave_way.get() || !may_run());
+            gave_way.get()
+        };
+        if pause_capture_and_probe(&mut hardware, &mut config, &cancelled) {
+            let stop_rec = {
+                let Ok(mut g) = core.lock() else {
+                    return;
+                };
+                apply_encode_budget(&mut g, hardware, config.h264_120fps_ok)
+            };
+            if let Some((spooler, target, cfg, dims)) = stop_rec {
+                play_cfg_sound(&cfg, SoundCueKind::RecordStop);
+                spawn_finalize_recording(core, spooler, target, cfg, dims);
+            }
+            return;
+        }
+        if !gave_way.get() {
+            failures += 1;
+        }
+        at_start = false;
+    }
 }
 
 fn replay_budget(cfg: &AppConfig, capture_dims: (u32, u32)) -> (u32, usize) {
@@ -226,11 +299,12 @@ fn apply_encode_budget(
     let mut new_cfg = g.config.clone();
     new_cfg.h264_120fps_ok = h264_120fps_ok;
     new_cfg.encode_budget_pixels_per_sec = g.hardware.encode_budget_pixels_per_sec;
+    new_cfg.encode_budgets = g.hardware.encode_budgets;
     new_cfg.encode_budget_gpu = g.hardware.gpu_name.clone();
     let hw = g.hardware.clone();
     sanitize_config_for_hardware(&mut new_cfg, &hw);
     let stream_changed = new_cfg.resolution != g.config.resolution
-        || new_cfg.fps != g.config.fps
+        || new_cfg.effective_fps() != g.config.effective_fps()
         || new_cfg.codec != g.config.codec;
     let stop_rec = if stream_changed && g.recording_active.load(Ordering::Relaxed) {
         stop_recording_locked(g)
@@ -248,12 +322,12 @@ fn apply_encode_budget(
     }
     g.config = new_cfg;
     let _ = g.config.save_to_dir(&AppConfig::app_data_dir());
-    let budget = g.hardware.encode_budget_pixels_per_sec as f64 / 1_000_000.0;
+    let budget = g.hardware.encode_budget_for(g.config.codec) as f64 / 1_000_000.0;
     g.push_event(if stream_changed {
         format!(
-            "Encoder capacity: ~{budget:.0} Mpix/s — switched to {} {}",
+            "Encoder capacity: ~{budget:.0} Mpix/s — switched to {} {}fps",
             g.config.resolution.label(),
-            g.config.fps.compact_label()
+            g.config.effective_fps()
         )
     } else {
         format!("Encoder capacity: ~{budget:.0} Mpix/s")
@@ -416,6 +490,7 @@ struct DaemonCore {
     capture_active: bool,
     capture_dims: (u32, u32),
     capture_codec: Option<VideoCodec>,
+    capture_monitor_hz: u32,
     audio_outputs: Vec<String>,
     audio_inputs: Vec<String>,
     active_audio_apps: Vec<String>,
@@ -552,6 +627,7 @@ impl DaemonCore {
             capture_active: false,
             capture_dims: (0, 0),
             capture_codec: None,
+            capture_monitor_hz: 0,
             audio_outputs,
             audio_inputs,
             active_audio_apps,
@@ -767,12 +843,13 @@ impl DaemonCore {
                 .lock()
                 .ok()
                 .filter(|_| self.capture_active && (self.config.replay_on || rec_active))
+                .filter(|c| c.asked_fps() == self.config.effective_fps())
                 .and_then(|c| {
                     let codec = self.capture_codec.unwrap_or(self.config.codec);
                     c.status(qpc_now_100ns(), codec, self.hardware.supports_h264)
-                })
-                .filter(|e| e.requested_fps == self.config.fps.as_u32()),
+                }),
             mic_ptt_active: PUSH_TO_TALK.mic_active(&self.config, qpc_now_100ns()),
+            capture_monitor_hz: self.capture_monitor_hz,
         }
     }
 }
@@ -1487,7 +1564,7 @@ fn save_round_clip(
         GAME,
         w,
         h,
-        cfg.fps.as_u32(),
+        cfg.effective_fps(),
         mux_codec(pipeline_codec, cfg.codec),
         cfg.container,
         cfg.separate_audio_tracks,
@@ -2004,7 +2081,7 @@ fn save_clip_immediate_with_meta(
         } else {
             cfg_dims
         };
-        let fps = cfg.fps.as_u32();
+        let fps = cfg.effective_fps();
         let codec = mux_codec(fallback_codec.or(pipeline_codec), cfg.codec);
         let container = cfg.container;
         let sep_audio = cfg.separate_audio_tracks;
@@ -2454,7 +2531,7 @@ fn spawn_finalize_recording(
     } else {
         cfg_dims
     };
-    let fps = cfg.fps.as_u32();
+    let fps = cfg.effective_fps();
     let codec = cfg.codec;
     let container = cfg.container;
     let sep_audio = cfg.separate_audio_tracks;
@@ -2867,19 +2944,20 @@ fn handle_ipc_request(
             let prev_language = g.config.language;
             set_native_lang(new_cfg.language);
             new_cfg.encode_budget_pixels_per_sec = g.config.encode_budget_pixels_per_sec;
+            new_cfg.encode_budgets = g.config.encode_budgets;
             new_cfg.encode_budget_gpu = g.config.encode_budget_gpu.clone();
             new_cfg.h264_120fps_ok = g.config.h264_120fps_ok;
             let requested_res = new_cfg.resolution;
-            let requested_fps = new_cfg.fps;
+            let requested_fps = new_cfg.effective_fps();
             sanitize_config_for_hardware(&mut new_cfg, &g.hardware);
-            let budget_note = if (new_cfg.resolution != requested_res || new_cfg.fps != requested_fps)
-                && g.hardware.encode_budget_pixels_per_sec > 0
+            let budget_note = if (new_cfg.resolution != requested_res || new_cfg.effective_fps() != requested_fps)
+                && g.hardware.encode_budget_for(new_cfg.codec) > 0
             {
                 Some(format!(
-                    "Using {} {} — your GPU encoder tops out at ~{:.0} Mpix/s",
+                    "Using {} {}fps — your GPU encoder tops out at ~{:.0} Mpix/s",
                     new_cfg.resolution.label(),
-                    new_cfg.fps.compact_label(),
-                    g.hardware.encode_budget_pixels_per_sec as f64 / 1_000_000.0
+                    new_cfg.effective_fps(),
+                    g.hardware.encode_budget_for(new_cfg.codec) as f64 / 1_000_000.0
                 ))
             } else {
                 None
@@ -2912,7 +2990,7 @@ fn handle_ipc_request(
                 || g.config.max_storage_gb != new_cfg.max_storage_gb
                 || g.config.auto_delete_oldest != new_cfg.auto_delete_oldest;
             let video_stream_changed = g.config.resolution != new_cfg.resolution
-                || g.config.fps != new_cfg.fps
+                || g.config.effective_fps() != new_cfg.effective_fps()
                 || g.config.codec != new_cfg.codec
                 || g.config.desktop_monitor_index != new_cfg.desktop_monitor_index;
             let stop_rec = if video_stream_changed && g.recording_active.load(Ordering::Relaxed) {
@@ -3060,13 +3138,17 @@ fn handle_ipc_request(
             IpcResponse::ok_snapshot(g.snapshot(), Some("Test toast triggered".to_owned()))
         }
         IpcRequest::ReprobeEncoder => {
-            let (mut hardware, mut config) = {
+            let (mut hardware, mut config, recording) = {
                 let Ok(g) = core.lock() else {
                     return IpcResponse::err("Daemon lock failed");
                 };
-                (g.hardware.clone(), g.config.clone())
+                (g.hardware.clone(), g.config.clone(), g.recording_active.clone())
             };
-            let measured = pause_capture_and_probe(&mut hardware, &mut config);
+            let is_recording = || recording.load(Ordering::Relaxed);
+            let measured = pause_capture_and_probe(&mut hardware, &mut config, &is_recording);
+            if !measured && is_recording() {
+                return IpcResponse::err("Stop the recording before checking the encoder");
+            }
             let (stop_rec, snap) = {
                 let Ok(mut g) = core.lock() else {
                     return IpcResponse::err("Daemon lock failed");
@@ -3085,7 +3167,7 @@ fn handle_ipc_request(
             let msg = if measured {
                 format!(
                     "Encoder check: ~{:.0} Mpix/s ({})",
-                    snap.hardware.encode_budget_pixels_per_sec as f64 / 1_000_000.0,
+                    snap.hardware.encode_budget_for(snap.config.codec) as f64 / 1_000_000.0,
                     snap.hardware.gpu_name
                 )
             } else {
@@ -3786,7 +3868,7 @@ fn run_packet_sink_worker(
 
 type VideoSettings = (
     rewind::config::Resolution,
-    rewind::config::FrameRate,
+    u32,
     VideoCodec,
     rewind::config::RateControl,
     [u32; 3],
@@ -3804,7 +3886,7 @@ impl FpsReset {
     fn follow(&mut self, cfg: &AppConfig, game_window: Option<isize>, control: &SharedFpsControl) {
         let settings = (
             cfg.resolution,
-            cfg.fps,
+            cfg.effective_fps(),
             cfg.codec,
             cfg.rate_control,
             [cfg.cqp_qp, cfg.bitrate_mbps, cfg.gop_secs],
@@ -3873,6 +3955,28 @@ impl<S: PartialEq> EncoderLimit<S> {
     }
 }
 
+#[derive(Default)]
+struct EncoderRetry {
+    misses: u32,
+    told: bool,
+}
+
+impl EncoderRetry {
+    fn wait(&self) -> Duration {
+        Duration::from_secs(1 << self.misses.clamp(1, 6))
+    }
+
+    fn keep_working<P>(&mut self, opened: Option<P>, has_encoder: impl Fn(&P) -> bool) -> Option<P> {
+        let pipeline = opened?;
+        if has_encoder(&pipeline) {
+            *self = Self::default();
+            return Some(pipeline);
+        }
+        self.misses += 1;
+        None
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     unsafe {
@@ -3925,7 +4029,9 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut pending_reinit_hint: Option<(u32, u32)> = None;
     let mut attempted_reinit_dims: Option<(u32, u32)> = None;
     let mut encoder_limit = None;
+    let mut encoder_retry = EncoderRetry::default();
     let mut fps_reset = FpsReset::default();
+    let mut monitor_hz = 0;
 
     let mut last_cfg_refresh = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -3975,6 +4081,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 cached_recording_active = rec_now;
                 cached_cfg = Some(g.config.clone());
                 cached_hw = Some(g.hardware.clone());
+                g.capture_monitor_hz = if active && pipeline.is_some() { monitor_hz } else { 0 };
                 cached_hwnd = if g.manual_source.as_deref() == Some("Desktop") {
                     None
                 } else {
@@ -4043,7 +4150,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         let vid_cfg = (
             cw,
             ch,
-            cfg.fps.as_u32(),
+            cfg.effective_fps(),
             cfg.codec,
             cfg.rate_control,
             cfg.cqp_qp,
@@ -4058,10 +4165,13 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             ),
         );
         let format_changed = active_video_cfg.as_ref().is_some_and(|prev| {
-            (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.fps.as_u32(), cfg.codec)
+            (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.effective_fps(), cfg.codec)
         });
-        let vid_retry_due = last_video_retry.elapsed() >= Duration::from_secs(2);
+        let vid_retry_due = last_video_retry.elapsed() >= encoder_retry.wait();
         if (pipeline.is_none() && vid_retry_due) || active_video_cfg != Some(vid_cfg) {
+            if active_video_cfg != Some(vid_cfg) {
+                encoder_retry = EncoderRetry::default();
+            }
             if active_video_cfg.is_some() && active_video_cfg != Some(vid_cfg) {
                 pending_reinit_hint = None;
                 attempted_reinit_dims = None;
@@ -4091,20 +4201,34 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             }
             let mut hw = hw.clone();
             if let Some(rate) = encoder_limit.as_ref().and_then(|l: &EncoderLimit<_>| l.reached_by(&vid_cfg)) {
-                hw.encode_budget_pixels_per_sec = rate;
+                hw.limit_encode_budget(rate);
             }
-            pipeline = GpuCapturePipeline::open_with_target_hint(
+            let opened = GpuCapturePipeline::open_with_target_hint(
                 cfg,
                 &hw,
                 cached_hwnd,
                 pending_reinit_hint.take(),
             );
+            pipeline = encoder_retry.keep_working(opened, |p| p.has_hardware_encoder());
             if pipeline.is_none() {
                 last_video_retry = Instant::now();
+            }
+            if encoder_retry.misses > 0 {
+                rewind::log::warn(
+                    "capture",
+                    &format!("no hardware video encoder, next try in {} s", encoder_retry.wait().as_secs()),
+                );
+                if !encoder_retry.told {
+                    if let Ok(mut g) = core.try_lock() {
+                        g.push_event("No hardware video encoder available for this codec".to_owned());
+                        encoder_retry.told = true;
+                    }
+                }
             }
             if let Some(p) = &mut pipeline {
                 p.screen_tap = Some(ScreenTap::new(screen_crops.clone()));
                 p.share_fps_control(fps_control.clone());
+                monitor_hz = rewind::capture::captured_monitor_hz(cfg, cached_hwnd);
                 let dims = (p.width, p.height);
                 if dims != budgeted_src {
                     if let Ok(mut sink) = packet_sink.lock() {
@@ -4117,10 +4241,11 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 if let Ok(mut g) = core.try_lock() {
                     g.capture_dims = dims;
                     g.capture_codec = Some(p.active_codec);
-                    if !p.has_hardware_encoder() {
-                        g.push_event(
-                            "No hardware video encoder available for this codec".to_owned(),
-                        );
+                    if p.fps < p.asked_fps {
+                        g.push_event(format!(
+                            "Recording at {} fps: the video encoder refused {} fps",
+                            p.fps, p.asked_fps
+                        ));
                     }
                     if p.hdr_active {
                         g.push_event(
@@ -4204,7 +4329,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                     .unwrap_or_else(Instant::now);
             }
         }
-        let idle_teardown_ticks = cfg.fps.as_u32().max(1).saturating_mul(300).max(18_000);
+        let idle_teardown_ticks = cfg.effective_fps().max(1).saturating_mul(300).max(18_000);
         if !cached_recording_active && empty_video_ticks >= idle_teardown_ticks {
             pipeline = None;
             active_video_cfg = None;
@@ -4212,7 +4337,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
             last_video_retry = Instant::now();
         }
 
-        let fps = pipeline.as_ref().map_or(cfg.fps.as_u32(), |p| p.active_fps()).max(1);
+        let fps = pipeline.as_ref().map_or(cfg.effective_fps(), |p| p.active_fps()).max(1);
         let frame_interval_100ns = (10_000_000_i64) / (fps as i64);
         let now_qpc = qpc_now_100ns();
         if pace_origin_qpc == 0 || pace_fps != fps {
@@ -5163,6 +5288,16 @@ fn main() {
         run_foreground_poll_loop(fg_core.clone(), fg_stop.clone());
     });
 
+    let needs_initial_probe = core
+        .lock()
+        .is_ok_and(|g| !g.hardware.encode_budgets.measured());
+    if needs_initial_probe {
+        PROBE_ACTIVE.store(true, Ordering::Release);
+        let probe_core = core.clone();
+        let probe_stop = stop.clone();
+        thread::spawn(move || run_initial_probe(&probe_core, &probe_stop));
+    }
+
     let cap_core = core.clone();
     let cap_stop = stop.clone();
     let cap_thread = spawn_supervised("capture_encode", stop.clone(), move || {
@@ -5198,41 +5333,6 @@ fn main() {
             }
         }
     });
-
-    let needs_initial_probe = core
-        .lock()
-        .map(|g| g.hardware.encode_budget_pixels_per_sec == 0)
-        .unwrap_or(false);
-    if needs_initial_probe {
-        let probe_core = core.clone();
-        let probe_stop = stop.clone();
-        thread::spawn(move || {
-            for _ in 0..20 {
-                if probe_stop.load(Ordering::Acquire) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            let (mut hardware, mut config) = {
-                let Ok(g) = probe_core.lock() else {
-                    return;
-                };
-                (g.hardware.clone(), g.config.clone())
-            };
-            if pause_capture_and_probe(&mut hardware, &mut config) {
-                let stop_rec = {
-                    let Ok(mut g) = probe_core.lock() else {
-                        return;
-                    };
-                    apply_encode_budget(&mut g, hardware, config.h264_120fps_ok)
-                };
-                if let Some((spooler, target, cfg, dims)) = stop_rec {
-                    play_cfg_sound(&cfg, SoundCueKind::RecordStop);
-                    spawn_finalize_recording(&probe_core, spooler, target, cfg, dims);
-                }
-            }
-        });
-    }
 
     let ipc_core = core.clone();
     let ipc_stop = stop.clone();
@@ -5413,7 +5513,7 @@ fn run_discord_rpc_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                     g.active_game.clone().or_else(|| g.manual_source.clone()),
                     g.config.replay_on,
                     g.config.resolution.label().to_owned(),
-                    g.config.fps.as_u32(),
+                    g.config.effective_fps(),
                     g.config.steamgriddb_api_key.trim().to_owned(),
                 ))
             } else {
@@ -5541,6 +5641,23 @@ mod tests {
         assert!(EncoderLimit::<()>::shrink_now(lasted(9), false));
         assert!(!EncoderLimit::<()>::shrink_now(lasted(9), true));
         assert!(EncoderLimit::<()>::shrink_now(lasted(30), true));
+    }
+
+    #[test]
+    fn a_capture_without_an_encoder_is_dropped_and_tried_again_later_each_time() {
+        let mut retry = EncoderRetry::default();
+        let waits: Vec<u64> = (0..8)
+            .map(|_| {
+                assert_eq!(retry.keep_working(Some(false), |&works| works), None);
+                retry.wait().as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 64, 64, 64]);
+        assert_eq!(retry.keep_working(None, |&works| works), None);
+        assert_eq!(retry.misses, 8);
+        retry.told = true;
+        assert_eq!(retry.keep_working(Some(true), |&works| works), Some(true));
+        assert_eq!((retry.misses, retry.told, retry.wait().as_secs()), (0, false, 2));
     }
 
     #[test]
@@ -5879,13 +5996,13 @@ mod tests {
     fn a_reduced_rate_ends_with_the_settings_it_was_about() {
         let mut cfg = AppConfig { fps: rewind::config::FrameRate::Fps90, ..Default::default() };
         let control = SharedFpsControl::default();
-        control.lock().unwrap().opened(90, 0);
+        control.lock().unwrap().opened(90, 90, 0);
         let mut follower = FpsReset::default();
         follower.follow(&cfg, Some(7), &control);
         let keep = || control.lock().unwrap().keep();
         let slow_down = || {
             let mut c = control.lock().unwrap();
-            c.opened(90, 0);
+            c.opened(90, 90, 0);
             for second in 3..=6 {
                 c.note(second * 10_000_000, 50);
             }
@@ -5911,12 +6028,79 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_speed_check_never_pauses_capture() {
+        let paused = std::cell::Cell::new(false);
+        let recording = || {
+            paused.set(paused.get() || PROBE_ACTIVE.load(Ordering::Acquire));
+            true
+        };
+        let (mut hw, mut cfg) = (HardwareInfo::default(), AppConfig::default());
+        assert!(!pause_capture_and_probe(&mut hw, &mut cfg, &recording));
+        assert!(!paused.get());
+    }
+
+    #[test]
+    fn the_speed_check_gives_way_to_games_recordings_and_live_replay() {
+        let mut core = DaemonCore::new();
+        core.config.replay_on = true;
+        core.manual_source = Some("Desktop".to_owned());
+        assert_eq!((probe_may_run(&core, true), probe_may_run(&core, false)), (true, false));
+        core.config.replay_on = false;
+        assert!(probe_may_run(&core, false));
+        core.recording_active.store(true, Ordering::Relaxed);
+        assert!(!probe_may_run(&core, true));
+        core.recording_active.store(false, Ordering::Relaxed);
+        core.active_game = Some("Game".to_owned());
+        assert!(!probe_may_run(&core, true));
+    }
+
+    #[test]
+    fn a_chosen_rate_above_the_measured_speed_is_kept_after_setup() {
+        use rewind::config::Resolution::P1080;
+        let mut hw = HardwareInfo { supports_hevc: true, ..Default::default() };
+        hw.set_encode_budgets(EncodeBudgets { h264: 250_000_000, hevc: 380_000_000, av1: 0 });
+        let after = |codec, fps, onboarding_completed| {
+            let mut cfg = AppConfig { codec, resolution: P1080, onboarding_completed, encode_budgets: hw.encode_budgets, ..Default::default() };
+            cfg.set_effective_fps(fps);
+            sanitize_config_for_hardware(&mut cfg, &hw);
+            (cfg.codec, cfg.resolution, cfg.effective_fps())
+        };
+        assert_eq!(after(VideoCodec::H264, 240, true), (VideoCodec::H264, P1080, 240));
+        assert_eq!(after(VideoCodec::H264, 240, false), (VideoCodec::H264, P1080, 120));
+        assert_eq!(after(VideoCodec::Hevc, 144, false), (VideoCodec::Hevc, P1080, 144));
+        assert_eq!(after(VideoCodec::Av1, 240, true), (VideoCodec::Hevc, P1080, 120));
+    }
+
+    #[test]
+    fn a_reduced_rate_is_still_shown_when_the_encoder_refused_the_chosen_rate() {
+        let mut core = DaemonCore::new();
+        core.config = AppConfig { replay_on: true, ..Default::default() };
+        core.config.set_effective_fps(240);
+        core.capture_active = true;
+        let control = core.fps_control.clone();
+        control.lock().unwrap().opened(240, 120, 0);
+        let shown = |core: &mut DaemonCore| core.snapshot().encoder_fps.map(|e| (e.requested_fps, e.active_fps));
+        assert_eq!(shown(&mut core), None);
+        for second in 3..=6 {
+            control.lock().unwrap().note(second * 10_000_000, 50);
+        }
+        assert_eq!(shown(&mut core), Some((120, 60)));
+        assert!(control.lock().unwrap().retry(70_000_000));
+        for second in 10..=13 {
+            control.lock().unwrap().note(second * 10_000_000, 50);
+        }
+        assert_eq!(shown(&mut core), Some((120, 60)));
+        core.config.set_effective_fps(120);
+        assert_eq!(shown(&mut core), None);
+    }
+
+    #[test]
     fn a_reduced_rate_is_shown_only_while_capturing_and_can_be_kept_or_retried() {
         let mut core = DaemonCore::new();
         core.config = AppConfig { fps: rewind::config::FrameRate::Fps90, replay_on: true, ..Default::default() };
         core.capture_active = true;
         let control = core.fps_control.clone();
-        control.lock().unwrap().opened(90, 0);
+        control.lock().unwrap().opened(90, 90, 0);
         assert_eq!(core.snapshot().encoder_fps, None);
         for second in 3..=6 {
             control.lock().unwrap().note(second * 10_000_000, 50);

@@ -364,8 +364,9 @@ pub(super) fn show_quality_flyout(
         }
         line(ui, 6.0);
         menu_note(ui, tr_ui("Frame rate"));
-        for (fps, enabled) in settings::frame_rate_choices(state) {
-            let selected = state.snapshot.config.fps == fps;
+        let current_fps = state.snapshot.config.effective_fps();
+        for (fps, enabled) in settings::frame_rate_choices(ctx, state) {
+            let selected = current_fps == fps.as_u32();
             let opt = Opt {
                 label: fps.compact_label().to_owned(),
                 detail: None,
@@ -381,11 +382,30 @@ pub(super) fn show_quality_flyout(
                 flyout_dismiss(ctx, parent_id, Some(sub_id));
             }
         }
-        let budget = state.snapshot.hardware.encode_budget_pixels_per_sec;
-        let h264_warn = state.snapshot.config.codec == VideoCodec::H264
-            && state.snapshot.config.fps == FrameRate::Fps120
-            && budget > 0
-            && !state.snapshot.config.h264_120fps_ok;
+        if let Some(custom) = state.snapshot.config.custom_fps {
+            let opt = Opt {
+                label: format!("{custom}fps"),
+                detail: None,
+                enabled: true,
+            };
+            if flyout_option(ui, nav, sub_id.with("custom_active"), &opt, true) {
+                if state.snapshot.encoder_fps.is_some() {
+                    state.retry_encoder_fps(now_secs);
+                }
+                flyout_dismiss(ctx, parent_id, Some(sub_id));
+            }
+        }
+        if flyout_link_row(ui, nav, sub_id.with("custom_fps"), tr_ui("Custom...")) {
+            flyout_close(ctx, parent_id);
+            set_popup(ctx, parent_id, false);
+            settings::open_custom_fps_editor(ctx, current_fps);
+            open_settings(ctx, state, SettingsCategory::Capture);
+        }
+        let budget = state
+            .snapshot
+            .hardware
+            .encode_budget_for(state.snapshot.config.codec);
+        let h264_warn = state.snapshot.config.h264_fps_blocked() && budget > 0;
         let over_budget = budget > 0 && !state.snapshot.config.fits_encode_budget(budget);
         if h264_warn || over_budget {
             ui.add_space(6.0);
@@ -629,7 +649,7 @@ fn recorder_panel(ui: &mut Ui, state: &mut RewindUiState, id: Id, now_secs: f64)
     show_capture_source_flyout(&ctx, state, id, src_id, src_rect, now_secs);
 
     let cfg = &state.snapshot.config;
-    let quality = format!("{} {} FPS", tr_ui(cfg.resolution.label()), cfg.fps.as_u32());
+    let quality = format!("{} {} FPS", tr_ui(cfg.resolution.label()), cfg.effective_fps());
     let audio = tr_ui(&cfg.game_audio_device).to_owned();
     let mic = tr_ui(&cfg.mic_device).to_owned();
     let mic_shown = if cfg.mic_enabled

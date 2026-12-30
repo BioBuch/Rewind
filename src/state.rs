@@ -57,7 +57,7 @@ pub enum FilterPill {
     Game(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SortOrder {
     Newest,
     Oldest,
@@ -623,6 +623,7 @@ pub struct RewindUiState {
 
     pub update_status: UpdateStatus,
     pub manual_update_check: bool,
+    filtered_clips_cache: Option<(usize, u64, Arc<Vec<ClipRecord>>)>,
     update_rx: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
     install_rx: Option<Receiver<Result<(), String>>>,
     pub export_progress: Option<Arc<AtomicU32>>,
@@ -922,6 +923,7 @@ impl RewindUiState {
             status_banner: None,
             update_status: UpdateStatus::Idle,
             manual_update_check: false,
+            filtered_clips_cache: None,
             update_rx: None,
             install_rx: None,
             export_progress: None,
@@ -1739,7 +1741,7 @@ impl RewindUiState {
             .snapshot
             .encoder_fps
             .as_ref()
-            .map_or(self.snapshot.config.fps.as_u32(), |e| e.requested_fps);
+            .map_or(self.snapshot.config.effective_fps(), |e| e.requested_fps);
         self.dispatch_ipc(IpcRequest::RetryEncoderFps, now_secs);
         self.status_banner = Some((format!("Trying {} fps...", target), now_secs));
     }
@@ -1913,6 +1915,50 @@ impl RewindUiState {
 
         sort_clip_refs(&mut out, self.sort_order);
         out
+    }
+
+    pub fn filtered_clips_arc(&mut self) -> Arc<Vec<ClipRecord>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.active_tab.hash(&mut h);
+        self.filter_pill.hash(&mut h);
+        self.sort_order.hash(&mut h);
+        self.search_query.trim().hash(&mut h);
+        self.snapshot.clips.len().hash(&mut h);
+        for c in &self.snapshot.clips {
+            c.id.hash(&mut h);
+            c.title.hash(&mut h);
+            c.game.hash(&mut h);
+            c.favorite.hash(&mut h);
+            c.auto_clip.hash(&mut h);
+            c.created_at_unix.hash(&mut h);
+            c.duration_secs.to_bits().hash(&mut h);
+            c.size_bytes.hash(&mut h);
+            c.thumb_path.hash(&mut h);
+            c.file_path.hash(&mut h);
+            c.width.hash(&mut h);
+            c.height.hash(&mut h);
+            c.fps.hash(&mut h);
+            c.event_label.hash(&mut h);
+            c.codec.hash(&mut h);
+            c.collection.hash(&mut h);
+            c.markers.len().hash(&mut h);
+            for m in &c.markers {
+                m.time_secs.to_bits().hash(&mut h);
+                (m.kind as u8).hash(&mut h);
+                m.label.hash(&mut h);
+            }
+        }
+        let sig = h.finish();
+        let len = self.snapshot.clips.len();
+        if let Some((cached_len, cached_sig, cached)) = &self.filtered_clips_cache {
+            if *cached_len == len && *cached_sig == sig {
+                return Arc::clone(cached);
+            }
+        }
+        let built = Arc::new(self.filtered_clips().into_iter().cloned().collect::<Vec<_>>());
+        self.filtered_clips_cache = Some((len, sig, Arc::clone(&built)));
+        built
     }
 
     pub fn color_preview(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
@@ -2852,6 +2898,7 @@ fn empty_snapshot() -> DaemonSnapshot {
         auto_clip_diag: None,
         encoder_fps: None,
         mic_ptt_active: false,
+        capture_monitor_hz: 0,
     }
 }
 

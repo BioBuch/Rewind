@@ -24,6 +24,7 @@ struct RewindApp {
     last_inner_rect: Option<egui::Rect>,
     last_client_size: Option<(i32, i32)>,
     last_outer_pos: Option<(i32, i32)>,
+    last_viewport_rects: Option<(Option<egui::Rect>, Option<egui::Rect>)>,
 }
 
 fn take_dropped_textures(
@@ -85,6 +86,7 @@ impl RewindApp {
             last_inner_rect: None,
             last_client_size: None,
             last_outer_pos: None,
+            last_viewport_rects: None,
         }
     }
 }
@@ -112,18 +114,24 @@ impl eframe::App for RewindApp {
         }
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         if !self.state.viewport_fullscreen_applied && !is_maximized {
-            if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+            let (inner_rect, outer_rect) =
+                ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+            if let Some(r) = inner_rect {
                 if r.width() >= 900.0 && r.height() >= 560.0 {
                     self.last_inner_rect = Some(r);
                 }
             }
-            if let Some((w, h)) = rewind::win_ffi::own_client_size() {
-                if w >= 900 && h >= 560 {
-                    self.last_client_size = Some((w, h));
+            let current_rects = Some((inner_rect, outer_rect));
+            if self.last_viewport_rects != current_rects {
+                self.last_viewport_rects = current_rects;
+                if let Some((w, h)) = rewind::win_ffi::own_client_size() {
+                    if w >= 900 && h >= 560 {
+                        self.last_client_size = Some((w, h));
+                    }
                 }
-            }
-            if let Some((x, y, _, _)) = rewind::win_ffi::own_window_rect() {
-                self.last_outer_pos = Some((x, y));
+                if let Some((x, y, _, _)) = rewind::win_ffi::own_window_rect() {
+                    self.last_outer_pos = Some((x, y));
+                }
             }
         }
         let clip_open_before = self.state.selected_clip_id.is_some();

@@ -1,0 +1,49 @@
+name: Test Build (no release)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-build-windows-x64:
+    name: Windows 11 x64 Test Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build with the built-in cloud keys
+        shell: pwsh
+        env:
+          REWIND_GDRIVE_CLIENT_ID: ${{ secrets.REWIND_GDRIVE_CLIENT_ID }}
+          REWIND_GDRIVE_CLIENT_SECRET: ${{ secrets.REWIND_GDRIVE_CLIENT_SECRET }}
+          REWIND_DROPBOX_APP_KEY: ${{ secrets.REWIND_DROPBOX_APP_KEY }}
+        run: |
+          foreach ($name in "REWIND_GDRIVE_CLIENT_ID", "REWIND_GDRIVE_CLIENT_SECRET", "REWIND_DROPBOX_APP_KEY") {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              Write-Host "::error::The repository secret $name is missing or empty."
+              exit 1
+            }
+          }
+          cargo build --release --locked --bin rewind --bin rewind-daemon --bin rewind-snip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path test-build | Out-Null
+          Copy-Item target/release/rewind.exe, target/release/rewind-daemon.exe, target/release/rewind-snip.exe test-build
+
+      - name: Upload the test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rewind-test-build
+          path: test-build/
+          if-no-files-found: error
+          retention-days: 7

@@ -9,7 +9,7 @@ Upload clips to your own Google Drive, use Rewind with a controller, and share y
 - **Controller hotkeys**: save a clip with **View + RB**, or open Rewind over your game by holding **View + Menu**. Change them in Settings.
 - **Controller overlay**: show your button presses in new recordings with an Xbox, PS5, PS4 or generic layout.
 - **Share your setup**: copy a short `RWD1:` code with your theme, overlay, video settings or hotkeys. Folders, audio devices and passwords are never in the code.
-- **Second Save Clip hotkey** with its own clip length, and **Stretch Recording to 16:9** for 4:3 games.
+- **Stretch Recording to 16:9** for 4:3 games.
 
 ## Fixes
 - Hovering a clip card plays its preview again in the Rewind and Refresh themes.

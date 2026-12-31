@@ -38,12 +38,20 @@ jobs:
           REWIND_GDRIVE_CLIENT_ID: ${{ secrets.REWIND_GDRIVE_CLIENT_ID }}
           REWIND_GDRIVE_CLIENT_SECRET: ${{ secrets.REWIND_GDRIVE_CLIENT_SECRET }}
         run: |
+          foreach ($name in "REWIND_GDRIVE_CLIENT_ID", "REWIND_GDRIVE_CLIENT_SECRET") {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              Write-Host "::error::The repository secret $name is missing or empty."
+              exit 1
+            }
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           cargo build --release --locked --bin rewind --bin rewind-daemon --bin rewind-snip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/rewind.exe dist/rewind.exe -Force
           Copy-Item target/release/rewind-daemon.exe dist/rewind-daemon.exe -Force
           Copy-Item target/release/rewind-snip.exe dist/rewind-snip.exe -Force
           cargo build --release --locked --bin Rewind-Setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/Rewind-Setup.exe dist/Rewind-Setup-x64.exe -Force
           $hash = (Get-FileHash -Algorithm SHA256 dist/Rewind-Setup-x64.exe).Hash.ToLower()
           "$hash  Rewind-Setup-x64.exe" | Set-Content -Encoding Ascii dist/Rewind-Setup-x64.exe.sha256

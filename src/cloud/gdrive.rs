@@ -8,6 +8,8 @@ use super::oauth::{post_form, App, Tokens};
 use super::{mime_of, uri_encode, CloudProvider, CloudUploadResult, Progress};
 use crate::config::{CloudConfig, CloudProviderKind};
 
+pub const NOT_IN_ACCOUNT: &str =
+    "Google Drive cannot find this clip in the connected account, so its link was kept";
 const BUILTIN_CLIENT_ID: Option<&str> = option_env!("REWIND_GDRIVE_CLIENT_ID");
 const BUILTIN_CLIENT_SECRET: Option<&str> = option_env!("REWIND_GDRIVE_CLIENT_SECRET");
 const API: &str = "https://www.googleapis.com";
@@ -180,6 +182,10 @@ impl CloudProvider for GoogleDrive {
     fn delete(&self, remote_id: &str) -> Result<(), String> {
         let path = format!("/drive/v3/files/{}", uri_encode(remote_id));
         let answer = self.call("DELETE", &path, None, &|| true)?;
-        if answer.ok() || answer.status == 404 { Ok(()) } else { Err(failure(&answer)) }
+        match answer.status {
+            404 => Err(NOT_IN_ACCOUNT.to_owned()),
+            _ if answer.ok() => Ok(()),
+            _ => Err(failure(&answer)),
+        }
     }
 }

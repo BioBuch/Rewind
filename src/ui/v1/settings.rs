@@ -3743,7 +3743,7 @@ fn cloud_storage_section(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) 
         });
         if let Some((text, is_err)) = state.cloud_status_line() {
             let col = if is_err { Color32::from_rgb(248, 113, 113) } else { ink_muted() };
-            ui.label(RichText::new(tr_ui(&text)).font(caption_font()).color(col));
+            ui.label(RichText::new(tr_message(&text)).font(caption_font()).color(col));
         }
         if do_connect {
             state.cloud_start_connect(now_secs);
@@ -4031,7 +4031,7 @@ fn share_settings(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
             } else {
                 ink_muted()
             };
-            ui.label(RichText::new(tr_ui(msg)).font(caption_font()).color(col));
+            ui.label(RichText::new(tr_message(msg)).font(caption_font()).color(col));
         }
     });
 }

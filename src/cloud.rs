@@ -346,7 +346,10 @@ pub fn clean_up(
             continue;
         };
         if expired {
-            provider.delete(remote_id)?;
+            match provider.delete(remote_id) {
+                Err(e) if e == gdrive::NOT_IN_ACCOUNT => continue,
+                deleted => deleted?,
+            }
             library.forget_cloud_copy(clip.id, true)?;
             changed += 1;
         } else if unchanged_since_upload(&clip, modified) {

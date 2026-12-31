@@ -288,7 +288,7 @@ pub fn encode_share_code(cfg: &AppConfig, flags: ShareFlags) -> Result<String, S
     let payload = SharePayload::from_config(cfg, flags);
     if payload.is_empty() {
         return Err(if flags.background && local_wallpaper(cfg).is_some() {
-            "A wallpaper from this PC does not fit in a code: export a theme file instead".to_owned()
+            "A wallpaper from this PC does not fit in a code".to_owned()
         } else {
             NOTHING_SELECTED.to_owned()
         });
@@ -1099,7 +1099,7 @@ mod tests {
         fs::write(&wallpaper, PNG).unwrap();
         let cfg = AppConfig { background_image_path: wallpaper.to_string_lossy().into_owned(), ..sender() };
         let only_background = ShareFlags { background: true, ..NONE };
-        assert!(encode_share_code(&cfg, only_background).unwrap_err().contains("theme file"));
+        assert!(encode_share_code(&cfg, only_background).unwrap_err().contains("wallpaper"));
         let file = dir.0.join("mine.rewindtheme");
         fs::write(&file, b"older export").unwrap();
         export_theme_bundle(&cfg, ShareFlags::default(), &file).unwrap();

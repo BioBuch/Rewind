@@ -15,8 +15,8 @@
 6. Tag and push the tag, which triggers the release workflow:
 
    ```powershell
-   git tag v2.0.0
-   git push origin v2.0.0
+   git tag v2.1.0
+   git push origin v2.1.0
    ```
 
 7. Watch **Actions → Build & Publish Release**. It rebuilds `rewind`, `rewind-daemon`, and `rewind-snip`, packages `dist/Rewind-Setup-x64.exe`, publishes the GitHub Release using `RELEASE_NOTES.md`, attaches the installer plus `.sha256` / `.md5`, and notifies Discord if the webhook secret is set.

@@ -258,7 +258,7 @@ fn a_clip_goes_to_google_drive_even_when_the_connection_drops() {
     assert_eq!(drive.verify("file_1", total as u64), Ok(true));
     assert_eq!(drive.verify("file_1", 5), Ok(false));
     assert_eq!(drive.verify("gone", 5), Ok(false));
-    assert_eq!((drive.delete("file_1"), drive.delete("gone")), (Ok(()), Ok(())));
+    assert_eq!((drive.delete("file_1"), drive.delete("gone")), (Ok(()), Err(gdrive::NOT_IN_ACCOUNT.to_owned())));
     assert!(!gdrive::matches_size(&json!({ "size": "5", "trashed": true }), 5));
     assert_eq!(drive.upload(&path, "x.mp4", &|_| false), Err(PAUSED.to_owned()));
 }
@@ -327,8 +327,7 @@ impl CloudProvider for Mock {
         if self.refuses.get() {
             return Err("offline".to_owned());
         }
-        self.files.borrow_mut().remove(remote_id);
-        Ok(())
+        self.files.borrow_mut().remove(remote_id).map(|_| ()).ok_or(gdrive::NOT_IN_ACCOUNT.to_owned())
     }
 }
 
@@ -542,6 +541,18 @@ fn removing_a_cloud_copy_never_loses_the_last_copy_by_accident() {
 
     b.library.set_cloud_copy(other, "dropbox", "other.mp4", "https://x", 1).unwrap();
     assert!(remove(other, true).is_err() && stored("other"), "a copy on another service was touched");
+}
+
+#[test]
+fn a_copy_in_another_google_account_keeps_its_link() {
+    let b = Bench::new("account");
+    let [first, second] = ["first", "second"].map(|t| b.add(t));
+    b.upload(first).unwrap();
+    b.cloud.files.borrow_mut().clear();
+    b.upload(second).unwrap();
+    assert_eq!(remove_copy(&b.library, &b.cloud, first, true), Err(gdrive::NOT_IN_ACCOUNT.to_owned()));
+    assert_eq!(b.clean(None, Some(1), 3), Ok(1));
+    assert!(b.clip(first).cloud_url.is_some() && b.clip(second).cloud_url.is_none());
 }
 
 #[test]

@@ -12123,6 +12123,30 @@ fn render_settings(
                             |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
+                                    let rf_fg = contrasting_fg(accent.color());
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Check,
+                                        "Refresh",
+                                        rf_fg,
+                                        accent.color(),
+                                        accent.color(),
+                                        rf_fg,
+                                    ) {
+                                        state.refresh_all_game_assets();
+                                        cfg_changed = true;
+                                    }
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Link,
+                                        "Get Key",
+                                        text_primary(),
+                                        pill_bg(),
+                                        border_col(),
+                                        text_muted(),
+                                    ) {
+                                        open_url(STEAMGRIDDB_API_KEY_URL);
+                                    }
                                     let key_bg_idx = ui.painter().add(Shape::Noop);
                                     let key_frame = egui::Frame::none()
                                         .fill(Color32::TRANSPARENT)
@@ -12154,30 +12178,6 @@ fn render_settings(
                                     }
                                     if key_resp.lost_focus() {
                                         state.clear_game_icon_cache();
-                                        cfg_changed = true;
-                                    }
-                                    if modal_action_pill(
-                                        ui,
-                                        UiIcon::Link,
-                                        "Get Key",
-                                        text_primary(),
-                                        pill_bg(),
-                                        border_col(),
-                                        text_muted(),
-                                    ) {
-                                        open_url(STEAMGRIDDB_API_KEY_URL);
-                                    }
-                                    let rf_fg = contrasting_fg(accent.color());
-                                    if modal_action_pill(
-                                        ui,
-                                        UiIcon::Check,
-                                        "Refresh",
-                                        rf_fg,
-                                        accent.color(),
-                                        accent.color(),
-                                        rf_fg,
-                                    ) {
-                                        state.refresh_all_game_assets();
                                         cfg_changed = true;
                                     }
                                 });
@@ -12271,7 +12271,7 @@ fn render_settings(
                             }
                             if let Some((msg, is_err)) = state.cloud_status_line() {
                                 ui.label(
-                                    RichText::new(tr_ui(&msg))
+                                    RichText::new(tr_message(&msg))
                                         .size(11.5)
                                         .color(if is_err {
                                             Color32::from_rgb(0xFF, 0x6B, 0x6B)
@@ -12288,18 +12288,14 @@ fn render_settings(
                                     UiIcon::Link,
                                     text_muted(),
                                     "Google Client ID",
-                                    "OAuth Desktop client ID (drive.file scope only)",
+                                    "OAuth desktop client ID (drive.file scope)",
                                     |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut state.snapshot.config.cloud.gdrive_client_id,
-                                                )
-                                                .desired_width(210.0)
-                                                .hint_text(tr_ui("Paste client ID...")),
-                                            )
-                                            .changed()
-                                        {
+                                        let edit = egui::TextEdit::singleline(
+                                            &mut state.snapshot.config.cloud.gdrive_client_id,
+                                        )
+                                        .desired_width(210.0)
+                                        .hint_text(tr_ui("Paste client ID..."));
+                                        if rtl::field(ui, |ui| ui.add(edit)).changed() {
                                             cfg_changed = true;
                                         }
                                     },
@@ -12315,14 +12311,6 @@ fn render_settings(
                                     "Optional; stored encrypted via Windows DPAPI",
                                     |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut state.cloud.gdrive_secret_draft,
-                                                )
-                                                .password(true)
-                                                .desired_width(150.0)
-                                                .hint_text(tr_ui("Optional secret...")),
-                                            );
                                             ui.add_enabled_ui(has_gdrive_secret, |ui| {
                                                 if modal_action_pill(
                                                     ui,
@@ -12336,6 +12324,13 @@ fn render_settings(
                                                     save_gdrive_secret = true;
                                                 }
                                             });
+                                            let edit = egui::TextEdit::singleline(
+                                                &mut state.cloud.gdrive_secret_draft,
+                                            )
+                                            .password(true)
+                                            .desired_width(150.0)
+                                            .hint_text(tr_ui("Optional secret..."));
+                                            rtl::field(ui, |ui| ui.add(edit));
                                         });
                                     },
                                 );
@@ -12677,7 +12672,7 @@ fn render_settings(
                             } else {
                                 text_muted()
                             };
-                            ui.label(RichText::new(tr_ui(msg)).size(11.5).color(col));
+                            ui.label(RichText::new(tr_message(msg)).size(11.5).color(col));
                         }
                     });
                     ui.add_space(28.0);
@@ -28433,6 +28428,63 @@ mod medal_ui_tests {
             state.share_undo(t);
             assert_eq!(state.snapshot.config.ui_theme, theme);
         }
+    }
+
+    #[test]
+    fn share_and_drive_errors_are_shown_in_german() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.language = rewind::config::AppLanguage::Deutsch;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.cloud.enabled = true;
+            state.active_tab = NavTab::Settings;
+            state.share.status = Some(("This share code is too long".to_owned(), true));
+            state.cloud.status = Some(("Connect Google Drive first".to_owned(), true));
+            let mut t = 1.0;
+            let mut texts: Vec<String> = Vec::new();
+            for category in SettingsCategory::ALL {
+                state.settings_category = category;
+                let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 6000.0), 6, vec![]);
+                texts.extend(shown_texts(&out).into_iter().map(|(s, _)| s));
+            }
+            for shown in ["Dieser Code ist zu lang", "Verbinde zuerst Google Drive"] {
+                assert!(texts.iter().any(|s| s == shown), "{theme:?}: {shown:?} not shown");
+            }
+        }
+    }
+
+    #[test]
+    fn medal_key_rows_put_the_buttons_after_the_field() {
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+        state.snapshot.config.ui_theme = UiTheme::Medal;
+        state.snapshot.config.onboarding_completed = true;
+        state.snapshot.config.cloud.enabled = true;
+        state.snapshot.config.cloud.gdrive_client_id = "id".to_owned();
+        state.active_tab = NavTab::Settings;
+        let mut t = 1.0;
+        let mut seen = 0;
+        for category in SettingsCategory::ALL {
+            state.settings_category = category;
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 2400.0), 6, vec![]);
+            let texts = shown_texts(&out);
+            let left = |text: &str| texts.iter().find(|(s, _)| s == text).map(|(_, r)| r.left());
+            if let (Some(field), Some(save)) = (left("Optional secret..."), left("Save Secret")) {
+                assert!(field < save, "secret field at {field}, button at {save}");
+                seen += 1;
+            }
+            if let (Some(field), Some(key), Some(refresh)) =
+                (left("Paste API key..."), left("Get Key"), left("Refresh"))
+            {
+                assert!(field < key && key < refresh, "{field}, {key}, {refresh}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
     }
 
     #[test]

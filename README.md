@@ -18,6 +18,10 @@
 </p>
 
 <p>
+  <a href="https://apps.microsoft.com/detail/9PC3F4TT0Z71"><img src="docs/microsoft-store.svg" alt="Download from the Microsoft Store" height="44" /></a>
+</p>
+
+<p>
   <a href="https://biobuch.github.io/Rewind/">Website</a> &nbsp;·&nbsp;
   <a href="#install">Download</a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
@@ -121,6 +125,8 @@ Measured on `AMD Ryzen 5 5600X` (12 threads), `AMD Radeon RX 580X` (8135 MB VRAM
 | Hook-free (no DLL or overlay injection) | Yes | No | Overlay | Game Capture hook |
 
 ## Install
+
+Get Rewind from the [Microsoft Store](https://apps.microsoft.com/detail/9PC3F4TT0Z71), or use the installer from GitHub:
 
 1. Download [Rewind-Setup-x64.exe](https://github.com/BioBuch/Rewind/releases/latest/download/Rewind-Setup-x64.exe) from the [latest release](https://github.com/BioBuch/Rewind/releases/latest).
 2. Run the installer and click **Install**.

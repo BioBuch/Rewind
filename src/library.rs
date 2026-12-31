@@ -940,6 +940,16 @@ impl ClipLibrary {
             .map_err(|e| e.to_string())
     }
 
+    pub fn remove_cloud_only(&self, clip: &ClipRecord) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM clips WHERE id = ?1 AND cloud_local_deleted = 1", params![clip.id])
+            .map_err(|e| e.to_string())?;
+        if !clip.thumb_path.is_empty() {
+            let _ = fs::remove_file(&clip.thumb_path);
+        }
+        Ok(())
+    }
+
     pub fn soft_delete_clip(&self, id: i64, now_unix: i64) -> Result<(), String> {
         self.conn
             .execute(
@@ -1886,7 +1896,7 @@ mod tests {
         lib.set_clip_thumb_path(clips[0].id, &thumb.to_string_lossy()).unwrap();
         for clip in &clips {
             assert!(!lib.begin_local_delete(clip).unwrap(), "a clip without a cloud copy");
-            lib.set_cloud_copy(clip.id, "s3", "remote", "https://x/y", 50).unwrap();
+            lib.set_cloud_copy(clip.id, "gdrive", "remote", "https://x/y", 50).unwrap();
             let clip = lib.get_by_id(clip.id).unwrap().unwrap();
             assert!(lib.begin_local_delete(&clip).unwrap());
             fs::remove_file(&clip.file_path).unwrap();
@@ -1931,7 +1941,7 @@ mod tests {
         };
         let clips = ["one", "two", "three", "four", "five", "six", "cloud"].map(add);
         let cloud = clips[6].id;
-        lib.set_cloud_copy(cloud, "s3", "remote", "https://x/y", 50).unwrap();
+        lib.set_cloud_copy(cloud, "gdrive", "remote", "https://x/y", 50).unwrap();
         assert!(lib.begin_local_delete(&lib.get_by_id(cloud).unwrap().unwrap()).unwrap());
         lib.toggle_favorite(clips[1].id).unwrap();
         assert_eq!(lib.all_clips_missing_count(&folder), 0);

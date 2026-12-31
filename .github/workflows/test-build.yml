@@ -27,9 +27,8 @@ jobs:
         env:
           REWIND_GDRIVE_CLIENT_ID: ${{ secrets.REWIND_GDRIVE_CLIENT_ID }}
           REWIND_GDRIVE_CLIENT_SECRET: ${{ secrets.REWIND_GDRIVE_CLIENT_SECRET }}
-          REWIND_DROPBOX_APP_KEY: ${{ secrets.REWIND_DROPBOX_APP_KEY }}
         run: |
-          foreach ($name in "REWIND_GDRIVE_CLIENT_ID", "REWIND_GDRIVE_CLIENT_SECRET", "REWIND_DROPBOX_APP_KEY") {
+          foreach ($name in "REWIND_GDRIVE_CLIENT_ID", "REWIND_GDRIVE_CLIENT_SECRET") {
             if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
               Write-Host "::error::The repository secret $name is missing or empty."
               exit 1

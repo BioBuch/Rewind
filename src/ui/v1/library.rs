@@ -547,6 +547,7 @@ pub fn clip_grid(
     let selecting = !state.selected_clips.is_empty();
     if state.selected_clip_id.is_none()
         && state.rename_modal_clip.is_none()
+        && state.cloud_delete.is_none()
         && !state.show_close_recording_notice
         && state.clip_context_menu.is_none()
         && !popup_was_open(ui.ctx())
@@ -1125,6 +1126,12 @@ pub fn render_clip_menu(ctx: &egui::Context, state: &mut RewindUiState, now_secs
                     state.cloud_start_upload(clip.id, now_secs);
                 }
             }
+            if !clip.cloud_local_deleted
+                && state.has_drive_copy(clip_id)
+                && row(ui, Icon::Trash, "Remove from Google Drive", ink())
+            {
+                state.request_drive_removal(clip_id);
+            }
             if !clip.cloud_local_deleted && row(ui, Icon::Export, "Send to Discord", ink()) {
                 let preset = rewind::transcoder::preset_for_kind(
                     rewind::transcoder::ExportPresetKind::Discord,
@@ -1154,7 +1161,7 @@ pub fn render_clip_menu(ctx: &egui::Context, state: &mut RewindUiState, now_secs
             }
             line(ui, 6.0);
             if row(ui, Icon::Trash, "Move to Trash", danger()) {
-                state.dispatch_ipc(IpcRequest::DeleteClip { id: clip_id }, now_secs);
+                state.request_delete(vec![clip_id], None, now_secs);
             }
             if let Some(name) = games_submenu(ctx, state, games_id, game_rect, &clip.game) {
                 state.filter_pill = FilterPill::Game(name);
@@ -1311,9 +1318,7 @@ pub fn render_selection_bar(
                             let size = Vec2::new(button_w(ui, icon, label), control_h());
                             let (r, _) = ui.allocate_exact_size(size, Sense::hover());
                             if hold_button_at(ui, r, id.with("delete"), icon, label, surface_3()) {
-                                for id in state.selected_clips.clone() {
-                                    state.dispatch_ipc(IpcRequest::DeleteClip { id }, now_secs);
-                                }
+                                state.request_delete(state.selected_clips.clone(), None, now_secs);
                                 state.clear_clip_selection();
                             }
                             return;
@@ -1339,7 +1344,7 @@ pub fn render_selection_bar(
                             }
                         }
                         if button(ui, Look::OnCardDanger, left_icon(Icon::Trash), tr_ui("Delete")).clicked() {
-                            state.bulk_delete_confirm = true;
+                            start_bulk_delete(state, now_secs);
                         }
                         let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
                         ui.painter().rect_filled(r, Rounding::ZERO, surface_3());

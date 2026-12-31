@@ -170,9 +170,9 @@ pub enum IpcRequest {
     RetryEncoderFps,
     KeepEncoderFps,
     UploadClip { id: i64 },
+    RemoveCloudCopy { id: i64, last_copy: bool },
     CloudConnect,
     CloudDisconnect,
-    CloudSetS3Secret { secret: String },
     CloudSetGoogleSecret { secret: String },
     ShutdownDaemon,
 }
@@ -855,9 +855,10 @@ mod tests {
             IpcRequest::DeleteClip { id: 1 },
             IpcRequest::PruneMissingClips,
             IpcRequest::UploadClip { id: 1 },
+            IpcRequest::RemoveCloudCopy { id: 1, last_copy: true },
             IpcRequest::CloudConnect,
             IpcRequest::CloudDisconnect,
-            IpcRequest::CloudSetS3Secret { secret: "x".to_owned() },
+            IpcRequest::CloudSetGoogleSecret { secret: "x".to_owned() },
             IpcRequest::UpdateConfig(AppConfig::default()),
         ] {
             assert!(!ask(Access::ShutdownOnly, &request) && !ask(Access::None, &request), "{request:?}");

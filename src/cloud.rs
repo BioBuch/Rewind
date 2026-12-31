@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     BCryptGenRandom, BCryptHash, CryptProtectData, CryptUnprotectData, BCRYPT_ALG_HANDLE,
-    BCRYPT_HMAC_SHA256_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
 
@@ -14,19 +14,15 @@ use crate::config::{is_inside_exports, write_atomic, AppConfig, CloudConfig, Clo
 use crate::library::{sanitize_filename, ClipLibrary, ClipRecord};
 use crate::win_ffi::unix_now_secs;
 
-mod dropbox;
 mod gdrive;
 mod http;
 mod oauth;
-mod s3;
 
 pub use http::PAUSED;
 
 pub fn has_builtin_credentials(provider: CloudProviderKind) -> bool {
     match provider {
         CloudProviderKind::GoogleDrive => gdrive::has_builtin_credentials(),
-        CloudProviderKind::Dropbox => dropbox::has_builtin_credentials(),
-        CloudProviderKind::S3 => false,
     }
 }
 
@@ -55,8 +51,6 @@ pub trait CloudProvider {
 struct Vault {
     gdrive_refresh_token: String,
     gdrive_client_secret: String,
-    dropbox_refresh_token: String,
-    s3_secret_access_key: String,
 }
 
 fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
@@ -98,21 +92,17 @@ impl Vault {
     fn token_of(&mut self, kind: CloudProviderKind) -> &mut String {
         match kind {
             CloudProviderKind::GoogleDrive => &mut self.gdrive_refresh_token,
-            CloudProviderKind::Dropbox => &mut self.dropbox_refresh_token,
-            CloudProviderKind::S3 => &mut self.s3_secret_access_key,
         }
     }
 
     fn connected(&self, cfg: &CloudConfig) -> bool {
         match cfg.provider {
             CloudProviderKind::GoogleDrive => !self.gdrive_refresh_token.is_empty(),
-            CloudProviderKind::Dropbox => !self.dropbox_refresh_token.is_empty(),
-            CloudProviderKind::S3 => s3::S3::new(cfg, &self.s3_secret_access_key).is_ok(),
         }
     }
 
     fn provider(&self, cfg: &CloudConfig) -> Result<Box<dyn CloudProvider>, String> {
-        if cfg.provider != CloudProviderKind::S3 && !self.connected(cfg) {
+        if !self.connected(cfg) {
             return Err(format!("Connect {} first", cfg.provider.label()));
         }
         Ok(match cfg.provider {
@@ -120,10 +110,6 @@ impl Vault {
                 let app = gdrive::app(cfg, &self.gdrive_client_secret)?;
                 Box::new(gdrive::GoogleDrive::new(app, &self.gdrive_refresh_token))
             }
-            CloudProviderKind::Dropbox => {
-                Box::new(dropbox::Dropbox::new(dropbox::app(cfg)?, &self.dropbox_refresh_token))
-            }
-            CloudProviderKind::S3 => Box::new(s3::S3::new(cfg, &self.s3_secret_access_key)?),
         })
     }
 }
@@ -153,11 +139,6 @@ fn clean_secret(secret: &str) -> Result<String, String> {
     Ok(secret.to_owned())
 }
 
-pub fn set_s3_secret(secret: &str) -> Result<(), String> {
-    let secret = clean_secret(secret)?;
-    change_vault(|v| v.s3_secret_access_key = secret)
-}
-
 pub fn set_google_secret(secret: &str) -> Result<(), String> {
     let secret = clean_secret(secret)?;
     change_vault(|v| v.gdrive_client_secret = secret)
@@ -179,9 +160,7 @@ pub fn connect(cfg: &CloudConfig, keep_going: &dyn Fn() -> bool) -> Result<(), S
         return Err("Cloud storage is turned off".to_owned());
     }
     let app = match cfg.provider {
-        CloudProviderKind::S3 => return s3::S3::new(cfg, &vault().s3_secret_access_key)?.check(),
         CloudProviderKind::GoogleDrive => gdrive::app(cfg, &vault().gdrive_client_secret)?,
-        CloudProviderKind::Dropbox => dropbox::app(cfg)?,
     };
     let token = oauth::sign_in(&app, keep_going, &|url| oauth::open_in_browser(url))?;
     change_vault(|v| *v.token_of(cfg.provider) = token)
@@ -193,30 +172,16 @@ pub fn disconnect(cfg: &CloudConfig) -> Result<(), String> {
     if cfg.enabled {
         match cfg.provider {
             CloudProviderKind::GoogleDrive => gdrive::revoke(&old.gdrive_refresh_token),
-            CloudProviderKind::Dropbox => {
-                if let Ok(app) = dropbox::app(cfg) {
-                    dropbox::Dropbox::new(app, &old.dropbox_refresh_token).revoke();
-                }
-            }
-            CloudProviderKind::S3 => {}
         }
     }
     Ok(())
 }
 
-fn hash(algorithm: BCRYPT_ALG_HANDLE, key: Option<&[u8]>, data: &[u8]) -> [u8; 32] {
+fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0; 32];
-    let status = unsafe { BCryptHash(algorithm, key, data, &mut out) };
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) };
     assert!(status.is_ok(), "Windows SHA-256 failed: {status:?}");
     out
-}
-
-fn sha256(data: &[u8]) -> [u8; 32] {
-    hash(BCRYPT_SHA256_ALG_HANDLE, None, data)
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    hash(BCRYPT_HMAC_SHA256_ALG_HANDLE, Some(key), data)
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
@@ -227,15 +192,11 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-fn hex(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn uri_encode(text: &str, keep: &str) -> String {
+fn uri_encode(text: &str) -> String {
     text.bytes()
         .map(|b| {
             let c = b as char;
-            if b.is_ascii_alphanumeric() || "-._~".contains(c) || keep.contains(c) {
+            if b.is_ascii_alphanumeric() || "-._~".contains(c) {
                 c.to_string()
             } else {
                 format!("%{b:02X}")
@@ -290,6 +251,31 @@ pub fn upload_clip(
         return Err(e);
     }
     Ok(sent.share_url)
+}
+
+pub fn remove_copy(
+    library: &ClipLibrary,
+    provider: &dyn CloudProvider,
+    id: i64,
+    last_copy: bool,
+) -> Result<(), String> {
+    let _held = library.reserve(id).ok_or("This clip is busy. Try again.")?;
+    let clip = active_clip(library, id)?.ok_or("Clip not found")?;
+    let remote_id = clip
+        .cloud_remote_id
+        .as_deref()
+        .filter(|_| clip.cloud_provider.as_deref() == Some(provider.kind().id()))
+        .ok_or("This clip is not on Google Drive")?;
+    let on_pc = file_state(Path::new(&clip.file_path)).is_some();
+    if !on_pc && !last_copy {
+        return Err("This clip is missing on your PC, so its Google Drive copy was kept".to_owned());
+    }
+    provider.delete(remote_id)?;
+    if clip.cloud_local_deleted && !on_pc {
+        return library.remove_cloud_only(&clip);
+    }
+    library.forget_cloud_copy(id, true)?;
+    library.set_cloud_local_deleted(id, false)
 }
 
 pub fn next_auto_upload(

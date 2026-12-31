@@ -566,6 +566,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
             && !state.modal_editor_open
             && !state.show_import_modal
             && state.rename_modal_clip.is_none()
+            && state.cloud_delete.is_none()
             && !state.show_close_recording_notice
             && state.clip_context_menu.is_none()
             && state.active_popup == ActivePopup::None
@@ -615,6 +616,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         || state.modal_editor_open
         || state.show_import_modal
         || state.rename_modal_clip.is_some()
+        || state.cloud_delete.is_some()
         || state.force_onboarding_preview
         || (state.is_eco_active() && state.snapshot.recording_active);
     state.set_bg_video_paused(bg_pause);
@@ -703,6 +705,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
 
     let modal_blocking = state.selected_clip_id.is_some()
         || state.rename_modal_clip.is_some()
+        || state.cloud_delete.is_some()
         || state.show_close_recording_notice
         || state.show_import_modal
         || !state.snapshot.config.onboarding_completed
@@ -713,6 +716,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         && (state.edit_discard_prompt_open || state.trim_replace_confirm.is_some());
     let topbar_blocking = clip_dialog
         || state.rename_modal_clip.is_some()
+        || state.cloud_delete.is_some()
         || state.show_close_recording_notice
         || state.show_import_modal
         || !state.snapshot.config.onboarding_completed
@@ -865,6 +869,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         v1::render_selection_bar(ctx, state, now_secs, modal_blocking);
     }
     render_rename_clip_modal(ctx, state, now_secs);
+    render_cloud_delete_modal(ctx, state, now_secs);
     render_close_notice_modal(ctx, state);
     render_undo_or_status_toast(ctx, state, now_secs, modal_blocking);
     if !render_steady_fps_banner(ctx, state, now_secs, modal_blocking) {
@@ -2992,6 +2997,7 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
             let blocked = (state.selected_clip_id.is_some()
                 && (state.edit_discard_prompt_open || state.trim_replace_confirm.is_some()))
                 || state.rename_modal_clip.is_some()
+                || state.cloud_delete.is_some()
                 || state.show_close_recording_notice
                 || state.show_import_modal
                 || !state.snapshot.config.onboarding_completed
@@ -3288,6 +3294,7 @@ fn render_sidebar(ctx: &egui::Context, state: &mut RewindUiState) {
             let blocked = (state.selected_clip_id.is_some()
                 && (state.edit_discard_prompt_open || state.trim_replace_confirm.is_some()))
                 || state.rename_modal_clip.is_some()
+                || state.cloud_delete.is_some()
                 || state.show_close_recording_notice
                 || state.show_import_modal
                 || !state.snapshot.config.onboarding_completed
@@ -5048,6 +5055,7 @@ fn render_medal_library(
             .input(|i| (i.modifiers.command, i.modifiers.shift));
         if state.selected_clip_id.is_none()
             && state.rename_modal_clip.is_none()
+            && state.cloud_delete.is_none()
             && !state.show_close_recording_notice
             && state.clip_context_menu.is_none()
             && !ui.ctx().wants_keyboard_input()
@@ -6294,6 +6302,7 @@ fn render_clips_collection(
 
     if state.selected_clip_id.is_none()
         && state.rename_modal_clip.is_none()
+        && state.cloud_delete.is_none()
         && !state.show_close_recording_notice
         && state.clip_context_menu.is_none()
         && !ui.ctx().wants_keyboard_input()
@@ -7188,9 +7197,7 @@ fn render_bulk_action_bar(
                                 None,
                             ) {
                                 let ids = std::mem::take(&mut state.selected_clips);
-                                for id in ids {
-                                    state.dispatch_ipc(IpcRequest::DeleteClip { id }, now_secs);
-                                }
+                                state.request_delete(ids, None, now_secs);
                                 state.clip_select_anchor = None;
                                 state.bulk_delete_confirm = false;
                             }
@@ -7243,7 +7250,7 @@ fn render_bulk_action_bar(
                             }
                             bulk_bar_divider(ui);
                             if bulk_bar_button(ui, "Delete", true) {
-                                state.bulk_delete_confirm = true;
+                                start_bulk_delete(state, now_secs);
                             }
                             let visible_count = state.filtered_clips_arc().len();
                             if count < visible_count {
@@ -12151,7 +12158,7 @@ fn render_settings(
 
                 if show_cat(
                     SettingsCategory::Discord,
-                    "cloud storage google drive dropbox s3 r2 upload auto delete link",
+                    "cloud storage google drive upload auto delete link",
                     &["Cloud Storage (Optional)"],
                 ) {
                     settings_section_header(ui, "Cloud Storage (Optional)", None);
@@ -12161,7 +12168,7 @@ fn render_settings(
                             UiIcon::Link,
                             accent.color(),
                             "Cloud Storage (Optional)",
-                            "Off by default. Connect your own Google Drive, Dropbox, or S3/R2 for 1-click playable links.",
+                            "Off by default. Connect your own Google Drive for 1-click playable links.",
                             |ui| {
                                 if toggle_switch(
                                     ui,
@@ -12177,45 +12184,10 @@ fn render_settings(
                             settings_divider(ui);
                             ui.label(
                                 RichText::new(tr_ui(
-                                    "Every upload (including automatic uploads) creates a link anyone with the link can open. Deleting a clip in Rewind leaves its cloud copy.",
+                                    "Every upload (including automatic uploads) creates a link anyone with the link can open. When you delete a clip, Rewind asks about its Google Drive copy.",
                                 ))
                                 .size(11.5)
                                 .color(text_muted()),
-                            );
-                            settings_divider(ui);
-                            settings_row(
-                                ui,
-                                UiIcon::Link,
-                                text_muted(),
-                                "Cloud Provider",
-                                "Choose your own storage service",
-                                |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        for prov in rewind::config::CloudProviderKind::ALL {
-                                            let active = state.snapshot.config.cloud.provider == prov;
-                                            let fg = if active {
-                                                contrasting_fg(accent.color())
-                                            } else {
-                                                text_primary()
-                                            };
-                                            let bg = if active { accent.color() } else { pill_bg() };
-                                            let bd = if active { accent.color() } else { border_col() };
-                                            if modal_action_pill(
-                                                ui,
-                                                UiIcon::Link,
-                                                prov.label(),
-                                                fg,
-                                                bg,
-                                                bd,
-                                                fg,
-                                            ) {
-                                                state.snapshot.config.cloud.provider = prov;
-                                                cfg_changed = true;
-                                            }
-                                        }
-                                    });
-                                },
                             );
                             settings_divider(ui);
                             let connected = state.snapshot.cloud_connected;
@@ -12232,16 +12204,10 @@ fn render_settings(
                                     ui.add_enabled_ui(!busy, |ui| {
                                         ui.horizontal(|ui| {
                                             let c_fg = contrasting_fg(accent.color());
-                                            if modal_action_pill(
+                                            if !connected && modal_action_pill(
                                                 ui,
                                                 UiIcon::Link,
-                                                if state.snapshot.config.cloud.provider
-                                                    == rewind::config::CloudProviderKind::S3
-                                                {
-                                                    "Test & Connect"
-                                                } else {
-                                                    "Connect"
-                                                },
+                                                "Connect",
                                                 c_fg,
                                                 accent.color(),
                                                 accent.color(),
@@ -12272,21 +12238,9 @@ fn render_settings(
                             if do_disconnect {
                                 state.cloud_disconnect(now_secs);
                             }
-                            let cloud_status_line = state
-                                .cloud
-                                .status
-                                .as_ref()
-                                .map(|(m, err)| (m.as_str(), *err))
-                                .or_else(|| {
-                                    state
-                                        .snapshot
-                                        .cloud_last_error
-                                        .as_deref()
-                                        .map(|e| (e, true))
-                                });
-                            if let Some((msg, is_err)) = cloud_status_line {
+                            if let Some((msg, is_err)) = state.cloud_status_line() {
                                 ui.label(
-                                    RichText::new(tr_ui(msg))
+                                    RichText::new(tr_ui(&msg))
                                         .size(11.5)
                                         .color(if is_err {
                                             Color32::from_rgb(0xFF, 0x6B, 0x6B)
@@ -12296,250 +12250,74 @@ fn render_settings(
                                 );
                             }
                             settings_divider(ui);
-                            let cur_provider = state.snapshot.config.cloud.provider;
-                            match cur_provider {
-                                rewind::config::CloudProviderKind::GoogleDrive => {
-                                    let show_custom = !state.snapshot.config.cloud.gdrive_client_id.trim().is_empty();
-                                    let mut draw_gdrive = |ui: &mut Ui| {
-                                        settings_row(
-                                            ui,
-                                            UiIcon::Link,
-                                            text_muted(),
-                                            "Google Client ID",
-                                            "OAuth Desktop client ID (drive.file scope only)",
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut state.snapshot.config.cloud.gdrive_client_id,
-                                                        )
-                                                        .desired_width(210.0)
-                                                        .hint_text(tr_ui("Paste client ID...")),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    cfg_changed = true;
-                                                }
-                                            },
-                                        );
-                                        let mut save_gdrive_secret = false;
-                                        let has_gdrive_secret =
-                                            !state.cloud.gdrive_secret_draft.trim().is_empty();
-                                        settings_row(
-                                            ui,
-                                            UiIcon::Link,
-                                            text_muted(),
-                                            "Google Client Secret",
-                                            "Optional; stored encrypted via Windows DPAPI",
-                                            |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut state.cloud.gdrive_secret_draft,
-                                                        )
-                                                        .password(true)
-                                                        .desired_width(150.0)
-                                                        .hint_text(tr_ui("Optional secret...")),
-                                                    );
-                                                    ui.add_enabled_ui(has_gdrive_secret, |ui| {
-                                                        if modal_action_pill(
-                                                            ui,
-                                                            UiIcon::Check,
-                                                            "Save Secret",
-                                                            text_primary(),
-                                                            pill_bg(),
-                                                            border_col(),
-                                                            text_muted(),
-                                                        ) {
-                                                            save_gdrive_secret = true;
-                                                        }
-                                                    });
-                                                });
-                                            },
-                                        );
-                                        if save_gdrive_secret {
-                                            state.cloud_send_gdrive_secret(now_secs);
+                            let show_custom = !state.snapshot.config.cloud.gdrive_client_id.trim().is_empty();
+                            let mut draw_gdrive = |ui: &mut Ui| {
+                                settings_row(
+                                    ui,
+                                    UiIcon::Link,
+                                    text_muted(),
+                                    "Google Client ID",
+                                    "OAuth Desktop client ID (drive.file scope only)",
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut state.snapshot.config.cloud.gdrive_client_id,
+                                                )
+                                                .desired_width(210.0)
+                                                .hint_text(tr_ui("Paste client ID...")),
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_changed = true;
                                         }
-                                    };
-                                    if show_custom {
-                                        draw_gdrive(ui);
-                                    } else {
-                                        egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
-                                            .id_salt("medal_cloud_gdrive_adv")
-                                            .show(ui, draw_gdrive);
-                                    }
-                                }
-                                rewind::config::CloudProviderKind::Dropbox => {
-                                    let show_custom = !state.snapshot.config.cloud.dropbox_app_key.trim().is_empty();
-                                    let mut draw_dropbox = |ui: &mut Ui| {
-                                        settings_row(
-                                            ui,
-                                            UiIcon::Link,
-                                            text_muted(),
-                                            "Dropbox App Key",
-                                            "Redirect URI: http://localhost:47813/",
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut state.snapshot.config.cloud.dropbox_app_key,
-                                                        )
-                                                        .desired_width(210.0)
-                                                        .hint_text(tr_ui("Paste app key...")),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    cfg_changed = true;
-                                                }
-                                            },
-                                        );
-                                    };
-                                    if show_custom {
-                                        draw_dropbox(ui);
-                                    } else {
-                                        egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
-                                            .id_salt("medal_cloud_dropbox_adv")
-                                            .show(ui, draw_dropbox);
-                                    }
-                                }
-                                rewind::config::CloudProviderKind::S3 => {
-                                    settings_row(
-                                        ui,
-                                        UiIcon::Link,
-                                        text_muted(),
-                                        "S3 Endpoint",
-                                        "HTTPS endpoint URL (e.g. R2 or S3)",
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut state.snapshot.config.cloud.s3_endpoint,
-                                                    )
-                                                    .desired_width(210.0)
-                                                    .hint_text("https://..."),
+                                    },
+                                );
+                                let mut save_gdrive_secret = false;
+                                let has_gdrive_secret =
+                                    !state.cloud.gdrive_secret_draft.trim().is_empty();
+                                settings_row(
+                                    ui,
+                                    UiIcon::Link,
+                                    text_muted(),
+                                    "Google Client Secret",
+                                    "Optional; stored encrypted via Windows DPAPI",
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut state.cloud.gdrive_secret_draft,
                                                 )
-                                                .changed()
-                                            {
-                                                cfg_changed = true;
-                                            }
-                                        },
-                                    );
-                                    settings_row(
-                                        ui,
-                                        UiIcon::Link,
-                                        text_muted(),
-                                        "Bucket & Region",
-                                        "Bucket name and region (leave empty for auto)",
-                                        |ui| {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut state.snapshot.config.cloud.s3_bucket,
-                                                        )
-                                                        .desired_width(120.0)
-                                                        .hint_text(tr_ui("Bucket name")),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    cfg_changed = true;
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut state.snapshot.config.cloud.s3_region,
-                                                        )
-                                                        .desired_width(82.0)
-                                                        .hint_text("auto"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    cfg_changed = true;
+                                                .password(true)
+                                                .desired_width(150.0)
+                                                .hint_text(tr_ui("Optional secret...")),
+                                            );
+                                            ui.add_enabled_ui(has_gdrive_secret, |ui| {
+                                                if modal_action_pill(
+                                                    ui,
+                                                    UiIcon::Check,
+                                                    "Save Secret",
+                                                    text_primary(),
+                                                    pill_bg(),
+                                                    border_col(),
+                                                    text_muted(),
+                                                ) {
+                                                    save_gdrive_secret = true;
                                                 }
                                             });
-                                        },
-                                    );
-                                    settings_row(
-                                        ui,
-                                        UiIcon::Link,
-                                        text_muted(),
-                                        "Public Base URL",
-                                        "Public HTTPS URL for playable clip links",
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut state.snapshot.config.cloud.s3_public_url,
-                                                    )
-                                                    .desired_width(210.0)
-                                                    .hint_text("https://..."),
-                                                )
-                                                .changed()
-                                            {
-                                                cfg_changed = true;
-                                            }
-                                        },
-                                    );
-                                    settings_row(
-                                        ui,
-                                        UiIcon::Link,
-                                        text_muted(),
-                                        "Access Key ID",
-                                        "S3 / R2 access key ID",
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut state.snapshot.config.cloud.s3_access_key_id,
-                                                    )
-                                                    .desired_width(210.0)
-                                                    .hint_text(tr_ui("Access key ID")),
-                                                )
-                                                .changed()
-                                            {
-                                                cfg_changed = true;
-                                            }
-                                        },
-                                    );
-                                    let mut save_s3_secret = false;
-                                    let has_s3_secret =
-                                        !state.cloud.s3_secret_draft.trim().is_empty();
-                                    settings_row(
-                                        ui,
-                                        UiIcon::Link,
-                                        text_muted(),
-                                        "Secret Access Key",
-                                        "Stored encrypted locally via Windows DPAPI",
-                                        |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut state.cloud.s3_secret_draft,
-                                                    )
-                                                    .password(true)
-                                                    .desired_width(150.0)
-                                                    .hint_text(tr_ui("Secret key...")),
-                                                );
-                                                ui.add_enabled_ui(has_s3_secret, |ui| {
-                                                    if modal_action_pill(
-                                                        ui,
-                                                        UiIcon::Check,
-                                                        "Save Secret",
-                                                        text_primary(),
-                                                        pill_bg(),
-                                                        border_col(),
-                                                        text_muted(),
-                                                    ) {
-                                                        save_s3_secret = true;
-                                                    }
-                                                });
-                                            });
-                                        },
-                                    );
-                                    if save_s3_secret {
-                                        state.cloud_send_s3_secret(now_secs);
-                                    }
+                                        });
+                                    },
+                                );
+                                if save_gdrive_secret {
+                                    state.cloud_send_gdrive_secret(now_secs);
                                 }
+                            };
+                            if show_custom {
+                                draw_gdrive(ui);
+                            } else {
+                                egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
+                                    .id_salt("medal_cloud_gdrive_adv")
+                                    .show(ui, draw_gdrive);
                             }
                             settings_divider(ui);
                             settings_row(
@@ -15466,7 +15244,9 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         || !state.edit_split_points.is_empty()
         || !state.edit_audio_split_points.is_empty();
 
-    let modal_blocked = state.edit_discard_prompt_open || state.trim_replace_confirm.is_some();
+    let modal_blocked = state.edit_discard_prompt_open
+        || state.trim_replace_confirm.is_some()
+        || state.cloud_delete.is_some();
     let wants_kb = ctx.wants_keyboard_input() || state.rename_editing;
     if !wants_kb {
         if ctx.input(|i| i.key_pressed(Key::Escape)) && !v1::popup_was_open(ctx) {
@@ -18485,8 +18265,26 @@ fn delete_clip_from_modal(
     prev_clip_id: Option<i64>,
     now_secs: f64,
 ) {
-    state.dispatch_ipc(IpcRequest::DeleteClip { id: clip_id }, now_secs);
     let target_id = next_clip_id.or(prev_clip_id);
+    if state.request_delete(vec![clip_id], target_id, now_secs) {
+        leave_deleted_clip(ctx, state, target_id, now_secs);
+    }
+}
+
+fn start_bulk_delete(state: &mut RewindUiState, now_secs: f64) {
+    if state.selected_clips.iter().any(|id| state.has_drive_copy(*id)) {
+        state.request_delete(state.selected_clips.clone(), None, now_secs);
+    } else {
+        state.bulk_delete_confirm = true;
+    }
+}
+
+fn leave_deleted_clip(
+    ctx: &egui::Context,
+    state: &mut RewindUiState,
+    target_id: Option<i64>,
+    now_secs: f64,
+) {
     if let Some(target) = target_id
         .and_then(|tid| state.snapshot.clips.iter().find(|c| c.id == tid).cloned())
     {
@@ -21508,7 +21306,7 @@ fn render_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState, now_
                     let del_col = Color32::from_rgb(244, 63, 94);
                     if context_menu_item(ui, UiIcon::Trash, "Delete", del_col) {
                         state.clip_context_menu = None;
-                        state.dispatch_ipc(IpcRequest::DeleteClip { id: clip_id }, now_secs);
+                        state.request_delete(vec![clip_id], None, now_secs);
                     }
                 });
         });
@@ -21641,7 +21439,12 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
         tr_ui("Game"),
         tr_ui("Open in Editor"),
         tr_ui("Select"),
+        tr_ui("Upload & Copy Link"),
+        tr_ui("Copy Cloud Link"),
+        tr_ui("Remove from Google Drive"),
     ];
+    let link_row = state.snapshot.config.cloud.enabled || clip.cloud_local_deleted;
+    let remove_row = !clip.cloud_local_deleted && state.has_drive_copy(clip_id);
     let max_label_w = ctx.fonts(|f| {
         labels
             .iter()
@@ -21653,7 +21456,7 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
             .fold(0.0_f32, f32::max)
     });
     let menu_w = (max_label_w + 52.0).ceil().max(214.0);
-    let rows = if has_games { 8.0 } else { 7.0 };
+    let rows = [has_games, link_row, remove_row].into_iter().filter(|shown| *shown).count() as f32 + 7.0;
     let menu_h = pad_y * 2.0 + item_h * rows + sep_h * 3.0;
     let anim_t = anim_open_progress(
         ctx,
@@ -21736,6 +21539,17 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
                         {
                             pending = Some("cloud_upload".to_owned());
                         }
+                    }
+                    if remove_row
+                        && medal_menu_row(
+                            ui,
+                            tr_ui("Remove from Google Drive"),
+                            MEDAL_PRIMARY,
+                            MedalMenuRight::None,
+                        )
+                        .0
+                    {
+                        pending = Some("cloud_remove".to_owned());
                     }
                     if medal_menu_row(ui, tr_ui("Move to Trash"), danger, MedalMenuRight::None).0 {
                         pending = Some("trash".to_owned());
@@ -21868,7 +21682,7 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
             state.clip_context_menu = None;
         }
         Some("trash") => {
-            state.dispatch_ipc(IpcRequest::DeleteClip { id: clip_id }, now_secs);
+            state.request_delete(vec![clip_id], None, now_secs);
             state.clip_context_menu = None;
         }
         Some("fav") => {
@@ -21893,6 +21707,10 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
                     .iter()
                     .position(|c| c.id == clip_id);
             }
+            state.clip_context_menu = None;
+        }
+        Some("cloud_remove") => {
+            state.request_drive_removal(clip_id);
             state.clip_context_menu = None;
         }
         Some("cloud_upload") => {
@@ -21980,6 +21798,131 @@ fn context_menu_item_ex(
     }
 }
 
+fn dialog_checkbox(ui: &mut Ui, label: &str, on: &mut bool, ac: Color32) -> bool {
+    let label = tr_ui(label);
+    let font = FontId::proportional(12.0);
+    let text_w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), text_muted()).size().x;
+    let (rect, mut resp) =
+        ui.allocate_exact_size(Vec2::new((text_w + 30.0).max(166.0), 34.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, label));
+    let box_r = Rect::from_center_size(
+        Pos2::new(rect.left() + 9.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    let (fill, edge) = if *on { (ac, ac) } else { (pill_bg(), border_col()) };
+    ui.painter().rect(box_r, Rounding::same(4.0), fill, Stroke::new(1.0_f32, edge));
+    if *on {
+        paint_icon(ui.painter(), box_r.shrink(3.0), UiIcon::Check, contrasting_fg(ac));
+    }
+    ui.painter().text(
+        Pos2::new(box_r.right() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        text_muted(),
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).changed()
+}
+
+fn render_cloud_delete_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
+    let Some(ask) = state.cloud_delete.clone() else {
+        return;
+    };
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.cloud_delete = None;
+        return;
+    }
+
+    let cloud_only = ask.ids.iter().any(|id| state.is_cloud_only(*id));
+    let title = match (ask.clips_too, ask.ids.len()) {
+        (false, _) => tr_ui("Remove from Google Drive?").to_owned(),
+        (true, 1) => tr_ui("Delete clip?").to_owned(),
+        (true, count) => tr_ui("Delete {} clips?").replace("{}", &count.to_string()),
+    };
+    let body = tr_ui(match (ask.clips_too, cloud_only, ask.ids.len()) {
+        (false, _, _) => "The shared link stops working and the clip stays on your PC. This can't be undone.",
+        (true, false, _) => "Deleting the Google Drive copy also breaks its shared link. That can't be undone.",
+        (true, true, 1) => "This clip is only on Google Drive. Deleting it there removes your last copy for good.",
+        (true, true, _) => {
+            "Some of these clips are only on Google Drive. Deleting them there removes your last copy for good."
+        }
+    });
+    let ac = ThemeAccent::from_config(&state.snapshot.config).color();
+    let screen = ctx.screen_rect();
+    let modal_w = 430.0_f32.min(screen.width() - 48.0);
+    let shown = egui::Area::new(Id::new("cloud_delete_modal"))
+        .order(Order::Tooltip)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            let _ = ui.interact(screen, Id::new("cloud_delete_backdrop"), Sense::click());
+            let shade = Color32::from_rgba_unmultiplied(6, 8, 13, 195);
+            let shade = if is_medal_theme() { shade } else { Color32::from_black_alpha(179) };
+            ui.painter().rect_filled(screen, Rounding::ZERO, shade);
+
+            let font = FontId::proportional(13.0);
+            let text_h = ui.painter().layout(body.to_owned(), font, text_muted(), modal_w - 44.0).size().y;
+            let modal_h = text_h + if ask.clips_too { 164.0 } else { 120.0 };
+            let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
+            let fill = Color32::from_rgba_unmultiplied(20, 20, 22, 250);
+            paint_dialog(ui, modal_rect, 14.0, fill, Stroke::new(1.2_f32, border_col()));
+
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(modal_rect.shrink2(Vec2::new(22.0, 18.0))),
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(title).size(16.0).strong().color(text_primary()));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(body).size(13.0).color(text_muted()));
+                        if ask.clips_too {
+                            ui.add_space(10.0);
+                            let mut from_drive = ask.from_drive;
+                            if dialog_checkbox(ui, "Also delete from Google Drive", &mut from_drive, ac) {
+                                if let Some(ask) = &mut state.cloud_delete {
+                                    ask.from_drive = from_drive;
+                                }
+                            }
+                        }
+                        ui.add_space(14.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let red = Color32::from_rgb(200, 30, 45);
+                            let label = if ask.clips_too { "Delete" } else { "Remove" };
+                            let white = Color32::WHITE;
+                            if modal_action_pill(ui, UiIcon::Trash, label, white, red, red, white)
+                                && state.confirm_cloud_delete(now_secs)
+                                && ask.clips_too
+                            {
+                                state.clear_clip_selection();
+                                if state.selected_clip_id.is_some_and(|id| ask.ids.contains(&id)) {
+                                    leave_deleted_clip(ctx, state, ask.next_clip, now_secs);
+                                }
+                            }
+                            if modal_action_pill(
+                                ui,
+                                UiIcon::Close,
+                                "Cancel",
+                                text_primary(),
+                                pill_bg(),
+                                border_col(),
+                                text_muted(),
+                            ) {
+                                state.cloud_delete = None;
+                            }
+                        });
+                    });
+                },
+            );
+        });
+    v1::enter_layer(ctx, &shown.response);
+}
+
 fn render_close_notice_modal(ctx: &egui::Context, state: &mut RewindUiState) {
     if !state.show_close_recording_notice {
         return;
@@ -22044,47 +21987,7 @@ fn render_close_notice_modal(ctx: &egui::Context, state: &mut RewindUiState) {
                             .ctx()
                             .data_mut(|d| d.get_temp::<bool>(chk_id).unwrap_or(false));
                         ui.horizontal_centered(|ui| {
-                            let chk_lbl = tr_ui("Don't remind me again");
-                            let chk_tw = ui
-                                .painter()
-                                .layout_no_wrap(chk_lbl.to_owned(), FontId::proportional(12.0), text_muted())
-                                .size()
-                                .x;
-                            let (c_rect, c_resp) = ui.allocate_exact_size(
-                                Vec2::new((chk_tw + 30.0).max(166.0), 34.0),
-                                Sense::click(),
-                            );
-                            let box_r = Rect::from_center_size(
-                                Pos2::new(c_rect.left() + 9.0, c_rect.center().y),
-                                Vec2::splat(16.0),
-                            );
-                            ui.painter().rect_filled(
-                                box_r,
-                                Rounding::same(4.0),
-                                if dont_remind { ac } else { pill_bg() },
-                            );
-                            ui.painter().rect_stroke(
-                                box_r,
-                                Rounding::same(4.0),
-                                Stroke::new(1.0_f32, if dont_remind { ac } else { border_col() }),
-                            );
-                            if dont_remind {
-                                paint_icon(
-                                    ui.painter(),
-                                    box_r.shrink(3.0),
-                                    UiIcon::Check,
-                                    contrasting_fg(ac),
-                                );
-                            }
-                            ui.painter().text(
-                                Pos2::new(box_r.right() + 8.0, c_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                tr_ui("Don't remind me again"),
-                                FontId::proportional(12.0),
-                                text_muted(),
-                            );
-                            if c_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                dont_remind = !dont_remind;
+                            if dialog_checkbox(ui, "Don't remind me again", &mut dont_remind, ac) {
                                 ui.ctx().data_mut(|d| d.insert_temp(chk_id, dont_remind));
                             }
 
@@ -28792,28 +28695,36 @@ mod medal_ui_tests {
                 "{theme:?}: missing Cloud Storage toggle"
             );
             assert!(
-                !texts_off.iter().any(|s| s == "Cloud Provider"),
-                "{theme:?}: Cloud Provider should stay hidden while Cloud Storage is off"
+                !texts_off.iter().any(|s| s == "Account Status"),
+                "{theme:?}: Account Status should stay hidden while Cloud Storage is off"
             );
 
             state.snapshot.config.cloud.enabled = true;
-            state.snapshot.config.cloud.provider = rewind::config::CloudProviderKind::S3;
             let out_on =
                 app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 3200.0), 6, vec![]);
             let texts_on: Vec<String> = shown_texts(&out_on).into_iter().map(|(s, _)| s).collect();
             assert!(
-                texts_on.iter().any(|s| s == "Cloud Provider"),
-                "{theme:?}: Cloud Provider should show when Cloud Storage is enabled"
+                texts_on.iter().any(|s| s == "Account Status"),
+                "{theme:?}: Account Status should show when Cloud Storage is enabled"
             );
             assert!(
-                texts_on.iter().any(|s| s == "S3 Endpoint"),
-                "{theme:?}: S3 Endpoint should show when S3 provider is selected"
+                !texts_on.iter().any(|s| s.contains("S3") || s.contains("Dropbox") || s == "Cloud Provider"),
+                "{theme:?}: a removed provider is still shown"
             );
-            assert!(
-                texts_on.iter().any(|s| s == "Public Base URL"),
-                "{theme:?}: Public Base URL should show when S3 provider is selected"
-            );
-
+            for connected in [false, true] {
+                state.snapshot.cloud_connected = connected;
+                state.cloud.status = Some(("Sign-in refused".to_owned(), true));
+                let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 3200.0), 6, vec![]);
+                let texts = shown_texts(&out);
+                let shown = |name: &str| texts.iter().any(|(s, _)| s == name);
+                let top = |name: &str| texts.iter().find(|(s, _)| s == name).unwrap().1.top();
+                assert_eq!((shown("Connect"), shown("Disconnect")), (!connected, connected), "{theme:?}");
+                let error = top("Sign-in refused");
+                assert!(
+                    top("Account Status") < error && error < top("Auto-Upload New Clips"),
+                    "{theme:?}: the sign-in error belongs to Account Status"
+                );
+            }
             state.active_tab = NavTab::AllClips;
             let base_clip = ClipRecord {
                 id: 99,
@@ -28840,6 +28751,109 @@ mod medal_ui_tests {
                 state.selected_clip_id, None,
                 "{theme:?}: cloud-only clip must never open local player modal"
             );
+        }
+    }
+
+    #[test]
+    fn deleting_a_clip_on_google_drive_asks_first_in_all_themes_and_languages() {
+        let size = Vec2::new(960.0, 600.0);
+        for theme in UiTheme::ALL {
+            for lang in rewind::config::AppLanguage::ALL {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, sent, _answers) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = theme;
+                state.snapshot.config.language = lang;
+                state.snapshot.config.onboarding_completed = true;
+                state.snapshot.config.cloud.enabled = true;
+                state.snapshot.cloud_connected = true;
+                state.active_tab = NavTab::AllClips;
+                state.snapshot.clips = (1..=4)
+                    .map(|id| ClipRecord {
+                        id,
+                        title: format!("Clip {id}"),
+                        game: "Valorant".to_owned(),
+                        duration_secs: 15.0,
+                        cloud_provider: (id < 4).then(|| if id == 3 { "dropbox" } else { "gdrive" }.to_owned()),
+                        cloud_remote_id: (id < 4).then(|| "remote".to_owned()),
+                        cloud_url: (id < 4).then(|| "https://drive.google.com/x".to_owned()),
+                        cloud_local_deleted: id == 2,
+                        ..Default::default()
+                    })
+                    .collect();
+                let mut t = 1.0;
+                let deleted = |sent: &std::sync::mpsc::Receiver<IpcRequest>| {
+                    sent.try_iter()
+                        .filter_map(|r| match r {
+                            IpcRequest::DeleteClip { id } => Some(id),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let tr = |text: &str| rewind::i18n::tr_dyn(lang, text).to_owned();
+                let click = |state: &mut RewindUiState, t: &mut f64, label: &str| {
+                    let out = app_test_run(&ctx, state, t, size, 8, vec![]);
+                    let texts = shown_texts(&out);
+                    let dialog = Rect::from_center_size(size.to_pos2() * 0.5, Vec2::new(430.0, 260.0));
+                    let found = texts.iter().rfind(|(s, r)| *s == tr(label) && dialog.contains_rect(*r));
+                    let shown = found.unwrap_or_else(|| panic!("{theme:?} {lang:?}: {label} is not in the window"));
+                    let mut at = shown.1.center();
+                    if lang.is_rtl() {
+                        at.x = size.x - at.x;
+                    }
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    app_test_run(&ctx, state, t, size, 2, vec![egui::Event::PointerMoved(at)]);
+                    app_test_run(&ctx, state, t, size, 1, vec![button(true)]);
+                    app_test_run(&ctx, state, t, size, 1, vec![button(false)]);
+                };
+
+                assert!(state.request_delete(vec![3, 4], None, t), "a clip without a Drive copy must not ask");
+                assert_eq!(deleted(&sent), [3, 4]);
+
+                assert!(!state.request_delete(vec![1], None, t));
+                click(&mut state, &mut t, "Cancel");
+                assert!(state.cloud_delete.is_none() && deleted(&sent).is_empty(), "{theme:?} {lang:?}");
+
+                state.request_delete(vec![1], None, t);
+                click(&mut state, &mut t, "Also delete from Google Drive");
+                assert!(state.cloud_delete.as_ref().unwrap().from_drive, "{theme:?} {lang:?}: the box does nothing");
+                state.cloud.busy = true;
+                click(&mut state, &mut t, "Delete");
+                assert!(state.cloud_delete.is_some() && deleted(&sent).is_empty(), "{theme:?} {lang:?}");
+                state.cloud.busy = false;
+                click(&mut state, &mut t, "Also delete from Google Drive");
+                click(&mut state, &mut t, "Delete");
+                assert!(state.cloud_delete.is_none() && !state.cloud.busy);
+                assert_eq!(deleted(&sent), [1], "{theme:?} {lang:?}");
+
+                state.request_delete(vec![2], None, t);
+                click(&mut state, &mut t, "This clip is only on Google Drive. Deleting it there removes your last copy for good.");
+                let escape = egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                app_test_run(&ctx, &mut state, &mut t, size, 1, vec![escape]);
+                assert!(state.cloud_delete.is_none());
+
+                state.request_drive_removal(2);
+                click(&mut state, &mut t, "The shared link stops working and the clip stays on your PC. This can't be undone.");
+                let texts = shown_texts(&app_test_run(&ctx, &mut state, &mut t, size, 2, vec![]));
+                let rect = |label: &str| texts.iter().rfind(|(s, _)| *s == tr(label)).unwrap().1;
+                let body = rect("The shared link stops working and the clip stays on your PC. This can't be undone.");
+                assert!(rect("Remove from Google Drive?").bottom() <= body.top(), "{theme:?} {lang:?}");
+                assert!(body.bottom() < rect("Remove").top(), "{theme:?} {lang:?}: the text covers the buttons");
+                assert!(!texts.iter().any(|(s, _)| *s == tr("Also delete from Google Drive")));
+                click(&mut state, &mut t, "Cancel");
+                assert!(state.cloud_delete.is_none());
+            }
         }
     }
 

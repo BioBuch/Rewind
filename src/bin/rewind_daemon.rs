@@ -3956,9 +3956,17 @@ fn handle_ipc_request(
             }
             Err(e) => IpcResponse::err(e),
         },
+        IpcRequest::RemoveCloudCopy { id, last_copy } => match remove_from_cloud(core, id, last_copy) {
+            Ok(()) => {
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                IpcResponse::ok_snapshot(g.snapshot(), None)
+            }
+            Err(e) => IpcResponse::err(e),
+        },
         request @ (IpcRequest::CloudConnect
         | IpcRequest::CloudDisconnect
-        | IpcRequest::CloudSetS3Secret { .. }
         | IpcRequest::CloudSetGoogleSecret { .. }) => {
             let Ok(cloud) = core.lock().map(|g| g.config.cloud.clone()) else {
                 return IpcResponse::err("Daemon lock failed");
@@ -3973,7 +3981,6 @@ fn handle_ipc_request(
                     };
                     (rewind::cloud::connect(&cloud, &keep_going), "Connected")
                 }
-                IpcRequest::CloudSetS3Secret { secret } => (rewind::cloud::set_s3_secret(&secret), "Key saved"),
                 IpcRequest::CloudSetGoogleSecret { secret } => {
                     (rewind::cloud::set_google_secret(&secret), "Key saved")
                 }
@@ -4099,6 +4106,21 @@ fn upload_to_cloud(
             }
         }
     }
+    result
+}
+
+fn remove_from_cloud(core: &Arc<Mutex<DaemonCore>>, id: i64, last_copy: bool) -> Result<(), String> {
+    let _asked = ManualUpload::begin().ok_or("Another upload is still running")?;
+    let _alone = CLOUD_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    let cloud = core.lock().map_err(|_| "Daemon lock failed")?.config.cloud.clone();
+    let result = rewind::cloud::provider(&cloud).and_then(|provider| {
+        let library = ClipLibrary::open(&AppConfig::app_data_dir().join("clips.db"))?;
+        rewind::cloud::remove_copy(&library, provider.as_ref(), id, last_copy)
+    });
+    if let Err(e) = &result {
+        rewind::log::warn("cloud", &format!("removing the cloud copy of clip {id} failed: {e}"));
+    }
+    core.lock().map_err(|_| "Daemon lock failed")?.clips_dirty = true;
     result
 }
 
@@ -6932,7 +6954,11 @@ mod tests {
 
         core.config.cloud = Default::default();
         let core = Arc::new(Mutex::new(core));
-        for request in [IpcRequest::UploadClip { id: 1 }, IpcRequest::CloudConnect] {
+        for request in [
+            IpcRequest::UploadClip { id: 1 },
+            IpcRequest::RemoveCloudCopy { id: 1, last_copy: true },
+            IpcRequest::CloudConnect,
+        ] {
             let answer = handle_ipc_request(request, &core, &Arc::default());
             assert_eq!((answer.ok, answer.message.as_deref()), (false, Some("Cloud storage is turned off")));
         }

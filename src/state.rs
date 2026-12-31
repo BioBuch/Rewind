@@ -411,11 +411,19 @@ impl Default for ControllerNavState {
 pub enum CloudWorkerResult {
     Connect(Result<String, String>),
     Upload(i64, Result<String, String>),
+    Remove(Result<(), String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudDelete {
+    pub ids: Vec<i64>,
+    pub clips_too: bool,
+    pub from_drive: bool,
+    pub next_clip: Option<i64>,
 }
 
 #[derive(Default)]
 pub struct CloudUiState {
-    pub s3_secret_draft: String,
     pub gdrive_secret_draft: String,
     pub busy: bool,
     pub uploading_clip_id: Option<i64>,
@@ -719,6 +727,7 @@ pub struct RewindUiState {
     pub edit_selected_aud_seg: Option<(usize, f32, f32)>,
     pub edit_discard_prompt_open: bool,
     pub trim_replace_confirm: Option<i64>,
+    pub cloud_delete: Option<CloudDelete>,
 
     pub bg_cache_key: Option<(String, u32)>,
     pub bg_inflight_key: Option<(String, u32)>,
@@ -1038,6 +1047,7 @@ impl RewindUiState {
             edit_selected_aud_seg: None,
             edit_discard_prompt_open: false,
             trim_replace_confirm: None,
+            cloud_delete: None,
             modal_blur_tex: None,
             modal_blur_requested_at: None,
 
@@ -3052,7 +3062,7 @@ impl RewindUiState {
                 self.cloud.busy = false;
                 self.cloud.worker_rx = None;
                 self.cloud.status = match res {
-                    Ok(msg) => Some((if msg.is_empty() { "Connected".to_owned() } else { msg }, false)),
+                    Ok(_) => None,
                     Err(e) => Some((e, true)),
                 };
                 self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
@@ -3075,6 +3085,15 @@ impl RewindUiState {
                         self.status_banner = Some((e, now_secs));
                     }
                 }
+                self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
+                ctx.request_repaint();
+            }
+            Ok(CloudWorkerResult::Remove(res)) => {
+                self.cloud.busy = false;
+                self.cloud.worker_rx = None;
+                self.cloud.status = res.as_ref().err().map(|e| (e.clone(), true));
+                let text = res.err().unwrap_or_else(|| "Deleted from Google Drive".to_owned());
+                self.status_banner = Some((text, now_secs));
                 self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
                 ctx.request_repaint();
             }
@@ -3155,18 +3174,93 @@ impl RewindUiState {
         });
     }
 
+    pub fn has_drive_copy(&self, id: i64) -> bool {
+        let drive = rewind::config::CloudProviderKind::GoogleDrive.id();
+        self.snapshot.cloud_connected
+            && self.snapshot.clips.iter().any(|c| {
+                c.id == id && c.cloud_remote_id.is_some() && c.cloud_provider.as_deref() == Some(drive)
+            })
+    }
+
+    pub fn is_cloud_only(&self, id: i64) -> bool {
+        self.snapshot.clips.iter().any(|c| c.id == id && c.cloud_local_deleted)
+    }
+
+    pub fn request_delete(&mut self, ids: Vec<i64>, next_clip: Option<i64>, now_secs: f64) -> bool {
+        if ids.iter().any(|id| self.has_drive_copy(*id)) {
+            self.cloud_delete =
+                Some(CloudDelete { ids, clips_too: true, from_drive: false, next_clip });
+            return false;
+        }
+        for id in ids {
+            self.dispatch_ipc(IpcRequest::DeleteClip { id }, now_secs);
+        }
+        true
+    }
+
+    pub fn request_drive_removal(&mut self, id: i64) {
+        self.cloud_delete =
+            Some(CloudDelete { ids: vec![id], clips_too: false, from_drive: true, next_clip: None });
+    }
+
+    pub fn confirm_cloud_delete(&mut self, now_secs: f64) -> bool {
+        let Some(ask) = self.cloud_delete.clone() else {
+            return false;
+        };
+        if ask.from_drive && self.cloud.busy {
+            self.status_banner = Some(("Another cloud action is already running".to_owned(), now_secs));
+            return false;
+        }
+        self.cloud_delete = None;
+        let (on_drive, only_here): (Vec<i64>, Vec<i64>) =
+            ask.ids.iter().partition(|id| ask.from_drive && self.has_drive_copy(**id));
+        let jobs: Vec<(i64, bool)> =
+            on_drive.into_iter().map(|id| (id, ask.clips_too && !self.is_cloud_only(id))).collect();
+        if ask.clips_too {
+            for id in only_here {
+                self.dispatch_ipc(IpcRequest::DeleteClip { id }, now_secs);
+            }
+        }
+        if jobs.is_empty() {
+            return true;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cloud.busy = true;
+        self.cloud.worker_rx = Some(rx);
+        self.cloud.status = Some(("Deleting from Google Drive...".to_owned(), false));
+        self.status_banner = Some(("Deleting from Google Drive...".to_owned(), now_secs));
+        thread::spawn(move || {
+            let send = |req, timeout_ms| send_request_with_timeout(&req, timeout_ms);
+            let _ = tx.send(CloudWorkerResult::Remove(Self::run_cloud_delete(send, &jobs, ask.clips_too)));
+        });
+        true
+    }
+
+    pub fn run_cloud_delete(
+        mut send: impl FnMut(IpcRequest, u32) -> Result<IpcResponse, String>,
+        jobs: &[(i64, bool)],
+        last_copy: bool,
+    ) -> Result<(), String> {
+        let mut ask = |request, timeout_ms| {
+            let answer = send(request, timeout_ms)?;
+            if answer.ok { Ok(()) } else { Err(answer.message.unwrap_or_else(|| "Delete failed".to_owned())) }
+        };
+        for (id, clip_too) in jobs {
+            ask(IpcRequest::RemoveCloudCopy { id: *id, last_copy }, 300_000)?;
+            if *clip_too {
+                ask(IpcRequest::DeleteClip { id: *id }, 10_000)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cloud_status_line(&self) -> Option<(String, bool)> {
+        self.cloud.status.clone().or_else(|| Some((self.snapshot.cloud_last_error.clone()?, true)))
+    }
+
     pub fn cloud_disconnect(&mut self, now_secs: f64) {
         self.cloud.status = None;
         self.dispatch_ipc(IpcRequest::CloudDisconnect, now_secs);
-    }
-
-    pub fn cloud_send_s3_secret(&mut self, now_secs: f64) {
-        if self.cloud.s3_secret_draft.trim().is_empty() {
-            return;
-        }
-        let secret = std::mem::take(&mut self.cloud.s3_secret_draft);
-        self.cloud.status = None;
-        self.dispatch_ipc(IpcRequest::CloudSetS3Secret { secret }, now_secs);
     }
 
     pub fn cloud_send_gdrive_secret(&mut self, now_secs: f64) {
@@ -3677,5 +3771,30 @@ mod tests {
         );
         assert_eq!(err, Err("config rejected".to_owned()));
         assert_eq!(aborted, vec!["update"]);
+    }
+    #[test]
+    fn a_clip_is_only_deleted_here_after_its_drive_copy_is_gone() {
+        let run = |refuse: Option<i64>| {
+            let mut sent = Vec::new();
+            let result = RewindUiState::run_cloud_delete(
+                |request, _| {
+                    let (step, refused) = match request {
+                        IpcRequest::RemoveCloudCopy { id, last_copy: true } => {
+                            (format!("drive {id}"), refuse == Some(id))
+                        }
+                        IpcRequest::DeleteClip { id } => (format!("clip {id}"), false),
+                        other => panic!("{other:?}"),
+                    };
+                    sent.push(step);
+                    Ok(if refused { IpcResponse::err("offline") } else { IpcResponse::ok_snapshot(empty_snapshot(), None) })
+                },
+                &[(1, true), (2, false), (3, true)],
+                true,
+            );
+            (result, sent)
+        };
+        let all = ["drive 1", "clip 1", "drive 2", "drive 3", "clip 3"].map(str::to_owned).to_vec();
+        assert_eq!(run(None), (Ok(()), all.clone()));
+        assert_eq!(run(Some(3)), (Err("offline".to_owned()), all[..4].to_vec()));
     }
 }

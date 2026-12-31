@@ -226,6 +226,7 @@ fn is_modal_or_popup_open(ctx: &egui::Context, state: &RewindUiState) -> bool {
     state.clip_context_menu.is_some()
         || state.active_popup != ActivePopup::None
         || state.rename_modal_clip.is_some()
+        || state.cloud_delete.is_some()
         || state.show_close_recording_notice
         || state.show_import_modal
         || state.edit_discard_prompt_open
@@ -701,7 +702,7 @@ fn pick_initial_target<'a>(
     modal_open: bool,
 ) -> Option<&'a Target> {
     if modal_open {
-        if state.edit_discard_prompt_open || state.trim_replace_confirm.is_some() || state.bulk_delete_confirm {
+        if state.edit_discard_prompt_open || state.trim_replace_confirm.is_some() || state.bulk_delete_confirm || state.cloud_delete.is_some() {
             return pick_safe_dialog_target(targets);
         }
         return targets.first();
@@ -1791,6 +1792,9 @@ fn handle_b_back(ctx: &egui::Context, state: &mut RewindUiState) {
     }
     if state.rename_modal_clip.is_some() {
         state.rename_modal_clip = None;
+        return;
+    }
+    if state.cloud_delete.take().is_some() {
         return;
     }
     if state.edit_discard_prompt_open {

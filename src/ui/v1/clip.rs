@@ -692,7 +692,7 @@ fn stage(ui: &mut Ui, state: &mut RewindUiState, page: &Page, body: Rect, left: 
     let video = paint_video(ui, state, page, place);
     let video = motion::glide(ui, Id::new("v1_video_place"), editing, video);
     let gap = (video.left() - card.left()).max(card.bottom() - video.bottom());
-    let wheel_ok = !state.edit_discard_prompt_open && !state.rename_editing;
+    let wheel_ok = !state.edit_discard_prompt_open && state.cloud_delete.is_none() && !state.rename_editing;
     wheel_volume(ui, state, video, video, wheel_ok, now_secs);
     let alpha = if editing { 1.0 } else { controls_alpha(ui, state, video, now_secs) };
     let covered = if alpha > 0.01 { CONTROLS_H.min(video.height()) } else { 0.0 };
@@ -769,7 +769,7 @@ fn up_next(ui: &mut Ui, state: &mut RewindUiState, page: &Page, area: Rect, leav
         Pos2::new(area.right() - NEXT_GAP, area.bottom()),
     );
     let whole = whole_cards(lane.width(), size.x);
-    let enabled = !state.modal_editor_open && !state.edit_discard_prompt_open;
+    let enabled = !state.modal_editor_open && !state.edit_discard_prompt_open && state.cloud_delete.is_none();
     let last = count.saturating_sub(whole);
     let end = (count as f32 * step - NEXT_GAP - lane.width()).max(0.0);
     let now = ui.ctx().input(|i| i.time);

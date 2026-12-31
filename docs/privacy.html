@@ -75,7 +75,7 @@ footer{border-top:1px solid var(--line)}
 <p>Both are optional. The voice trigger processes your microphone on your PC and sends no audio anywhere. Auto Clip works on your PC with the recorded picture and sound, local game events and local game log files.</p>
 
 <h2 id="cloud">Cloud storage</h2>
-<p>Cloud storage is part of Rewind 2.1.0 and later. It is optional and off until you turn it on. You can connect your own Google Drive, Dropbox, or S3-compatible storage such as Cloudflare R2.</p>
+<p>Cloud storage is part of Rewind 2.1.0 and later. It is optional and off until you turn it on. You can connect your own Google Drive.</p>
 
 <h3>What is sent</h3>
 <p>When you upload a clip, Rewind sends the video file, with the clip's title as its file name, to the storage you connected. If you turn on automatic upload, new clips are uploaded without asking you each time.</p>
@@ -84,13 +84,13 @@ footer{border-top:1px solid var(--line)}
 <p>Rewind creates a link for every upload, including automatic ones. Anyone who has the link can open the clip without signing in, so share it only with people you trust. To stop access, delete the clip or turn off its link in your cloud storage.</p>
 
 <h3>Signing in</h3>
-<p>You sign in to Google or Dropbox in your browser. Rewind never sees your password. It receives a sign-in token, which it encrypts with Windows and keeps on your PC. For S3-compatible storage, your secret key is encrypted the same way. We never receive any of these.</p>
+<p>You sign in to Google in your browser. Rewind never sees your password. It receives a sign-in token, which it encrypts with Windows and keeps on your PC. We never receive any of these.</p>
 
 <h3>Deleting uploaded clips</h3>
-<p>Deleting a clip in Rewind does not delete its cloud copy. You can delete that copy in your cloud storage. Rewind can also remove old cloud copies, or move the copy on your PC to the Recycle Bin after a checked upload. Both options are off until you choose them, and favorites are skipped.</p>
+<p>When you delete a clip that is on Google Drive, Rewind asks if the copy there should be deleted too. You can also remove only the Google Drive copy. Copies you delete this way skip the Google Drive trash and cannot be restored. Rewind can also remove old cloud copies, or move the copy on your PC to the Recycle Bin after a checked upload. Both options are off until you choose them, and favorites are skipped.</p>
 
 <h3>Disconnecting</h3>
-<p>Choose Disconnect in Rewind's settings to delete the saved sign-in from your PC. For Google Drive and Dropbox, Rewind also asks the service to cancel its access. You can remove access yourself in your <a href="https://myaccount.google.com/connections">Google account</a> or <a href="https://www.dropbox.com/account/connected_apps">Dropbox account</a>. Clips you already uploaded stay in your storage.</p>
+<p>Choose Disconnect in Rewind's settings to delete the saved sign-in from your PC. Rewind also asks Google to cancel its access. You can remove access yourself in your <a href="https://myaccount.google.com/connections">Google account</a>. Clips you already uploaded stay in your storage.</p>
 
 <h2 id="google">Google user data</h2>
 <ul>

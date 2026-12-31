@@ -3667,7 +3667,7 @@ fn cloud_storage_section(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) 
         changed |= switch_row(
             ui,
             "Cloud Storage (Optional)",
-            "Off by default. Connect your own Google Drive, Dropbox, or S3/R2 for 1-click playable links.",
+            "Off by default. Connect your own Google Drive for 1-click playable links.",
             &mut state.snapshot.config.cloud.enabled,
         );
         if !state.snapshot.config.cloud.enabled {
@@ -3675,190 +3675,55 @@ fn cloud_storage_section(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) 
         }
         ui.label(
             RichText::new(tr_ui(
-                "Every upload (including automatic uploads) creates a link anyone with the link can open. Deleting a clip in Rewind leaves its cloud copy.",
+                "Every upload (including automatic uploads) creates a link anyone with the link can open. When you delete a clip, Rewind asks about its Google Drive copy.",
             ))
             .font(caption_font())
             .color(ink_muted()),
         );
         ui.add_space(4.0);
-        let prov_labels: Vec<&str> = rewind::config::CloudProviderKind::ALL
-            .iter()
-            .map(|p| p.label())
-            .collect();
-        let cur_prov = rewind::config::CloudProviderKind::ALL
-            .iter()
-            .position(|&p| p == state.snapshot.config.cloud.provider)
-            .unwrap_or(0);
-        row(ui, "Cloud Provider", "Choose your own storage service", |ui| {
-            if let Some(i) = options(ui, "cloud_provider", &prov_labels, cur_prov) {
-                state.snapshot.config.cloud.provider = rewind::config::CloudProviderKind::ALL[i];
-                changed = true;
-            }
-        });
-        let provider = state.snapshot.config.cloud.provider;
-        match provider {
-            rewind::config::CloudProviderKind::GoogleDrive => {
-                let show_custom = !state.snapshot.config.cloud.gdrive_client_id.trim().is_empty();
-                let mut draw_gdrive_fields = |ui: &mut Ui| {
-                    row(ui, "Google Client ID", "OAuth desktop client ID (drive.file scope)", |ui| {
-                        if text_field(
-                            ui,
-                            Id::new("v1_cloud_gdrive_id"),
-                            210.0,
-                            &mut state.snapshot.config.cloud.gdrive_client_id,
-                            tr_ui("Paste client ID..."),
-                            false,
-                        )
-                        .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                    let mut save_secret = false;
-                    let has_gdrive_secret = !state.cloud.gdrive_secret_draft.trim().is_empty();
-                    row(ui, "Google Client Secret", "Optional; stored encrypted via Windows DPAPI", |ui| {
-                        ui.add_enabled_ui(has_gdrive_secret, |ui| {
-                            if button(ui, Look::OnCard, NO_ICON, tr_ui("Save Secret")).clicked() {
-                                save_secret = true;
-                            }
-                        });
-                        text_field(
-                            ui,
-                            Id::new("v1_cloud_gdrive_secret"),
-                            170.0,
-                            &mut state.cloud.gdrive_secret_draft,
-                            tr_ui("Optional secret..."),
-                            true,
-                        );
-                    });
-                    if save_secret {
-                        state.cloud_send_gdrive_secret(now_secs);
-                    }
-                };
-                if show_custom {
-                    draw_gdrive_fields(ui);
-                } else {
-                    egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
-                        .id_salt("v1_cloud_gdrive_adv")
-                        .show(ui, draw_gdrive_fields);
+        let show_custom = !state.snapshot.config.cloud.gdrive_client_id.trim().is_empty();
+        let mut draw_gdrive_fields = |ui: &mut Ui| {
+            row(ui, "Google Client ID", "OAuth desktop client ID (drive.file scope)", |ui| {
+                if text_field(
+                    ui,
+                    Id::new("v1_cloud_gdrive_id"),
+                    210.0,
+                    &mut state.snapshot.config.cloud.gdrive_client_id,
+                    tr_ui("Paste client ID..."),
+                    false,
+                )
+                .changed()
+                {
+                    changed = true;
                 }
+            });
+            let mut save_secret = false;
+            let has_gdrive_secret = !state.cloud.gdrive_secret_draft.trim().is_empty();
+            row(ui, "Google Client Secret", "Optional; stored encrypted via Windows DPAPI", |ui| {
+                ui.add_enabled_ui(has_gdrive_secret, |ui| {
+                    if button(ui, Look::OnCard, NO_ICON, tr_ui("Save Secret")).clicked() {
+                        save_secret = true;
+                    }
+                });
+                text_field(
+                    ui,
+                    Id::new("v1_cloud_gdrive_secret"),
+                    170.0,
+                    &mut state.cloud.gdrive_secret_draft,
+                    tr_ui("Optional secret..."),
+                    true,
+                );
+            });
+            if save_secret {
+                state.cloud_send_gdrive_secret(now_secs);
             }
-            rewind::config::CloudProviderKind::Dropbox => {
-                let show_custom = !state.snapshot.config.cloud.dropbox_app_key.trim().is_empty();
-                let mut draw_dropbox_fields = |ui: &mut Ui| {
-                    row(ui, "Dropbox App Key", "Redirect URI: http://localhost:47813/", |ui| {
-                        if text_field(
-                            ui,
-                            Id::new("v1_cloud_dropbox_key"),
-                            210.0,
-                            &mut state.snapshot.config.cloud.dropbox_app_key,
-                            tr_ui("Paste app key..."),
-                            false,
-                        )
-                        .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                };
-                if show_custom {
-                    draw_dropbox_fields(ui);
-                } else {
-                    egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
-                        .id_salt("v1_cloud_dropbox_adv")
-                        .show(ui, draw_dropbox_fields);
-                }
-            }
-            rewind::config::CloudProviderKind::S3 => {
-                row(ui, "S3 Endpoint", "HTTPS endpoint URL (e.g. R2 or S3)", |ui| {
-                    if text_field(
-                        ui,
-                        Id::new("v1_cloud_s3_endpoint"),
-                        210.0,
-                        &mut state.snapshot.config.cloud.s3_endpoint,
-                        "https://...",
-                        false,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                row(ui, "Bucket & Region", "Bucket name and region (leave empty for auto)", |ui| {
-                    if text_field(
-                        ui,
-                        Id::new("v1_cloud_s3_region"),
-                        90.0,
-                        &mut state.snapshot.config.cloud.s3_region,
-                        "auto",
-                        false,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                    if text_field(
-                        ui,
-                        Id::new("v1_cloud_s3_bucket"),
-                        130.0,
-                        &mut state.snapshot.config.cloud.s3_bucket,
-                        tr_ui("Bucket name"),
-                        false,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                row(ui, "Public Base URL", "Public HTTPS URL for playable clip links", |ui| {
-                    if text_field(
-                        ui,
-                        Id::new("v1_cloud_s3_public"),
-                        210.0,
-                        &mut state.snapshot.config.cloud.s3_public_url,
-                        "https://...",
-                        false,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                row(ui, "Access Key ID", "S3 / R2 access key ID", |ui| {
-                    if text_field(
-                        ui,
-                        Id::new("v1_cloud_s3_key"),
-                        210.0,
-                        &mut state.snapshot.config.cloud.s3_access_key_id,
-                        tr_ui("Access key ID"),
-                        false,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                let mut save_secret = false;
-                let has_s3_secret = !state.cloud.s3_secret_draft.trim().is_empty();
-                row(ui, "Secret Access Key", "Stored encrypted locally via Windows DPAPI", |ui| {
-                    ui.add_enabled_ui(has_s3_secret, |ui| {
-                        if button(ui, Look::OnCard, NO_ICON, tr_ui("Save Secret")).clicked() {
-                            save_secret = true;
-                        }
-                    });
-                    text_field(
-                        ui,
-                        Id::new("v1_cloud_s3_secret"),
-                        170.0,
-                        &mut state.cloud.s3_secret_draft,
-                        tr_ui("Secret key..."),
-                        true,
-                    );
-                });
-                if save_secret {
-                    state.cloud_send_s3_secret(now_secs);
-                }
-            }
+        };
+        if show_custom {
+            draw_gdrive_fields(ui);
+        } else {
+            egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
+                .id_salt("v1_cloud_gdrive_adv")
+                .show(ui, draw_gdrive_fields);
         }
         let mut do_connect = false;
         let mut do_disconnect = false;
@@ -3869,19 +3734,17 @@ fn cloud_storage_section(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) 
         };
         row(ui, "Account Status", status_txt, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                if connected && button(ui, Look::OnCard, NO_ICON, tr_ui("Disconnect")).clicked() {
-                    do_disconnect = true;
-                }
-                let lbl = if provider == rewind::config::CloudProviderKind::S3 {
-                    tr_ui("Test & Connect")
+                if connected {
+                    do_disconnect = button(ui, Look::OnCard, NO_ICON, tr_ui("Disconnect")).clicked();
                 } else {
-                    tr_ui("Connect")
-                };
-                if button(ui, Look::Primary, NO_ICON, lbl).clicked() {
-                    do_connect = true;
+                    do_connect = button(ui, Look::Primary, NO_ICON, tr_ui("Connect")).clicked();
                 }
             });
         });
+        if let Some((text, is_err)) = state.cloud_status_line() {
+            let col = if is_err { Color32::from_rgb(248, 113, 113) } else { ink_muted() };
+            ui.label(RichText::new(tr_ui(&text)).font(caption_font()).color(col));
+        }
         if do_connect {
             state.cloud_start_connect(now_secs);
         }
@@ -3934,23 +3797,6 @@ fn cloud_storage_section(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) 
                 }
             },
         );
-        let err_owned = state.snapshot.cloud_last_error.clone();
-        let status_pair = state
-            .cloud
-            .status
-            .as_ref()
-            .map(|(m, e)| (m.as_str(), *e))
-            .or_else(|| err_owned.as_deref().map(|e| (e, true)));
-        if let Some((text, is_err)) = status_pair {
-            if !text.is_empty() {
-                let col = if is_err {
-                    Color32::from_rgb(248, 113, 113)
-                } else {
-                    ink_muted()
-                };
-                ui.label(RichText::new(tr_ui(text)).font(caption_font()).color(col));
-            }
-        }
     });
     changed
 }

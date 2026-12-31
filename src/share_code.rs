@@ -945,12 +945,7 @@ mod tests {
             voice_clip_phrase: secret("phrase"),
             cloud: crate::config::CloudConfig {
                 enabled: true,
-                s3_endpoint: secret("endpoint"),
-                s3_bucket: secret("bucket"),
-                s3_public_url: secret("public"),
-                s3_access_key_id: secret("key"),
                 gdrive_client_id: secret("google"),
-                dropbox_app_key: secret("dropbox"),
                 ..Default::default()
             },
             custom_games: vec![secret("game")],
@@ -1019,7 +1014,7 @@ mod tests {
             for text in [json, String::from_utf8_lossy(&file).into_owned()] {
                 assert!(!text.contains("SECRET") && !text.contains(r":\"), "{text}");
                 assert!(!text.contains("api_key") && !text.contains("folder") && !text.contains("device"), "{text}");
-                assert!(!text.contains("cloud") && !text.contains("s3_") && !text.contains("bucket"), "{text}");
+                assert!(!text.contains("cloud"), "{text}");
             }
         }
     }

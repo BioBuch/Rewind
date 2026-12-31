@@ -560,27 +560,20 @@ impl ColorAdjust {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CloudProviderKind {
     #[default]
+    #[serde(alias = "S3", alias = "Dropbox")]
     GoogleDrive,
-    Dropbox,
-    S3,
 }
 
 impl CloudProviderKind {
-    pub const ALL: [Self; 3] = [Self::GoogleDrive, Self::Dropbox, Self::S3];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::GoogleDrive => "Google Drive",
-            Self::Dropbox => "Dropbox",
-            Self::S3 => "S3 / Cloudflare R2",
         }
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Self::GoogleDrive => "gdrive",
-            Self::Dropbox => "dropbox",
-            Self::S3 => "s3",
         }
     }
 }
@@ -594,13 +587,7 @@ pub struct CloudConfig {
     pub auto_upload_since_unix: i64,
     pub local_delete_after_days: Option<u32>,
     pub cloud_delete_after_days: Option<u32>,
-    pub s3_endpoint: String,
-    pub s3_region: String,
-    pub s3_bucket: String,
-    pub s3_public_url: String,
-    pub s3_access_key_id: String,
     pub gdrive_client_id: String,
-    pub dropbox_app_key: String,
 }
 
 impl CloudConfig {
@@ -2584,9 +2571,14 @@ mod tests {
         assert!(!old.cloud.enabled && !old.cloud.auto_upload && old.cloud.local_delete_after_days.is_none());
         let mut cfg = AppConfig::default();
         cfg.cloud.local_delete_after_days = Some(0);
-        cfg.cloud.s3_bucket = "clips".to_owned();
+        cfg.cloud.gdrive_client_id = "own-id".to_owned();
         let text = toml::to_string_pretty(&cfg).unwrap();
         assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().cloud, cfg.cloud);
+        for old in ["provider = \"S3\"\ns3_bucket = \"clips\"", "provider = \"Dropbox\"\ndropbox_app_key = \"key\""] {
+            let removed = text.replace("provider = \"GoogleDrive\"", old);
+            assert_ne!(removed, text);
+            assert_eq!(toml::from_str::<AppConfig>(&removed).unwrap().cloud, cfg.cloud);
+        }
 
         let off = CloudConfig { enabled: true, ..Default::default() };
         let mut on = CloudConfig { auto_upload: true, ..off.clone() };

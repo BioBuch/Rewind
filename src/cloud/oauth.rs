@@ -26,12 +26,10 @@ pub struct App {
     pub token_url: String,
     pub scope: &'static str,
     pub extra: &'static [(&'static str, &'static str)],
-    pub redirect_host: &'static str,
-    pub redirect_port: u16,
 }
 
 pub fn form(fields: &[(&str, &str)]) -> String {
-    let pairs: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={}", uri_encode(v, ""))).collect();
+    let pairs: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={}", uri_encode(v))).collect();
     pairs.join("&")
 }
 
@@ -120,17 +118,12 @@ pub fn sign_in(
     static LATEST: AtomicU64 = AtomicU64::new(0);
     let mine = LATEST.fetch_add(1, Ordering::AcqRel) + 1;
     let started = Instant::now();
-    let listener = loop {
-        match TcpListener::bind(("127.0.0.1", app.redirect_port)) {
-            Ok(listener) => break listener,
-            Err(_) if started.elapsed() < Duration::from_secs(4) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("The sign-in could not start: {e}")),
-        }
-    };
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("The sign-in could not start: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
 
-    let redirect = format!("http://{}:{port}/", app.redirect_host);
+    let redirect = format!("http://127.0.0.1:{port}/");
     let verifier = base64url_encode(&random_bytes::<48>());
     let state = base64url_encode(&random_bytes::<24>());
     let challenge = challenge_of(&verifier);

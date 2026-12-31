@@ -37,8 +37,6 @@ pub fn app(cfg: &CloudConfig, client_secret: &str) -> Result<App, String> {
         token_url: "https://oauth2.googleapis.com/token".to_owned(),
         scope: "https://www.googleapis.com/auth/drive.file",
         extra: &[("access_type", "offline"), ("prompt", "consent")],
-        redirect_host: "127.0.0.1",
-        redirect_port: 0,
     })
 }
 
@@ -157,7 +155,7 @@ impl CloudProvider for GoogleDrive {
         let id = self.send_file(session, &file, total, progress)?;
 
         let everyone = json!({ "role": "reader", "type": "anyone" });
-        let path = format!("/drive/v3/files/{}/permissions", uri_encode(&id, ""));
+        let path = format!("/drive/v3/files/{}/permissions", uri_encode(&id));
         let shared = self.call("POST", &path, Some(everyone), &|| true);
         match shared {
             Ok(answer) if answer.ok() => {}
@@ -170,7 +168,7 @@ impl CloudProvider for GoogleDrive {
     }
 
     fn verify(&self, remote_id: &str, expected_bytes: u64) -> Result<bool, String> {
-        let path = format!("/drive/v3/files/{}?fields=size,trashed", uri_encode(remote_id, ""));
+        let path = format!("/drive/v3/files/{}?fields=size,trashed", uri_encode(remote_id));
         let answer = self.call("GET", &path, None, &|| true)?;
         match answer.status {
             200 => Ok(matches_size(&answer.json(), expected_bytes)),
@@ -180,7 +178,7 @@ impl CloudProvider for GoogleDrive {
     }
 
     fn delete(&self, remote_id: &str) -> Result<(), String> {
-        let path = format!("/drive/v3/files/{}", uri_encode(remote_id, ""));
+        let path = format!("/drive/v3/files/{}", uri_encode(remote_id));
         let answer = self.call("DELETE", &path, None, &|| true)?;
         if answer.ok() || answer.status == 404 { Ok(()) } else { Err(failure(&answer)) }
     }

@@ -51,10 +51,6 @@ impl Answer {
         serde_json::from_slice(&self.body).unwrap_or_default()
     }
 
-    pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-
     fn is_temporary(&self) -> bool {
         self.status == 429 || (500..600).contains(&self.status)
     }
@@ -62,9 +58,8 @@ impl Answer {
 
 pub struct Target {
     pub secure: bool,
-    pub authority: String,
-    host: String,
-    port: u16,
+    pub host: String,
+    pub port: u16,
     path: String,
 }
 
@@ -88,8 +83,7 @@ pub fn target(url: &str) -> Result<Target, String> {
         return Err("The cloud storage address must start with https://".to_owned());
     }
     let path = if path.is_empty() { "/" } else { path };
-    let authority = authority.to_ascii_lowercase();
-    Ok(Target { secure, authority, host: host.to_owned(), port, path: path.to_owned() })
+    Ok(Target { secure, host: host.to_owned(), port, path: path.to_owned() })
 }
 
 struct Handle(*mut c_void);

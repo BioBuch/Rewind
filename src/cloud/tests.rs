@@ -103,8 +103,6 @@ fn app(token_url: String) -> oauth::App {
         token_url,
         scope: "one two",
         extra: &[("access_type", "offline")],
-        redirect_host: "127.0.0.1",
-        redirect_port: 0,
     }
 }
 
@@ -124,14 +122,12 @@ fn the_sign_in_is_saved_encrypted_and_a_damaged_file_only_signs_out() {
     let vault = Vault {
         gdrive_refresh_token: "google-token".to_owned(),
         gdrive_client_secret: "google-secret".to_owned(),
-        dropbox_refresh_token: "dropbox-token".to_owned(),
-        s3_secret_access_key: "s3-secret".to_owned(),
     };
     vault.save(&dir.0).unwrap();
     assert!(Vault::load(&dir.0) == vault);
     let path = dir.0.join(VAULT_FILE);
     let mut sealed = std::fs::read(&path).unwrap();
-    for secret in ["google", "dropbox", "s3-secret", "token"] {
+    for secret in ["google", "secret", "token"] {
         assert!(!sealed.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret}");
     }
     let middle = sealed.len() / 2;
@@ -145,12 +141,7 @@ fn the_sign_in_is_saved_encrypted_and_a_damaged_file_only_signs_out() {
 }
 
 #[test]
-fn hashes_and_the_sign_in_proof_match_the_published_examples() {
-    assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    assert_eq!(
-        hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
-        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-    );
+fn the_sign_in_proof_matches_the_published_example() {
     assert_eq!(
         oauth::challenge_of("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
@@ -159,49 +150,12 @@ fn hashes_and_the_sign_in_proof_match_the_published_examples() {
 }
 
 #[test]
-fn storage_requests_are_signed_like_the_amazon_examples() {
-    let keys = s3::Keys {
-        id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
-        secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
-        region: "us-east-1".to_owned(),
-    };
-    let time = s3::amz_time(1_369_353_600);
-    let empty = hex(&sha256(b""));
-    let sign = |path: &str, query: &str, extra: Option<(&'static str, String)>| {
-        let mut headers = vec![
-            ("x-amz-date", time.clone()),
-            ("Host", "examplebucket.s3.amazonaws.com".to_owned()),
-            ("x-amz-content-sha256", empty.clone()),
-        ];
-        headers.extend(extra);
-        s3::authorization(&keys, "GET", path, query, &headers, &empty, &time)
-    };
-    let object = sign("/test.txt", "", Some(("Range", "bytes=0-9".to_owned())));
-    assert_eq!(
-        object,
-        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,\
-         SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,\
-         Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-    );
-    let lifecycle = sign("/", "lifecycle=", None);
-    assert!(lifecycle.ends_with("fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"), "{lifecycle}");
-    for (unix, text) in [
-        (0, "19700101T000000Z"),
-        (951_782_400, "20000229T000000Z"),
-        (1_709_251_199, "20240229T235959Z"),
-        (1_798_761_599, "20261231T235959Z"),
-    ] {
-        assert_eq!(s3::amz_time(unix), text);
-    }
-}
-
-#[test]
 fn only_safe_addresses_are_used() {
     for bad in ["http://example.com/x", "ftp://a.b/c", "https://", "https://a b/c", "https://user@host/", "https://h:99999/", "nothing"] {
         assert!(http::target(bad).is_err(), "{bad}");
     }
-    let to = http::target("https://Account.r2.cloudflarestorage.com:8443/a?b=c").unwrap();
-    assert!(to.secure && to.authority == "account.r2.cloudflarestorage.com:8443");
+    let to = http::target("https://WWW.Example.com:8443/a?b=c").unwrap();
+    assert!(to.secure && to.host == "WWW.Example.com" && to.port == 8443);
     assert!(http::send("GET", "http://127.0.0.1:1/", &[("A", "x\r\nB: y".to_owned())], http::Body::Bytes(&[])).is_err());
 }
 
@@ -310,137 +264,6 @@ fn a_clip_goes_to_google_drive_even_when_the_connection_drops() {
 }
 
 #[test]
-fn a_clip_goes_to_dropbox_and_gets_a_link() {
-    let dir = Folder::new("dropbox");
-    let (path, data) = clip_file(&dir.0, http::CHUNK as usize + 99);
-    let total = data.len();
-    let (mut stored, mut lost) = (Vec::<u8>::new(), false);
-    let (url, seen) = serve(move |r| {
-        let arg = || serde_json::from_str::<Value>(&r.headers["dropbox-api-arg"]).unwrap();
-        match r.path.as_str() {
-            "/token" => ok(json!({ "access_token": "fresh", "expires_in": 14400 })),
-            "/2/files/upload_session/start" => ok(json!({ "session_id": "s1" })),
-            "/2/files/upload_session/append_v2" => {
-                if arg()["cursor"]["offset"] != stored.len() {
-                    let error = json!({ ".tag": "incorrect_offset", "correct_offset": stored.len() });
-                    return (409, vec![], json!({ "error_summary": "incorrect_offset/", "error": error }).to_string());
-                }
-                stored.extend(&r.body);
-                assert_eq!(arg()["close"], stored.len() == total);
-                if !lost {
-                    lost = true;
-                    return (503, vec![], String::new());
-                }
-                ok(Value::Null)
-            }
-            "/2/files/upload_session/finish" => {
-                assert_eq!(arg()["cursor"]["offset"], total);
-                assert_eq!(arg()["commit"]["path"], "/Ace ✓😀.mp4");
-                ok(json!({ "id": "id:abc", "size": stored.len() }))
-            }
-            "/2/sharing/create_shared_link_with_settings" => ok(json!({ "url": "https://www.dropbox.com/scl/fi/x?dl=0" })),
-            "/2/files/get_metadata" if r.json()["path"] == "id:abc" => ok(json!({ "size": total })),
-            _ => {
-                let at = if r.path.ends_with("delete_v2") { "path_lookup" } else { "path" };
-                let error = json!({ ".tag": at, at: { ".tag": "not_found" } });
-                (409, vec![], json!({ "error": error }).to_string())
-            }
-        }
-    });
-    let mut dropbox = dropbox::Dropbox::new(app(format!("{url}/token")), "long");
-    (dropbox.api, dropbox.content) = (url.clone(), url);
-    let sent = dropbox.upload(&path, "Ace ✓😀.mp4", ON).unwrap();
-    let wanted = CloudUploadResult {
-        remote_id: "id:abc".to_owned(),
-        share_url: "https://www.dropbox.com/scl/fi/x?dl=0".to_owned(),
-        size_bytes: total as u64,
-    };
-    assert_eq!(sent, wanted);
-    let finish = seen.lock().unwrap().iter().find(|r| r.path.ends_with("finish")).unwrap().clone();
-    assert!(finish.headers["dropbox-api-arg"].contains(r"\u2713\ud83d\ude00"));
-    assert_eq!(dropbox.verify("id:abc", total as u64), Ok(true));
-    assert_eq!((dropbox.verify("id:abc", 1), dropbox.verify("id:gone", 1)), (Ok(false), Ok(false)));
-    assert_eq!(dropbox.delete("id:gone"), Ok(()));
-}
-
-fn storage_cfg(endpoint: &str) -> CloudConfig {
-    CloudConfig {
-        enabled: true,
-        provider: CloudProviderKind::S3,
-        s3_endpoint: endpoint.to_owned(),
-        s3_bucket: "clips".to_owned(),
-        s3_public_url: "pub-1.r2.dev/".to_owned(),
-        s3_access_key_id: "KEYID".to_owned(),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn clips_of_every_size_go_to_s3_storage_with_valid_signatures() {
-    let dir = Folder::new("s3");
-    let (mut objects, mut parts) = (BTreeMap::<String, Vec<u8>>::new(), BTreeMap::<u32, Vec<u8>>::new());
-    let (url, seen) = serve(move |r| {
-        let keys = s3::Keys { id: "KEYID".to_owned(), secret: "topsecret".to_owned(), region: "auto".to_owned() };
-        let proof = &r.headers["authorization"];
-        let names = proof.split_once("SignedHeaders=").unwrap().1.split(',').next().unwrap();
-        let headers: Vec<(&str, String)> = names.split(';').map(|n| (n, r.headers[n].clone())).collect();
-        let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
-        let time = &r.headers["x-amz-date"];
-        assert_eq!(*proof, s3::authorization(&keys, &r.method, path, query, &headers, "UNSIGNED-PAYLOAD", time));
-        let empty = || (200, vec![], String::new());
-        match (r.method.as_str(), query) {
-            ("POST", "uploads=") => (200, vec![], "<R><UploadId>up/1+=</UploadId></R>".to_owned()),
-            ("PUT", "") => {
-                objects.insert(path.to_owned(), r.body.clone());
-                empty()
-            }
-            ("PUT", _) => {
-                let number = query.strip_prefix("partNumber=").unwrap().split_once("&uploadId=up%2F1%2B%3D").unwrap();
-                let number = number.0.parse().unwrap();
-                parts.insert(number, r.body.clone());
-                (200, vec![("ETag", format!("\"e{number}\""))], String::new())
-            }
-            ("POST", _) => {
-                let list = String::from_utf8(r.body.clone()).unwrap();
-                assert_eq!(list.matches("<Part>").count(), parts.len());
-                assert!(list.contains("<PartNumber>2</PartNumber><ETag>\"e2\"</ETag>"));
-                objects.insert(path.to_owned(), std::mem::take(&mut parts).into_values().flatten().collect());
-                empty()
-            }
-            ("HEAD", _) => match objects.get(path) {
-                Some(data) => (200, vec![("Content-Length", data.len().to_string())], String::new()),
-                None => (404, vec![], String::new()),
-            },
-            ("DELETE", _) => {
-                objects.remove(path);
-                (204, vec![], String::new())
-            }
-            _ => (400, vec![], "<Error><Code>Odd</Code></Error>".to_owned()),
-        }
-    });
-    let storage = s3::S3::new(&storage_cfg(&url), "topsecret").unwrap();
-    storage.check().unwrap();
-    for len in [1, http::CHUNK as usize, http::CHUNK as usize * 2 + 5] {
-        let (path, _) = clip_file(&dir.0, len);
-        let sent = storage.upload(&path, "Ace ✓ (1).mp4", ON).unwrap();
-        assert!(sent.remote_id.starts_with("rewind/") && sent.remote_id.ends_with("/Ace ✓ (1).mp4"));
-        let folder = sent.remote_id.split('/').nth(1).unwrap();
-        assert_eq!(sent.share_url, format!("https://pub-1.r2.dev/rewind/{folder}/Ace%20%E2%9C%93%20%281%29.mp4"));
-        assert_eq!(storage.verify(&sent.remote_id, len as u64), Ok(true), "{len}");
-        assert_eq!(storage.verify(&sent.remote_id, len as u64 + 1), Ok(false));
-        storage.delete(&sent.remote_id).unwrap();
-        assert_eq!(storage.verify(&sent.remote_id, len as u64), Ok(false));
-    }
-    let (path, _) = clip_file(&dir.0, http::CHUNK as usize * 2);
-    let paused = storage.upload(&path, "a.mp4", &|sent| sent < http::CHUNK);
-    assert_eq!(paused, Err(PAUSED.to_owned()));
-    let last = seen.lock().unwrap().last().unwrap().clone();
-    assert!(last.method == "DELETE" && last.path.contains("uploadId="), "unfinished parts stayed in the storage");
-    let huge = 400 * 1024 * 1024 * 1024;
-    assert!(huge / s3::part_size(huge) < 10_000);
-}
-
-#[test]
 fn a_google_client_id_is_only_used_with_its_own_secret() {
     let builtin = ("built-in-id", " built-in-secret\n");
     assert_eq!(gdrive::keys((" ", "saved-secret"), builtin), ("built-in-id", "built-in-secret"));
@@ -450,29 +273,12 @@ fn a_google_client_id_is_only_used_with_its_own_secret() {
 }
 
 #[test]
-fn nothing_is_connected_until_everything_is_filled_in() {
-    let full = storage_cfg("https://a.example.com");
-    assert!(s3::S3::new(&full, "k").is_ok());
-    assert!(s3::S3::new(&full, "").is_err());
-    for blank in [
-        |c: &mut CloudConfig| c.s3_endpoint.clear(),
-        |c: &mut CloudConfig| c.s3_bucket.clear(),
-        |c: &mut CloudConfig| c.s3_public_url.clear(),
-        |c: &mut CloudConfig| c.s3_access_key_id.clear(),
-        |c: &mut CloudConfig| c.s3_endpoint = "http://a.example.com".to_owned(),
-        |c: &mut CloudConfig| c.s3_bucket = "a/b".to_owned(),
-    ] {
-        let mut cfg = full.clone();
-        blank(&mut cfg);
-        assert!(s3::S3::new(&cfg, "k").is_err(), "{cfg:?}");
-    }
-    let off = CloudConfig { enabled: false, ..full };
+fn nothing_is_connected_before_signing_in() {
+    let off = CloudConfig::default();
     assert!(!is_connected(&off) && provider(&off).is_err() && connect(&off, &|| true).is_err());
     let empty = Vault::default();
-    for provider in [CloudProviderKind::GoogleDrive, CloudProviderKind::Dropbox] {
-        let cfg = CloudConfig { enabled: true, provider, ..Default::default() };
-        assert!(!empty.connected(&cfg) && empty.provider(&cfg).is_err());
-    }
+    let cfg = CloudConfig { enabled: true, ..Default::default() };
+    assert!(!empty.connected(&cfg) && empty.provider(&cfg).is_err());
 }
 
 #[derive(Default)]
@@ -483,11 +289,12 @@ struct Mock {
     during_delete: RefCell<Option<Box<dyn Fn(&str)>>>,
     offline: Cell<bool>,
     short: Cell<bool>,
+    refuses: Cell<bool>,
 }
 
 impl CloudProvider for Mock {
     fn kind(&self) -> CloudProviderKind {
-        CloudProviderKind::Dropbox
+        CloudProviderKind::GoogleDrive
     }
 
     fn upload(&self, path: &Path, name: &str, progress: Progress) -> Result<CloudUploadResult, String> {
@@ -516,6 +323,9 @@ impl CloudProvider for Mock {
     fn delete(&self, remote_id: &str) -> Result<(), String> {
         if let Some(act) = &*self.during_delete.borrow() {
             act(remote_id);
+        }
+        if self.refuses.get() {
+            return Err("offline".to_owned());
         }
         self.files.borrow_mut().remove(remote_id);
         Ok(())
@@ -552,7 +362,6 @@ impl Bench {
     fn clean(&self, local: Option<u32>, cloud: Option<u32>, days_later: i64) -> Result<usize, String> {
         let cfg = CloudConfig {
             enabled: true,
-            provider: CloudProviderKind::Dropbox,
             local_delete_after_days: local,
             cloud_delete_after_days: cloud,
             ..Default::default()
@@ -580,7 +389,7 @@ fn an_upload_is_only_remembered_when_it_is_complete() {
 
     assert_eq!(b.upload(id).as_deref(), Ok("https://x/ace.mp4"));
     let clip = b.clip(id);
-    assert_eq!(clip.cloud_provider.as_deref(), Some("dropbox"));
+    assert_eq!(clip.cloud_provider.as_deref(), Some("gdrive"));
     assert_eq!(clip.cloud_url.as_deref(), Some("https://x/ace.mp4"));
     assert!(clip.cloud_uploaded_unix.is_some() && !clip.cloud_local_deleted);
     assert_eq!(b.upload(id).as_deref(), Ok("https://x/ace.mp4"));
@@ -693,6 +502,46 @@ fn a_cloud_copy_is_only_removed_while_the_clip_on_the_pc_is_held() {
     assert_eq!(*calls.lock().unwrap(), 1, "a clip that changed in the meantime lost its cloud copy");
     assert_eq!(b.cloud.files.borrow().len(), 2);
     assert!(ids.iter().all(|id| b.library.reserve(*id).is_some()));
+}
+
+#[test]
+fn removing_a_cloud_copy_never_loses_the_last_copy_by_accident() {
+    let b = Bench::new("remove");
+    let [kept, cloud_only, lost, other, plain] =
+        ["kept", "cloud_only", "lost", "other", "plain"].map(|t| b.add(t));
+    for id in [kept, cloud_only, lost, other] {
+        b.upload(id).unwrap();
+    }
+    let remove = |id: i64, last: bool| remove_copy(&b.library, &b.cloud, id, last);
+    let stored = |title: &str| b.cloud.files.borrow().contains_key(&format!("{title}.mp4"));
+
+    b.cloud.refuses.set(true);
+    assert!(remove(kept, false).is_err() && b.clip(kept).cloud_url.is_some());
+    b.cloud.refuses.set(false);
+    let held = b.library.reserve(kept).unwrap();
+    assert!(remove(kept, false).is_err() && stored("kept"));
+    drop(held);
+    assert_eq!(remove(kept, false), Ok(()));
+    let clip = b.clip(kept);
+    assert!(!stored("kept") && Path::new(&clip.file_path).exists());
+    assert!(clip.cloud_url.is_none() && clip.cloud_remote_id.is_none());
+    let cfg = CloudConfig { enabled: true, auto_upload: true, ..Default::default() };
+    assert_eq!(next_auto_upload(&[clip], &cfg, unix_now_secs() + 60, |_| false), None, "a removed clip is uploaded again");
+    assert!(remove(kept, false).is_err() && remove(plain, true).is_err() && remove(999, true).is_err());
+
+    let only = b.clip(cloud_only);
+    assert!(b.library.begin_local_delete(&only).unwrap());
+    for clip in [only, b.clip(lost)] {
+        std::fs::remove_file(&clip.file_path).unwrap();
+        assert!(remove(clip.id, false).is_err());
+    }
+    assert!(stored("cloud_only") && stored("lost"), "the last copy was removed without asking");
+    assert_eq!((remove(cloud_only, true), remove(lost, true)), (Ok(()), Ok(())));
+    assert!(!stored("cloud_only") && !stored("lost"));
+    assert!(b.library.get_by_id(cloud_only).unwrap().is_none());
+
+    b.library.set_cloud_copy(other, "dropbox", "other.mp4", "https://x", 1).unwrap();
+    assert!(remove(other, true).is_err() && stored("other"), "a copy on another service was touched");
 }
 
 #[test]

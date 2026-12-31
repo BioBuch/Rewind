@@ -212,12 +212,7 @@ fn secrets_of(snapshot: &DaemonSnapshot, private_names: &[String]) -> Vec<Vec<ch
         cfg.voice_clip_phrase.clone(),
         cfg.game_audio_device.clone(),
         cfg.mic_device.clone(),
-        cfg.cloud.s3_endpoint.clone(),
-        cfg.cloud.s3_bucket.clone(),
-        cfg.cloud.s3_public_url.clone(),
-        cfg.cloud.s3_access_key_id.clone(),
         cfg.cloud.gdrive_client_id.clone(),
-        cfg.cloud.dropbox_app_key.clone(),
     ]);
     secrets.extend(snapshot.audio_outputs.iter().chain(&snapshot.audio_inputs).cloned());
     for clip in &snapshot.clips {

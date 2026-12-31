@@ -10,7 +10,7 @@
   <Identity
     Name="Biobuch.Rewind-GameClipper"
     Publisher="CN=C7CEBB33-0125-44E3-9265-A719FA5027DF"
-    Version="2.0.9.0"
+    Version="2.1.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

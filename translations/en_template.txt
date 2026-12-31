@@ -1,4 +1,4 @@
-# Rewind UI Translation Template (v2.0.5)
+# Rewind UI Translation Template (v2.1.0)
 #
 # How to translate Rewind into your language:
 # 1. Fill in the Language, Language Code, and optional Translator / GitHub lines below.
@@ -49,6 +49,7 @@ Edit =>
 Favorite => 
 Favorited => 
 Unfavorite => 
+Compress => 
 Copy Video => 
 Discord 20MB => 
 Export preset => 
@@ -1276,3 +1277,8 @@ Rewind is open =>
 An update is in progress =>
 An export is in progress =>
 An import or export is in progress =>
+Apply =>
+Import =>
+Never =>
+Optional secret... =>
+Paste client ID... =>

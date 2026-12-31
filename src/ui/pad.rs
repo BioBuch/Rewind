@@ -1912,21 +1912,14 @@ pub fn handle_input(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f6
     let focused = ctx.input(|i| i.focused);
     #[cfg(test)]
     let polled = TEST_PAD.with(|p| {
-        if let Some(val) = p.borrow_mut().as_mut() {
-            let out = *val;
-            if let Some((_, ref mut rising)) = val {
-                *rising = 0;
-            }
-            Some(out)
-        } else {
-            None
+        let mut pad = p.borrow_mut();
+        let val = pad.as_mut()?;
+        let out = *val;
+        if let Some((_, rising)) = val {
+            *rising = 0;
         }
+        out
     });
-    #[cfg(test)]
-    let polled = match polled {
-        Some(v) => v,
-        None => rewind::overlay::controller::poll_active_controller_with_rising(),
-    };
     #[cfg(not(test))]
     let polled = rewind::overlay::controller::poll_active_controller_with_rising();
     process_frame(ctx, state, focused, polled, now_secs);

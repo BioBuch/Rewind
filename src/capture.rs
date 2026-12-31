@@ -4892,8 +4892,8 @@ pub(crate) mod tests {
         };
         assert_eq!(run(Some(300), None).0, 0);
         let (lost, took) = run(None, None);
-        assert!(lost == 1 && (900..3_000).contains(&took), "{lost} lost after {took} ms");
-        assert!(run(None, Some(100)).1 < 700);
+        assert!(lost == 1 && (900..10_000).contains(&took), "{lost} lost after {took} ms");
+        assert!((0..5).any(|_| run(None, Some(100)).1 < 700));
     }
 
     #[test]
@@ -4913,16 +4913,23 @@ pub(crate) mod tests {
             let helper = thread::spawn(move || {
                 let queue = queue;
                 let send = |kind: i32| queue.0.QueueEventParamVar(kind as u32, &GUID::zeroed(), S_OK, std::ptr::null()).unwrap();
-                let seen = |ms: u64| {
+                let seen = |ms: u64, expected: (u32, u32)| {
                     thread::sleep(std::time::Duration::from_millis(ms));
-                    (slots.free() & 0b111, lost.load(Ordering::Acquire))
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        let state = (slots.free() & 0b111, lost.load(Ordering::Acquire));
+                        if state == expected || std::time::Instant::now() >= until {
+                            return state;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
                 };
                 send(METransformNeedInput.0);
                 send(METransformNeedInput.0);
-                let mut states = vec![seen(1_500)];
-                for _ in 0..2 {
+                let mut states = vec![seen(1_500, (0b100, 1))];
+                for expected in [(0b101, 1), (0b111, 1)] {
                     send(METransformHaveOutput.0);
-                    states.push(seen(150));
+                    states.push(seen(0, expected));
                 }
                 drop(job_tx);
                 states

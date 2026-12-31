@@ -3088,6 +3088,16 @@ fn recover_leftover_recordings(core: &Arc<Mutex<DaemonCore>>, leftovers: Vec<Lef
     }
 }
 
+fn free_file(dir: &Path, stem: &str) -> PathBuf {
+    let mut path = dir.join(format!("{stem}.mp4"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}_{n}.mp4"));
+        n += 1;
+    }
+    path
+}
+
 fn toggle_recording(core: &Arc<Mutex<DaemonCore>>) -> Result<String, String> {
     if RECORDING_TOGGLE_BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -3685,10 +3695,10 @@ fn handle_ipc_request(
                 } else {
                     "trim"
                 };
-                src_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(format!("{stem}_{suffix}_{created_unix}.mp4"))
+                free_file(
+                    src_path.parent().unwrap_or_else(|| Path::new(".")),
+                    &format!("{stem}_{suffix}_{created_unix}"),
+                )
             };
             rewind::log::info(
                 "trim",
@@ -4667,6 +4677,8 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         .unwrap_or_else(Instant::now);
     let mut cached_should_capture = false;
     let mut cached_recording_active = false;
+    let recording_now = core.lock().map(|g| g.recording_active.clone()).unwrap_or_default();
+    let mut was_recording = false;
     let mut cached_cfg: Option<AppConfig> = None;
     let mut cached_hw: Option<HardwareInfo> = None;
     let mut cached_hwnd: Option<isize> = None;
@@ -4910,6 +4922,11 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 keystrokes::stop();
                 None
             };
+            let recording = recording_now.load(Ordering::Relaxed);
+            if recording && !was_recording {
+                pipe.request_force_idr();
+            }
+            was_recording = recording;
             let vpkts = pipe.capture_and_encode_frame();
             if vpkts.iter().any(|p| p.track == PacketTrack::Video) {
                 empty_video_ticks = 0;
@@ -6412,6 +6429,19 @@ mod tests {
         let much_later = Limit::after(Some(again), 1, 90, at(20_000));
         assert_eq!(much_later.wait, Limit::FIRST_WAIT);
         assert_eq!(Limit::after(Some(much_later), 2, 90, at(20_001)).wait, Limit::FIRST_WAIT);
+    }
+
+    #[test]
+    fn a_second_export_in_the_same_second_gets_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("rewind-free-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = free_file(&dir, "clip_edited_1");
+        std::fs::write(&first, b"a").unwrap();
+        let second = free_file(&dir, "clip_edited_1");
+        std::fs::write(&second, b"b").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(free_file(&dir, "clip_edited_1").file_name().unwrap(), "clip_edited_1_3.mp4");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

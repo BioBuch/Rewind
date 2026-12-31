@@ -215,6 +215,28 @@ fn tr_de(en: &str) -> Option<&'static str> {
         "Favorite" => "Favorit",
         "Favorited" => "Favorisiert",
         "Unfavorite" => "Entfavorisieren",
+        "Compress" => "Export",
+        "ON" => "AN",
+        "Active · Game detected" => "Aktiv · Spiel erkannt",
+        "Always enabled in Medal theme" => "Im Medal-Design immer aktiv",
+        "Apply" => "Anwenden",
+        "Auto Clip is off (click to turn on)" => "Auto-Clip ist aus (zum Einschalten klicken)",
+        "Auto Clip is paused while Replay is off (click to turn off)" => "Auto-Clip pausiert, solange Replay aus ist (zum Ausschalten klicken)",
+        "Auto Paused" => "Auto pausiert",
+        "Auto Ready" => "Auto bereit",
+        "Clipped!" => "Geclippt!",
+        "Connecting to daemon" => "Verbindung zum Daemon",
+        "Desktop Capture" => "Desktop-Aufnahme",
+        "Encoding" => "Kodierung",
+        "Game detected · Replay Off" => "Spiel erkannt · Replay aus",
+        "Import" => "Importieren",
+        "Never" => "Nie",
+        "Optional secret..." => "Optionales Secret...",
+        "Paste client ID..." => "Client-ID einfügen...",
+        "RECORD WITH REWIND" => "MIT REWIND AUFNEHMEN",
+        "Starting the capture engine…" => "Aufnahme-Engine startet…",
+        "Still waiting for rewind-daemon; it may need a restart" => "Warte noch auf rewind-daemon, eventuell ist ein Neustart nötig",
+        "Still waiting for rewind-daemon…" => "Warte noch auf rewind-daemon…",
         "Copy Video" => "Video kopieren",
         "Discord 20MB" => "Discord 20MB",
         "Export preset" => "Export-Vorlage",
@@ -1404,6 +1426,28 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Favorite" => "Αγαπημένο",
         "Favorited" => "Στα αγαπημένα",
         "Unfavorite" => "Αφαίρεση",
+        "Compress" => "Εξαγωγή",
+        "ON" => "ΑΝΟΙΧΤΟ",
+        "Active · Game detected" => "Ενεργό · Εντοπίστηκε παιχνίδι",
+        "Always enabled in Medal theme" => "Πάντα ενεργό στο θέμα Medal",
+        "Apply" => "Εφαρμογή",
+        "Auto Clip is off (click to turn on)" => "Τα αυτόματα κλιπ είναι ανενεργά (κλικ για ενεργοποίηση)",
+        "Auto Clip is paused while Replay is off (click to turn off)" => "Τα αυτόματα κλιπ σταματούν όσο το Replay είναι κλειστό (κλικ για απενεργοποίηση)",
+        "Auto Paused" => "Auto σε παύση",
+        "Auto Ready" => "Auto έτοιμο",
+        "Clipped!" => "Έγινε κλιπ!",
+        "Connecting to daemon" => "Σύνδεση με τον daemon",
+        "Desktop Capture" => "Εγγραφή οθόνης",
+        "Encoding" => "Κωδικοποίηση",
+        "Game detected · Replay Off" => "Εντοπίστηκε παιχνίδι · Replay κλειστό",
+        "Import" => "Εισαγωγή",
+        "Never" => "Ποτέ",
+        "Optional secret..." => "Προαιρετικό secret...",
+        "Paste client ID..." => "Επικόλληση client ID...",
+        "RECORD WITH REWIND" => "ΕΓΓΡΑΦΗ ΜΕ ΤΟ REWIND",
+        "Starting the capture engine…" => "Εκκίνηση της μηχανής εγγραφής…",
+        "Still waiting for rewind-daemon; it may need a restart" => "Αναμονή για το rewind-daemon, ίσως χρειάζεται επανεκκίνηση",
+        "Still waiting for rewind-daemon…" => "Αναμονή για το rewind-daemon…",
         "Copy Video" => "Αντιγραφή βίντεο",
         "Discord 20MB" => "Discord 20MB",
         "Export preset" => "Προεπιλογή εξαγωγής",
@@ -2247,7 +2291,7 @@ fn tr_el(en: &str) -> Option<&'static str> {
         "Stretch Recording to 16:9" => "Επέκταση εγγραφής σε 16:9",
         "Stretch 4:3 or 16:10 Native captures to 16:9 inside saved clips (plays stretched everywhere)" => "Επεκτείνει εγγραφές 4:3 ή 16:10 σε 16:9 μέσα στα αποθηκευμένα κλιπ (παίζουν σε 16:9 παντού)",
         "Fixed resolution presets already output 16:9; only applies to Native resolution" => "Οι σταθερές αναλύσεις είναι ήδη 16:9· ισχύει μόνο για την εγγενή ανάλυση",
-        "Share Settings" => "Κοινοποίηση ρυθμίσεων",
+        "Share Settings" => "Κοινή χρήση",
         "Copy a code or theme file to share your setup." => "Αντιγράψτε έναν κωδικό ή αρχείο θέματος για να μοιραστείτε τις ρυθμίσεις σας.",
         "Theme & Colors" => "Θέμα & Χρώματα",
         "Theme, accent color, blur, brightness, and auto-palette" => "Θέμα, χρώμα έμφασης, θόλωση, φωτεινότητα και αυτόματη παλέτα",
@@ -2729,6 +2773,24 @@ mod tests {
         for (en, text) in ARABIC.iter() {
             assert!(!crate::arabic::is_unshaped(&text.joined), "{en:?} is not joined");
         }
+    }
+
+    #[test]
+    fn every_text_in_the_template_has_german_and_greek() {
+        const GAME_TERMS: &str = "|Clip 15s|Clip 30s|Clip 1m|Clip 2m|Clip 5m|Kills & Headshots|Round Wins|Match Wins|\
+            Roshan / Rampage|Champion Kills|Multi-Kills & Ace|Victory|Kills (Screen)|Kill Sounds|Round / Match Win|Goals|\
+            Saves|Epic Highlights|Victory Royale|Squad Wipe|Champion|Deaths|Advancements|Boss Kills|Play of the Game|\
+            Killstreaks|Raid Highlights|Chicken Dinner|Heists / Stunts|Missions|Kill|Ace|Kill Sound|Round Win|\
+            Champion Kill|Death|Goal|Advancement|Boss Defeated|Highlight|Audio Spike|";
+        let missing: Vec<&str> = include_str!("../translations/en_template.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once("=>"))
+            .map(|(en, _)| en.trim())
+            .filter(|en| !en.contains(['{', '\\']) && !GAME_TERMS.contains(&format!("|{en}|")))
+            .filter(|en| tr_de(en).is_none() || tr_el(en).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

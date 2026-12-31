@@ -656,7 +656,11 @@ fn update_preview(
         state.card_hover_since = now_secs;
         state.clear_card_preview();
     }
-    if !over || selecting {
+    if !over {
+        return None;
+    }
+    ui.data_mut(|d| d.insert_temp(Id::new("medal_card_hover_seen"), true));
+    if selecting {
         return None;
     }
     let wait = 0.55 - (now_secs - state.card_hover_since);
@@ -745,7 +749,13 @@ fn clip_card(
     let show = ui
         .ctx()
         .animate_bool_with_time(id.with("controls"), over && !selecting, HOVER_SECS);
-    let preview = update_preview(ui, state, clip, over, selecting, rect.width(), now_secs);
+    let pointer_on_cards = ui.rect_contains_pointer(ui.clip_rect());
+    let previewed = match state.clip_context_menu {
+        Some(_) => menu_here,
+        None if pointer_on_cards => ui.rect_contains_pointer(rect),
+        None => card.resp.has_focus(),
+    };
+    let preview = update_preview(ui, state, clip, previewed, selecting, rect.width(), now_secs);
     let card_round = if list { 13.0 } else { 17.0 };
     if refresh() {
         ui.painter()

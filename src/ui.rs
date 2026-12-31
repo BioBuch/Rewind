@@ -46,7 +46,7 @@ impl ThemeAccent {
     }
 
     fn soft_bg(self) -> Color32 {
-        Color32::from_rgba_unmultiplied(self.0.r(), self.0.g(), self.0.b(), 38)
+        Color32::from_rgba_unmultiplied(self.0.r(), self.0.g(), self.0.b(), 26)
     }
 }
 
@@ -2350,6 +2350,32 @@ fn medal_arrow_button(ui: &mut Ui, icon: UiIcon, enabled: bool) -> Response {
     }
 }
 
+fn medal_top_bar_fit(
+    ui: &Ui,
+    state: &RewindUiState,
+    room: f32,
+) -> (Vec<String>, Vec<String>, bool) {
+    let config = &state.snapshot.config;
+    let mut clip = hotkey_keycaps(&config.hotkey_save_clip);
+    let mut rec = hotkey_keycaps(&config.hotkey_toggle_recording);
+    let text = |t: &str| {
+        ui.painter()
+            .layout_no_wrap(t.to_owned(), medal_semibold(13.0), MEDAL_PRIMARY)
+            .size()
+            .x
+    };
+    let keys = |k: &[String]| medal_keycaps_width(ui.painter(), k);
+    let labels = text(tr_ui(config.clip_length.short_label())) + text(tr_ui("Long Recording")) + 85.0;
+    let auto = text(tr_ui("Auto Clip")) + text(tr_ui("PAUSED")) + 27.0;
+    if labels + auto + keys(&clip) + keys(&rec) > room {
+        rec.clear();
+    }
+    if labels + auto + keys(&clip) > room {
+        clip.clear();
+    }
+    (clip, rec, labels + auto <= room)
+}
+
 fn render_top_bar_medal(
     ctx: &egui::Context,
     state: &mut RewindUiState,
@@ -2554,8 +2580,10 @@ fn render_top_bar_medal(
 
                     ui.add_space(6.0);
 
-                    let clip_labels =
-                        hotkey_keycaps(&state.snapshot.config.hotkey_save_clip);
+                    let search_open = state.search_open;
+                    let right_w = if search_open { 404.0 } else { 224.0 };
+                    let (clip_labels, rec_labels, show_auto) =
+                        medal_top_bar_fit(ui, state, full.right() - right_w - ui.cursor().left());
                     let clip_pad=pad::hint(ui,"Save Clip");
                     let clip_kc_w = clip_pad.map_or_else(||medal_keycaps_width(ui.painter(), &clip_labels),|k|k.width());
                     let clip_text = tr_ui(state.snapshot.config.clip_length.short_label());
@@ -2656,8 +2684,6 @@ fn render_top_bar_medal(
 
                     ui.add_space(6.0);
 
-                    let rec_labels =
-                        hotkey_keycaps(&state.snapshot.config.hotkey_toggle_recording);
                     let rec_pad=pad::hint(ui,"Toggle Recording");
                     let rec_kc_w = rec_pad.map_or_else(||medal_keycaps_width(ui.painter(), &rec_labels),|k|k.width());
                     let rec_text = tr_ui("Long Recording");
@@ -2737,10 +2763,10 @@ fn render_top_bar_medal(
                     }
 
                     ui.add_space(2.0);
-                    render_top_bar_auto_clip_pill(ui, state, now_secs, accent.color(), true);
+                    if show_auto {
+                        render_top_bar_auto_clip_pill(ui, state, now_secs, accent.color(), true);
+                    }
 
-                    let search_open = state.search_open;
-                    let right_w = if search_open { 404.0 } else { 224.0 };
                     let drag_w = (ui.available_width() - right_w).max(0.0);
                     if drag_w > 1.0 {
                         let (_, drag_resp) = ui.allocate_exact_size(
@@ -4984,7 +5010,12 @@ fn render_medal_library(
         ""
     };
     let show_heading = !heading.is_empty();
-    smooth_bounce_scroll(ui, library_scroll(state), |ui| {
+    let content = ui.available_rect_before_wrap();
+    let with_bar = content.with_max_x(content.right() + 14.0);
+    let mut scroll_ui = ui.new_child(egui::UiBuilder::new().max_rect(with_bar));
+    ui.allocate_rect(content, Sense::hover());
+    smooth_bounce_scroll(&mut scroll_ui, library_scroll(state), |ui| {
+        ui.set_max_width(content.width());
         if show_heading {
             ui.label(
                 RichText::new(heading)
@@ -11518,7 +11549,7 @@ fn render_settings(
                     settings_section_header(ui, "Theme", None);
                     settings_card(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let text_w = (ui.available_width() - 230.0).max(160.0);
+                            let text_w = (ui.available_width() - 334.0).max(160.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(text_w, 34.0),
                                 Layout::top_down(Align::Min),
@@ -12537,6 +12568,18 @@ fn render_settings(
                                 ui.add_enabled_ui(!busy, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
+                                        let pv_fg = contrasting_fg(accent.color());
+                                        if modal_action_pill(
+                                            ui,
+                                            UiIcon::Check,
+                                            "Preview",
+                                            pv_fg,
+                                            accent.color(),
+                                            accent.color(),
+                                            pv_fg,
+                                        ) {
+                                            do_preview = true;
+                                        }
                                         egui::Frame::none()
                                             .fill(pill_bg())
                                             .stroke(Stroke::new(1.0_f32, border_col()))
@@ -12551,18 +12594,6 @@ fn render_settings(
                                                 .hint_text(tr_ui("Paste RWD1:... code"));
                                                 rtl::field(ui, |ui| ui.add(edit));
                                             });
-                                        let pv_fg = contrasting_fg(accent.color());
-                                        if modal_action_pill(
-                                            ui,
-                                            UiIcon::Check,
-                                            "Preview",
-                                            pv_fg,
-                                            accent.color(),
-                                            accent.color(),
-                                            pv_fg,
-                                        ) {
-                                            do_preview = true;
-                                        }
                                     });
                                 });
                             },
@@ -17075,10 +17106,22 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                     [r_foot.left_top(), r_foot.right_top()],
                     Stroke::new(1.0_f32, Color32::from_rgb(34, 34, 38)),
                 );
-                let foot_inner = r_foot.shrink2(Vec2::new(16.0, 15.0));
+                let mut foot_inner = r_foot.shrink2(Vec2::new(16.0, 15.0));
                 let enc_busy = state.export_progress.is_some();
                 let compress_w = if enc_busy { 146.0_f32 } else { 120.0_f32 };
                 let side_w = ((foot_inner.width() - compress_w - 16.0) * 0.5).floor().max(64.0);
+                let delete_text_w = side_col_ui
+                    .painter()
+                    .layout_no_wrap(tr_ui("Delete").to_owned(), medal_semibold(12.5), Color32::WHITE)
+                    .size()
+                    .x;
+                let tight = delete_text_w + 20.0 > side_w;
+                let (mut copy_w, mut delete_w) = (side_w, side_w);
+                if tight {
+                    foot_inner = r_foot.shrink2(Vec2::new(8.0, 15.0));
+                    delete_w = delete_text_w + 10.0;
+                    copy_w = (foot_inner.width() - 124.0 - 16.0 - delete_w).floor().max(56.0);
+                }
                 let mut foot_ui = side_col_ui.new_child(egui::UiBuilder::new().max_rect(foot_inner));
                 foot_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -17086,11 +17129,11 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                     if hold_confirm_pill(
                         ui,
                         Id::new(("modal_del_hold", clip.id)),
-                        Some(UiIcon::Trash),
+                        (!tight).then_some(UiIcon::Trash),
                         rewind::i18n::tr(state.snapshot.config.language, "Delete"),
                         del_col,
                         Color32::TRANSPARENT,
-                        Some(side_w),
+                        Some(delete_w),
                     ) {
                         deleted_in_modal = true;
                     }
@@ -17110,7 +17153,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
                         text_primary(),
                         true,
                         None,
-                        Some(side_w),
+                        Some(copy_w),
                     ) && copy_file_to_clipboard(&clip.file_path) {
                         state.status_banner = Some(("Copied video file to clipboard".to_owned(), now_secs));
                     }
@@ -27185,6 +27228,43 @@ mod medal_ui_tests {
     }
 
     #[test]
+    fn white_text_on_a_soft_accent_chip_is_readable() {
+        let soft = ThemeAccent(Color32::WHITE).soft_bg();
+        for card in [0x18_u8, 0x1C] {
+            let level = soft.r() as f32 + card as f32 * (1.0 - soft.a() as f32 / 255.0);
+            let light = ((level / 255.0 + 0.055) / 1.055).powf(2.4);
+            assert!(1.05 / (light + 0.05) >= 4.5, "{soft:?} on {card:#x}");
+        }
+    }
+
+    #[test]
+    fn medal_top_bar_never_runs_into_its_icons() {
+        use rewind::config::AppLanguage;
+        for lang in AppLanguage::ALL {
+            for (save, search) in [("F8", false), ("Ctrl+Alt+Shift+F13", false), ("Ctrl+Alt+Shift+F13", true)] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = UiTheme::Medal;
+                state.snapshot.config.language = lang;
+                state.snapshot.config.onboarding_completed = true;
+                state.snapshot.config.hotkey_save_clip = save.to_owned();
+                state.snapshot.config.hotkey_toggle_recording = "Ctrl+Alt+Shift+F16".to_owned();
+                state.snapshot.manual_source = Some("Desktop".to_owned());
+                state.search_open = search;
+                let mut t = 1.0;
+                let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(960.0, 600.0), 4, vec![]);
+                let icons = 960.0 - if search { 404.0 } else { 224.0 };
+                let labels = ["Desktop", "Clip 30s", "Long Recording", "Auto Clip", "OFF"].map(|l| rewind::i18n::tr_dyn(lang, l));
+                for (text, rect) in shown_texts(&out).iter().filter(|(t, r)| r.top() < 48.0 && labels.contains(&t.as_str())) {
+                    let edge = if lang == AppLanguage::ArabicEgypt { 960.0 - rect.left() } else { rect.right() };
+                    assert!(edge <= icons, "{lang:?} {save} search {search}: {text} ends at {edge}, icons start at {icons}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn push_to_talk_ui_renders_and_warns_across_themes_and_languages() {
         use rewind::config::{AppLanguage, MicInputMode};
         let unbound_cfg = AppConfig {
@@ -28392,7 +28472,9 @@ mod medal_ui_tests {
             pad::process_frame(&ctx, &mut state, true, Some((pad_rb, ControllerState::RB)), t);
             assert!(state.controller_nav.active);
             assert_eq!(state.active_tab, NavTab::AllClips);
+            pad::set_test_pad(Some(Some((pad_rb, 0))));
             let out_bar = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 900.0), 6, vec![]);
+            pad::set_test_pad(None);
             let bar_texts: Vec<String> = shown_texts(&out_bar).into_iter().map(|(s, _)| s).collect();
             assert!(
                 bar_texts.iter().any(|s| s == "L1/R1"),
@@ -28589,7 +28671,9 @@ mod medal_ui_tests {
                 ..ControllerState::default()
             };
             pad::process_frame(&ctx, &mut state, true, Some((idle, 0)), t);
+            pad::set_test_pad(Some(Some((idle, 0))));
             let out_ring = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1280.0, 900.0), 2, vec![]);
+            pad::set_test_pad(None);
             assert_eq!(count_focus_rings(&out_ring), 1, "{theme:?}: exactly one focus ring");
         }
     }
@@ -28916,6 +29000,44 @@ mod medal_ui_tests {
                 click(&mut state, &mut t, "Cancel");
                 assert!(state.cloud_delete.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn a_card_under_the_pointer_starts_its_preview_in_all_themes() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::AllClips;
+            state.snapshot.clips = (1..=4)
+                .map(|id| ClipRecord {
+                    id,
+                    title: format!("Clip {id}"),
+                    game: "Valorant".to_owned(),
+                    file_path: format!("missing-{id}.mp4"),
+                    duration_secs: 15.0,
+                    ..Default::default()
+                })
+                .collect();
+            let (mut t, size) = (1.0, Vec2::new(1280.0, 800.0));
+            app_test_run(&ctx, &mut state, &mut t, size, 8, vec![]);
+            let card: Rect = ctx
+                .data(|d| d.get_temp(Id::new("tour_first_clip_rect")))
+                .expect("a clip card is on screen");
+            let over = egui::Event::PointerMoved(card.center());
+            app_test_run(&ctx, &mut state, &mut t, size, 5, vec![over]);
+            let (id, since) = (state.card_hover_id, state.card_hover_since);
+            assert!(id.is_some(), "{theme:?}: the card does not notice the pointer");
+            assert!(state.card_preview_path.is_none(), "{theme:?}: the preview starts too early");
+            app_test_run(&ctx, &mut state, &mut t, size, 15, vec![]);
+            assert_eq!((state.card_hover_id, state.card_hover_since), (id, since), "{theme:?}");
+            assert!(state.card_preview_path.is_some(), "{theme:?}: the preview never starts");
+            let away = egui::Event::PointerMoved(Pos2::new(3.0, 3.0));
+            app_test_run(&ctx, &mut state, &mut t, size, 3, vec![away]);
+            assert!(state.card_hover_id.is_none() && state.card_preview_path.is_none(), "{theme:?}");
         }
     }
 

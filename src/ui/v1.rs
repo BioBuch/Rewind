@@ -33,6 +33,7 @@ const TOP_BAR_H: f32 = 64.0;
 const GAP: f32 = 20.0;
 
 pub(super) use clip::wheel_volume as player_wheel_volume;
+pub(super) use library::{close_clip_menu, open_clip_menu};
 pub(super) use motion::{fold, fold_open, fold_turn, follow_id, turn_fold, Follow};
 pub(super) use widgets::{
     arrow, flyout_begin_nav, flyout_close, flyout_finish, flyout_flipped, flyout_is_open,
@@ -51,7 +52,7 @@ pub(super) fn settings_found(category: SettingsCategory, query: &str) -> bool {
 #[cfg(test)]
 pub(super) use motion::{open_fold, set_reduced};
 #[cfg(test)]
-pub(super) use settings::{push_to_talk_shared_with, push_to_talk_unbound, render as render_v1_settings};
+pub(super) use settings::{GAMES_FOLD, TIMING_FOLD, push_to_talk_shared_with, push_to_talk_unbound, render as render_v1_settings};
 
 #[cfg(test)]
 pub(super) fn last_settings_page() -> SettingsCategory {
@@ -576,6 +577,8 @@ pub(super) use library::{render_clip_menu, render_selection_bar};
 pub(super) use motion::{leave as leave_layers, reduced as reduced_motion};
 pub(super) use settings::render_hotkey_screen;
 pub(super) use widgets::popup_was_open;
+#[cfg(test)]
+pub(super) use widgets::{popup, set_popup, menu_pick, clear_popup_rects};
 
 #[cfg(test)]
 mod tests {

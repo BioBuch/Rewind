@@ -212,11 +212,18 @@ fn secrets_of(snapshot: &DaemonSnapshot, private_names: &[String]) -> Vec<Vec<ch
         cfg.voice_clip_phrase.clone(),
         cfg.game_audio_device.clone(),
         cfg.mic_device.clone(),
+        cfg.cloud.s3_endpoint.clone(),
+        cfg.cloud.s3_bucket.clone(),
+        cfg.cloud.s3_public_url.clone(),
+        cfg.cloud.s3_access_key_id.clone(),
+        cfg.cloud.gdrive_client_id.clone(),
+        cfg.cloud.dropbox_app_key.clone(),
     ]);
     secrets.extend(snapshot.audio_outputs.iter().chain(&snapshot.audio_inputs).cloned());
     for clip in &snapshot.clips {
         secrets.extend([clip.title.clone(), stem(&clip.file_path)]);
         secrets.extend(clip.collection.clone());
+        secrets.extend([&clip.cloud_url, &clip.cloud_remote_id].into_iter().flatten().cloned());
         secrets.extend(clip.markers.iter().filter(|m| m.kind != ClipMarkerKind::Kill).map(|m| m.label.clone()));
     }
     for path in [
@@ -450,6 +457,8 @@ mod tests {
                 label: "Marker about Ana".to_owned(),
                 kind: ClipMarkerKind::default(),
             }],
+            cloud_url: Some("https://drive.google.com/file/d/ana-secret/view".to_owned()),
+            ..Default::default()
         }
     }
 
@@ -509,6 +518,11 @@ mod tests {
             encoder_fps: None,
             mic_ptt_active: false,
             capture_monitor_hz: 0,
+            cloud_connected: false,
+            cloud_uploading_clip: None,
+            cloud_upload_percent: 0,
+            cloud_last_error: None,
+            all_clips_missing_count: 0,
         }
     }
 

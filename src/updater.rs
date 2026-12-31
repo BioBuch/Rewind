@@ -611,11 +611,42 @@ pub fn download_and_launch_installer(info: &ReleaseInfo) -> Result<PathBuf, Stri
         }
     }
 
-    Command::new(&dst)
-        .spawn()
-        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+    let ask = || crate::ipc::send_request(&crate::ipc::IpcRequest::ShutdownDaemon);
+    if let Err(e) = stop_daemon_for_update(ask, crate::ipc::daemon_is_running, SAVE_TIME, ANSWER_TIME) {
+        let _ = std::fs::remove_file(&dst);
+        return Err(e);
+    }
+
+    if let Err(e) = Command::new(&dst).spawn() {
+        let _ = crate::ipc::ensure_daemon_running_with_snapshot();
+        return Err(format!("Failed to launch installer: {e}"));
+    }
 
     Ok(dst)
+}
+
+const SAVE_TIME: std::time::Duration = std::time::Duration::from_secs(150);
+const ANSWER_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn stop_daemon_for_update(
+    ask: impl FnOnce() -> Result<crate::ipc::IpcResponse, String>,
+    running: impl Fn() -> bool,
+    save_time: std::time::Duration,
+    answer_time: std::time::Duration,
+) -> Result<(), String> {
+    let wait = match ask() {
+        Ok(answer) if !answer.ok => return Err(answer.message.unwrap_or_default()),
+        Ok(_) => save_time,
+        Err(_) => answer_time,
+    };
+    let deadline = std::time::Instant::now() + wait;
+    while running() {
+        if std::time::Instant::now() >= deadline {
+            return Err("Rewind could not be closed safely. Quit it from its tray icon, then try again.".to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 pub fn open_url(url: &str) {
@@ -648,6 +679,33 @@ pub fn open_url(url: &str) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn an_update_waits_for_the_daemon_and_never_interrupts_a_recording() {
+        use crate::ipc::IpcResponse;
+        let checks = std::cell::Cell::new(0);
+        let running = || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        };
+        let recording = || Ok(IpcResponse::err("a recording is in progress"));
+        let long = Duration::from_secs(60);
+        let stop = |ask: &dyn Fn() -> Result<IpcResponse, String>, running: &dyn Fn() -> bool, save, answer| {
+            stop_daemon_for_update(ask, running, save, answer)
+        };
+        assert_eq!(stop(&recording, &running, long, long), Err("a recording is in progress".to_owned()));
+        assert_eq!(checks.get(), 0);
+        let stopping = || Ok(IpcResponse { ok: true, ..IpcResponse::err("") });
+        assert_eq!(stop(&stopping, &running, long, Duration::ZERO), Ok(()));
+        assert_eq!(checks.get(), 3);
+        let silent = || Err("read ipc response timed out".to_owned());
+        assert_eq!(stop(&silent, &|| false, Duration::ZERO, Duration::ZERO), Ok(()), "nothing is running");
+        checks.set(0);
+        assert_eq!(stop(&silent, &running, Duration::ZERO, long), Ok(()), "it stopped without an answer");
+        let short = Duration::from_millis(150);
+        assert!(stop(&stopping, &|| true, short, long).is_err(), "still saving");
+        assert!(stop(&silent, &|| true, long, short).is_err(), "no answer, still running");
+    }
 
     #[test]
     fn a_store_build_sends_nothing_to_github() {

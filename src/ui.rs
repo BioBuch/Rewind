@@ -29,6 +29,7 @@ use rewind::win_ffi::{
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 mod info;
+mod pad;
 pub mod rtl;
 mod v1;
 
@@ -541,7 +542,19 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     state.remember_library_view();
     UI_THEME.with(|cell| cell.set(state.snapshot.config.ui_theme));
     let was_rebinding = state.rebind_target != RebindTarget::None;
-    handle_ui_key_rebind(ctx, state, now_secs);
+    state.poll_share_worker(ctx, now_secs);
+    state.poll_cloud_worker(ctx, now_secs);
+    ctx.data_mut(|d| d.insert_temp(Id::new("v1_any_flyout_open"), false));
+    pad::handle_input(ctx, state, now_secs);
+    ctx.data_mut(|d| {
+        d.remove::<Vec<Rect>>(Id::new("pad_animating_folds"));
+    });
+    pad::clear_cards(state);
+    pad::publish_hotkeys(ctx,state);
+    ctx.data_mut(|d| d.insert_temp(Id::new("pad_reserved_bottom"), pad::reserved_bottom(state)));
+    if state.rebind_target != RebindTarget::None {
+        handle_ui_key_rebind(ctx, state, now_secs);
+    }
     if !ctx.wants_keyboard_input() && !was_rebinding {
         if ctx.input(|i| i.key_pressed(Key::F11)) {
             state.app_fullscreen = !state.app_fullscreen;
@@ -713,6 +726,9 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
         } else {
             v1::render_top_bar(ctx, state, now_secs, topbar_blocking);
         }
+        if pad::is_active(ctx) {
+            pad::note_chrome(ctx);
+        }
         if medal && !topbar_blocking && state.selected_clip_id.is_some() {
             let screen = ctx.screen_rect();
             let bar_h = 44.0;
@@ -741,6 +757,7 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
             && !state.modal_fullscreen
             && (clip_t == 1.0 || state.modal_blur_tex.is_some() || state.is_eco_active());
 
+        let pad_bottom = pad::reserved_bottom(state);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -750,17 +767,22 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
                             || state.active_tab == NavTab::AllClips
                             || state.active_tab == NavTab::Favorites
                         {
-                            Margin::ZERO
+                            Margin {
+                                left: 0.0,
+                                right: 0.0,
+                                top: 0.0,
+                                bottom: pad_bottom,
+                            }
                         } else {
                             Margin {
                                 left: 18.0,
                                 right: 20.0,
                                 top: 22.0,
-                                bottom: 18.0,
+                                bottom: 18.0 + pad_bottom,
                             }
                         }
                     } else {
-                        Margin::ZERO
+                        Margin { bottom: pad_bottom, ..Margin::ZERO }
                     }),
             )
             .show(ctx, |ui| {
@@ -859,6 +881,14 @@ pub fn render_app(ctx: &egui::Context, state: &mut RewindUiState) {
     if medal {
         paint_medal_focus(ctx);
     }
+    pad::paint_focus_ring(ctx, state, now_secs);
+    if state.rebind_target == RebindTarget::None {
+        state.controller_nav.binding.next_pause=0.0;
+    } else if now_secs >= state.controller_nav.binding.next_pause {
+        if !cfg!(test) { rewind::win_ffi::hotkey_event(true,true); }
+        state.controller_nav.binding.next_pause=now_secs+0.4;
+    }
+    pad::render_hint_strip(ctx, state);
 
     let medal_flyout_parent = Id::new("medal_rec_flyout_parent");
     let medal_flyout_rect = if state.active_popup == ActivePopup::Recorder {
@@ -1157,6 +1187,73 @@ fn smooth_bounce_scroll(ui: &mut Ui, key: impl Into<ScrollKey>, add_contents: im
         }
     }
 
+    let pad_active = pad::is_active(ui.ctx());
+    if pad_active && !paused && ui.is_enabled() {
+        let pad_modal = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(Id::new("pad_modal_open")).unwrap_or(false));
+        let is_modal_layer = ui.layer_id().order > Order::Middle;
+        let layer_ok = if pad_modal { is_modal_layer } else { !is_modal_layer };
+        let is_sidebar = id == Id::new(("smooth_bounce_scroll", "v1_settings_menu"));
+        if layer_ok {
+            let focus_r = ui
+                .ctx()
+                .data(|d| d.get_temp::<Option<Rect>>(Id::new("pad_focus_rect")).flatten());
+            let focus_in_x = focus_r.is_some_and(|fr| {
+                fr.center().x >= avail.left() - 4.0 && fr.center().x <= avail.right() + 4.0
+            });
+            let delta_owner = if is_sidebar {
+                focus_in_x
+            } else {
+                focus_r.is_none_or(|fr| focus_in_x || fr.bottom() <= avail.top() + 12.0)
+            };
+            if delta_owner {
+                let pad_delta = ui
+                    .ctx()
+                    .data_mut(|d| d.remove_temp::<f32>(Id::new("pad_scroll_delta")))
+                    .unwrap_or(0.0);
+                if pad_delta.abs() > 0.01 {
+                    s.last_scrolled = now;
+                    s.following = false;
+                    let speed = (s.last_max_y / 1900.0).max(1.0);
+                    s.target_y = (s.target_y - pad_delta * speed).clamp(0.0, s.last_max_y);
+                    s.overscroll = 0.0;
+                }
+            }
+            let scroll_req = ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("pad_scroll_rect")));
+            if let Some(req) = scroll_req {
+                if req.center().x >= avail.left() - 4.0 && req.center().x <= avail.right() + 4.0 {
+                    let edge = ui
+                        .ctx()
+                        .data_mut(|d| d.remove_temp::<Option<i8>>(Id::new("pad_scroll_edge")).flatten());
+                    ui.ctx()
+                        .data_mut(|d| d.remove::<Rect>(Id::new("pad_scroll_rect")));
+                    if edge == Some(-1) {
+                        s.target_y = 0.0;
+                    } else if edge == Some(1) {
+                        s.target_y = s.last_max_y.min((s.current_y + req.top() - avail.top() - 24.0).max(0.0));
+                    } else {
+                        let screen = ui.ctx().screen_rect();
+                        let reserved = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f32>(Id::new("pad_reserved_bottom")).unwrap_or(0.0));
+                        let vis_top = avail.top();
+                        let vis_bottom = avail.bottom().min(screen.bottom() - reserved);
+                        const MARGIN: f32 = 24.0;
+                        if req.bottom() + MARGIN > vis_bottom {
+                            s.target_y = s.current_y + req.bottom() + MARGIN - vis_bottom;
+                        } else if req.top() - MARGIN < vis_top {
+                            s.target_y = s.current_y + req.top() - MARGIN - vis_top;
+                        }
+                        s.target_y = s.target_y.clamp(0.0, s.last_max_y);
+                    }
+                    s.overscroll = 0.0;
+                    s.following = false;
+                }
+            }
+        }
+    }
+
     let k = 1.0 - (-22.0 * dt).exp();
     s.current_y += (s.target_y - s.current_y) * k;
     if !pointer_down {
@@ -1226,12 +1323,36 @@ fn smooth_bounce_scroll(ui: &mut Ui, key: impl Into<ScrollKey>, add_contents: im
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
 }
 
+pub fn close_from_hotkey(ctx: &egui::Context, state: &mut RewindUiState, now: f64) {
+    let reason = if matches!(state.update_status, UpdateStatus::Downloading(_)) {
+        Some("An update is in progress")
+    } else if state.export_progress.is_some() || state.bulk_export_rx.is_some() {
+        Some("An export is in progress")
+    } else if state.share.busy || state.import_active.load(std::sync::atomic::Ordering::Acquire) {
+        Some("An import or export is in progress")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        state.status_banner = Some((
+            rewind::i18n::tr(state.snapshot.config.language, reason).to_owned(),
+            now + 4.0,
+        ));
+    } else if state.has_unsaved_clip_edits() {
+        state.edit_discard_prompt_open = true;
+    } else {
+        state.allow_close_now = true;
+        state.show_close_recording_notice = false;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+}
+
 fn handle_ui_key_rebind(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f64) {
     if state.rebind_target == RebindTarget::None {
         return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    if let Some(combo) = rewind::win_ffi::poll_pressed_hotkey_combo() {
+    if let Some(combo) = (!cfg!(test)).then(rewind::win_ffi::poll_pressed_hotkey_combo).flatten() {
         state.apply_rebind(combo, now_secs);
         return;
     }
@@ -1631,7 +1752,7 @@ fn render_top_bar(
 
                 let clip_label = tr_ui(state.snapshot.config.clip_length.short_label());
                 let hotkey_str =
-                    rewind::win_ffi::hotkey_display_label(&state.snapshot.config.hotkey_save_clip);
+                    pad::hint_label(ui,&state.snapshot.config.hotkey_save_clip);
                 let (save_clicked, len_clicked, split_rect) = split_clip_pill(
                     ui,
                     clip_label,
@@ -2430,7 +2551,8 @@ fn render_top_bar_medal(
 
                     let clip_labels =
                         hotkey_keycaps(&state.snapshot.config.hotkey_save_clip);
-                    let clip_kc_w = medal_keycaps_width(ui.painter(), &clip_labels);
+                    let clip_pad=pad::hint(ui,"Save Clip");
+                    let clip_kc_w = clip_pad.map_or_else(||medal_keycaps_width(ui.painter(), &clip_labels),|k|k.width());
                     let clip_text = tr_ui(state.snapshot.config.clip_length.short_label());
                     let clip_font = medal_semibold(13.0);
                     let clip_tw = ui
@@ -2442,7 +2564,7 @@ fn render_top_bar_medal(
                         )
                         .size()
                         .x;
-                    let clip_gap = if clip_labels.is_empty() { 0.0 } else { 7.0 };
+                    let clip_gap = if clip_kc_w==0.0 { 0.0 } else { 7.0 };
                     let clip_total = clip_kc_w + clip_gap + clip_tw + 17.0;
                     let (clip_rect, _) = ui.allocate_exact_size(
                         Vec2::new(clip_total, 28.0),
@@ -2459,7 +2581,7 @@ fn render_top_bar_medal(
                     let key_resp = ui.interact(
                         clip_key_r,
                         Id::new("medal_clip_key_btn"),
-                        if clip_labels.is_empty() { Sense::hover() } else { Sense::click() },
+                        if clip_kc_w==0.0 { Sense::hover() } else { Sense::click() },
                     );
                     let label_resp = ui.interact(
                         clip_drop_r,
@@ -2467,7 +2589,9 @@ fn render_top_bar_medal(
                         Sense::click(),
                     );
                     let clip_open = state.active_popup == ActivePopup::ClipLength;
-                    if !clip_labels.is_empty() {
+                    if let Some(k)=clip_pad {
+                        k.paint(ui,Pos2::new(clip_rect.left()+k.width()*0.5,clip_rect.center().y));
+                    } else if !clip_labels.is_empty() {
                         paint_medal_keycaps(
                             ui.painter(),
                             &clip_labels,
@@ -2529,7 +2653,8 @@ fn render_top_bar_medal(
 
                     let rec_labels =
                         hotkey_keycaps(&state.snapshot.config.hotkey_toggle_recording);
-                    let rec_kc_w = medal_keycaps_width(ui.painter(), &rec_labels);
+                    let rec_pad=pad::hint(ui,"Toggle Recording");
+                    let rec_kc_w = rec_pad.map_or_else(||medal_keycaps_width(ui.painter(), &rec_labels),|k|k.width());
                     let rec_text = tr_ui("Long Recording");
                     let rec_font = medal_semibold(13.0);
                     let rec_tw = ui
@@ -2543,7 +2668,7 @@ fn render_top_bar_medal(
                         .x;
                     let rec_active =
                         state.restarting_from_pid.is_none() && state.snapshot.recording_active;
-                    let rec_gap = if rec_labels.is_empty() { 0.0 } else { 7.0 };
+                    let rec_gap = if rec_kc_w==0.0 { 0.0 } else { 7.0 };
                     let rec_dot_w = if rec_active { 10.0 } else { 0.0 };
                     let rec_total = rec_kc_w + rec_gap + rec_dot_w + rec_tw + 4.0;
                     let (rec_rect, _rec_raw) = ui.allocate_exact_size(
@@ -2553,7 +2678,9 @@ fn render_top_bar_medal(
                     let rec_resp =
                         ui.interact(rec_rect, Id::new("medal_top_record_btn"), Sense::click());
                     let rec_hot = rec_resp.hovered();
-                    if !rec_labels.is_empty() {
+                    if let Some(k)=rec_pad {
+                        k.paint(ui,Pos2::new(rec_rect.left()+k.width()*0.5,rec_rect.center().y));
+                    } else if !rec_labels.is_empty() {
                         paint_medal_keycaps(
                             ui.painter(),
                             &rec_labels,
@@ -3002,7 +3129,7 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                         0.22,
                     );
                     let ring_block_h = (58.0 + 6.0) * ring_vis;
-                    let bottom_reserve = 4.0 + ring_block_h + 36.0 + 18.0;
+                    let bottom_reserve = 4.0 + ring_block_h + 36.0 + 18.0 + pad::reserved_bottom(state);
                     let avail = ui.available_height();
                     if avail > bottom_reserve {
                         ui.add_space(avail - bottom_reserve);
@@ -3074,6 +3201,7 @@ fn render_sidebar_medal(ctx: &egui::Context, state: &mut RewindUiState) {
                     let is_set = state.active_tab == NavTab::Settings;
                     let (set_rect, set_resp) =
                         ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                    ui.data_mut(|d| d.insert_temp(set_resp.id.with("pad_settings_tab"), true));
                     if is_set {
                         ui.painter().rect_filled(
                             set_rect,
@@ -4100,7 +4228,8 @@ fn render_medal_card(
 ) -> bool {
     let card_w = card_size.x;
     let thumb_h = card_size.y - 56.0;
-    let (card_rect, card_resp) = ui.allocate_exact_size(card_size, Sense::click());
+    let (card_rect, _) = ui.allocate_exact_size(card_size, Sense::hover());
+    let card_resp = ui.interact(card_rect, Id::new(("medal_card", slot.salt, clip.id)), Sense::click());
     if slot.mark_tour {
         ui.ctx()
             .data_mut(|d| d.insert_temp(Id::new("tour_first_clip_rect"), card_rect));
@@ -4249,9 +4378,10 @@ fn render_medal_card(
             Color32::WHITE,
         );
     }
+    let show_watched_ring = watched && !pad::is_active(ui.ctx());
     let (thumb_border_w, thumb_border) = if selected {
         (1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 170))
-    } else if watched {
+    } else if show_watched_ring {
         (2.0_f32, ThemeAccent::from_config(&state.snapshot.config).color())
     } else {
         (
@@ -4264,7 +4394,7 @@ fn render_medal_card(
         )
     };
     ui.painter().rect_stroke(
-        if watched { thumb_rect.shrink(1.0) } else { thumb_rect },
+        if show_watched_ring { thumb_rect.shrink(1.0) } else { thumb_rect },
         thumb_round,
         Stroke::new(thumb_border_w, thumb_border),
     );
@@ -4440,6 +4570,38 @@ fn render_medal_card(
         Vec2::splat(38.0),
     );
     let accent = ThemeAccent::from_config(&state.snapshot.config).color();
+    if slot.salt == "recent" {
+        pad::register_card(state, card_resp.id, clip.id, slot.idx);
+    }
+    if clip.cloud_local_deleted
+        || (state.snapshot.config.cloud.enabled && clip.cloud_url.is_some())
+    {
+        let badge_txt = if clip.cloud_local_deleted {
+            tr_ui("Cloud Only")
+        } else {
+            tr_ui("Cloud")
+        };
+        let badge_font = medal_semibold(11.0);
+        let bw = ui
+            .painter()
+            .layout_no_wrap(badge_txt.to_owned(), badge_font.clone(), MEDAL_PRIMARY)
+            .size()
+            .x
+            + 14.0;
+        let br = Rect::from_min_size(
+            Pos2::new(thumb_rect.left() + 8.0, thumb_rect.top() + 8.0),
+            Vec2::new(bw, 20.0),
+        );
+        ui.painter()
+            .rect_filled(br, Rounding::same(5.0), Color32::from_rgba_unmultiplied(12, 12, 16, 210));
+        ui.painter().text(
+            br.center(),
+            egui::Align2::CENTER_CENTER,
+            badge_txt,
+            badge_font,
+            MEDAL_PRIMARY,
+        );
+    }
     paint_medal_game_icon(ui, state, tile, &clip.game, accent, true);
     let text_x = tile.right() + 10.0;
     let text_w = (card_rect.right() - text_x).max(20.0);
@@ -4547,12 +4709,29 @@ fn render_medal_clips_grid(
         return false;
     }
     let cols = cfg.cols.max(1);
+    let is_main_grid = cfg.salt == "recent";
+    if is_main_grid {
+        state.controller_nav.grid_cols = cols;
+    }
     let card_w = ((ui.available_width() - 16.0 * (cols - 1) as f32) / cols as f32).max(160.0);
     let thumb_h = card_w * 9.0 / 16.0;
     let card_h = thumb_h + 56.0;
     let row_h = card_h + cfg.row_gap + ui.spacing().item_spacing.y;
     let total_rows = clips.len().div_ceil(cols);
     let start_y = ui.cursor().top();
+    if is_main_grid
+        && state.controller_nav.active
+        && state.controller_nav.scroll_to_focused
+        && state.controller_nav.focused_clip_idx < clips.len()
+    {
+        let frow = state.controller_nav.focused_clip_idx / cols;
+        let frect = Rect::from_min_size(
+            Pos2::new(ui.cursor().left(), start_y + frow as f32 * row_h),
+            Vec2::new(ui.available_width(), card_h),
+        );
+        ui.scroll_to_rect(frect, Some(egui::Align::Center));
+        state.controller_nav.scroll_to_focused = false;
+    }
     let clip_r = ui.clip_rect();
     let (first_vis, end_vis) = if cfg.virtualize {
         (
@@ -4816,6 +4995,52 @@ fn render_medal_library(
         }
         ui.add_space(11.0);
         render_medal_filter_strip(ui, state);
+        if state.snapshot.all_clips_missing_count == 0 {
+            state.missing_clips_prompt_dismissed = false;
+        }
+        if state.snapshot.all_clips_missing_count > 0 && !state.missing_clips_prompt_dismissed {
+            ui.add_space(12.0);
+            egui::Frame::none()
+                .fill(card_bg())
+                .stroke(Stroke::new(1.0_f32, border_col()))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let msg = format!(
+                            "{} ({}) — {}",
+                            tr_ui("All clips are missing from your clips folder"),
+                            state.snapshot.all_clips_missing_count,
+                            tr_ui("Includes favorites; cloud-only clips are kept."),
+                        );
+                        ui.label(RichText::new(msg).size(13.0).color(MEDAL_PRIMARY));
+                        if modal_action_pill(
+                            ui,
+                            UiIcon::Trash,
+                            tr_ui("Remove missing clips"),
+                            Color32::from_rgb(252, 165, 165),
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 34),
+                            Color32::from_rgb(244, 63, 94),
+                            Color32::from_rgb(252, 165, 165),
+                        ) {
+                            state.dispatch_ipc(IpcRequest::PruneMissingClips, now_secs);
+                            state.missing_clips_prompt_dismissed = true;
+                        }
+                        if modal_action_pill(
+                            ui,
+                            UiIcon::Close,
+                            tr_ui("Dismiss"),
+                            MEDAL_PRIMARY,
+                            pill_bg(),
+                            border_col(),
+                            MEDAL_MUTED,
+                        ) {
+                            state.missing_clips_prompt_dismissed = true;
+                        }
+                    });
+                });
+        }
         ui.add_space(25.0);
 
         let (ctrl_held, shift_held) = ui
@@ -5391,7 +5616,7 @@ fn render_empty_library_state(ui: &mut Ui, state: &mut RewindUiState, now_secs: 
         return;
     }
     let accent = ThemeAccent::from_config(&state.snapshot.config);
-    let hk = rewind::win_ffi::hotkey_display_label(&state.snapshot.config.hotkey_save_clip);
+    let hk = pad::hint_label(ui,&state.snapshot.config.hotkey_save_clip);
 
     egui::Frame::none()
         .fill(card_bg())
@@ -5412,7 +5637,15 @@ fn render_empty_library_state(ui: &mut Ui, state: &mut RewindUiState, now_secs: 
                             .strong()
                             .color(text_primary()),
                     );
-                    ui.label(
+                    if let Some(s)=pad::hint(ui,"Save Clip") {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(RichText::new(format!("1. {}   •   2. {}",tr_ui("Open any game"),tr_ui("Press"))).size(11.5).color(text_muted()));
+                            let (rect,_)=ui.allocate_exact_size(Vec2::new(s.width(),22.0),Sense::hover());
+                            s.paint(ui,rect.center());
+                            ui.label(RichText::new(format!("({clip_len_lbl})   •   3. {}",tr_ui("Click a clip to trim or share to Discord"))).size(11.5).color(text_muted()));
+                        });
+                    } else {
+                        ui.label(
                         RichText::new(format!(
                             "1. {}   •   2. {} {hk} ({clip_len_lbl})   •   3. {}",
                             tr_ui("Open any game"),
@@ -5422,6 +5655,7 @@ fn render_empty_library_state(ui: &mut Ui, state: &mut RewindUiState, now_secs: 
                         .size(11.5)
                         .color(text_muted()),
                     );
+                    }
                 });
                 let pending_test_clip_at =
                     ui.ctx().data(|d| d.get_temp::<f64>(Id::new("test_clip_pending_at")));
@@ -6173,6 +6407,7 @@ fn render_clips_collection(
                 );
             }
             let cb_clicked = cb_resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
+            pad::register_card(state, resp.id, clip.id, idx);
 
             let star_r =
                 Rect::from_center_size(Pos2::new(rect.right() - 26.0, rect.center().y), Vec2::splat(24.0));
@@ -6222,6 +6457,7 @@ fn render_clips_collection(
     }
 
     let cols = 4;
+    state.controller_nav.grid_cols = cols;
     let gap = 14.0;
     let card_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(160.0);
     let thumb_h = card_w * 9.0 / 16.0;
@@ -6230,6 +6466,18 @@ fn render_clips_collection(
     let row_h = card_h + 14.0;
     let total_rows = clips.len().div_ceil(cols);
     let start_y = ui.cursor().top();
+    if state.controller_nav.active
+        && state.controller_nav.scroll_to_focused
+        && state.controller_nav.focused_clip_idx < clips.len()
+    {
+        let frow = state.controller_nav.focused_clip_idx / cols;
+        let frect = Rect::from_min_size(
+            Pos2::new(ui.cursor().left(), start_y + frow as f32 * row_h),
+            Vec2::new(ui.available_width(), card_h),
+        );
+        ui.scroll_to_rect(frect, Some(egui::Align::Center));
+        state.controller_nav.scroll_to_focused = false;
+    }
     let clip_r = ui.clip_rect();
     let first_vis = (((clip_r.top() - start_y) / row_h).floor().max(0.0) as usize).min(total_rows);
     let end_vis = (((clip_r.bottom() - start_y) / row_h).ceil().max(0.0) as usize).min(total_rows);
@@ -6246,8 +6494,9 @@ fn render_clips_collection(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (col_idx, clip) in row.iter().enumerate() {
-                let (card_rect, card_resp) =
-                    ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                let (card_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
+                let card_resp = ui.interact(card_rect, Id::new(("medal_clip", clip.id)), Sense::click());
                 if row_idx == 0 && col_idx == 0 {
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(Id::new("tour_first_clip_rect"), card_rect));
@@ -6408,6 +6657,7 @@ fn render_clips_collection(
                     );
                 }
                 let cb_clicked = cb_resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
+                pad::register_card(state, card_resp.id, clip.id, row_idx * cols + col_idx);
 
                 let dur_str = clip.duration_str();
                 let dur_w = (ui
@@ -6832,7 +7082,11 @@ fn render_bulk_action_bar(
         return;
     }
 
-    let y_target = if active { -22.0_f32 } else { 56.0_f32 };
+    let y_target = if active {
+        -22.0_f32 - pad::reserved_bottom(state)
+    } else {
+        56.0_f32
+    };
     let (stiffness, damping) = if active {
         (320.0_f32, 22.0_f32)
     } else {
@@ -6991,6 +7245,13 @@ fn render_bulk_action_bar(
                             if bulk_bar_button(ui, "Delete", true) {
                                 state.bulk_delete_confirm = true;
                             }
+                            let visible_count = state.filtered_clips_arc().len();
+                            if count < visible_count {
+                                bulk_bar_divider(ui);
+                                if bulk_bar_button(ui, tr_ui("Select All"), false) {
+                                    state.select_all_visible_clips();
+                                }
+                            }
                             bulk_bar_divider(ui);
                             if bulk_bar_button(ui, "Clear", false) {
                                 state.clear_clip_selection();
@@ -7031,6 +7292,7 @@ fn settings_medal_icon(cat: SettingsCategory) -> UiIcon {
         SettingsCategory::Storage => UiIcon::Folder,
         SettingsCategory::Personalization => UiIcon::Palette,
         SettingsCategory::Discord => UiIcon::Codec,
+        SettingsCategory::Share => UiIcon::Link,
         SettingsCategory::System => UiIcon::Gear,
         SettingsCategory::Updates => UiIcon::Bell,
         SettingsCategory::Info => UiIcon::Link,
@@ -7071,10 +7333,22 @@ fn render_settings_sidebar_medal(ui: &mut Ui, state: &mut RewindUiState) {
         rtl::field(&mut edit_ui, |ui| ui.add(edit));
     });
     ui.add_space(22.0);
+    let sidebar_avail = ui.available_rect_before_wrap();
     egui::ScrollArea::vertical()
         .id_salt("medal_settings_sidebar_scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
+            if pad::is_active(ui.ctx()) {
+                if let Some(req) = ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("pad_scroll_rect"))) {
+                    if req.center().x >= sidebar_avail.left() - 4.0 && req.center().x <= sidebar_avail.right() + 4.0 {
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<Rect>(Id::new("pad_scroll_rect"));
+                            d.remove::<Option<i8>>(Id::new("pad_scroll_edge"));
+                        });
+                        ui.scroll_to_rect(req.expand2(Vec2::new(0.0, 24.0)), None);
+                    }
+                }
+            }
             let mut group = "";
             for page in &v1::PAGES {
                 if group != page.group {
@@ -7099,6 +7373,9 @@ fn render_settings_sidebar_medal(ui: &mut Ui, state: &mut RewindUiState) {
                         && page.categories.contains(&state.settings_category);
                 let (row_r, resp) =
                     ui.allocate_exact_size(Vec2::new(264.0, 38.0), Sense::click());
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(resp.id.with("pad_settings_cat"), cat);
+                });
                 let pill_r = Rect::from_min_max(
                     Pos2::new(row_r.left() + 12.0, row_r.top() + 2.0),
                     Pos2::new(row_r.right() - 12.0, row_r.bottom() - 2.0),
@@ -7351,6 +7628,10 @@ fn render_settings(
                 );
                 ui.set_opacity(cat_t);
                 let page = v1::settings_page(state.settings_category);
+                let content_avail = ui.available_rect_before_wrap();
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(Id::new("pad_settings_content_rect"), content_avail);
+                });
                 smooth_bounce_scroll(ui, "settings_scroll", |ui| {
             v1::mark_top(ui);
             ui.add_space((1.0 - cat_t) * 7.0);
@@ -7432,7 +7713,12 @@ fn render_settings(
                     if show_cat(
                     SettingsCategory::Capture,
                     "resolution fps bitrate cqp cbr quality video",
-                    &["Resolution & Frame Rate", "CQP Quality Target", "Video Bitrate (CBR)"],
+                    &[
+                        "Resolution & Frame Rate",
+                        "Stretch Recording to 16:9",
+                        "CQP Quality Target",
+                        "Video Bitrate (CBR)",
+                    ],
                 ) {
                     settings_section_header(ui, "Quality", None);
                     settings_card(ui, |ui| {
@@ -7655,6 +7941,31 @@ fn render_settings(
                                 ui.add_space(4.0);
                             }
                         }
+
+                        settings_divider(ui);
+
+                        let stretch_hint = if state.snapshot.config.resolution == Resolution::Native {
+                            "Stretch 4:3 or 16:10 Native captures to 16:9 inside saved clips (plays stretched everywhere)"
+                        } else {
+                            "Fixed resolution presets already output 16:9; only applies to Native resolution"
+                        };
+                        settings_row(
+                            ui,
+                            UiIcon::Monitor,
+                            text_muted(),
+                            "Stretch Recording to 16:9",
+                            stretch_hint,
+                            |ui| {
+                                if toggle_switch(
+                                    ui,
+                                    "stretch_recording_16_9_switch",
+                                    &mut state.snapshot.config.stretch_to_16_9,
+                                    accent.color(),
+                                ) {
+                                    cfg_changed = true;
+                                }
+                            },
+                        );
 
                         settings_divider(ui);
 
@@ -8009,6 +8320,9 @@ fn render_settings(
                                             .rounding(Rounding::same(6.0))
                                             .min_size(Vec2::new(56.0, 26.0)),
                                         );
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(resp.id.with("pad_selected"), active);
+                                        });
                                         if resp.clicked() && !active {
                                             state.snapshot.config.capture_sharpen = lvl;
                                             cfg_changed = true;
@@ -8268,7 +8582,8 @@ fn render_settings(
                                 == rewind::config::MicInputMode::PushToTalk
                             {
                                 settings_divider(ui);
-                                let (ptt_hint, _) = v1::push_to_talk_hint(&state.snapshot.config);
+                                let (mut ptt_hint, _) = v1::push_to_talk_hint(&state.snapshot.config);
+                                if state.rebind_target==RebindTarget::PushToTalk && pad::is_active(ui.ctx()) {ptt_hint=pad::bind_message(ui);}
                                 let ptt_live = state.snapshot.config.mic_enabled
                                     && state.snapshot.mic_ptt_active;
                                 settings_row(
@@ -8279,7 +8594,7 @@ fn render_settings(
                                     &ptt_hint,
                                     |ui| {
                                         hotkey_pill_button(
-                                            ui,
+                                            ui, "Push to Talk",
                                             &state.snapshot.config.hotkey_push_to_talk,
                                             state.rebind_target == RebindTarget::PushToTalk,
                                             accent.color(),
@@ -9491,15 +9806,16 @@ fn render_settings(
                                 hk_ui.multiply_opacity(hk_ease);
                                 let hk_start_y = hk_ui.cursor().min.y;
                                 settings_divider(&mut hk_ui);
+                                let bind_help=pad::bind_message(ui);
                                 settings_row(
                                     &mut hk_ui,
                                     UiIcon::Keycap,
                                     accent.color(),
                                     "Snipping Hotkey",
-                                    "Custom shortcut to open the snipping overlay",
+                                    if state.rebind_target==RebindTarget::Snip && pad::is_active(ui.ctx()) {&bind_help} else {"Custom shortcut to open the snipping overlay"},
                                     |ui| {
                                         hotkey_pill_button(
-                                            ui,
+                                            ui, "Snipping Hotkey",
                                             &state.snapshot.config.snip_hotkey,
                                             state.rebind_target == RebindTarget::Snip,
                                             accent.color(),
@@ -10508,6 +10824,47 @@ fn render_settings(
                     settings_card(ui, |ui| {
                         let auto_enabled = state.snapshot.config.auto_clip.enabled;
                         ui.add_enabled_ui(auto_enabled, |ui| {
+                            let kill_choices: &[(u8, &str)] = &[
+                                (1, "Every Kill (1+)"),
+                                (2, "Double Kill (2+)"),
+                                (3, "Triple Kill (3+)"),
+                                (4, "4K (4+)"),
+                                (5, "Ace (5+)"),
+                            ];
+                            let cur_k = state.snapshot.config.auto_clip.min_kills_to_clip.clamp(1, 5);
+                            let cur_k_label = kill_choices
+                                .iter()
+                                .find(|(v, _)| *v == cur_k)
+                                .map(|(_, l)| *l)
+                                .unwrap_or("Every Kill (1+)");
+                            settings_row(
+                                ui,
+                                UiIcon::Clock,
+                                text_muted(),
+                                "Minimum Kills to Clip",
+                                "Only save kill clips when you reach at least this many kills in one burst",
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("medal_auto_clip_min_kills")
+                                        .selected_text(tr_ui(cur_k_label))
+                                        .show_ui(ui, |ui| {
+                                            for (val, label) in kill_choices {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut state.snapshot.config.auto_clip.min_kills_to_clip,
+                                                        *val,
+                                                        tr_ui(label),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    cfg_changed = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+
+                            settings_divider(ui);
+
                             settings_row(
                                 ui,
                                 UiIcon::Clock,
@@ -10524,11 +10881,11 @@ fn render_settings(
                                                 "auto_clip_merge_window_slider",
                                                 &mut mw,
                                                 3.0,
-                                                30.0,
+                                                60.0,
                                                 accent.color(),
                                             ) {
                                                 state.snapshot.config.auto_clip.merge_window_secs =
-                                                    (mw.round() as u32).clamp(3, 30);
+                                                    (mw.round() as u32).clamp(3, 60);
                                                 cfg_changed = true;
                                             }
                                         });
@@ -10590,6 +10947,7 @@ fn render_settings(
                     SettingsCategory::Hotkeys,
                     "hotkeys keybind save clip second mic toggle push to talk ptt mouse",
                     &[
+                        "Open / Close Rewind",
                         "Save Clip",
                         "Second Save Clip",
                         "Toggle Microphone",
@@ -10601,6 +10959,10 @@ fn render_settings(
                 ) {
                     settings_section_header(ui, "Hotkeys", None);
                     settings_card(ui, |ui| {
+                        hotkey_row(ui, "Open / Close Rewind", "Hold the controller buttons briefly",
+                            &state.snapshot.config.hotkey_toggle_app,state.rebind_target==RebindTarget::ToggleApp,
+                            accent.color(),|| state.rebind_target=RebindTarget::ToggleApp);
+                        settings_divider(ui);
                         hotkey_row(
                             ui,
                             "Save Clip",
@@ -10611,12 +10973,16 @@ fn render_settings(
                             || state.rebind_target = RebindTarget::SaveClip,
                         );
                         settings_divider(ui);
-                        let (sec_hint, sec_warn) = v1::secondary_save_clip_hint(&state.snapshot.config);
+                        let (mut sec_hint, sec_warn) = v1::secondary_save_clip_hint(&state.snapshot.config);
+                        if state.rebind_target == RebindTarget::SaveClipSecondary && pad::is_active(ui.ctx()) {
+                            sec_hint=pad::bind_message(ui);
+                        }
                         let sec_len_lbl = v1::secondary_clip_length_label(
                             state.snapshot.config.replay_length_secondary_secs,
                         );
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
+                                ui.set_max_width((ui.available_width()-275.0).max(80.0));
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
                                     RichText::new(tr_ui("Second Save Clip"))
@@ -10636,7 +11002,7 @@ fn render_settings(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 hotkey_pill_button(
-                                    ui,
+                                    ui, "Second Save Clip",
                                     &state.snapshot.config.hotkey_save_clip_secondary,
                                     state.rebind_target == RebindTarget::SaveClipSecondary,
                                     accent.color(),
@@ -10965,6 +11331,8 @@ fn render_settings(
                     "keystrokes keyboard keys mouse buttons",
                     &[
                         v1::KEYSTROKES.0,
+                        "Keystroke Input",
+                        "Controller Symbols",
                         v1::KEYSTROKE_PREVIEW.0,
                         "Keystroke Corner",
                         "Keystroke Size",
@@ -10997,6 +11365,87 @@ fn render_settings(
                             rewind::config::OverlayPosition::BottomRight => "Bottom Right",
                         };
                         ui.add_enabled_ui(keys.enabled, |ui| {
+                            settings_divider(ui);
+                            settings_row(
+                                ui,
+                                UiIcon::Keycap,
+                                text_muted(),
+                                "Keystroke Input",
+                                "Choose whether clips show keyboard, controller, or switch automatically",
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for mode in rewind::config::KeystrokeInputMode::ALL {
+                                            let active = state.snapshot.config.keystrokes.input_mode == mode;
+                                            let fg = if active {
+                                                contrasting_fg(accent.color())
+                                            } else {
+                                                text_primary()
+                                            };
+                                            let bg = if active { accent.color() } else { pill_bg() };
+                                            let bd = if active { accent.color() } else { border_col() };
+                                            if modal_action_pill(
+                                                ui,
+                                                UiIcon::Keycap,
+                                                mode.label(),
+                                                fg,
+                                                bg,
+                                                bd,
+                                                fg,
+                                            ) {
+                                                state.snapshot.config.keystrokes.input_mode = mode;
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+                            if state.snapshot.config.keystrokes.input_mode
+                                != rewind::config::KeystrokeInputMode::KeyboardMouse
+                            {
+                                settings_divider(ui);
+                                settings_row(
+                                    ui,
+                                    UiIcon::Gamepad,
+                                    text_muted(),
+                                    "Controller Symbols",
+                                    "Button icons shown on the controller overlay",
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            for style in rewind::config::ControllerLabelStyle::ALL {
+                                                let active = state
+                                                    .snapshot
+                                                    .config
+                                                    .keystrokes
+                                                    .controller_labels
+                                                    == style;
+                                                let fg = if active {
+                                                    contrasting_fg(accent.color())
+                                                } else {
+                                                    text_primary()
+                                                };
+                                                let bg = if active { accent.color() } else { pill_bg() };
+                                                let bd = if active { accent.color() } else { border_col() };
+                                                if modal_action_pill(
+                                                    ui,
+                                                    UiIcon::Gamepad,
+                                                    style.label(),
+                                                    fg,
+                                                    bg,
+                                                    bd,
+                                                    fg,
+                                                ) {
+                                                    state
+                                                        .snapshot
+                                                        .config
+                                                        .keystrokes
+                                                        .controller_labels = style;
+                                                }
+                                            }
+                                        });
+                                    },
+                                );
+                            }
                             settings_divider(ui);
                             let (title, hint) = v1::KEYSTROKE_PREVIEW;
                             settings_row(ui, UiIcon::Monitor, text_muted(), title, hint, |ui| {
@@ -11698,6 +12147,731 @@ fn render_settings(
                         );
                     });
                     });
+                }
+
+                if show_cat(
+                    SettingsCategory::Discord,
+                    "cloud storage google drive dropbox s3 r2 upload auto delete link",
+                    &["Cloud Storage (Optional)"],
+                ) {
+                    settings_section_header(ui, "Cloud Storage (Optional)", None);
+                    settings_card(ui, |ui| {
+                        settings_row(
+                            ui,
+                            UiIcon::Link,
+                            accent.color(),
+                            "Cloud Storage (Optional)",
+                            "Off by default. Connect your own Google Drive, Dropbox, or S3/R2 for 1-click playable links.",
+                            |ui| {
+                                if toggle_switch(
+                                    ui,
+                                    "medal_cloud_enabled",
+                                    &mut state.snapshot.config.cloud.enabled,
+                                    accent.color(),
+                                ) {
+                                    cfg_changed = true;
+                                }
+                            },
+                        );
+                        if state.snapshot.config.cloud.enabled {
+                            settings_divider(ui);
+                            ui.label(
+                                RichText::new(tr_ui(
+                                    "Every upload (including automatic uploads) creates a link anyone with the link can open. Deleting a clip in Rewind leaves its cloud copy.",
+                                ))
+                                .size(11.5)
+                                .color(text_muted()),
+                            );
+                            settings_divider(ui);
+                            settings_row(
+                                ui,
+                                UiIcon::Link,
+                                text_muted(),
+                                "Cloud Provider",
+                                "Choose your own storage service",
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for prov in rewind::config::CloudProviderKind::ALL {
+                                            let active = state.snapshot.config.cloud.provider == prov;
+                                            let fg = if active {
+                                                contrasting_fg(accent.color())
+                                            } else {
+                                                text_primary()
+                                            };
+                                            let bg = if active { accent.color() } else { pill_bg() };
+                                            let bd = if active { accent.color() } else { border_col() };
+                                            if modal_action_pill(
+                                                ui,
+                                                UiIcon::Link,
+                                                prov.label(),
+                                                fg,
+                                                bg,
+                                                bd,
+                                                fg,
+                                            ) {
+                                                state.snapshot.config.cloud.provider = prov;
+                                                cfg_changed = true;
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+                            settings_divider(ui);
+                            let connected = state.snapshot.cloud_connected;
+                            let busy = state.cloud.busy;
+                            let mut do_connect = false;
+                            let mut do_disconnect = false;
+                            settings_row(
+                                ui,
+                                UiIcon::Check,
+                                if connected { accent.color() } else { text_muted() },
+                                "Account Status",
+                                if connected { "Connected" } else { "Not connected" },
+                                |ui| {
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let c_fg = contrasting_fg(accent.color());
+                                            if modal_action_pill(
+                                                ui,
+                                                UiIcon::Link,
+                                                if state.snapshot.config.cloud.provider
+                                                    == rewind::config::CloudProviderKind::S3
+                                                {
+                                                    "Test & Connect"
+                                                } else {
+                                                    "Connect"
+                                                },
+                                                c_fg,
+                                                accent.color(),
+                                                accent.color(),
+                                                c_fg,
+                                            ) {
+                                                do_connect = true;
+                                            }
+                                            if connected
+                                                && modal_action_pill(
+                                                    ui,
+                                                    UiIcon::Close,
+                                                    "Disconnect",
+                                                    text_primary(),
+                                                    pill_bg(),
+                                                    border_col(),
+                                                    text_muted(),
+                                                )
+                                            {
+                                                do_disconnect = true;
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+                            if do_connect {
+                                state.cloud_start_connect(now_secs);
+                            }
+                            if do_disconnect {
+                                state.cloud_disconnect(now_secs);
+                            }
+                            let cloud_status_line = state
+                                .cloud
+                                .status
+                                .as_ref()
+                                .map(|(m, err)| (m.as_str(), *err))
+                                .or_else(|| {
+                                    state
+                                        .snapshot
+                                        .cloud_last_error
+                                        .as_deref()
+                                        .map(|e| (e, true))
+                                });
+                            if let Some((msg, is_err)) = cloud_status_line {
+                                ui.label(
+                                    RichText::new(tr_ui(msg))
+                                        .size(11.5)
+                                        .color(if is_err {
+                                            Color32::from_rgb(0xFF, 0x6B, 0x6B)
+                                        } else {
+                                            text_muted()
+                                        }),
+                                );
+                            }
+                            settings_divider(ui);
+                            let cur_provider = state.snapshot.config.cloud.provider;
+                            match cur_provider {
+                                rewind::config::CloudProviderKind::GoogleDrive => {
+                                    let show_custom = !state.snapshot.config.cloud.gdrive_client_id.trim().is_empty();
+                                    let mut draw_gdrive = |ui: &mut Ui| {
+                                        settings_row(
+                                            ui,
+                                            UiIcon::Link,
+                                            text_muted(),
+                                            "Google Client ID",
+                                            "OAuth Desktop client ID (drive.file scope only)",
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.snapshot.config.cloud.gdrive_client_id,
+                                                        )
+                                                        .desired_width(210.0)
+                                                        .hint_text(tr_ui("Paste client ID...")),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    cfg_changed = true;
+                                                }
+                                            },
+                                        );
+                                        let mut save_gdrive_secret = false;
+                                        let has_gdrive_secret =
+                                            !state.cloud.gdrive_secret_draft.trim().is_empty();
+                                        settings_row(
+                                            ui,
+                                            UiIcon::Link,
+                                            text_muted(),
+                                            "Google Client Secret",
+                                            "Optional; stored encrypted via Windows DPAPI",
+                                            |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.cloud.gdrive_secret_draft,
+                                                        )
+                                                        .password(true)
+                                                        .desired_width(150.0)
+                                                        .hint_text(tr_ui("Optional secret...")),
+                                                    );
+                                                    ui.add_enabled_ui(has_gdrive_secret, |ui| {
+                                                        if modal_action_pill(
+                                                            ui,
+                                                            UiIcon::Check,
+                                                            "Save Secret",
+                                                            text_primary(),
+                                                            pill_bg(),
+                                                            border_col(),
+                                                            text_muted(),
+                                                        ) {
+                                                            save_gdrive_secret = true;
+                                                        }
+                                                    });
+                                                });
+                                            },
+                                        );
+                                        if save_gdrive_secret {
+                                            state.cloud_send_gdrive_secret(now_secs);
+                                        }
+                                    };
+                                    if show_custom {
+                                        draw_gdrive(ui);
+                                    } else {
+                                        egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
+                                            .id_salt("medal_cloud_gdrive_adv")
+                                            .show(ui, draw_gdrive);
+                                    }
+                                }
+                                rewind::config::CloudProviderKind::Dropbox => {
+                                    let show_custom = !state.snapshot.config.cloud.dropbox_app_key.trim().is_empty();
+                                    let mut draw_dropbox = |ui: &mut Ui| {
+                                        settings_row(
+                                            ui,
+                                            UiIcon::Link,
+                                            text_muted(),
+                                            "Dropbox App Key",
+                                            "Redirect URI: http://localhost:47813/",
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.snapshot.config.cloud.dropbox_app_key,
+                                                        )
+                                                        .desired_width(210.0)
+                                                        .hint_text(tr_ui("Paste app key...")),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    cfg_changed = true;
+                                                }
+                                            },
+                                        );
+                                    };
+                                    if show_custom {
+                                        draw_dropbox(ui);
+                                    } else {
+                                        egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
+                                            .id_salt("medal_cloud_dropbox_adv")
+                                            .show(ui, draw_dropbox);
+                                    }
+                                }
+                                rewind::config::CloudProviderKind::S3 => {
+                                    settings_row(
+                                        ui,
+                                        UiIcon::Link,
+                                        text_muted(),
+                                        "S3 Endpoint",
+                                        "HTTPS endpoint URL (e.g. R2 or S3)",
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut state.snapshot.config.cloud.s3_endpoint,
+                                                    )
+                                                    .desired_width(210.0)
+                                                    .hint_text("https://..."),
+                                                )
+                                                .changed()
+                                            {
+                                                cfg_changed = true;
+                                            }
+                                        },
+                                    );
+                                    settings_row(
+                                        ui,
+                                        UiIcon::Link,
+                                        text_muted(),
+                                        "Bucket & Region",
+                                        "Bucket name and region (leave empty for auto)",
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.snapshot.config.cloud.s3_bucket,
+                                                        )
+                                                        .desired_width(120.0)
+                                                        .hint_text(tr_ui("Bucket name")),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    cfg_changed = true;
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut state.snapshot.config.cloud.s3_region,
+                                                        )
+                                                        .desired_width(82.0)
+                                                        .hint_text("auto"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    cfg_changed = true;
+                                                }
+                                            });
+                                        },
+                                    );
+                                    settings_row(
+                                        ui,
+                                        UiIcon::Link,
+                                        text_muted(),
+                                        "Public Base URL",
+                                        "Public HTTPS URL for playable clip links",
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut state.snapshot.config.cloud.s3_public_url,
+                                                    )
+                                                    .desired_width(210.0)
+                                                    .hint_text("https://..."),
+                                                )
+                                                .changed()
+                                            {
+                                                cfg_changed = true;
+                                            }
+                                        },
+                                    );
+                                    settings_row(
+                                        ui,
+                                        UiIcon::Link,
+                                        text_muted(),
+                                        "Access Key ID",
+                                        "S3 / R2 access key ID",
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut state.snapshot.config.cloud.s3_access_key_id,
+                                                    )
+                                                    .desired_width(210.0)
+                                                    .hint_text(tr_ui("Access key ID")),
+                                                )
+                                                .changed()
+                                            {
+                                                cfg_changed = true;
+                                            }
+                                        },
+                                    );
+                                    let mut save_s3_secret = false;
+                                    let has_s3_secret =
+                                        !state.cloud.s3_secret_draft.trim().is_empty();
+                                    settings_row(
+                                        ui,
+                                        UiIcon::Link,
+                                        text_muted(),
+                                        "Secret Access Key",
+                                        "Stored encrypted locally via Windows DPAPI",
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut state.cloud.s3_secret_draft,
+                                                    )
+                                                    .password(true)
+                                                    .desired_width(150.0)
+                                                    .hint_text(tr_ui("Secret key...")),
+                                                );
+                                                ui.add_enabled_ui(has_s3_secret, |ui| {
+                                                    if modal_action_pill(
+                                                        ui,
+                                                        UiIcon::Check,
+                                                        "Save Secret",
+                                                        text_primary(),
+                                                        pill_bg(),
+                                                        border_col(),
+                                                        text_muted(),
+                                                    ) {
+                                                        save_s3_secret = true;
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
+                                    if save_s3_secret {
+                                        state.cloud_send_s3_secret(now_secs);
+                                    }
+                                }
+                            }
+                            settings_divider(ui);
+                            settings_row(
+                                ui,
+                                UiIcon::Clock,
+                                text_muted(),
+                                "Auto-Upload New Clips",
+                                "Uploads new clips automatically while idle (pauses while gaming or recording)",
+                                |ui| {
+                                    if toggle_switch(
+                                        ui,
+                                        "medal_cloud_auto_upload",
+                                        &mut state.snapshot.config.cloud.auto_upload,
+                                        accent.color(),
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                },
+                            );
+                            let local_choices: &[(Option<u32>, &str)] = &[
+                                (None, "Off"),
+                                (Some(0), "Immediately"),
+                                (Some(1), "1 day"),
+                                (Some(7), "7 days"),
+                                (Some(30), "30 days"),
+                            ];
+                            let cur_local = local_choices
+                                .iter()
+                                .find(|(v, _)| *v == state.snapshot.config.cloud.local_delete_after_days)
+                                .map(|(_, l)| *l)
+                                .unwrap_or("Off");
+                            settings_row(
+                                ui,
+                                UiIcon::Trash,
+                                text_muted(),
+                                "Auto-Delete Local Copy",
+                                "Moves local file to Recycle Bin only after verified upload (skips Favorites)",
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("medal_cloud_local_del")
+                                        .selected_text(tr_ui(cur_local))
+                                        .show_ui(ui, |ui| {
+                                            for (val, label) in local_choices {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut state.snapshot.config.cloud.local_delete_after_days,
+                                                        *val,
+                                                        tr_ui(label),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    cfg_changed = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                            let cloud_choices: &[(Option<u32>, &str)] = &[
+                                (None, "Off"),
+                                (Some(7), "7 days"),
+                                (Some(30), "30 days"),
+                                (Some(90), "90 days"),
+                            ];
+                            let cur_cloud = cloud_choices
+                                .iter()
+                                .find(|(v, _)| *v == state.snapshot.config.cloud.cloud_delete_after_days)
+                                .map(|(_, l)| *l)
+                                .unwrap_or("Off");
+                            settings_row(
+                                ui,
+                                UiIcon::Trash,
+                                text_muted(),
+                                "Auto-Delete Cloud Copy",
+                                "Removes old cloud copies when local copy still exists (skips Favorites)",
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("medal_cloud_remote_del")
+                                        .selected_text(tr_ui(cur_cloud))
+                                        .show_ui(ui, |ui| {
+                                            for (val, label) in cloud_choices {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut state.snapshot.config.cloud.cloud_delete_after_days,
+                                                        *val,
+                                                        tr_ui(label),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    cfg_changed = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(20.0);
+                }
+
+                if show_cat(
+                    SettingsCategory::Share,
+                    "share settings theme code export import backup copy paste",
+                    &[
+                        "Theme & Colors",
+                        "Overlay & Keystrokes",
+                        "Video & Clipping",
+                        "Hotkeys",
+                        "Paste Share Code",
+                    ],
+                ) {
+                    state.poll_share_worker(ui.ctx(), now_secs);
+                    let busy = state.share.busy;
+                    state.share.flags.background = false;
+                    settings_section_header(ui, "Share Settings", None);
+                    settings_card(ui, |ui| {
+                        settings_row(
+                            ui,
+                            UiIcon::Palette,
+                            accent.color(),
+                            "Theme & Colors",
+                            "Theme, accent color, blur, brightness, and auto-palette",
+                            |ui| {
+                                toggle_switch(
+                                    ui,
+                                    "share_theme_colors",
+                                    &mut state.share.flags.theme_colors,
+                                    accent.color(),
+                                );
+                            },
+                        );
+                        settings_divider(ui);
+                        settings_row(
+                            ui,
+                            UiIcon::Bell,
+                            text_muted(),
+                            "Overlay & Keystrokes",
+                            "Popup style, position, and keystroke overlay settings",
+                            |ui| {
+                                toggle_switch(
+                                    ui,
+                                    "share_overlay_keystrokes",
+                                    &mut state.share.flags.overlay_keystrokes,
+                                    accent.color(),
+                                );
+                            },
+                        );
+                        settings_divider(ui);
+                        settings_row(
+                            ui,
+                            UiIcon::Clock,
+                            text_muted(),
+                            "Video & Clipping",
+                            "Resolution, FPS, codec, quality, clip length, and stretch",
+                            |ui| {
+                                toggle_switch(
+                                    ui,
+                                    "share_video_clipping",
+                                    &mut state.share.flags.video_clipping,
+                                    accent.color(),
+                                );
+                            },
+                        );
+                        settings_divider(ui);
+                        settings_row(
+                            ui,
+                            UiIcon::Keycap,
+                            text_muted(),
+                            "Hotkeys",
+                            "Clip, recording, replay, mic, and snipping shortcuts",
+                            |ui| {
+                                toggle_switch(
+                                    ui,
+                                    "share_hotkeys",
+                                    &mut state.share.flags.hotkeys,
+                                    accent.color(),
+                                );
+                            },
+                        );
+                        settings_divider(ui);
+                        let mut do_copy = false;
+                        settings_row(
+                            ui,
+                            UiIcon::Link,
+                            accent.color(),
+                            "Share Code",
+                            "Secrets, folders, and audio devices are never included",
+                            |ui| {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    let cp_fg = contrasting_fg(accent.color());
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Link,
+                                        "Copy Code",
+                                        cp_fg,
+                                        accent.color(),
+                                        accent.color(),
+                                        cp_fg,
+                                    ) {
+                                        do_copy = true;
+                                    }
+                                });
+                            },
+                        );
+                        if do_copy {
+                            state.share_copy_code(ui.ctx());
+                        }
+                    });
+                    ui.add_space(16.0);
+                    settings_section_header(ui, "Import", None);
+                    settings_card(ui, |ui| {
+                        let mut do_preview = false;
+                        settings_row(
+                            ui,
+                            UiIcon::Link,
+                            accent.color(),
+                            "Paste Share Code",
+                            "Paste an RWD1:... code to preview and apply",
+                            |ui| {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        egui::Frame::none()
+                                            .fill(pill_bg())
+                                            .stroke(Stroke::new(1.0_f32, border_col()))
+                                            .rounding(Rounding::same(6.0))
+                                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                                            .show(ui, |ui| {
+                                                let edit = TextEdit::singleline(
+                                                    &mut state.share.code_input,
+                                                )
+                                                .frame(false)
+                                                .desired_width(180.0)
+                                                .hint_text(tr_ui("Paste RWD1:... code"));
+                                                rtl::field(ui, |ui| ui.add(edit));
+                                            });
+                                        let pv_fg = contrasting_fg(accent.color());
+                                        if modal_action_pill(
+                                            ui,
+                                            UiIcon::Check,
+                                            "Preview",
+                                            pv_fg,
+                                            accent.color(),
+                                            accent.color(),
+                                            pv_fg,
+                                        ) {
+                                            do_preview = true;
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                        if do_preview {
+                            state.share_preview_pasted_code();
+                        }
+                        if let Some(preview) = state.share.preview.clone() {
+                            settings_divider(ui);
+                            for line in &preview.lines {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}:", tr_ui(line.label)))
+                                            .size(12.0)
+                                            .color(text_muted()),
+                                    );
+                                    ui.label(
+                                        RichText::new(tr_ui(&line.value))
+                                            .size(12.0)
+                                            .color(text_primary()),
+                                    );
+                                });
+                            }
+                            ui.add_space(6.0);
+                            let mut do_apply = false;
+                            let mut do_cancel = false;
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    let ap_fg = contrasting_fg(accent.color());
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Check,
+                                        "Apply",
+                                        ap_fg,
+                                        accent.color(),
+                                        accent.color(),
+                                        ap_fg,
+                                    ) {
+                                        do_apply = true;
+                                    }
+                                    if modal_action_pill(
+                                        ui,
+                                        UiIcon::Close,
+                                        "Cancel",
+                                        text_primary(),
+                                        pill_bg(),
+                                        border_col(),
+                                        text_muted(),
+                                    ) {
+                                        do_cancel = true;
+                                    }
+                                });
+                            });
+                            if do_apply {
+                                state.share_apply_pending(now_secs);
+                            }
+                            if do_cancel {
+                                state.share.pending_code = None;
+                                state.share.pending_bundle_path = None;
+                                state.share.preview = None;
+                            }
+                        }
+                        if state.share.undo_config.is_some() {
+                            ui.add_space(6.0);
+                            if modal_action_pill(
+                                ui,
+                                UiIcon::Link,
+                                "Undo Last Import",
+                                text_primary(),
+                                pill_bg(),
+                                border_col(),
+                                text_muted(),
+                            ) {
+                                state.share_undo(now_secs);
+                            }
+                        }
+                        if let Some((msg, is_err)) = &state.share.status {
+                            ui.add_space(6.0);
+                            let col = if *is_err {
+                                Color32::from_rgb(248, 113, 113)
+                            } else {
+                                text_muted()
+                            };
+                            ui.label(RichText::new(tr_ui(msg)).size(11.5).color(col));
+                        }
+                    });
+                    ui.add_space(28.0);
                 }
 
                 if show_cat(
@@ -14170,11 +15344,21 @@ fn release_scrub_seek(
 ) -> (bool, Option<f32>) {
     let scrub_id = Id::new(("trim_scrub_drag", clip_id));
     let player_scrub_id = Id::new(("player_scrub_drag", clip_id));
+    let pad_scrub_id = Id::new(("pad_scrub_active", clip_id));
+    let pad_rel_id = Id::new(("pad_scrub_released", clip_id));
+    let pad_scrubbing = ctx.data(|d| d.get_temp::<bool>(pad_scrub_id)).unwrap_or(false);
+    let pad_release = ctx.data_mut(|d| {
+        let r = d.get_temp::<Option<f32>>(pad_rel_id).flatten();
+        if r.is_some() {
+            d.insert_temp(pad_rel_id, Option::<f32>::None);
+        }
+        r
+    });
     let was_scrubbing = ctx.data(|d| d.get_temp::<bool>(scrub_id)).unwrap_or(false)
         || ctx.data(|d| d.get_temp::<bool>(player_scrub_id)).unwrap_or(false);
     let pointer_down = ctx.input(|i| i.pointer.primary_down());
-    let scrubbing = was_scrubbing && pointer_down;
-    let release_seek = if was_scrubbing && !scrubbing {
+    let pointer_scrubbing = was_scrubbing && pointer_down;
+    let release_seek = if was_scrubbing && !pointer_scrubbing {
         let clamped = pos_secs.clamp(0.0, dur);
         let now = ctx.input(|i| i.time);
         let sess_id = Id::new("player_scrub_session");
@@ -14188,9 +15372,9 @@ fn release_scrub_seek(
         });
         dragged.then_some(clamped)
     } else {
-        None
+        pad_release
     };
-    (scrubbing, release_seek)
+    (pointer_scrubbing || pad_scrubbing, release_seek)
 }
 
 fn upload_player_color_image(
@@ -14256,8 +15440,19 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
         let filtered = state.filtered_clips();
         let cur_pos = filtered.iter().position(|c| c.id == clip_id);
         (
-            cur_pos.and_then(|i| if i > 0 { Some(filtered[i - 1].id) } else { None }),
-            cur_pos.and_then(|i| filtered.get(i + 1).map(|c| c.id)),
+            cur_pos.and_then(|i| {
+                filtered[..i]
+                    .iter()
+                    .rev()
+                    .find(|c| !c.cloud_local_deleted)
+                    .map(|c| c.id)
+            }),
+            cur_pos.and_then(|i| {
+                filtered[i + 1..]
+                    .iter()
+                    .find(|c| !c.cloud_local_deleted)
+                    .map(|c| c.id)
+            }),
         )
     };
     let has_unsaved_edits = state.trim_start_secs > 0.05
@@ -14641,7 +15836,7 @@ fn render_clip_modal(ctx: &egui::Context, state: &mut RewindUiState, now_secs: f
             ctx.data_mut(|d| d.insert_temp(hud_id, hud_last_active));
         }
         let hud_age = (now_secs - hud_last_active).max(0.0) as f32;
-        let hud_on = hud_age < 2.0 || edge_nav_hover;
+        let hud_on = hud_age < 2.0 || edge_nav_hover || state.controller_nav.player_controls_focus;
         let alpha = ctx.animate_bool_with_time(
             Id::new(("player_hud_vis", clip.id)),
             hud_on,
@@ -16502,6 +17697,9 @@ fn dialog_rounding(medal: f32) -> Rounding {
 }
 
 fn paint_medal_focus(ctx: &egui::Context) {
+    if pad::is_active(ctx) {
+        return;
+    }
     let Some(id) = ctx.memory(|m| m.focused()) else {
         return;
     };
@@ -16735,7 +17933,8 @@ fn hold_confirm_pill(
         .unwrap_or((0.0, false));
     let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let mut confirmed = false;
-    if resp.is_pointer_button_down_on() {
+    let key_held = resp.has_focus() && ui.input(|i| i.key_down(Key::Enter));
+    if resp.is_pointer_button_down_on() || key_held {
         hold_t = (hold_t + dt / 0.65).min(1.0);
         ui.ctx().request_repaint();
         if hold_t >= 1.0 && !fired {
@@ -17431,7 +18630,8 @@ fn render_undo_or_status_toast(
     let accent = ThemeAccent::from_config(&state.snapshot.config);
     let undo_id = state.snapshot.pending_undo_clip_id;
     let bulk_bar_active = state.should_show_bulk_action_bar(modal_blocking);
-    let active_y_target = if bulk_bar_active { -74.0_f32 } else { -22.0_f32 };
+    let active_y_target =
+        (if bulk_bar_active { -74.0_f32 } else { -22.0_f32 }) - pad::reserved_bottom(state);
     let v1 = !is_medal_theme();
     let shown_on_page = v1 && state.selected_clip_id.is_some() && !state.modal_fullscreen;
     let enc_pct = state
@@ -17631,7 +18831,7 @@ fn render_steady_fps_banner(
         (true, true) => -128.0,
         (true, false) | (false, true) => -76.0,
         (false, false) => -22.0,
-    };
+    } - pad::reserved_bottom(state);
     let msg = rewind::i18n::format_encoder_fps_banner(
         state.snapshot.config.language,
         advice.active_fps,
@@ -17894,7 +19094,8 @@ fn split_clip_pill(
     flash_alpha: f32,
 ) -> (bool, bool, Rect) {
     let show_keycap = !keycap.trim().is_empty() && !keycap.eq_ignore_ascii_case("None");
-    let kw = if show_keycap {
+    let shortcut=pad::hint(ui,"Save Clip");
+    let kw = if let Some(s)=shortcut {s.width()} else if show_keycap {
         let ktw = ui
             .painter()
             .layout_no_wrap(keycap.to_owned(), FontId::proportional(10.0), text_primary())
@@ -17956,7 +19157,10 @@ fn split_clip_pill(
         Stroke::new(1.0_f32, border_col()),
     );
 
-    let label_x = if show_keycap {
+    let label_x = if let Some(s)=shortcut {
+        s.paint(ui,Pos2::new(rect.left()+8.0+kw*0.5,rect.center().y));
+        rect.left()+kw+15.0
+    } else if show_keycap {
         let k_rect = Rect::from_min_size(
             Pos2::new(rect.left() + 8.0, rect.center().y - 9.0),
             Vec2::new(kw, 18.0),
@@ -18266,7 +19470,7 @@ fn settings_fold(
     });
     let fill = if resp.hovered() { card_hover() } else { card_bg() };
     ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
-    if resp.has_focus() {
+    if resp.has_focus() && !pad::is_active(ui.ctx()) {
         let ring = Stroke::new(1.5_f32, text_primary());
         ui.painter().rect_stroke(rect, Rounding::same(8.0), ring);
     }
@@ -18570,11 +19774,13 @@ fn volume_row(ui: &mut Ui, id_salt: &str, vol: &mut u32, accent: Color32) -> boo
 
 fn hotkey_pill_button(
     ui: &mut Ui,
+    title: &str,
     keycap: &str,
     rebinding: bool,
     accent: Color32,
     on_click: impl FnOnce(),
 ) {
+    let shortcut = pad::shortcut(ui.ctx(), title, rebinding);
     let is_disabled = keycap.trim().is_empty() || keycap.eq_ignore_ascii_case("None");
     let display_owned = if rebinding || is_disabled {
         String::new()
@@ -18588,13 +19794,8 @@ fn hotkey_pill_button(
     } else {
         &display_owned
     };
-    let key_tw = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), ui_semibold(12.0), text_primary())
-        .size()
-        .x;
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new((key_tw + 24.0).max(98.0), 30.0), Sense::click());
+    let name = shortcut.map(|s| s.label()).unwrap_or_else(|| label.to_owned());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(138.0, 30.0), Sense::click());
     let bg = if rebinding {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 35)
     } else if resp.hovered() {
@@ -18606,19 +19807,27 @@ fn hotkey_pill_button(
     ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
     ui.painter()
         .rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0_f32, border));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        ui_semibold(12.0),
-        if rebinding {
-            accent
-        } else if is_disabled {
-            text_muted()
-        } else {
-            text_primary()
-        },
-    );
+    #[cfg(test)]
+    ui.data_mut(|d| d.insert_temp(Id::new(("shortcut_test", title)), (rect, name.clone())));
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{}: {name}", tr_ui(title)),
+        )
+    });
+    if let Some(s) = shortcut.filter(|s| s.combo.mask() != 0) {
+        s.paint(ui, rect.center());
+    } else {
+        let text = fit_text_width(ui.painter(), &name, ui_semibold(12.0), rect.width() - 12.0);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            ui_semibold(12.0),
+            if rebinding { accent } else { text_primary() },
+        );
+    }
     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
         on_click();
     }
@@ -18633,16 +19842,23 @@ fn hotkey_row(
     accent: Color32,
     on_click: impl FnOnce(),
 ) {
+    let action = title;
     let title = tr_ui(title);
-    let subtitle = tr_ui(subtitle);
+    let message = pad::bind_message(ui);
+    let subtitle = if rebinding && pad::is_active(ui.ctx()) {
+        &message
+    } else {
+        tr_ui(subtitle)
+    };
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 156.0).max(80.0));
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(RichText::new(title).font(ui_semibold(13.5)).color(text_primary()));
             ui.label(RichText::new(subtitle).size(12.0).color(text_muted()));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            hotkey_pill_button(ui, keycap, rebinding, accent, on_click);
+            hotkey_pill_button(ui, action, keycap, rebinding, accent, on_click);
         });
     });
 }
@@ -19090,6 +20306,16 @@ fn custom_slider_ex(
                 let t = ((pos.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0);
                 *val = min + t * span;
                 raw_frac = Some(t);
+                changed = true;
+            }
+        }
+        if resp.has_focus() {
+            let step = (span / 20.0).max(0.01);
+            if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                *val = (*val - step).clamp(min, max);
+                changed = true;
+            } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                *val = (*val + step).clamp(min, max);
                 changed = true;
             }
         }
@@ -20470,14 +21696,46 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
                 .show(ui, |ui| {
                     ui.set_width(menu_w);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    if medal_menu_row(ui, tr_ui("Copy"), MEDAL_PRIMARY, MedalMenuRight::None).0 {
+                    if !clip.cloud_local_deleted
+                        && medal_menu_row(ui, tr_ui("Copy"), MEDAL_PRIMARY, MedalMenuRight::None).0
+                    {
                         pending = Some("copy".to_owned());
                     }
-                    if medal_menu_row(ui, tr_ui("Send to Discord"), MEDAL_PRIMARY, MedalMenuRight::None).0 {
+                    if !clip.cloud_local_deleted
+                        && medal_menu_row(ui, tr_ui("Send to Discord"), MEDAL_PRIMARY, MedalMenuRight::None).0
+                    {
                         pending = Some("discord".to_owned());
                     }
-                    if medal_menu_row(ui, tr_ui("Show in folder"), MEDAL_PRIMARY, MedalMenuRight::None).0 {
+                    if !clip.cloud_local_deleted
+                        && medal_menu_row(ui, tr_ui("Show in folder"), MEDAL_PRIMARY, MedalMenuRight::None).0
+                    {
                         pending = Some("folder".to_owned());
+                    }
+                    if state.snapshot.config.cloud.enabled || clip.cloud_local_deleted {
+                        if let Some(url) = clip.cloud_url.as_ref() {
+                            let lbl = if clip.cloud_local_deleted {
+                                tr_ui("Open Cloud Link")
+                            } else {
+                                tr_ui("Copy Cloud Link")
+                            };
+                            if medal_menu_row(ui, lbl, MEDAL_PRIMARY, MedalMenuRight::None).0 {
+                                pending = Some(if clip.cloud_local_deleted {
+                                    format!("cloud_open:{url}")
+                                } else {
+                                    format!("cloud_copy:{url}")
+                                });
+                            }
+                        } else if !clip.cloud_local_deleted
+                            && medal_menu_row(
+                                ui,
+                                tr_ui("Upload & Copy Link"),
+                                MEDAL_PRIMARY,
+                                MedalMenuRight::None,
+                            )
+                            .0
+                        {
+                            pending = Some("cloud_upload".to_owned());
+                        }
                     }
                     if medal_menu_row(ui, tr_ui("Move to Trash"), danger, MedalMenuRight::None).0 {
                         pending = Some("trash".to_owned());
@@ -20505,9 +21763,11 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
                             pending = Some("game_open".to_owned());
                         }
                     }
-                    medal_menu_separator(ui);
-                    if medal_menu_row(ui, tr_ui("Open in Editor"), MEDAL_PRIMARY, MedalMenuRight::None).0 {
-                        pending = Some("editor".to_owned());
+                    if !clip.cloud_local_deleted {
+                        medal_menu_separator(ui);
+                        if medal_menu_row(ui, tr_ui("Open in Editor"), MEDAL_PRIMARY, MedalMenuRight::None).0 {
+                            pending = Some("editor".to_owned());
+                        }
                     }
                     medal_menu_separator(ui);
                     if medal_menu_row(ui, tr_ui("Select"), MEDAL_PRIMARY, MedalMenuRight::None).0 {
@@ -20635,9 +21895,20 @@ fn render_medal_clip_context_menu(ctx: &egui::Context, state: &mut RewindUiState
             }
             state.clip_context_menu = None;
         }
+        Some("cloud_upload") => {
+            state.cloud_start_upload(clip.id, now_secs);
+            state.clip_context_menu = None;
+        }
         Some("game_open") => {}
         Some(other) => {
-            if let Some(name) = other.strip_prefix("game:") {
+            if let Some(url) = other.strip_prefix("cloud_open:") {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+                state.clip_context_menu = None;
+            } else if let Some(url) = other.strip_prefix("cloud_copy:") {
+                ctx.copy_text(url.to_owned());
+                state.status_banner = Some((tr_ui("Cloud link copied").to_owned(), now_secs));
+                state.clip_context_menu = None;
+            } else if let Some(name) = other.strip_prefix("game:") {
                 state.filter_pill = FilterPill::Game(name.to_owned());
                 state.navigate(NavTab::AllClips);
                 state.clip_context_menu = None;
@@ -22027,7 +23298,7 @@ fn render_onboarding_step_body(
                                         h
                                     }
                                 };
-                                let hk_disp = rewind::win_ffi::hotkey_display_label(
+                                let hk_disp = pad::hint_label(ui,
                                     &state.snapshot.config.hotkey_save_clip,
                                 );
                                 ui.horizontal(|ui| {
@@ -22053,7 +23324,15 @@ fn render_onboarding_step_body(
                                                 .color(text_primary()),
                                         );
                                         ui.add_space(2.0);
-                                        ui.label(
+                                        if let Some(s)=pad::hint(ui,"Save Clip") {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(RichText::new(tr_ui("Zero bloat. Zero accounts. Hit")).size(12.0).color(text_muted()));
+                            let (rect,_)=ui.allocate_exact_size(Vec2::new(s.width(),22.0),Sense::hover());
+                            s.paint(ui,rect.center());
+                            ui.label(RichText::new(tr_ui("when something crazy happens.")).size(12.0).color(text_muted()));
+                        });
+                    } else {
+                        ui.label(
                                             RichText::new(format!(
                                                 "{} {hk_disp} {}",
                                                 tr_ui("Zero bloat. Zero accounts. Hit"),
@@ -22062,6 +23341,7 @@ fn render_onboarding_step_body(
                                             .size(12.0)
                                             .color(text_muted()),
                                         );
+                    }
                                     });
                                 });
                                 ui.add_space(12.0);
@@ -22681,29 +23961,34 @@ fn render_onboarding_step_body(
                                     ),
                                 );
 
-                                let hk_disp = rewind::win_ffi::hotkey_display_label(
+                                let hk_disp = pad::hint_label(ui,
                                     &state.snapshot.config.hotkey_save_clip,
                                 );
-                                let chip_txt = format!("{hk_disp}  •  {}", tr_ui("Clip"));
+                                let shortcut=pad::hint(ui,"Save Clip");
+                                let button_width=shortcut.map_or(0.0,|s|s.width()+6.0);
+                                let chip_txt = if shortcut.is_some(){tr_ui("Clip").to_owned()}else{format!("{hk_disp}  •  {}", tr_ui("Clip"))};
                                 let chip_w = ui
                                     .painter()
                                     .layout_no_wrap(chip_txt.clone(), FontId::proportional(10.5), text_primary())
                                     .size()
                                     .x
-                                    + 16.0;
+                                    + 16.0 + button_width;
                                 let chip_r = Rect::from_min_size(
                                     banner_rect.left_top() + Vec2::new(10.0, 10.0),
                                     Vec2::new(chip_w, 22.0),
                                 );
                                 ui.painter().rect_filled(chip_r, Rounding::same(6.0), ac);
                                 ui.painter().text(
-                                    chip_r.center(),
+                                    chip_r.center()+Vec2::new(button_width*0.5,0.0),
                                     egui::Align2::CENTER_CENTER,
                                     chip_txt,
                                     FontId::proportional(10.5),
                                     contrasting_fg(ac),
                                 );
 
+                                if let Some(s)=shortcut {
+                                    s.paint(ui,Pos2::new(chip_r.left()+6.0+s.width()*0.5,chip_r.center().y));
+                                }
                                 let live_txt = tr_ui("Replay On");
                                 let live_tw = ui
                                     .painter()
@@ -23445,6 +24730,7 @@ mod medal_ui_tests {
             auto_clip: false,
             event_label: None,
             markers: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -24230,6 +25516,138 @@ mod medal_ui_tests {
                 set_ui_lang(rewind::config::AppLanguage::English);
             }
         }
+    }
+
+    #[test]
+    fn rewind_details_folder_survives_cloud_uploads() {
+        use rewind::config::AppLanguage;
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 800.0);
+        let folder = Id::new("v1_clip_folder");
+        let cloud = Id::new(("v1_side_cloud", 9_i64));
+        for lang in [AppLanguage::English, AppLanguage::Deutsch, AppLanguage::Greek] {
+            for (enabled, uploading, uploaded, deleted) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (true, true, false, false),
+                (true, false, true, false),
+                (true, false, true, true),
+            ] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = UiTheme::Rewind;
+                state.snapshot.config.language = lang;
+                state.snapshot.config.onboarding_completed = true;
+                state.snapshot.config.cloud.enabled = enabled;
+                let mut clip = test_clip(9, false);
+                clip.file_path = "C:/rewind-nonexistent-test-directory/missing/clip.mp4".into();
+                clip.cloud_url = uploaded.then(|| "https://example.invalid/clip".to_owned());
+                clip.cloud_local_deleted = deleted;
+                state.snapshot.cloud_uploading_clip = uploading.then_some(9);
+                state.snapshot.cloud_upload_percent = 42;
+                state.snapshot.clips = vec![clip];
+                state.selected_clip_id = Some(9);
+                state.trim_end_secs = 30.0;
+                let (tx, rx) = std::sync::mpsc::channel();
+                state.reveal_tx = tx;
+                state.controller_nav.active = true;
+                state.controller_nav.player_controls_focus = true;
+                pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                let mut t = 1.0;
+                let out = app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+                let rect = |id| ctx.read_response(id).map(|r| r.rect);
+                let row = rect(Id::new("v1_clip_copy"))
+                    .unwrap()
+                    .translate(Vec2::new(0.0, 96.0));
+                assert_eq!(rect(cloud).is_some(), enabled);
+                assert_eq!(
+                    rect(folder).is_some(),
+                    !deleted,
+                    "{lang:?} cloud={enabled} uploading={uploading}"
+                );
+                let label = |id: Id| {
+                    ctx.data(|d| {
+                        d.get_temp::<(String, egui::WidgetType, bool)>(id.with("pad_meta"))
+                            .unwrap()
+                            .0
+                    })
+                };
+                if enabled {
+                    let left = rect(cloud).unwrap();
+                    assert_eq!(
+                        left,
+                        row.with_max_x(row.right() - if deleted { 0.0 } else { 48.0 })
+                    );
+                    let name = if uploading {
+                        "42%"
+                    } else if uploaded {
+                        "Copy Cloud Link"
+                    } else {
+                        "Upload & Copy Link"
+                    };
+                    assert_eq!(label(cloud), rewind::i18n::tr(lang, name));
+                    let texts = shown_texts(&out);
+                    let (_, text) = texts.iter().find(|(_, r)| left.contains(r.center())).unwrap();
+                    assert!(left.contains_rect(*text), "{lang:?} {text:?} outside {left:?}");
+                }
+                if !deleted {
+                    let right = rect(folder).unwrap();
+                    assert_eq!(
+                        right,
+                        if enabled {
+                            row.with_min_x(row.right() - 40.0)
+                        } else {
+                            row
+                        }
+                    );
+                    assert_eq!(label(folder), rewind::i18n::tr(lang, "Show folder location"));
+                    state.controller_nav.focused_id = Some(folder);
+                    app_test_run(&ctx, &mut state, &mut t, size, 3, vec![]);
+                    if enabled && !uploading {
+                        pad_tap(&ctx, &mut state, &mut t, size, ControllerState::LEFT, 0.0, 0.0, 3);
+                        assert_eq!(state.controller_nav.focused_id, Some(cloud));
+                        if uploaded {
+                            let copied = pad_tap(
+                                &ctx,
+                                &mut state,
+                                &mut t,
+                                size,
+                                ControllerState::SOUTH,
+                                0.0,
+                                0.0,
+                                0,
+                            );
+                            assert_eq!(copied.platform_output.copied_text, "https://example.invalid/clip");
+                            app_test_run(&ctx, &mut state, &mut t, size, 2, vec![]);
+                        }
+                        pad_tap(
+                            &ctx,
+                            &mut state,
+                            &mut t,
+                            size,
+                            ControllerState::RIGHT,
+                            0.0,
+                            0.0,
+                            3,
+                        );
+                        assert_eq!(state.controller_nav.focused_id, Some(folder));
+                    }
+                    pad_tap(
+                        &ctx,
+                        &mut state,
+                        &mut t,
+                        size,
+                        ControllerState::SOUTH,
+                        0.0,
+                        0.0,
+                        2,
+                    );
+                    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(false));
+                }
+            }
+        }
+        pad::set_test_pad(None);
     }
 
     #[test]
@@ -26916,5 +28334,1976 @@ mod medal_ui_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stretch_recording_to_16_9_setting_renders_in_all_themes() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.resolution = Resolution::Native;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 6, vec![]);
+            let texts: Vec<String> = shown_texts(&out).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts.iter().any(|s| s == "Stretch Recording to 16:9"),
+                "{theme:?}: missing Stretch Recording to 16:9 row"
+            );
+            assert!(
+                texts.iter().any(|s| s.contains("plays stretched everywhere")),
+                "{theme:?}: missing Native stretch hint"
+            );
+        }
+    }
+
+    #[test]
+    fn share_settings_page_copies_previews_applies_and_undoes_in_all_themes() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Share;
+            let mut t = 1.0;
+
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1400.0), 6, vec![]);
+            let texts: Vec<String> = shown_texts(&out).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts.iter().any(|s| s == "Share Settings"),
+                "{theme:?}: missing Share Settings sidebar/page"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Copy Code"),
+                "{theme:?}: missing Copy Code button"
+            );
+            assert!(
+                !texts.iter().any(|s| s.contains(".rewindtheme")),
+                "{theme:?}: .rewindtheme buttons should be removed"
+            );
+
+            let donor = AppConfig {
+                ui_theme: UiTheme::Medal,
+                background_blur: 22,
+                ..AppConfig::default()
+            };
+            let code = rewind::share_code::encode_share_code(
+                &donor,
+                rewind::share_code::ShareFlags::default(),
+            )
+            .unwrap();
+            assert!(code.len() < 160, "compact theme code too long: {} ({code})", code.len());
+            state.share.code_input = code;
+            state.share_preview_pasted_code();
+            assert!(state.share.preview.is_some(), "{theme:?}: preview should populate");
+            state.share_apply_pending(t);
+            assert_eq!(state.snapshot.config.ui_theme, UiTheme::Medal);
+            assert_eq!(state.snapshot.config.background_blur, 22);
+            assert!(state.share.undo_config.is_some());
+            state.share_undo(t);
+            assert_eq!(state.snapshot.config.ui_theme, theme);
+        }
+    }
+
+    #[test]
+    fn controller_keystrokes_and_nav_work_in_all_themes() {
+        use rewind::overlay::controller::{ControllerKind, ControllerState};
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.keystrokes.enabled = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Overlay;
+            state.settings_search = "Keystroke".to_owned();
+            let mut t = 1.0;
+
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1800.0), 10, vec![]);
+            let texts: Vec<String> = shown_texts(&out).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts.iter().any(|s| s == "Keystroke Input"),
+                "{theme:?}: missing Keystroke Input setting"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Controller Symbols"),
+                "{theme:?}: missing Controller Symbols setting"
+            );
+
+            state.active_tab = NavTab::Home;
+            state.controller_nav.was_focused = true;
+            let pad_rb = ControllerState {
+                kind: ControllerKind::PlayStation,
+                buttons: ControllerState::RB,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((pad_rb, ControllerState::RB)), t);
+            assert!(state.controller_nav.active);
+            assert_eq!(state.active_tab, NavTab::AllClips);
+            let out_bar = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 900.0), 6, vec![]);
+            let bar_texts: Vec<String> = shown_texts(&out_bar).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                bar_texts.iter().any(|s| s == "L1/R1"),
+                "{theme:?}: PlayStation hint strip should show L1/R1"
+            );
+        }
+    }
+
+    #[test]
+    fn controller_nav_blocks_dialogs_protects_edits_and_seeks_clamped() {
+        use rewind::overlay::controller::{ControllerKind, ControllerState};
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.controller_nav.was_focused = true;
+            state.active_tab = NavTab::Home;
+            state.show_import_modal = true;
+            let pad_rb = ControllerState {
+                kind: ControllerKind::Xbox,
+                buttons: ControllerState::RB,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((pad_rb, ControllerState::RB)), 1.0);
+            assert_eq!(state.active_tab, NavTab::Home);
+
+            let pad_b = ControllerState {
+                kind: ControllerKind::Xbox,
+                buttons: ControllerState::EAST,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            state.controller_nav.prev_buttons = 0;
+            pad::process_frame(&ctx, &mut state, true, Some((pad_b, ControllerState::EAST)), 1.2);
+            assert!(!state.show_import_modal, "{theme:?}: B should close import dialog");
+
+            state.active_tab = NavTab::AllClips;
+            let c1 = ClipRecord {
+                id: 42,
+                duration_secs: 20.0,
+                fps: 60,
+                created_at_unix: 200,
+                ..Default::default()
+            };
+            let c2 = ClipRecord {
+                id: 43,
+                duration_secs: 20.0,
+                fps: 60,
+                created_at_unix: 100,
+                ..Default::default()
+            };
+            state.snapshot.clips = vec![c1, c2];
+            state.selected_clip_id = Some(42);
+            state.trim_start_secs = 0.0;
+            state.trim_end_secs = 20.0;
+
+            for edit_kind in ["volume", "speed", "split"] {
+                state.selected_clip_id = Some(42);
+                state.edit_discard_prompt_open = false;
+                state.edit_track_volumes.clear();
+                state.modal_editor_open = false;
+                state.player_speed = 1.0;
+                state.edit_split_points.clear();
+                match edit_kind {
+                    "volume" => {
+                        state.edit_track_volumes.insert(0, 0.5);
+                    }
+                    "speed" => {
+                        state.modal_editor_open = true;
+                        state.player_speed = 1.5;
+                    }
+                    "split" => {
+                        state.edit_split_points.push(5.0);
+                    }
+                    _ => unreachable!(),
+                }
+                state.controller_nav.prev_buttons = 0;
+                pad::process_frame(&ctx, &mut state, true, Some((pad_b, ControllerState::EAST)), 2.0);
+                assert!(state.edit_discard_prompt_open, "{theme:?} {edit_kind}: B should open discard prompt");
+                assert_eq!(state.selected_clip_id, Some(42));
+
+                state.edit_discard_prompt_open = false;
+                state.modal_editor_open = false;
+                state.controller_nav.prev_buttons = 0;
+                pad::process_frame(&ctx, &mut state, true, Some((pad_rb, ControllerState::RB)), 2.5);
+                if edit_kind != "speed" {
+                    assert!(state.edit_discard_prompt_open, "{theme:?} {edit_kind}: RB should open discard prompt");
+                }
+            }
+
+            state.edit_discard_prompt_open = false;
+            state.edit_track_volumes.clear();
+            state.modal_editor_open = false;
+            state.player_speed = 1.0;
+            state.edit_split_points.clear();
+            state.selected_clip_id = Some(42);
+            state.controller_nav.prev_buttons = 0;
+            state.player_pos_secs = 18.0;
+            let pad_right = ControllerState {
+                kind: ControllerKind::Xbox,
+                buttons: ControllerState::RIGHT,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((pad_right, ControllerState::RIGHT)), 3.0);
+            assert_eq!(state.player_pos_secs, 20.0);
+
+            state.modal_editor_open = true;
+            state.trim_start_secs = 0.0;
+            state.trim_end_secs = 10.0;
+            state.player_pos_secs = 10.0;
+            let pad_lt = ControllerState {
+                kind: ControllerKind::Xbox,
+                lt: 0.9,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((pad_lt, 0)), 3.5);
+            assert!((state.trim_end_secs - state.trim_start_secs) >= 0.19, "{theme:?}: trim must keep 0.2s min");
+
+            state.trim_start_secs = 0.0;
+            state.trim_end_secs = 20.0;
+            state.player_pos_secs = 10.0;
+            let pad_x = ControllerState {
+                kind: ControllerKind::Xbox,
+                buttons: ControllerState::WEST,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((pad_x, ControllerState::WEST)), 4.0);
+            assert_eq!(state.edit_split_points, vec![10.0]);
+            let pad_y = ControllerState {
+                kind: ControllerKind::Xbox,
+                buttons: ControllerState::NORTH,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((pad_y, ControllerState::NORTH)), 4.2);
+            assert!(state.edit_selected_vid_seg.is_some());
+            state.controller_nav.prev_buttons = 0;
+            pad::process_frame(&ctx, &mut state, true, Some((pad_y, ControllerState::NORTH)), 4.4);
+            assert_eq!(state.edit_cut_ranges.len(), 1);
+        }
+    }
+
+    #[test]
+    fn controller_down_uses_real_grid_columns_and_draws_focus_ring_in_all_themes() {
+        use rewind::overlay::controller::{ControllerKind, ControllerState};
+        let count_focus_rings = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) => (r.stroke.width - 2.5).abs() < 0.05,
+                    _ => false,
+                })
+                .count()
+        };
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::AllClips;
+            state.snapshot.clips = (1..=12)
+                .map(|i| ClipRecord {
+                    id: i,
+                    title: format!("Clip {i}"),
+                    game: "Valorant".to_owned(),
+                    duration_secs: 15.0,
+                    ..Default::default()
+                })
+                .collect();
+            state.controller_nav.active = true;
+            state.controller_nav.was_focused = true;
+            state.controller_nav.focused_clip_idx = 0;
+            let mut t = 1.0;
+
+            let _ = app_test_run(&ctx, &mut state, &mut t, Vec2::new(820.0, 900.0), 4, vec![]);
+            let narrow_cols = state.controller_nav.grid_cols;
+            let _ = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1680.0, 900.0), 4, vec![]);
+            let wide_cols = state.controller_nav.grid_cols;
+            assert!(wide_cols >= narrow_cols && narrow_cols >= 1);
+            if theme != UiTheme::Medal {
+                assert!(wide_cols > narrow_cols);
+            }
+
+            let idle = ControllerState {
+                kind: ControllerKind::Xbox,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((idle, 0)), t);
+            let out_ring = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1280.0, 900.0), 2, vec![]);
+            assert_eq!(count_focus_rings(&out_ring), 1, "{theme:?}: exactly one focus ring");
+        }
+    }
+
+    #[test]
+    fn controller_full_suite_sections_rebind_disconnect_mouse_rtl_and_strip_layout() {
+        use rewind::overlay::controller::{ControllerKind, ControllerState};
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, ipc_rx, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::AllClips;
+            state.snapshot.clips = (1..=60)
+                .map(|i| ClipRecord {
+                    id: i,
+                    title: format!("Clip {i}"),
+                    game: "Valorant".to_owned(),
+                    duration_secs: 15.0,
+                    favorite: i >= 55,
+                    created_at_unix: 1000 - i,
+                    ..Default::default()
+                })
+                .collect();
+
+            let idle = ControllerState {
+                kind: ControllerKind::Xbox,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, false, Some((idle, ControllerState::NORTH)), 1.0);
+            pad::process_frame(&ctx, &mut state, true, Some((idle, ControllerState::NORTH)), 1.1);
+            assert!(ipc_rx.try_recv().is_err(), "{theme:?}: unfocused latch must not leak");
+
+            state.rebind_target = RebindTarget::SaveClip;
+            let old_key = state.snapshot.config.hotkey_save_clip.clone();
+            let pad_b = ControllerState {
+                kind: ControllerKind::Xbox,
+                buttons: ControllerState::EAST,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            pad::process_frame(&ctx, &mut state, true, Some((idle, 0)), 1.2);
+            pad::process_frame(&ctx, &mut state, true, Some((pad_b, ControllerState::EAST)), 1.3);
+            pad::process_frame(&ctx, &mut state, true, Some((idle, 0)), 1.4);
+            assert_eq!(state.rebind_target, RebindTarget::None);
+            assert_eq!(state.snapshot.config.hotkey_save_clip, old_key);
+
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut visited = vec![state.settings_category];
+            let pad_rt = ControllerState {
+                kind: ControllerKind::Xbox,
+                rt: 0.9,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            for step in 0..20 {
+                pad::process_frame(&ctx, &mut state, true, Some((idle, 0)), 2.0 + step as f64 * 0.2);
+                pad::process_frame(&ctx, &mut state, true, Some((pad_rt, 0)), 2.1 + step as f64 * 0.2);
+                if !visited.contains(&state.settings_category) {
+                    visited.push(state.settings_category);
+                }
+            }
+            assert!(visited.len() >= 14, "{theme:?}: LT/RT must visit all visible settings sections, got {}", visited.len());
+
+            let pad_a = ControllerState {
+                kind: ControllerKind::Xbox,
+                buttons: ControllerState::SOUTH,
+                last_input: Some(std::time::Instant::now()),
+                ..ControllerState::default()
+            };
+            state.controller_nav.holding_enter = true;
+            pad::process_frame(&ctx, &mut state, true, Some((pad_a, ControllerState::SOUTH)), 7.0);
+            pad::process_frame(&ctx, &mut state, true, None, 7.1);
+            assert!(!state.controller_nav.holding_enter, "{theme:?}: disconnect must release held Enter");
+            assert!(!state.controller_nav.active, "{theme:?}: disconnect must deactivate controller");
+
+            for (w, h) in [(960.0, 600.0), (1440.0, 900.0), (2560.0, 1440.0)] {
+                let mut t = 8.0;
+                state.active_tab = NavTab::AllClips;
+                state.selected_clips = vec![1];
+                state.controller_nav.active = true;
+                state.controller_nav.strip_height = pad::STRIP_H;
+                let _ = app_test_run(&ctx, &mut state, &mut t, Vec2::new(w, h), 4, vec![]);
+                let bulk_r = ctx.data(|d| d.get_temp::<Rect>(Id::new("bulk_bar_rect")).unwrap_or(Rect::NOTHING));
+                if bulk_r.is_positive() {
+                    assert!(
+                        bulk_r.bottom() <= h - pad::STRIP_H + 1.0,
+                        "{theme:?} {w}x{h}: selection bar overlapped hint strip ({} > {})",
+                        bulk_r.bottom(),
+                        h - pad::STRIP_H
+                    );
+                }
+            }
+
+            let mut t = 10.0;
+            state.controller_nav.active = true;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 800.0))),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(Pos2::new(100.0, 100.0))],
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| pad::process_frame(ctx, &mut state, true, Some((idle, 0)), t),
+            );
+            t += 0.05;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 800.0))),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(Pos2::new(200.0, 100.0))],
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| pad::process_frame(ctx, &mut state, true, Some((idle, 0)), t),
+            );
+            assert!(!state.controller_nav.active, "{theme:?}: mouse movement must hide controller mode");
+        }
+    }
+
+    #[test]
+    fn cloud_storage_settings_toggle_and_render_in_all_themes() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Discord;
+            state.settings_search = "Cloud Storage".to_owned();
+            let mut t = 1.0;
+
+            let out_off =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 1800.0), 6, vec![]);
+            let texts_off: Vec<String> = shown_texts(&out_off).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts_off.iter().any(|s| s == "Cloud Storage (Optional)"),
+                "{theme:?}: missing Cloud Storage toggle"
+            );
+            assert!(
+                !texts_off.iter().any(|s| s == "Cloud Provider"),
+                "{theme:?}: Cloud Provider should stay hidden while Cloud Storage is off"
+            );
+
+            state.snapshot.config.cloud.enabled = true;
+            state.snapshot.config.cloud.provider = rewind::config::CloudProviderKind::S3;
+            let out_on =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 3200.0), 6, vec![]);
+            let texts_on: Vec<String> = shown_texts(&out_on).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts_on.iter().any(|s| s == "Cloud Provider"),
+                "{theme:?}: Cloud Provider should show when Cloud Storage is enabled"
+            );
+            assert!(
+                texts_on.iter().any(|s| s == "S3 Endpoint"),
+                "{theme:?}: S3 Endpoint should show when S3 provider is selected"
+            );
+            assert!(
+                texts_on.iter().any(|s| s == "Public Base URL"),
+                "{theme:?}: Public Base URL should show when S3 provider is selected"
+            );
+
+            state.active_tab = NavTab::AllClips;
+            let base_clip = ClipRecord {
+                id: 99,
+                title: "Cloud Clip".to_owned(),
+                game: "Valorant".to_owned(),
+                duration_secs: 15.0,
+                ..Default::default()
+            };
+            state.snapshot.clips = vec![base_clip];
+            let _ = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 900.0), 4, vec![]);
+            state.snapshot.clips[0].cloud_url = Some("https://cdn.example.com/clip.mp4".to_owned());
+            state.snapshot.clips[0].cloud_local_deleted = true;
+            let out_lib =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1120.0, 900.0), 4, vec![]);
+            let lib_texts: Vec<String> = shown_texts(&out_lib).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                lib_texts.iter().any(|s| s == "Cloud Only"),
+                "{theme:?}: Cloud Only badge must appear after in-place cloud field update"
+            );
+            let cached_clip = state.filtered_clips_arc()[0].clone();
+            assert!(cached_clip.cloud_local_deleted);
+            state.open_clip_modal_with_ctx(&ctx, &cached_clip, t);
+            assert_eq!(
+                state.selected_clip_id, None,
+                "{theme:?}: cloud-only clip must never open local player modal"
+            );
+        }
+    }
+
+    #[test]
+    fn select_all_button_and_missing_clips_prompt_work_in_all_themes() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::AllClips;
+            state.snapshot.clips = (1..=5)
+                .map(|i| ClipRecord {
+                    id: i,
+                    title: format!("Clip {i}"),
+                    game: "Valorant".to_owned(),
+                    duration_secs: 15.0,
+                    ..Default::default()
+                })
+                .collect();
+            state.selected_clips = vec![1];
+            state.snapshot.all_clips_missing_count = 5;
+            let mut t = 1.0;
+
+            let out = app_test_run(&ctx, &mut state, &mut t, Vec2::new(1280.0, 900.0), 6, vec![]);
+            let texts: Vec<String> = shown_texts(&out).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                texts.iter().any(|s| s == "Select All"),
+                "{theme:?}: Select All button must appear when selecting a subset of clips"
+            );
+            assert!(
+                texts.iter().any(|s| s == "Remove missing clips"),
+                "{theme:?}: Remove missing clips prompt must appear when all_clips_missing_count > 0"
+            );
+
+            state.select_all_visible_clips();
+            assert_eq!(state.selected_clips.len(), 5);
+
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Clipping;
+            state.snapshot.config.keystrokes.enabled = true;
+            state.settings_search = "Controller Symbols".to_owned();
+            let out_set =
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(1280.0, 1400.0), 6, vec![]);
+            let set_texts: Vec<String> = shown_texts(&out_set).into_iter().map(|(s, _)| s).collect();
+            assert!(
+                set_texts.iter().any(|s| s == "Controller Symbols"),
+                "{theme:?}: Controller Symbols setting must render"
+            );
+        }
+    }
+
+    fn pad_drawn_rings(out: &egui::FullOutput) -> Vec<Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if (r.stroke.width - 2.5).abs() < 0.05 => Some(r.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pad_make_clips(n: usize) -> Vec<ClipRecord> {
+        (1..=n as i64)
+            .map(|i| ClipRecord {
+                id: i,
+                title: format!("Clip {i}"),
+                game: if i % 2 == 0 { "CS2" } else { "Valorant" }.to_owned(),
+                duration_secs: 15.0,
+                favorite: i <= 6,
+                created_at_unix: 10000 - i,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shortcut_capture_and_library_controls() {
+        use rewind::overlay::controller::ControllerState as C;
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::AllClips;
+            state.snapshot.clips = pad_make_clips(6);
+            let mut t = 1.;
+            let size = Vec2::new(960., 600.);
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            app_test_run(&ctx, &mut state, &mut t, size, 6, vec![]);
+            let mut frame = |state: &mut RewindUiState, buttons: u16, edge: u16| {
+                let mut sample = pad_idle();
+                sample.buttons = buttons;
+                pad::set_test_pad(Some(Some((sample, edge))));
+                app_test_run(&ctx, state, &mut t, size, 1, vec![]);
+            };
+            frame(&mut state, C::BACK, C::BACK);
+            frame(&mut state, C::BACK | C::RB, C::RB);
+            frame(&mut state, 0, 0);
+            assert_eq!(state.active_tab, NavTab::AllClips);
+            assert!(state.selected_clips.is_empty());
+            frame(&mut state, C::BACK, C::BACK);
+            frame(&mut state, 0, 0);
+            assert_eq!(state.selected_clips.len(), 1, "{theme:?}");
+            frame(&mut state, C::START, C::START);
+            frame(&mut state, 0, 0);
+            assert_eq!(state.active_tab, NavTab::Settings);
+            state.settings_category = SettingsCategory::Hotkeys;
+            let target = RebindTarget::ToggleApp;
+            state.rebind_target = target;
+            frame(&mut state, C::SOUTH, C::SOUTH);
+            frame(&mut state, 0, 0);
+            assert!(state.controller_nav.binding.error.is_empty());
+            frame(&mut state, C::WEST, C::WEST);
+            frame(&mut state, 0, 0);
+            assert!(state.controller_nav.binding.error.contains("2"));
+            frame(&mut state, C::BACK, C::BACK);
+            frame(&mut state, C::BACK | C::RB, C::RB);
+            frame(&mut state, 0, 0);
+            assert!(state.controller_nav.binding.error.contains("Save Clip"));
+            frame(&mut state, C::EAST, C::EAST);
+            frame(&mut state, 0, 0);
+            assert_eq!(state.rebind_target, RebindTarget::None);
+            assert_eq!(
+                state.snapshot.config.controller_hotkeys.get(target).name(),
+                "View+Menu"
+            );
+            for (press, expected) in [(C::EAST, "Y+B"), (0, "None")] {
+                frame(&mut state, 0, 0);
+                state.rebind_target = target;
+                frame(&mut state, 0, 0);
+                frame(&mut state, C::NORTH, C::NORTH);
+                frame(&mut state, C::NORTH | press, press);
+                frame(&mut state, 0, 0);
+                assert_eq!(
+                    state.snapshot.config.controller_hotkeys.get(target).name(),
+                    expected
+                );
+                assert_eq!(state.snapshot.config.hotkey_toggle_app, "None");
+            }
+            state.rebind_target = target;
+            app_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                size,
+                1,
+                vec![egui::Event::Key {
+                    key: Key::F6,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+            );
+            assert_eq!(state.snapshot.config.hotkey_toggle_app, "F6");
+            assert_eq!(state.snapshot.config.controller_hotkeys.get(target).mask(), 0);
+            pad::set_test_pad(None);
+        }
+    }
+
+    #[test]
+    fn shortcut_layout_and_mouse_switch() {
+        use rewind::config::AppLanguage::*;
+        for theme in UiTheme::ALL {
+            for lang in [English, Deutsch, Greek] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = theme;
+                state.snapshot.config.language = lang;
+                state.snapshot.config.onboarding_completed = true;
+                state.active_tab = NavTab::Settings;
+                state.settings_category = SettingsCategory::Hotkeys;
+                pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                let mut t = 1.;
+                let size = Vec2::new(960., 600.);
+                let mut prior = None;
+                for active in [false, true, false] {
+                    let events = if prior.is_none() || active {
+                        vec![]
+                    } else {
+                        vec![egui::Event::PointerMoved(Pos2::new(200., 120.))]
+                    };
+                    if active {
+                        state.controller_nav.active = true;
+                    }
+                    app_test_run(&ctx, &mut state, &mut t, size, 16, events);
+                    assert_eq!(pad::is_active(&ctx), active);
+                    let mut rows = Vec::new();
+                    for a in rewind::controller_hotkeys::ACTIONS {
+                        let (rect, label) = ctx
+                            .data(|d| d.get_temp::<(Rect, String)>(Id::new(("shortcut_test", a.title()))))
+                            .unwrap_or_else(|| panic!("{theme:?} {a:?}"));
+                        assert!(
+                            rect.right() <= 960. && rect.left() > 220.,
+                            "{theme:?} {lang:?} {a:?} {rect:?}"
+                        );
+                        assert!(!rows.iter().any(|r: &Rect| r.intersects(rect)));
+                        rows.push(rect);
+                        if a == RebindTarget::SaveClip {
+                            assert_eq!(label, if active { "View + RB" } else { "F8" });
+                        }
+                    }
+                    if let Some(old) = prior {
+                        assert_eq!(rows, old, "{theme:?} {lang:?}");
+                    }
+                    prior = Some(rows);
+                }
+                pad::set_test_pad(None);
+            }
+        }
+    }
+
+    #[test]
+    fn shortcut_close_guards() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.replay_on = true;
+            state.share.busy = true;
+            close_from_hotkey(&ctx, &mut state, 1.);
+            assert!(state.status_banner.is_some() && !state.allow_close_now);
+            state.share.busy = false;
+            state.modal_editor_open = true;
+            state.selected_clip_id = Some(1);
+            state.trim_start_secs = 1.;
+            close_from_hotkey(&ctx, &mut state, 2.);
+            assert!(state.edit_discard_prompt_open && !state.allow_close_now);
+            state.modal_editor_open = false;
+            state.trim_start_secs = 0.;
+            let mut cfg = state.snapshot.config.clone();
+            cfg.hotkey_toggle_app = "F6".into();
+            state.pending_config_update = Some(cfg);
+            close_from_hotkey(&ctx, &mut state, 3.);
+            assert!(state.allow_close_now && !state.show_close_recording_notice);
+            assert_eq!(state.pending_config_update.unwrap().hotkey_toggle_app, "F6");
+        }
+    }
+
+    fn pad_idle() -> rewind::overlay::controller::ControllerState {
+        rewind::overlay::controller::ControllerState {
+            kind: rewind::overlay::controller::ControllerKind::Xbox,
+            last_input: Some(std::time::Instant::now()),
+            ..Default::default()
+        }
+    }
+
+    fn pad_tap(
+        ctx: &egui::Context,
+        state: &mut RewindUiState,
+        t: &mut f64,
+        size: Vec2,
+        buttons: u16,
+        lt: f32,
+        rt: f32,
+        settle_frames: usize,
+    ) -> egui::FullOutput {
+        let mut p = pad_idle();
+        p.buttons = buttons;
+        p.lt = lt;
+        p.rt = rt;
+        pad::set_test_pad(Some(Some((p, buttons))));
+        let out = app_test_run(ctx, state, t, size, 1, vec![]);
+        pad::set_test_pad(Some(Some((pad_idle(), 0))));
+        if settle_frames > 0 {
+            app_test_run(ctx, state, t, size, settle_frames, vec![])
+        } else {
+            out
+        }
+    }
+
+    #[test]
+    fn pad_t1_rb_lb_tabs_match_theme_and_highlight() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 800.0);
+        for theme in UiTheme::ALL {
+            let expected: &[NavTab] = match theme {
+                UiTheme::Rewind => &[NavTab::Home, NavTab::AllClips, NavTab::Favorites, NavTab::Settings],
+                UiTheme::RewindRefresh | UiTheme::Medal => &[
+                    NavTab::Home,
+                    NavTab::AllClips,
+                    NavTab::Favorites,
+                    NavTab::Folders,
+                    NavTab::Settings,
+                ],
+            };
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = expected[0];
+            state.snapshot.clips = pad_make_clips(6);
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+
+            for step in 1..=expected.len() {
+                let _ = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::RB, 0.0, 0.0, 2);
+                let want = expected[step % expected.len()];
+                assert_eq!(state.active_tab, want, "{theme:?} RB step {step}");
+                if theme == UiTheme::Rewind {
+                    assert_ne!(state.active_tab, NavTab::Folders, "Rewind must never open Folders");
+                }
+            }
+            for step in 1..=expected.len() {
+                let _ = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::LB, 0.0, 0.0, 2);
+                let want = expected[(expected.len() - step) % expected.len()];
+                assert_eq!(state.active_tab, want, "{theme:?} LB step {step}");
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t2_outline_follows_lb_rb_lt_rt_to_first_item() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 800.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            state.snapshot.clips = pad_make_clips(8);
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+
+            let out = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::RB, 0.0, 0.0, 2);
+            let rings = pad_drawn_rings(&out);
+            assert_eq!(rings.len(), 1, "{theme:?}: expected 1 ring after RB to Home");
+            assert!(
+                rings[0].top() > 64.0,
+                "{theme:?}: ring after RB to Home must be in page content, not top bar ({:?})",
+                rings[0]
+            );
+
+            let out_lib = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::RB, 0.0, 0.0, 2);
+            let rings_lib = pad_drawn_rings(&out_lib);
+            assert_eq!(rings_lib.len(), 1, "{theme:?}: expected 1 ring after RB to Library");
+            assert!(
+                rings_lib[0].top() > 64.0,
+                "{theme:?}: ring after RB to Library must be in page content ({:?})",
+                rings_lib[0]
+            );
+
+            let out_set = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::START, 0.0, 0.0, 3);
+            let rings_set = pad_drawn_rings(&out_set);
+            assert_eq!(rings_set.len(), 1, "{theme:?}: expected 1 ring after Menu to Settings");
+            assert!(
+                rings_set[0].top() > 64.0 && rings_set[0].left() > 260.0,
+                "{theme:?}: ring on Settings must be in content area, not top bar or sidebar ({:?})",
+                rings_set[0]
+            );
+
+            let out_rt = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.0, 0.9, 2);
+            let rings_rt = pad_drawn_rings(&out_rt);
+            assert_eq!(rings_rt.len(), 1, "{theme:?}: expected 1 ring after RT in Settings");
+            assert!(
+                rings_rt[0].top() > 64.0 && rings_rt[0].left() > 260.0,
+                "{theme:?}: ring after RT in Settings must be in content area ({:?})",
+                rings_rt[0]
+            );
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t3_lt_rt_visits_every_settings_section_and_first_control_visible() {
+        let size = Vec2::new(1280.0, 720.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+
+            let mut visited = vec![state.settings_category];
+            for _ in 0..20 {
+                let out = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.0, 0.9, 4);
+                let rings = pad_drawn_rings(&out);
+                assert_eq!(
+                    rings.len(),
+                    1,
+                    "{theme:?} {:?}: expected 1 ring after RT",
+                    state.settings_category
+                );
+                let r = rings[0];
+                assert!(
+                    r.top() >= 40.0 && r.bottom() <= size.y - pad::STRIP_H + 4.0 && r.left() > 260.0,
+                    "{theme:?} {:?}: first control ring not visible in content ({r:?})",
+                    state.settings_category
+                );
+                if !visited.contains(&state.settings_category) {
+                    visited.push(state.settings_category);
+                }
+            }
+            assert!(
+                visited.len() >= 14,
+                "{theme:?}: expected >= 14 settings sections, visited {}",
+                visited.len()
+            );
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t4_settings_down_up_visits_every_row_in_order() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 720.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+            for open_cards in [false, true] {
+                if open_cards {
+                    v1::open_fold(&ctx, v1::COLOR_FOLD.id());
+                    let _ = app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+                }
+                let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.0, 0.9, 3);
+                let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.9, 0.0, 3);
+
+                let mut down_ids = Vec::new();
+                let mut prev_id = state.controller_nav.focused_id;
+                if let Some(id) = prev_id {
+                    down_ids.push(id);
+                }
+                for _ in 0..30 {
+                    let _ = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::DOWN, 0.0, 0.0, 3);
+                    let cur = state.controller_nav.focused_id;
+                    if cur == prev_id {
+                        break;
+                    }
+                    if let Some(id) = cur {
+                        assert!(
+                            !down_ids.contains(&id),
+                            "{theme:?} open_cards={open_cards}: Down revisited row {id:?} (visited={})",
+                            down_ids.len()
+                        );
+                        down_ids.push(id);
+                    }
+                    prev_id = cur;
+                }
+                assert!(
+                    down_ids.len() >= 4,
+                    "{theme:?} open_cards={open_cards}: Video page should visit >= 4 rows on Down, got {}",
+                    down_ids.len()
+                );
+
+                let mut up_ids = Vec::new();
+                for _ in 0..down_ids.len().saturating_sub(1) {
+                    let _ = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::UP, 0.0, 0.0, 3);
+                    if let Some(id) = state.controller_nav.focused_id {
+                        up_ids.push(id);
+                    }
+                }
+                assert_eq!(
+                    up_ids.last().copied(),
+                    down_ids.first().copied(),
+                    "{theme:?} open_cards={open_cards}: Up must return to first row"
+                );
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t5_left_right_reach_every_control_in_row_and_stay_in_row() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 720.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.0, 0.9, 3);
+            let out0 = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.9, 0.0, 3);
+            let start_rect = pad_drawn_rings(&out0)[0];
+
+            for _ in 0..6 {
+                let out = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::RIGHT, 0.0, 0.0, 2);
+                let r = pad_drawn_rings(&out)[0];
+                let overlap = r.bottom().min(start_rect.bottom()) - r.top().max(start_rect.top());
+                let min_h = r.height().min(start_rect.height());
+                assert!(
+                    overlap >= min_h * 0.4,
+                    "{theme:?}: Right jumped out of row! start={start_rect:?} now={r:?}"
+                );
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t6_outline_never_on_non_interactive_widget() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 720.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.0, 0.9, 3);
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.9, 0.0, 3);
+
+            for step in 0..15 {
+                let out = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::DOWN, 0.0, 0.0, 2);
+                let rings = pad_drawn_rings(&out);
+                if let Some(r) = rings.first() {
+                    let focused_texts: Vec<String> = shown_texts(&out)
+                        .into_iter()
+                        .filter(|(_, tr)| r.intersects(*tr))
+                        .map(|(s, _)| s)
+                        .collect();
+                    assert!(
+                        !focused_texts.iter().any(|s| s.contains("MB (motion)") || s.contains("MB/min")),
+                        "{theme:?} step {step}: outline landed on non-interactive label {focused_texts:?}"
+                    );
+                }
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t7_focused_control_always_visible_above_hint_strip_960x600() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(960.0, 600.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Audio;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.0, 0.9, 3);
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.9, 0.0, 3);
+
+            for step in 0..12 {
+                let out = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::DOWN, 0.0, 0.0, 6);
+                let rings = pad_drawn_rings(&out);
+                assert_eq!(rings.len(), 1, "{theme:?} step {step}: expected 1 ring");
+                let r = rings[0];
+                assert!(
+                    r.top() >= 40.0 && r.bottom() <= size.y - pad::STRIP_H + 2.0,
+                    "{theme:?} step {step}: ring {r:?} out of visible bounds (hint top={})",
+                    size.y - pad::STRIP_H
+                );
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t8_right_stick_scrolls_home_library_settings_and_stays() {
+        let size = Vec2::new(960.0, 600.0);
+        for theme in UiTheme::ALL {
+            for tab in [NavTab::Home, NavTab::AllClips, NavTab::Settings] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = theme;
+                state.snapshot.config.onboarding_completed = true;
+                state.active_tab = tab;
+                state.settings_category = SettingsCategory::Audio;
+                state.snapshot.clips = pad_make_clips(40);
+                let mut t = 1.0;
+                pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                let _ = app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+                state.controller_nav.active = true;
+                let before_texts = shown_texts(&app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]));
+
+                let mut stick_down = pad_idle();
+                stick_down.ry = -1.0;
+                pad::set_test_pad(Some(Some((stick_down, 0))));
+                let _ = app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+                pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                let after_out = app_test_run(&ctx, &mut state, &mut t, size, 10, vec![]);
+                let after_texts = shown_texts(&after_out);
+
+                let moved = before_texts.iter().any(|(s, r1)| {
+                    after_texts
+                        .iter()
+                        .any(|(s2, r2)| s == s2 && (r1.top() - r2.top()) > 60.0)
+                });
+                assert!(
+                    moved,
+                    "{theme:?} {tab:?}: right stick down did not scroll content and stay scrolled"
+                );
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t9_single_outline_with_just_watched_controller_vs_mouse() {
+        let size = Vec2::new(1280.0, 800.0);
+        let count_watched_rings = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) => (r.stroke.width - 2.0).abs() < 0.05 && r.rect.width() > 100.0 && r.rect.height() > 60.0,
+                    _ => false,
+                })
+                .count()
+        };
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::AllClips;
+            state.snapshot.clips = pad_make_clips(6);
+            state.last_watched_clip_id = Some(2);
+            let mut t = 1.0;
+
+            pad::set_test_pad(Some(None));
+            let mouse_out = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+            assert!(
+                count_watched_rings(&mouse_out) >= 1,
+                "{theme:?}: mouse mode must still draw Just watched outline"
+            );
+
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, rewind::overlay::controller::ControllerState::DOWN, 0.0, 0.0, 3);
+            let pad_out = app_test_run(&ctx, &mut state, &mut t, size, 2, vec![]);
+            assert_eq!(pad_drawn_rings(&pad_out).len(), 1, "{theme:?}: controller mode must have 1 focus ring");
+            assert_eq!(
+                count_watched_rings(&pad_out),
+                0,
+                "{theme:?}: controller mode must suppress Just watched outline"
+            );
+            assert!(
+                shown_texts(&pad_out).iter().any(|(s, _)| s.contains("Just watched")),
+                "{theme:?}: controller mode must keep Just watched text"
+            );
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_t10_five_fast_rb_presses_within_0_3s_move_five_tabs() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 800.0);
+        for theme in UiTheme::ALL {
+            let expected: &[NavTab] = match theme {
+                UiTheme::Rewind => &[NavTab::Home, NavTab::AllClips, NavTab::Favorites, NavTab::Settings],
+                UiTheme::RewindRefresh | UiTheme::Medal => &[
+                    NavTab::Home,
+                    NavTab::AllClips,
+                    NavTab::Favorites,
+                    NavTab::Folders,
+                    NavTab::Settings,
+                ],
+            };
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = expected[0];
+            state.snapshot.clips = pad_make_clips(6);
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+
+            let t0 = t;
+            for _ in 0..5 {
+                let mut p = pad_idle();
+                p.buttons = ControllerState::RB;
+                pad::set_test_pad(Some(Some((p, ControllerState::RB))));
+                t += 0.025;
+                let now = t;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        time: Some(now),
+                        predicted_dt: 0.025,
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ctx| render_app(ctx, &mut state),
+                );
+                pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                t += 0.025;
+                let now = t;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        time: Some(now),
+                        predicted_dt: 0.025,
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ctx| render_app(ctx, &mut state),
+                );
+            }
+            assert!(t - t0 <= 0.30, "5 presses must finish within 0.3s");
+            assert_eq!(
+                state.active_tab,
+                expected[5 % expected.len()],
+                "{theme:?}: 5 fast RB presses must move exactly 5 tabs"
+            );
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_r2_t1_every_row_scrolls_to_bottom_and_top() {
+        use rewind::overlay::controller::ControllerState;
+        let mut errors = Vec::new();
+        for theme in UiTheme::ALL {
+            for page in &v1::PAGES {
+                for open in [false, true] {
+                    let mut reference = Vec::new();
+                    for size in [
+                        Vec2::new(1280.0, 6000.0),
+                        Vec2::new(1280.0, 720.0),
+                        Vec2::new(960.0, 6000.0),
+                        Vec2::new(960.0, 600.0),
+                    ] {
+                        let ctx = egui::Context::default();
+                        crate::setup_fonts(&ctx);
+                        let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                        state.snapshot.config.ui_theme = theme;
+                        state.snapshot.config.onboarding_completed = true;
+                        state.active_tab = NavTab::Settings;
+                        state.settings_category = page.categories[0];
+                        let mut t = 1.0;
+                        pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                        app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+                        if open {
+                            for fold in [
+                                v1::GAMES_FOLD,
+                                v1::TIMING_FOLD,
+                                v1::COLOR_FOLD,
+                                v1::SOUND_FOLD,
+                                v1::POPUP_FOLD,
+                                v1::KEYSTROKE_FOLD,
+                                v1::SNIP_FOLD,
+                                v1::advanced_fold(state.settings_category),
+                            ] {
+                                v1::open_fold(&ctx, fold.id());
+                            }
+                        }
+                        state.controller_nav.active = true;
+                        app_test_run(&ctx, &mut state, &mut t, size, 14, vec![]);
+                        let actual = pad::page_rows(&ctx, &state);
+                        if size.y > 800.0 {
+                            reference = actual;
+                            assert!(!reference.is_empty());
+                            continue;
+                        }
+                        let tag = format!("{theme:?} {} {open} {size:?}", page.title);
+                        if actual != reference {
+                            errors.push(format!(
+                                "{tag} layout {} vs {} {actual:?} {reference:?}",
+                                actual.len(),
+                                reference.len()
+                            ));
+                        }
+
+                        state.controller_nav.focused_id = Some(actual[0][0]);
+                        app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+                        for i in (1..actual.len()).chain((0..actual.len() - 1).rev()) {
+                            let down = actual
+                                .iter()
+                                .position(|row| {
+                                    state
+                                        .controller_nav
+                                        .focused_id
+                                        .is_some_and(|id| row.contains(&id))
+                                })
+                                .is_some_and(|prev| prev < i);
+                            let key = if down {
+                                ControllerState::DOWN
+                            } else {
+                                ControllerState::UP
+                            };
+                            let out = pad_tap(&ctx, &mut state, &mut t, size, key, 0.0, 0.0, 5);
+                            let selected: Vec<_> = actual[i]
+                                .iter()
+                                .copied()
+                                .filter(|id| {
+                                    ctx.data(|d| d.get_temp::<bool>(id.with("pad_selected")).unwrap_or(false))
+                                })
+                                .collect();
+                            if let [id] = selected.as_slice() {
+                                assert_eq!(state.controller_nav.focused_id, Some(*id), "{tag} row {i}");
+                            }
+                            let rings = pad_drawn_rings(&out);
+                            if !state
+                                .controller_nav
+                                .focused_id
+                                .is_some_and(|id| actual[i].contains(&id))
+                                || rings.len() != 1
+                                || rings[0].top() < 40.0
+                                || rings[0].bottom() > size.y - pad::STRIP_H + 3.0
+                            {
+                                errors.push(format!(
+                                    "{tag} down={down} row {i} expected {:?} got {:?} {rings:?}",
+                                    actual[i], state.controller_nav.focused_id
+                                ));
+                                break;
+                            }
+                        }
+                        if open && size.x == 960.0 {
+                            let name = if theme == UiTheme::Medal {
+                                "settings_scroll"
+                            } else {
+                                page.title
+                            };
+                            let id = ScrollKey::from(name).id;
+                            for ry in [-1.0, 1.0] {
+                                let mut stick = pad_idle();
+                                stick.ry = ry;
+                                pad::set_test_pad(Some(Some((stick, 0))));
+                                app_test_run(&ctx, &mut state, &mut t, size, 60, vec![]);
+                                pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                                for frames in [0, 20] {
+                                    app_test_run(&ctx, &mut state, &mut t, size, frames, vec![]);
+                                    let scroll = ctx.data(|d| d.get_temp::<BounceScrollState>(id)).unwrap();
+                                    let end = if ry < 0.0 { scroll.last_max_y } else { 0.0 };
+                                    if (scroll.current_y - end).abs() > 1.0 {
+                                        errors.push(format!(
+                                            "{tag} stick {ry} after {frames} frames {} vs {end}",
+                                            scroll.current_y
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_r2_t2_settings_section_list_dpad_nav() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(960.0, 600.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            let _ = app_test_run(&ctx, &mut state, &mut t, size, 8, vec![]);
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.0, 0.9, 3);
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, 0, 0.9, 0.0, 3);
+
+            let out_left = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::LEFT, 0.0, 0.0, 3);
+            let rings = pad_drawn_rings(&out_left);
+            assert_eq!(
+                rings.len(),
+                1,
+                "{theme:?}: expected ring in section list after Left"
+            );
+            assert!(
+                rings[0].left() < 260.0,
+                "{theme:?}: Left from first control must move ring to section list, got {:?}",
+                rings[0]
+            );
+
+            let section = state.controller_nav.focused_id.unwrap();
+            let mut path = Vec::new();
+            for key in [
+                ControllerState::UP,
+                ControllerState::UP,
+                ControllerState::DOWN,
+                ControllerState::DOWN,
+            ] {
+                pad_tap(&ctx, &mut state, &mut t, size, key, 0.0, 0.0, 4);
+                let fid = state.controller_nav.focused_id.unwrap();
+                path.push(fid);
+                assert!(state.controller_nav.focus_rect.unwrap().bottom() <= size.y - pad::STRIP_H);
+            }
+            assert_ne!(path[0], section);
+            assert_ne!(path[1], path[0]);
+            assert_eq!(path[2], path[0]);
+            assert_eq!(path[3], section);
+            let mut seen_cats = vec![state.settings_category];
+            for _ in 0..20 {
+                let out_d = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::DOWN, 0.0, 0.0, 5);
+                if !seen_cats.contains(&state.settings_category) {
+                    seen_cats.push(state.settings_category);
+                }
+                let r = pad_drawn_rings(&out_d)[0];
+                assert!(
+                    r.top() >= 40.0 && r.bottom() <= size.y - pad::STRIP_H + 3.0,
+                    "{theme:?}: section list item {r:?} must be visible at 960x600"
+                );
+            }
+            assert!(
+                seen_cats == v1::PAGES.iter().map(|p| p.categories[0]).collect::<Vec<_>>(),
+                "{theme:?}: Down in section list must reach Info, saw {seen_cats:?}"
+            );
+
+            let out_right = pad_tap(
+                &ctx,
+                &mut state,
+                &mut t,
+                size,
+                ControllerState::RIGHT,
+                0.0,
+                0.0,
+                3,
+            );
+            let r_right = pad_drawn_rings(&out_right)[0];
+            assert!(
+                r_right.left() > 260.0,
+                "{theme:?}: Right from section list must enter page content, got {r_right:?}"
+            );
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_r2_library_traverses_forty_clips() {
+        use rewind::overlay::controller::ControllerState;
+        for theme in UiTheme::ALL {
+            for tab in [NavTab::AllClips, NavTab::Home] {
+                for size in [Vec2::new(960.0, 600.0), Vec2::new(1280.0, 720.0)] {
+                    let ctx = egui::Context::default();
+                    crate::setup_fonts(&ctx);
+                    let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                    state.snapshot.config.ui_theme = theme;
+                    state.snapshot.config.onboarding_completed = true;
+                    state.active_tab = tab;
+                    state.snapshot.clips = pad_make_clips(40);
+                    state.controller_nav.active = true;
+                    let mut t = 1.0;
+                    pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                    app_test_run(&ctx, &mut state, &mut t, size, 12, vec![]);
+                    state.controller_nav.focused_id = Some(state.controller_nav.cards[0].id);
+                    app_test_run(&ctx, &mut state, &mut t, size, 5, vec![]);
+                    let cols = state.controller_nav.grid_cols.max(1);
+                    let rows = if theme == UiTheme::Rewind && tab == NavTab::Home {
+                        2
+                    } else {
+                        40_usize.div_ceil(cols)
+                    };
+                    for (key, row) in (1..rows)
+                        .map(|r| (ControllerState::DOWN, r))
+                        .chain((0..rows - 1).rev().map(|r| (ControllerState::UP, r)))
+                    {
+                        let out = pad_tap(&ctx, &mut state, &mut t, size, key, 0.0, 0.0, 9);
+                        let card = state
+                            .controller_nav
+                            .cards
+                            .iter()
+                            .find(|c| Some(c.id) == state.controller_nav.focused_id);
+                        assert_eq!(
+                            card.map(|c| c.idx),
+                            Some(row * cols),
+                            "{theme:?} {tab:?} {size:?} {key}"
+                        );
+                        let ring = pad_drawn_rings(&out)[0];
+                        assert!(
+                            ring.top() >= 40.0 && ring.bottom() <= size.y - pad::STRIP_H + 3.0,
+                            "{theme:?} {tab:?} {size:?} {row} {ring:?}"
+                        );
+                    }
+                }
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_r2_extra_folders() {
+        use rewind::overlay::controller::ControllerState;
+        for theme in [UiTheme::RewindRefresh, UiTheme::Medal] {
+            for size in [Vec2::new(960.0, 600.0), Vec2::new(1280.0, 720.0)] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = theme;
+                state.snapshot.config.onboarding_completed = true;
+                state.active_tab = NavTab::Folders;
+                state.snapshot.clips = pad_make_clips(40);
+                for c in &mut state.snapshot.clips {
+                    c.game = format!("Game {}", c.id);
+                }
+                state.controller_nav.active = true;
+                let mut t = 1.0;
+                pad::set_test_pad(Some(Some((pad_idle(), 0))));
+                app_test_run(&ctx, &mut state, &mut t, Vec2::new(size.x, 6000.0), 10, vec![]);
+                let rows = pad::page_rows(&ctx, &state);
+                assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), 40);
+                app_test_run(&ctx, &mut state, &mut t, size, 10, vec![]);
+                state.controller_nav.focused_id = Some(rows[0][0]);
+                for (key, row) in (1..rows.len())
+                    .map(|r| (ControllerState::DOWN, r))
+                    .chain((0..rows.len() - 1).rev().map(|r| (ControllerState::UP, r)))
+                {
+                    let out = pad_tap(&ctx, &mut state, &mut t, size, key, 0.0, 0.0, 6);
+                    assert!(
+                        rows[row].contains(&state.controller_nav.focused_id.unwrap()),
+                        "{theme:?} {row}"
+                    );
+                    let ring = pad_drawn_rings(&out)[0];
+                    assert!(
+                        ring.top() >= 40.0 && ring.bottom() <= size.y - pad::STRIP_H + 3.0,
+                        "{theme:?} {row} {ring:?}"
+                    );
+                }
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_r2_extra_long_popup() {
+        use rewind::overlay::controller::ControllerState;
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.onboarding_completed = true;
+            state.snapshot.config.ui_theme = theme;
+            state.controller_nav.active = true;
+            let id = Id::new("long_test");
+            let mut time = 0.0;
+            let mut draw = |key| {
+                let mut input = pad_idle();
+                input.buttons = key;
+                for _ in 0..8 {
+                    time += 0.05;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
+                        time: Some(time),
+                        focused: true,
+                        ..Default::default()
+                    };
+                    pad::set_test_pad(Some(Some((input, input.buttons))));
+                    let _ = ctx.run(raw, |ctx| {
+                        pad::handle_input(ctx, &mut state, time);
+                        v1::clear_popup_rects(ctx);
+                        v1::set_popup(ctx, id, true);
+                        v1::popup(
+                            ctx,
+                            id,
+                            Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::splat(22.0)),
+                            240.0,
+                            false,
+                            false,
+                            |ui| {
+                                for i in 0..30 {
+                                    v1::menu_pick(ui, id.with(i), "Option", false);
+                                }
+                            },
+                        );
+                        pad::paint_focus_ring(ctx, &mut state, time);
+                    });
+                    input.buttons = 0;
+                }
+                (
+                    state.controller_nav.focused_id,
+                    state.controller_nav.focus_ring_rect,
+                )
+            };
+            draw(0);
+            for (key, row) in (1..30)
+                .map(|i| (ControllerState::DOWN, i))
+                .chain((0..29).rev().map(|i| (ControllerState::UP, i)))
+            {
+                let (focus, rect) = draw(key);
+                assert_eq!(focus, Some(id.with(row)), "{theme:?} {row} {rect:?}");
+                let r = rect.unwrap();
+                assert!(r.top() >= 40.0 && r.bottom() <= 560.0, "{theme:?} {row} {r:?}");
+            }
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_r2_hold_down_follows_video_at_60hz() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(960.0, 600.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            state.controller_nav.active = true;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(Some((pad_idle(), 0))));
+            v1::open_fold(&ctx, v1::COLOR_FOLD.id());
+            v1::open_fold(&ctx, v1::advanced_fold(SettingsCategory::Capture).id());
+            app_test_run(&ctx, &mut state, &mut t, size, 14, vec![]);
+            let rows = pad::page_rows(&ctx, &state);
+            state.controller_nav.focused_id = Some(rows[0][0]);
+            app_test_run(&ctx, &mut state, &mut t, size, 5, vec![]);
+            let mut held = pad_idle();
+            held.buttons = ControllerState::DOWN;
+            pad::set_test_pad(Some(Some((held, ControllerState::DOWN))));
+            let name = if theme == UiTheme::Medal {
+                "settings_scroll"
+            } else {
+                "Video"
+            };
+            let mut previous = 0.0;
+            let mut scroll = 0.0;
+            let mut visited = vec![0];
+            for frame in 0..150 {
+                t += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(t),
+                    predicted_dt: 1.0 / 60.0,
+                    focused: true,
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| render_app(ctx, &mut state));
+                let id = state.controller_nav.focused_id.unwrap();
+                let row = rows.iter().position(|r| r.contains(&id)).unwrap();
+                if visited.last() != Some(&row) {
+                    visited.push(row);
+                }
+                let y = ctx
+                    .data(|d| d.get_temp::<BounceScrollState>(ScrollKey::from(name).id))
+                    .unwrap()
+                    .current_y;
+                let ring = pad_drawn_rings(&out)[0].center().y + y;
+                assert!(
+                    y + 0.5 >= scroll && ring + 1.0 >= previous,
+                    "{theme:?} {frame} {y} {scroll} {ring} {previous}"
+                );
+                previous = ring;
+                scroll = y;
+            }
+            assert_eq!(visited, (0..rows.len()).collect::<Vec<_>>(), "{theme:?}");
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_r2_t4_hidden_pointer_does_not_highlight_while_controller_active() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 800.0);
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            crate::setup_fonts(&ctx);
+            let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+            state.snapshot.config.ui_theme = theme;
+            state.snapshot.config.onboarding_completed = true;
+            state.active_tab = NavTab::Settings;
+            state.settings_category = SettingsCategory::Capture;
+            let mut t = 1.0;
+            pad::set_test_pad(Some(None));
+            let out0 = app_test_run(&ctx, &mut state, &mut t, size, 8, vec![]);
+            let share_pos = shown_texts(&out0)
+                .into_iter()
+                .find(|(s, _)| s == "Share Settings")
+                .map(|(_, r)| r.center())
+                .expect("Share Settings entry must be visible");
+
+            let _ = app_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                size,
+                4,
+                vec![egui::Event::PointerMoved(share_pos)],
+            );
+            assert!(
+                ctx.input(|i| i.pointer.hover_pos().is_some()),
+                "{theme:?}: pointer should be hovering before controller activates"
+            );
+
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, ControllerState::DOWN, 0.0, 0.0, 4);
+            assert!(state.controller_nav.active, "{theme:?}: controller should be active");
+            assert!(
+                ctx.input(|i| i.pointer.hover_pos().is_none()),
+                "{theme:?}: resting hidden pointer must not hover any widget while controller active"
+            );
+
+            let moved = share_pos + Vec2::new(20.0, 0.0);
+            let _ = app_test_run(
+                &ctx,
+                &mut state,
+                &mut t,
+                size,
+                2,
+                vec![egui::Event::PointerMoved(moved)],
+            );
+            assert!(!state.controller_nav.active, "{theme:?}: moving mouse must deactivate controller");
+        }
+        pad::set_test_pad(None);
+    }
+
+    #[test]
+    fn pad_scrub_keeps_controls_visible_and_matches_playhead() {
+        use rewind::overlay::controller::ControllerState;
+        let size = Vec2::new(1280.0, 800.0);
+        let dur = 180.0_f32;
+        for theme in UiTheme::ALL {
+            for fullscreen in [false, true] {
+                let ctx = egui::Context::default();
+                crate::setup_fonts(&ctx);
+                let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+                state.snapshot.config.ui_theme = theme;
+                state.snapshot.config.onboarding_completed = true;
+                let mut clips = Vec::new();
+                for id in 1..=2 {
+                    clips.push(ClipRecord {
+                        id,
+                        game: "TestGame".to_owned(),
+                        title: format!("Clip {id}"),
+                        duration_secs: dur,
+                        fps: 60,
+                        width: 1920,
+                        height: 1080,
+                        markers: vec![rewind::library::ClipMarker {
+                            time_secs: 25.0,
+                            kind: rewind::library::ClipMarkerKind::Manual,
+                            label: "Mark".to_owned(),
+                        }],
+                        ..Default::default()
+                    });
+                }
+                state.snapshot.clips = clips;
+                state.selected_clip_id = Some(1);
+                state.modal_fullscreen = fullscreen;
+                state.player_playing = true;
+                state.player_pos_secs = 2.0;
+                state.trim_start_secs = 0.0;
+                state.trim_end_secs = dur;
+                state.modal_opened_at = 1.0;
+
+                let mut t = 1.0;
+                let idle = ControllerState::default();
+                pad::set_test_pad(Some(Some((idle, 0))));
+                let _ = app_test_run(&ctx, &mut state, &mut t, size, 4, vec![]);
+
+                let stick = ControllerState {
+                    rx: 0.45,
+                    ..Default::default()
+                };
+                pad::set_test_pad(Some(Some((stick, 0))));
+
+                let mut prev_pos = state.player_pos_secs;
+                for sec in 1..=5 {
+                    let out = app_test_run(&ctx, &mut state, &mut t, size, 60, vec![]);
+                    assert!(
+                        state.player_pos_secs > prev_pos,
+                        "{theme:?} fs={fullscreen} sec={sec}: scrub pos must advance"
+                    );
+                    prev_pos = state.player_pos_secs;
+                    assert!(
+                        ctx.data(|d| d.get_temp::<bool>(Id::new(("pad_scrub_active", 1_i64))))
+                            .unwrap_or(false),
+                        "{theme:?} fs={fullscreen} sec={sec}: pad_scrub_active must be true"
+                    );
+                    let expected_time =
+                        format!("{} / {}", format_m_ss(state.player_pos_secs), format_m_ss(dur));
+                    let texts = shown_texts(&out);
+                    assert!(
+                        texts.iter().any(|(s, _)| s == &expected_time),
+                        "{theme:?} fs={fullscreen} sec={sec}: shown time must be visible and match scrub position {expected_time}"
+                    );
+                    let v1_t = ctx.data(|d| d.get_temp::<f64>(Id::new("v1_controls_used"))).unwrap_or(0.0);
+                    let hud_t = ctx.data(|d| d.get_temp::<f64>(Id::new(("player_hud_active", 1_i64)))).unwrap_or(0.0);
+                    assert!(
+                        (t - v1_t).abs() < 0.1 && (t - hud_t).abs() < 0.1,
+                        "{theme:?} fs={fullscreen} sec={sec}: HUD activity timestamps must stay current"
+                    );
+                    if fullscreen {
+                        assert!(
+                            state.controller_nav.strip_height >= pad::STRIP_H - 0.5,
+                            "{theme:?} fs={fullscreen} sec={sec}: hint strip must be visible with controls"
+                        );
+                    }
+                    let mut handle_ok = false;
+                    let expected_frac = (state.player_pos_secs / dur).clamp(0.0, 1.0);
+                    if theme != UiTheme::Medal {
+                        if let Some(wrect) = ctx.read_response(Id::new("v1_progress")).map(|r| r.rect) {
+                            let expected_x = wrect.left() + wrect.width() * expected_frac;
+                            handle_ok = out.shapes.iter().any(|cs| match &cs.shape {
+                                egui::epaint::Shape::Circle(c) => {
+                                    (c.radius - 7.0).abs() < 0.25
+                                        && (c.center.x - expected_x).abs() <= 2.5
+                                        && c.fill.a() >= 250
+                                }
+                                _ => false,
+                            });
+                        }
+                    } else {
+                        let track = out.shapes.iter().find_map(|cs| match &cs.shape {
+                            egui::epaint::Shape::Rect(r)
+                                if r.rect.width() >= 200.0 && (r.rect.height() - 2.5).abs() < 0.5 =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        });
+                        if let Some(tr) = track {
+                            let expected_x = tr.left() + tr.width() * expected_frac;
+                            handle_ok = out.shapes.iter().any(|cs| match &cs.shape {
+                                egui::epaint::Shape::Circle(c) => {
+                                    (c.radius - 4.0).abs() < 1.5
+                                        && (c.center.x - expected_x).abs() <= 3.0
+                                        && c.fill.a() >= 250
+                                }
+                                _ => false,
+                            });
+                        }
+                    }
+                    assert!(
+                        handle_ok,
+                        "{theme:?} fs={fullscreen} sec={sec}: timeline handle must be fully visible and match scrub position"
+                    );
+                }
+
+                let released_pos = state.player_pos_secs;
+                pad::set_test_pad(Some(Some((idle, 0))));
+                let _ = app_test_run(&ctx, &mut state, &mut t, size, 2, vec![]);
+                assert!(
+                    !ctx.data(|d| d.get_temp::<bool>(Id::new(("pad_scrub_active", 1_i64))))
+                        .unwrap_or(false),
+                    "{theme:?} fs={fullscreen}: pad_scrub_active must clear on stick release"
+                );
+                assert!(
+                    (state.player_pos_secs - released_pos).abs() < 0.01,
+                    "{theme:?} fs={fullscreen}: pos must not jump back on release"
+                );
+
+                let out_after = app_test_run(&ctx, &mut state, &mut t, size, 180, vec![]);
+                let time_after =
+                    format!("{} / {}", format_m_ss(state.player_pos_secs), format_m_ss(dur));
+                let time_visible = out_after.shapes.iter().any(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        ts.galley.text() == time_after
+                            && ts.galley.rows.iter().any(|r| {
+                                r.visuals.mesh.vertices.iter().any(|v| v.color.a() > 5)
+                            })
+                    }
+                    _ => false,
+                });
+                let auto_hides = fullscreen || theme != UiTheme::RewindRefresh;
+                if auto_hides {
+                    assert!(
+                        !time_visible,
+                        "{theme:?} fs={fullscreen}: controls must hide after rest time"
+                    );
+                } else {
+                    assert!(
+                        time_visible,
+                        "{theme:?} fs={fullscreen}: refresh player keeps controls visible as with mouse"
+                    );
+                }
+                if fullscreen {
+                    assert!(
+                        state.controller_nav.strip_height <= 0.5,
+                        "{theme:?} fs={fullscreen}: hint strip must hide with controls"
+                    );
+                }
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::setup_fonts(&ctx);
+        let (mut state, _, _) = RewindUiState::for_tests_with_ipc();
+        state.snapshot.config.ui_theme = UiTheme::Rewind;
+        state.snapshot.config.onboarding_completed = true;
+        state.snapshot.clips = vec![
+            ClipRecord {
+                id: 1,
+                game: "TestGame".to_owned(),
+                title: "Clip 1".to_owned(),
+                duration_secs: dur,
+                fps: 60,
+                markers: vec![rewind::library::ClipMarker {
+                    time_secs: 30.0,
+                    kind: rewind::library::ClipMarkerKind::Manual,
+                    label: "Mark".to_owned(),
+                }],
+                ..Default::default()
+            },
+            ClipRecord {
+                id: 2,
+                game: "TestGame".to_owned(),
+                title: "Clip 2".to_owned(),
+                duration_secs: dur,
+                fps: 60,
+                ..Default::default()
+            },
+        ];
+        state.selected_clip_id = Some(1);
+        state.player_playing = true;
+        state.player_pos_secs = 10.0;
+        let mut t = 10.0;
+        let idle = ControllerState::default();
+        pad::set_test_pad(Some(Some((idle, 0))));
+        let _ = app_test_run(&ctx, &mut state, &mut t, size, 2, vec![]);
+
+        let check_touched = |ctx: &egui::Context, cid: i64, since: f64, name: &str| {
+            let v1_t = ctx.data(|d| d.get_temp::<f64>(Id::new("v1_controls_used"))).unwrap_or(0.0);
+            let hud_t = ctx.data(|d| d.get_temp::<f64>(Id::new(("player_hud_active", cid)))).unwrap_or(0.0);
+            assert!(v1_t >= since && hud_t >= since, "{name} must update HUD timestamps");
+        };
+
+        for (name, btn, lt, rt) in [
+            ("right_5s", ControllerState::RIGHT, 0.0, 0.0),
+            ("left_5s", ControllerState::LEFT, 0.0, 0.0),
+            ("rt_marker", 0, 0.0, 1.0),
+            ("lt_marker", 0, 1.0, 0.0),
+            ("play_pause", ControllerState::SOUTH, 0.0, 0.0),
+            ("bookmark", ControllerState::BACK, 0.0, 0.0),
+            ("next_clip", ControllerState::RB, 0.0, 0.0),
+            ("prev_clip", ControllerState::LB, 0.0, 0.0),
+        ] {
+            t += 5.0;
+            let mark = t;
+            let _ = pad_tap(&ctx, &mut state, &mut t, size, btn, lt, rt, 2);
+            let cid = state.selected_clip_id.unwrap();
+            check_touched(&ctx, cid, mark, name);
+        }
+        pad::set_test_pad(None);
     }
 }

@@ -1,3 +1,4 @@
+pub mod controller;
 pub mod keystrokes;
 pub mod win32_toast;
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
@@ -109,6 +109,16 @@ pub struct DaemonSnapshot {
     pub mic_ptt_active: bool,
     #[serde(default)]
     pub capture_monitor_hz: u32,
+    #[serde(default)]
+    pub cloud_connected: bool,
+    #[serde(default)]
+    pub cloud_uploading_clip: Option<i64>,
+    #[serde(default)]
+    pub cloud_upload_percent: u8,
+    #[serde(default)]
+    pub cloud_last_error: Option<String>,
+    #[serde(default)]
+    pub all_clips_missing_count: usize,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -150,6 +160,7 @@ pub enum IpcRequest {
     },
     PickFolder,
     SyncLibrary,
+    PruneMissingClips,
     ScanExternalClips,
     ReprobeEncoder,
     ImportExternalClips { folders: Vec<String>, move_files: bool },
@@ -158,6 +169,11 @@ pub enum IpcRequest {
     GetProblemReport,
     RetryEncoderFps,
     KeepEncoderFps,
+    UploadClip { id: i64 },
+    CloudConnect,
+    CloudDisconnect,
+    CloudSetS3Secret { secret: String },
+    CloudSetGoogleSecret { secret: String },
     ShutdownDaemon,
 }
 
@@ -287,6 +303,23 @@ pub fn try_get_snapshot_once() -> (bool, Option<DaemonSnapshot>) {
     }
 }
 
+pub fn daemon_is_running() -> bool {
+    let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
+    unsafe {
+        match OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(mutex_name.as_ptr()),
+        ) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
 pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
     let sibling_daemon = std::env::current_exe()
         .ok()
@@ -313,22 +346,7 @@ pub fn ensure_daemon_running_with_snapshot() -> (bool, Option<DaemonSnapshot>) {
         }
     }
 
-    let mutex_name = to_wide_null("Local\\RewindCaptureDaemonSingleton");
-    let already_running = unsafe {
-        match OpenMutexW(
-            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
-            false,
-            PCWSTR(mutex_name.as_ptr()),
-        ) {
-            Ok(h) => {
-                let _ = CloseHandle(h);
-                true
-            }
-            Err(_) => false,
-        }
-    };
-
-    if already_running {
+    if daemon_is_running() {
         if foreign_daemon().is_some() {
             return (false, None);
         }
@@ -473,14 +491,31 @@ pub fn foreign_daemon() -> Option<PathBuf> {
     daemon_from_another_folder(running, &my_exe)
 }
 
-fn is_trusted_pipe_client(handle: HANDLE) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    None,
+    ShutdownOnly,
+    Full,
+}
+
+impl Access {
+    fn allows(self, request: &IpcRequest) -> bool {
+        match self {
+            Self::None => false,
+            Self::ShutdownOnly => matches!(request, IpcRequest::ShutdownDaemon),
+            Self::Full => true,
+        }
+    }
+}
+
+fn pipe_client_access(handle: HANDLE) -> Access {
     let mut pid = 0_u32;
     unsafe {
         if GetNamedPipeClientProcessId(handle, &mut pid).is_err() || pid == 0 {
-            return false;
+            return Access::None;
         }
         let Some(client_path) = process_path(pid) else {
-            return false;
+            return Access::None;
         };
         let name = client_path
             .file_name()
@@ -488,18 +523,30 @@ fn is_trusted_pipe_client(handle: HANDLE) -> bool {
             .unwrap_or("")
             .to_ascii_lowercase();
         let same_dir = std::env::current_exe().is_ok_and(|me| is_in_folder_of(&client_path, &me));
-        if same_dir {
-            matches!(
-                name.as_str(),
-                "rewind.exe"
-                    | "rewind-daemon.exe"
-                    | "rewind-setup.exe"
-                    | "rewind-setup-x64.exe"
-                    | "rewind-uninstall.exe"
-            )
-        } else {
-            matches!(name.as_str(), "rewind-setup.exe" | "rewind-setup-x64.exe")
-        }
+        access_of(&name, same_dir)
+    }
+}
+
+fn access_of(name: &str, same_dir: bool) -> Access {
+    if same_dir && matches!(name, "rewind.exe" | "rewind-daemon.exe") {
+        Access::Full
+    } else if (name.starts_with("rewind-setup") && name.ends_with(".exe"))
+        || (same_dir && name == "rewind-uninstall.exe")
+    {
+        Access::ShutdownOnly
+    } else {
+        Access::None
+    }
+}
+
+fn answer_client(access: Access, line: &str, handler: &dyn Fn(IpcRequest) -> IpcResponse) -> IpcResponse {
+    if line.trim().is_empty() {
+        return IpcResponse::err("Empty IPC request");
+    }
+    match serde_json::from_str::<IpcRequest>(line.trim()) {
+        Ok(request) if access.allows(&request) => handler(request),
+        Ok(_) => IpcResponse::err("This program may only close Rewind"),
+        Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
     }
 }
 
@@ -599,17 +646,11 @@ where
                 scope.spawn(move || {
                     let _client_guard = PipeClientGuard;
                     let h = HANDLE(h_raw as *mut std::ffi::c_void);
-                    if is_trusted_pipe_client(h) {
+                    let access = pipe_client_access(h);
+                    if access != Access::None {
                         let mut reader = PipeLineReader::new(h);
                         while let Some(line) = reader.next_line(5000) {
-                            let resp = if line.trim().is_empty() {
-                                IpcResponse::err("Empty IPC request")
-                            } else {
-                                match serde_json::from_str::<IpcRequest>(line.trim()) {
-                                    Ok(req) => h_ref(req),
-                                    Err(e) => IpcResponse::err(format!("Invalid IPC JSON: {e}")),
-                                }
-                            };
+                            let resp = answer_client(access, &line, h_ref);
                             if let Ok(mut json) = serde_json::to_string(&resp) {
                                 json.push('\n');
                                 if !write_pipe_all(h, json.as_bytes()) {
@@ -779,6 +820,54 @@ fn write_pipe_all(handle: HANDLE, mut data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_downloaded_installer_may_only_close_the_daemon() {
+        for name in [
+            "Rewind-Setup.exe",
+            "Rewind-Setup-x64.exe",
+            "Rewind-Setup-2.0.9-1234.exe",
+            "Rewind-Setup-x64 (1).exe",
+        ] {
+            let name = name.to_ascii_lowercase();
+            assert_eq!([access_of(&name, false), access_of(&name, true)], [Access::ShutdownOnly; 2], "{name}");
+        }
+        for (name, access) in [
+            ("rewind.exe", Access::Full),
+            ("rewind-daemon.exe", Access::Full),
+            ("rewind-uninstall.exe", Access::ShutdownOnly),
+        ] {
+            assert_eq!([access_of(name, true), access_of(name, false)], [access, Access::None], "{name}");
+        }
+        for name in ["", "evil.exe", "my-rewind-setup.exe", "rewind-setup.exe.scr", "rewind-setup", "rewind-snip.exe"] {
+            assert_eq!(access_of(name, true), Access::None, "{name}");
+        }
+        let handled = std::cell::Cell::new(0);
+        let handler = |_: IpcRequest| {
+            handled.set(handled.get() + 1);
+            IpcResponse { ok: true, ..IpcResponse::err("") }
+        };
+        let ask = |access, request: &IpcRequest| {
+            answer_client(access, &serde_json::to_string(request).unwrap(), &handler).ok
+        };
+        for request in [
+            IpcRequest::GetSnapshot,
+            IpcRequest::DeleteClip { id: 1 },
+            IpcRequest::PruneMissingClips,
+            IpcRequest::UploadClip { id: 1 },
+            IpcRequest::CloudConnect,
+            IpcRequest::CloudDisconnect,
+            IpcRequest::CloudSetS3Secret { secret: "x".to_owned() },
+            IpcRequest::UpdateConfig(AppConfig::default()),
+        ] {
+            assert!(!ask(Access::ShutdownOnly, &request) && !ask(Access::None, &request), "{request:?}");
+            assert_eq!(handled.take(), 0, "{request:?}");
+            assert!(ask(Access::Full, &request), "{request:?}");
+            assert_eq!(handled.take(), 1);
+        }
+        assert!(ask(Access::ShutdownOnly, &IpcRequest::ShutdownDaemon));
+        assert!(!ask(Access::None, &IpcRequest::ShutdownDaemon));
+    }
 
     #[test]
     fn only_a_daemon_from_another_folder_is_reported() {

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 
@@ -14,6 +14,7 @@ const CHECK_SAW_DOWN: u8 = 1;
 const CHECK_MISSED_ONCE: u8 = 2;
 
 pub struct PushToTalk {
+    controller: AtomicBool,
     vk: AtomicU32,
     mods: AtomicU32,
     open_until: AtomicI64,
@@ -23,6 +24,7 @@ pub struct PushToTalk {
 impl PushToTalk {
     const fn new() -> Self {
         Self {
+            controller: AtomicBool::new(false),
             vk: AtomicU32::new(0),
             mods: AtomicU32::new(0),
             open_until: AtomicI64::new(0),
@@ -38,7 +40,12 @@ impl PushToTalk {
         self.close();
     }
 
+    pub fn controller(&self, held: bool) {
+        self.controller.store(held, Ordering::Release);
+    }
+
     pub fn close(&self) {
+        self.controller(false);
         self.open_until.store(0, Ordering::Release);
     }
 
@@ -93,7 +100,7 @@ impl PushToTalk {
     }
 
     fn is_open(&self, now: i64) -> bool {
-        now < self.open_until.load(Ordering::Acquire)
+        self.controller.load(Ordering::Acquire) || now < self.open_until.load(Ordering::Acquire)
     }
 
     fn release(&self, now: i64) {
@@ -104,6 +111,23 @@ impl PushToTalk {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn controller_and_keyboard_have_independent_gates() {
+        let gate = PushToTalk::new();
+        gate.controller(true);
+        assert!(gate.is_open(1));
+        gate.controller(false);
+        assert!(!gate.is_open(2));
+        gate.bind(Some((0, 65)));
+        assert!(gate.key(65, true, 3, || 0));
+        gate.controller(true);
+        gate.controller(false);
+        assert!(gate.is_open(4));
+        gate.controller(true);
+        gate.close();
+        assert!(!gate.is_open(5));
+    }
+
     use super::*;
     use crate::win_ffi::parse_hotkey_combo;
 

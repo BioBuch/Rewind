@@ -209,6 +209,9 @@ impl Hit {
 }
 
 pub fn focus_ring(ui: &Ui, rect: Rect) {
+    if crate::ui::pad::is_active(ui.ctx()) {
+        return;
+    }
     let ring = rect.expand(3.0);
     ui.painter().rect_stroke(
         ring,
@@ -220,6 +223,12 @@ pub fn focus_ring(ui: &Ui, rect: Rect) {
 pub fn click(ui: &Ui, rect: Rect, id: Id, label: &str, enabled: bool) -> Hit {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            id.with("pad_meta"),
+            (label.to_owned(), egui::WidgetType::Button, false),
+        );
+    });
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled && ui.is_enabled(), label)
     });
@@ -245,6 +254,22 @@ pub fn click(ui: &Ui, rect: Rect, id: Id, label: &str, enabled: bool) -> Hit {
 }
 
 pub fn tip(resp: Response, title: &str, detail: &str) -> Response {
+    let now = resp.ctx.input(|i| i.time);
+    if crate::ui::pad::should_show_focus_tooltip(&resp.ctx, resp.id, now) {
+        egui::show_tooltip_at(
+            &resp.ctx,
+            resp.layer_id,
+            resp.id.with("pad_tip"),
+            resp.rect.center_bottom() + Vec2::new(0.0, 6.0),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new(title).font(caption_font()).color(ink()));
+                if !detail.is_empty() {
+                    ui.label(RichText::new(detail).font(caption_font()).color(ink_muted()));
+                }
+            },
+        );
+    }
     resp.on_hover_ui(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(RichText::new(title).font(caption_font()).color(ink()));
@@ -319,6 +344,19 @@ pub fn button_at(
     label: &str,
     enabled: bool,
 ) -> Hit {
+    button_at_with_caption(ui, rect, id, look, icons, label, Some(label), enabled)
+}
+
+pub fn button_at_with_caption(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    look: Look,
+    icons: Icons,
+    label: &str,
+    caption: Option<&str>,
+    enabled: bool,
+) -> Hit {
     let hit = click(ui, rect, id, label, enabled);
     let (fill, fg) = match look {
         Look::Primary => (hit.fill_button(accent().button), accent().on_button),
@@ -331,7 +369,12 @@ pub fn button_at(
     let dim = if enabled { 1.0 } else { 0.4 };
     ui.painter()
         .rect_filled(rect, Rounding::same(button_round(rect.height())), fill.gamma_multiply(dim));
-    paint_button_content(ui, rect, icons, label, fg.gamma_multiply(dim));
+    let fg = fg.gamma_multiply(dim);
+    if let Some(text) = caption {
+        paint_button_content(ui, rect, icons, text, fg);
+    } else if let Some(icon) = icons.left {
+        icon_at(ui, rect.center(), 15.0, icon, fg);
+    }
     hit
 }
 
@@ -390,6 +433,9 @@ pub fn selected_ink(ui: &Ui, id: Id, hit: &Hit, selected: bool) -> Color32 {
 
 pub fn pill(ui: &Ui, rect: Rect, id: Id, label: &str, selected: bool) -> Hit {
     let hit = click(ui, rect, id, label, true);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(id.with("pad_selected"), selected);
+    });
     ui.painter().rect_filled(
         rect,
         Rounding::same(button_round(rect.height())),
@@ -1013,6 +1059,22 @@ pub fn popup<R>(
                         .id_salt(id)
                         .max_height(tallest)
                         .show(ui, |ui| {
+                            if crate::ui::pad::is_active(ui.ctx()) {
+                                let delta = ui
+                                    .ctx()
+                                    .data_mut(|d| d.remove_temp::<f32>(Id::new("pad_scroll_delta")))
+                                    .unwrap_or(0.0);
+                                if delta.abs() > 0.01 {
+                                    ui.scroll_with_delta(Vec2::new(0.0, delta));
+                                }
+                                if let Some(req) = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<Rect>(Id::new("pad_scroll_rect")))
+                                {
+                                    ui.ctx().data_mut(|d| d.remove::<Rect>(Id::new("pad_scroll_rect")));
+                                    ui.scroll_to_rect(req.expand2(Vec2::new(0.0, 24.0)), None);
+                                }
+                            }
                             ui.set_width(width - pad * 2.0);
                             add(ui)
                         })
@@ -1292,6 +1354,7 @@ pub fn flyout_begin_nav(
     if state.active != Some(sub_id) {
         return None;
     }
+    ctx.data_mut(|d| d.insert_temp(Id::new("v1_any_flyout_open"), true));
     let close_key = if crate::ui::rtl::active() ^ state.flipped {
         Key::ArrowRight
     } else {

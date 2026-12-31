@@ -2,7 +2,8 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
@@ -458,25 +459,43 @@ fn steam_art_url(app_id: u32) -> String {
 
 static STEAM_APPS: Mutex<Option<(Instant, Vec<SteamApp>)>> = Mutex::new(None);
 
+fn steam_scan_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) > STEAM_RESCAN_AFTER)
+}
+
+fn claim_steam_scan(last: Option<Instant>, now: Instant, scanning: &AtomicBool) -> bool {
+    steam_scan_due(last, now) && !scanning.swap(true, Ordering::AcqRel)
+}
+
+fn scan_steam_apps() {
+    let apps = steam_apps_in(&steam_library_roots());
+    *STEAM_APPS.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), apps));
+}
+
 fn installed_steam_app(game_name: &str) -> Option<u32> {
-    let mut apps = STEAM_APPS.lock().unwrap_or_else(|e| e.into_inner());
-    if apps.as_ref().is_none_or(|(at, _)| at.elapsed() > STEAM_RESCAN_AFTER) {
-        *apps = Some((Instant::now(), steam_apps_in(&steam_library_roots())));
+    let last = STEAM_APPS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(at, _)| *at);
+    if steam_scan_due(last, Instant::now()) {
+        scan_steam_apps();
     }
+    let apps = STEAM_APPS.lock().unwrap_or_else(|e| e.into_inner());
     steam_app_named(&apps.as_ref()?.1, game_name)
 }
 
 pub fn has_public_icon_fallback(game_name: &str) -> bool {
-    static FIRST_SCAN: Once = Once::new();
+    static SCANNING: AtomicBool = AtomicBool::new(false);
     if discord_app_for_game(game_name).is_some() {
         return true;
     }
-    FIRST_SCAN.call_once(|| {
-        std::thread::spawn(|| installed_steam_app(""));
-    });
-    STEAM_APPS.try_lock().is_ok_and(|apps| {
-        apps.as_ref().is_some_and(|(_, apps)| steam_app_named(apps, game_name).is_some())
-    })
+    let Ok(apps) = STEAM_APPS.try_lock() else {
+        return false;
+    };
+    if claim_steam_scan(apps.as_ref().map(|(at, _)| *at), Instant::now(), &SCANNING) {
+        std::thread::spawn(|| {
+            scan_steam_apps();
+            SCANNING.store(false, Ordering::Release);
+        });
+    }
+    apps.as_ref().is_some_and(|(_, apps)| steam_app_named(apps, game_name).is_some())
 }
 
 pub fn game_icon_url(game_name: &str, api_key: &str) -> Option<String> {
@@ -906,6 +925,21 @@ pub fn queue_local_game_icon(game_name: &str, hwnd: isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_steam_games_are_looked_up_again_after_ten_minutes_one_scan_at_a_time() {
+        let scanning = AtomicBool::new(false);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert!(claim_steam_scan(None, start, &scanning));
+        assert!(!claim_steam_scan(None, start, &scanning), "two scans at once");
+        scanning.store(false, Ordering::Release);
+        assert!(!claim_steam_scan(Some(start), at(600), &scanning));
+        assert!(!scanning.load(Ordering::Acquire));
+        assert!(claim_steam_scan(Some(start), at(601), &scanning), "the list was never refreshed");
+        scanning.store(false, Ordering::Release);
+        assert!(!claim_steam_scan(Some(at(601)), at(602), &scanning));
+    }
 
     #[test]
     fn anticheat_detection_catches_eac_without_false_positives() {

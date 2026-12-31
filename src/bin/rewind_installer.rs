@@ -237,7 +237,7 @@ fn process_session(pid: u32) -> Option<u32> {
         .map(|()| session)
 }
 
-fn running_rewind_processes() -> Vec<String> {
+fn running_rewind_processes() -> Vec<(u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -268,11 +268,8 @@ fn running_rewind_processes() -> Vec<String> {
                         || name.eq_ignore_ascii_case("rewind-daemon.exe")
                         || name.eq_ignore_ascii_case("rewind-snip.exe"))
                         && process_session(entry.th32ProcessID) == self_session
-                        && !found
-                            .iter()
-                            .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
                     {
-                        found.push(name);
+                        found.push((entry.th32ProcessID, name));
                     }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -285,11 +282,16 @@ fn running_rewind_processes() -> Vec<String> {
     found
 }
 
-fn wait_for_rewind_processes_exit(timeout_ms: u64) -> Vec<String> {
+fn has_daemon(running: &[(u32, String)]) -> bool {
+    running.iter().any(|(_, name)| name.eq_ignore_ascii_case("rewind-daemon.exe"))
+}
+
+fn wait_for_rewind_exit(timeout_ms: u64, only_daemon: bool) -> Vec<(u32, String)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
         let running = running_rewind_processes();
-        if running.is_empty() || std::time::Instant::now() >= deadline {
+        let done = if only_daemon { !has_daemon(&running) } else { running.is_empty() };
+        if done || std::time::Instant::now() >= deadline {
             return running;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -319,6 +321,23 @@ fn close_rewind_ui_windows() {
     }
 }
 
+fn stop_running(
+    accepted: bool,
+    allow_force: bool,
+    wait: &dyn Fn(u64, bool) -> Vec<(u32, String)>,
+    force_stop: &dyn Fn(bool),
+) -> Vec<(u32, String)> {
+    if accepted {
+        wait(if allow_force { 30_000 } else { 150_000 }, true);
+    }
+    let running = wait(4_000, false);
+    if running.is_empty() || (has_daemon(&running) && !allow_force) {
+        return running;
+    }
+    force_stop(allow_force);
+    wait(4_000, false)
+}
+
 fn stop_all_rewind_processes(allow_force_if_recording: bool) -> Result<(), String> {
     let shutdown_res = rewind::ipc::send_request(&rewind::ipc::IpcRequest::ShutdownDaemon);
     if let Ok(resp) = &shutdown_res {
@@ -334,28 +353,77 @@ fn stop_all_rewind_processes(allow_force_if_recording: bool) -> Result<(), Strin
         }
     }
     close_rewind_ui_windows();
-    let grace_ms = if matches!(&shutdown_res, Ok(resp) if resp.ok) {
-        30_000
-    } else {
-        4_000
-    };
-    if !wait_for_rewind_processes_exit(grace_ms).is_empty() {
-        force_stop_rewind_fallback();
-        let remaining = wait_for_rewind_processes_exit(4000);
-        if !remaining.is_empty() {
-            return Err(format!(
-                "Rewind is still running ({}). Close it first and try again.",
-                remaining.join(", ")
-            ));
-        }
+    let accepted = matches!(&shutdown_res, Ok(resp) if resp.ok);
+    let remaining =
+        stop_running(accepted, allow_force_if_recording, &wait_for_rewind_exit, &force_stop_rewind_fallback);
+    if !remaining.is_empty() {
+        let elevated: Vec<u32> = if runs_as_admin(std::process::id()) {
+            Vec::new()
+        } else {
+            remaining.iter().map(|p| p.0).filter(|&pid| runs_as_admin(pid)).collect()
+        };
+        return Err(still_running_message(&remaining, &elevated));
     }
     Ok(())
 }
 
-fn force_stop_rewind_fallback() {
+fn runs_as_admin(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let process = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(process) => process,
+            Err(e) => return e.code() == E_ACCESSDENIED,
+        };
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        if let Err(e) = opened {
+            return e.code() == E_ACCESSDENIED;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        read.is_ok() && elevation.TokenIsElevated != 0
+    }
+}
+
+fn still_running_message(remaining: &[(u32, String)], elevated: &[u32]) -> String {
+    let names = |only_elevated: bool| {
+        let mut names: Vec<String> = remaining
+            .iter()
+            .filter(|(pid, _)| !only_elevated || elevated.contains(pid))
+            .map(|(_, name)| name.to_ascii_lowercase())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.join(", ")
+    };
+    let blocked = names(true);
+    if blocked.is_empty() {
+        return format!("Rewind is still running ({}). Close it first and try again.", names(false));
+    }
+    format!(
+        "{blocked} is running as Administrator, so Setup cannot close it. Quit Rewind from its tray icon, or run Setup as Administrator, then try again."
+    )
+}
+
+fn force_stop_rewind_fallback(include_daemon: bool) {
     let taskkill = rewind::win_ffi::system_exe("taskkill.exe");
     let _ = Command::new(&taskkill)
-        .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-daemon.exe", "/IM", "rewind-snip.exe"])
+        .args(["/F", "/IM", "rewind.exe", "/IM", "rewind-snip.exe"])
+        .args(if include_daemon { &["/IM", "rewind-daemon.exe"][..] } else { &[] })
         .creation_flags(0x0800_0000)
         .output();
     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -469,24 +537,21 @@ fn perform_install(
     let daemon_exe = target.join("rewind-daemon.exe");
 
     if write_with_retry(&ui_exe, &ui_bytes).is_err() {
-        force_stop_rewind_fallback();
-        let _ = wait_for_rewind_processes_exit(2000);
+        stop_all_rewind_processes(false)?;
         write_with_retry(&ui_exe, &ui_bytes)
             .map_err(|e| format!("Failed to write rewind.exe: {e}"))?;
     }
     progress.store(64, Ordering::Release);
 
     if write_with_retry(&daemon_exe, &daemon_bytes).is_err() {
-        force_stop_rewind_fallback();
-        let _ = wait_for_rewind_processes_exit(2000);
+        stop_all_rewind_processes(false)?;
         write_with_retry(&daemon_exe, &daemon_bytes)
             .map_err(|e| format!("Failed to write rewind-daemon.exe: {e}"))?;
     }
     if let Some(snip_data) = snip_bytes {
         let snip_exe = target.join("rewind-snip.exe");
         if write_with_retry(&snip_exe, &snip_data).is_err() {
-            force_stop_rewind_fallback();
-            let _ = wait_for_rewind_processes_exit(2000);
+            stop_all_rewind_processes(false)?;
             write_with_retry(&snip_exe, &snip_data)
                 .map_err(|e| format!("Failed to write rewind-snip.exe: {e}"))?;
         }
@@ -2078,6 +2143,58 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn setup_never_kills_a_daemon_that_may_be_recording() {
+        let list = |names: &[&str]| -> Vec<(u32, String)> {
+            names.iter().enumerate().map(|(i, name)| (i as u32 + 1, (*name).to_owned())).collect()
+        };
+        let run = |accepted, allow_force, names: &[&str]| {
+            let running = std::cell::RefCell::new(list(names));
+            let forced = std::cell::RefCell::new(Vec::new());
+            let waits = std::cell::RefCell::new(Vec::new());
+            let left = stop_running(
+                accepted,
+                allow_force,
+                &|ms, only_daemon| {
+                    waits.borrow_mut().push((ms, only_daemon));
+                    running.borrow().clone()
+                },
+                &|include_daemon| {
+                    forced.borrow_mut().push(include_daemon);
+                    running.borrow_mut().retain(|p| !include_daemon && has_daemon(std::slice::from_ref(p)));
+                },
+            );
+            (left, forced.into_inner(), waits.into_inner())
+        };
+        let both = ["rewind.exe", "Rewind-Daemon.exe"];
+        for accepted in [false, true] {
+            let (left, forced, waits) = run(accepted, false, &both);
+            assert_eq!((left, forced), (list(&both), vec![]), "accepted: {accepted}");
+            assert_eq!(waits.contains(&(150_000, true)), accepted, "a recording gets time to be saved");
+        }
+        assert_eq!(run(true, false, &["rewind.exe", "rewind-snip.exe"]).1, [false]);
+        let (left, forced, _) = run(false, true, &both);
+        assert_eq!((left, forced), (vec![], vec![true]), "uninstall may still force it");
+        assert!(run(false, false, &[]).0.is_empty());
+    }
+
+    #[test]
+    fn a_daemon_run_as_administrator_is_named_when_it_cannot_be_closed() {
+        let running = [
+            (10, "rewind-daemon.exe".to_owned()),
+            (11, "Rewind.exe".to_owned()),
+            (12, "rewind.exe".to_owned()),
+        ];
+        let plain = still_running_message(&running, &[]);
+        assert_eq!(plain, "Rewind is still running (rewind-daemon.exe, rewind.exe). Close it first and try again.");
+        assert_eq!(still_running_message(&running, &[99]), plain);
+        let elevated = still_running_message(&running, &[10]);
+        assert!(elevated.starts_with("rewind-daemon.exe is running as Administrator"), "{elevated}");
+        assert!(runs_as_admin(4), "the System process");
+        assert!(!runs_as_admin(u32::MAX - 3), "a process that does not exist");
+        assert!(elevated.contains("tray icon") && elevated.contains("run Setup as Administrator"), "{elevated}");
     }
 
     #[test]

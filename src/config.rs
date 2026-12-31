@@ -521,7 +521,7 @@ impl ColorAdjust {
         self.clamped() == Self::default()
     }
 
-    fn clamped(self) -> Self {
+    pub(crate) fn clamped(self) -> Self {
         Self {
             brightness: self.brightness.clamp(-100, 100),
             contrast: self.contrast.clamp(-100, 100),
@@ -557,6 +557,105 @@ impl ColorAdjust {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CloudProviderKind {
+    #[default]
+    GoogleDrive,
+    Dropbox,
+    S3,
+}
+
+impl CloudProviderKind {
+    pub const ALL: [Self; 3] = [Self::GoogleDrive, Self::Dropbox, Self::S3];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GoogleDrive => "Google Drive",
+            Self::Dropbox => "Dropbox",
+            Self::S3 => "S3 / Cloudflare R2",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GoogleDrive => "gdrive",
+            Self::Dropbox => "dropbox",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CloudConfig {
+    pub enabled: bool,
+    pub provider: CloudProviderKind,
+    pub auto_upload: bool,
+    pub auto_upload_since_unix: i64,
+    pub local_delete_after_days: Option<u32>,
+    pub cloud_delete_after_days: Option<u32>,
+    pub s3_endpoint: String,
+    pub s3_region: String,
+    pub s3_bucket: String,
+    pub s3_public_url: String,
+    pub s3_access_key_id: String,
+    pub gdrive_client_id: String,
+    pub dropbox_app_key: String,
+}
+
+impl CloudConfig {
+    pub fn follow(&mut self, old: &Self, now_unix: i64) {
+        let on = |c: &Self| c.enabled && c.auto_upload;
+        self.auto_upload_since_unix =
+            if on(self) && !on(old) { now_unix } else { old.auto_upload_since_unix };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum KeystrokeInputMode {
+    KeyboardMouse,
+    Controller,
+    #[default]
+    Auto,
+}
+
+impl KeystrokeInputMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::KeyboardMouse, Self::Controller];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::KeyboardMouse => "Keyboard & mouse",
+            Self::Controller => "Controller",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ControllerLabelStyle {
+    #[default]
+    Auto,
+    Xbox,
+    #[serde(alias = "PlayStation")]
+    Ps5,
+    Ps4,
+    Generic,
+}
+
+impl ControllerLabelStyle {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Xbox, Self::Ps5, Self::Ps4, Self::Generic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Xbox => "Xbox",
+            Self::Ps5 => "PS5",
+            Self::Ps4 => "PS4",
+            Self::Generic => "Generic",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeystrokeConfig {
@@ -567,6 +666,8 @@ pub struct KeystrokeConfig {
     pub opacity: u32,
     pub mouse: bool,
     pub desktop: bool,
+    pub input_mode: KeystrokeInputMode,
+    pub controller_labels: ControllerLabelStyle,
 }
 
 impl Default for KeystrokeConfig {
@@ -579,6 +680,8 @@ impl Default for KeystrokeConfig {
             opacity: 90,
             mouse: true,
             desktop: false,
+            input_mode: KeystrokeInputMode::Auto,
+            controller_labels: ControllerLabelStyle::Auto,
         }
     }
 }
@@ -733,6 +836,10 @@ pub struct AppConfig {
     #[serde(default = "default_voice_clip_phrase")]
     pub voice_clip_phrase: String,
 
+    #[serde(default)]
+    pub controller_hotkeys: crate::controller_hotkeys::Bindings,
+    #[serde(default = "unbound_app")]
+    pub hotkey_toggle_app: String,
     pub hotkey_save_clip: String,
     #[serde(default)]
     pub hotkey_save_clip_secondary: String,
@@ -782,9 +889,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub keystrokes: KeystrokeConfig,
     #[serde(default)]
+    pub cloud: CloudConfig,
+    #[serde(default)]
     pub auto_switch_to_game: bool,
     #[serde(default)]
     pub stretch_clips_16_9: bool,
+    #[serde(default)]
+    pub stretch_to_16_9: bool,
     #[serde(default)]
     pub profile_name: String,
     #[serde(default)]
@@ -1290,6 +1401,10 @@ impl AutoClipSensitivity {
     }
 }
 
+fn default_min_kills_to_clip() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoClipConfig {
@@ -1305,6 +1420,8 @@ pub struct AutoClipConfig {
     pub clip_kills: bool,
     pub clip_multikills: bool,
     pub clip_wins: bool,
+    #[serde(default = "default_min_kills_to_clip")]
+    pub min_kills_to_clip: u8,
     pub cooldown_secs: u32,
     pub merge_window_secs: u32,
     #[serde(default)]
@@ -1324,6 +1441,7 @@ impl Default for AutoClipConfig {
             clip_kills: true,
             clip_multikills: true,
             clip_wins: true,
+            min_kills_to_clip: 1,
             cooldown_secs: 15,
             merge_window_secs: 12,
             game_rules: Vec::new(),
@@ -1495,6 +1613,8 @@ impl Default for AppConfig {
             custom_audio_tracks: Vec::new(),
             voice_clip_enabled: false,
             voice_clip_phrase: default_voice_clip_phrase(),
+            controller_hotkeys: Default::default(),
+            hotkey_toggle_app: unbound_app(),
             hotkey_save_clip: "F8".to_owned(),
             hotkey_save_clip_secondary: String::new(),
             replay_length_secondary_secs: default_replay_length_secondary_secs(),
@@ -1529,8 +1649,10 @@ impl Default for AppConfig {
             capture_sharpen: SharpenLevel::Off,
             colors: ColorAdjust::default(),
             keystrokes: KeystrokeConfig::default(),
+            cloud: CloudConfig::default(),
             auto_switch_to_game: false,
             stretch_clips_16_9: false,
+            stretch_to_16_9: false,
             profile_name: String::new(),
             profile_avatar_path: String::new(),
             custom_game_covers: std::collections::BTreeMap::new(),
@@ -1599,6 +1721,8 @@ fn default_last_export_preset() -> String {
 
 pub const DEFAULT_DISCORD_APP_ID: &str = "1574498981218746409";
 
+fn unbound_app() -> String { "None".to_owned() }
+
 fn default_hotkey_toggle_recording() -> String {
     "F10".to_owned()
 }
@@ -1663,7 +1787,7 @@ fn default_replay_length_secondary_secs() -> u32 {
     60
 }
 
-fn clamp_secondary_length(secs: u32) -> u32 {
+pub(crate) fn clamp_secondary_length(secs: u32) -> u32 {
     secs.clamp(5, 300)
 }
 
@@ -1731,7 +1855,8 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     cfg.set_effective_fps(cfg.effective_fps());
     cfg.custom_export_cap_mb = cfg.custom_export_cap_mb.clamp(5, 500);
     cfg.auto_clip.cooldown_secs = cfg.auto_clip.cooldown_secs.clamp(5, 120);
-    cfg.auto_clip.merge_window_secs = cfg.auto_clip.merge_window_secs.clamp(3, 30);
+    cfg.auto_clip.min_kills_to_clip = cfg.auto_clip.min_kills_to_clip.clamp(1, 5);
+    cfg.auto_clip.merge_window_secs = cfg.auto_clip.merge_window_secs.clamp(3, 60);
     let preset_key = cfg.last_export_preset.trim().to_ascii_lowercase();
     cfg.last_export_preset = if matches!(
         preset_key.as_str(),
@@ -1757,6 +1882,7 @@ pub fn normalize_loaded_config(mut cfg: AppConfig) -> AppConfig {
     cfg.custom_sound_replay = cfg.custom_sound_replay.trim().to_owned();
     cfg.custom_sound_replay_volume = cfg.custom_sound_replay_volume.min(100);
     for hotkey in [
+        &mut cfg.hotkey_toggle_app,
         &mut cfg.hotkey_save_clip,
         &mut cfg.hotkey_toggle_mic,
         &mut cfg.hotkey_add_bookmark,
@@ -2007,7 +2133,7 @@ impl AppConfig {
     /// window before saving) still has the lead-up to its first event.
     pub fn auto_clip_retention_slack_secs(&self) -> u32 {
         if self.auto_clip.enabled && !self.auto_clip.mark_only {
-            self.auto_clip.merge_window_secs.clamp(3, 45).saturating_add(10)
+            self.auto_clip.merge_window_secs.clamp(3, 60).saturating_add(10)
         } else {
             0
         }
@@ -2441,6 +2567,35 @@ pub fn default_snip_folder() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_playstation_choice_still_loads() {
+        let style = |name: &str| serde_json::from_str::<ControllerLabelStyle>(&format!("\"{name}\"")).unwrap();
+        assert_eq!(style("PlayStation"), ControllerLabelStyle::Ps5);
+        for kept in ControllerLabelStyle::ALL {
+            assert_eq!(style(&format!("{kept:?}")), kept);
+        }
+    }
+
+    #[test]
+    fn the_cloud_is_off_at_first_and_only_later_clips_are_sent_on_their_own() {
+        let old: AppConfig = toml::from_str("replay_on = true").unwrap_or_default();
+        assert_eq!(old.cloud, CloudConfig::default());
+        assert!(!old.cloud.enabled && !old.cloud.auto_upload && old.cloud.local_delete_after_days.is_none());
+        let mut cfg = AppConfig::default();
+        cfg.cloud.local_delete_after_days = Some(0);
+        cfg.cloud.s3_bucket = "clips".to_owned();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&text).unwrap().cloud, cfg.cloud);
+
+        let off = CloudConfig { enabled: true, ..Default::default() };
+        let mut on = CloudConfig { auto_upload: true, ..off.clone() };
+        on.follow(&off, 100);
+        assert_eq!(on.auto_upload_since_unix, 100);
+        let mut stale = CloudConfig { auto_upload_since_unix: 0, ..on.clone() };
+        stale.follow(&on, 200);
+        assert_eq!(stale.auto_upload_since_unix, 100);
+    }
 
     #[test]
     fn downgrade_4k60_at_250_mpix_budget() {

@@ -46,9 +46,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ILFree, SHFileOperationW, SHOpenFolderAndSelectItems,
-    SHParseDisplayName, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, ILFree, SHFileOperationW,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS,
+    FO_DELETE, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowRect, IsIconic, IsZoomed, SetWindowPos, ShowWindow, SystemParametersInfoW,
@@ -177,6 +178,7 @@ enum DialogFilter {
     None,
     Exe,
     Audio,
+    ThemeBundle,
 }
 
 fn pick_path_dialog(
@@ -200,6 +202,7 @@ fn pick_path_dialog(
                 let pair = match filter {
                     DialogFilter::Exe => Some((native("Executable Files (*.exe)"), "*.exe")),
                     DialogFilter::Audio => Some((native("Audio Files (*.wav;*.mp3;*.ogg;*.flac)"), "*.wav;*.mp3;*.ogg;*.flac")),
+                    DialogFilter::ThemeBundle => Some((native("Rewind Theme (*.rewindtheme)"), "*.rewindtheme")),
                     DialogFilter::None => None,
                 };
                 if let Some((label, pat)) = pair {
@@ -477,6 +480,47 @@ pub fn pick_audio_file_dialog() -> Option<String> {
     pick_path_dialog(false, "Select Custom Keybind Sound", DialogFilter::Audio)
 }
 
+pub fn pick_theme_bundle_dialog() -> Option<String> {
+    pick_path_dialog(false, "Import Rewind Theme", DialogFilter::ThemeBundle)
+}
+
+pub fn save_theme_bundle_dialog() -> Option<String> {
+    use crate::i18n::native;
+    unsafe {
+        let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let did_init = init_hr.is_ok();
+        let result = (|| -> windows::core::Result<String> {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)?;
+            let opts = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT;
+            dialog.SetOptions(opts)?;
+            let n1 = to_wide_null(native("Rewind Theme (*.rewindtheme)"));
+            let p1 = to_wide_null("*.rewindtheme");
+            let specs = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(n1.as_ptr()),
+                pszSpec: PCWSTR(p1.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&specs);
+            let _ = dialog.SetFileTypeIndex(1);
+            let ext = to_wide_null("rewindtheme");
+            let _ = dialog.SetDefaultExtension(PCWSTR(ext.as_ptr()));
+            let default_name = to_wide_null("RewindTheme.rewindtheme");
+            let _ = dialog.SetFileName(PCWSTR(default_name.as_ptr()));
+            let title = to_wide_null(native("Export Rewind Theme"));
+            dialog.SetTitle(PCWSTR(title.as_ptr()))?;
+            dialog.Show(HWND(std::ptr::null_mut()))?;
+            let item = dialog.GetResult()?;
+            let pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            Ok(path)
+        })();
+        if did_init {
+            CoUninitialize();
+        }
+        result.ok().filter(|p| !p.is_empty())
+    }
+}
+
 pub fn reveal_in_explorer(file_path: &str) -> bool {
     let p = Path::new(file_path);
     let v_p = verbatim_path(p);
@@ -652,6 +696,178 @@ pub fn is_hwnd_process_exe(hwnd: HWND, exe_name: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivateResult {
+    Focused,
+    UserSwitched,
+    TimedOut,
+}
+
+pub fn window_has_focus(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || GetForegroundWindow() != hwnd
+        {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid == 0 {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(tid, &mut info).is_ok()
+            && (info.hwndFocus == hwnd || IsChild(hwnd, info.hwndFocus).as_bool())
+    }
+}
+
+pub fn window_is_shown(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top
+    }
+}
+
+pub fn activate_window(hwnd: HWND) -> ActivateResult {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
+        return ActivateResult::TimedOut;
+    }
+    let start = Instant::now();
+    let deadline = Duration::from_secs(2);
+    let mut pid = 0u32;
+    let _tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let initial_fg = unsafe { GetForegroundWindow() };
+    let track_fg = if initial_fg == hwnd {
+        HWND::default()
+    } else {
+        initial_fg
+    };
+    let user_switched = |track: HWND, target: HWND| -> bool {
+        if track.0.is_null() {
+            return false;
+        }
+        let cur = unsafe { GetForegroundWindow() };
+        !cur.0.is_null() && cur != track && cur != target
+    };
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+
+    while start.elapsed() < deadline {
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return ActivateResult::TimedOut;
+        }
+        if window_is_shown(hwnd) && !unsafe { IsIconic(hwnd) }.as_bool() {
+            break;
+        }
+        if user_switched(track_fg, hwnd) {
+            return ActivateResult::UserSwitched;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut attempt: u32 = 0;
+    let mut last_try = Instant::now() - Duration::from_secs(1);
+    while start.elapsed() < deadline {
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return ActivateResult::TimedOut;
+        }
+        if window_has_focus(hwnd) {
+            return ActivateResult::Focused;
+        }
+        if user_switched(track_fg, hwnd) {
+            return ActivateResult::UserSwitched;
+        }
+        if attempt == 0 || last_try.elapsed() >= Duration::from_millis(120) {
+            last_try = Instant::now();
+            unsafe {
+                let _ = AllowSetForegroundWindow(pid);
+                match attempt {
+                    0 => {
+                        let _ = ShowWindow(
+                            hwnd,
+                            if IsIconic(hwnd).as_bool() {
+                                SW_RESTORE
+                            } else {
+                                SW_SHOW
+                            },
+                        );
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    1 => {
+                        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ =
+                            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags | SWP_NOACTIVATE);
+                    }
+                    2 => {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        std::thread::sleep(Duration::from_millis(15));
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    _ => {
+                        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                        let _ = ShowWindow(
+                            hwnd,
+                            if IsIconic(hwnd).as_bool() {
+                                SW_RESTORE
+                            } else {
+                                SW_SHOW
+                            },
+                        );
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ =
+                            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags | SWP_NOACTIVATE);
+                    }
+                }
+            }
+            attempt = attempt.saturating_add(1);
+            if window_has_focus(hwnd) {
+                return ActivateResult::Focused;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if window_has_focus(hwnd) {
+        ActivateResult::Focused
+    } else {
+        ActivateResult::TimedOut
+    }
+}
+
+pub fn activate_own_window_async() {
+    if let Some(hwnd) = find_own_main_hwnd() {
+        let raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let _ = activate_window(HWND(raw as *mut _));
+        });
+    }
+}
+
 pub fn acquire_ui_single_instance_or_focus() -> Option<isize> {
     unsafe {
         let name = to_wide_null("Local\\RewindUiSingleInstance");
@@ -666,17 +882,21 @@ pub fn acquire_ui_single_instance_or_focus() -> Option<isize> {
         if already {
             let _ = windows::Win32::Foundation::CloseHandle(h);
             let title = to_wide_null("Rewind");
-            let hwnd = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                PCWSTR::null(),
-                PCWSTR(title.as_ptr()),
-            )
-            .unwrap_or_default();
-            if !hwnd.0.is_null() && is_hwnd_process_exe(hwnd, "rewind.exe") {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let hwnd = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                    PCWSTR::null(),
+                    PCWSTR(title.as_ptr()),
+                )
+                .unwrap_or_default();
+                if !hwnd.0.is_null() && is_hwnd_process_exe(hwnd, "rewind.exe") {
+                    let _ = activate_window(hwnd);
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             return None;
         }
@@ -2012,8 +2232,33 @@ pub fn logical_cpu_count() -> usize {
 }
 
 pub fn open_or_create_clip_updated_event() -> Option<isize> {
+    auto_event("Local\\RewindClipUpdated")
+}
+
+pub fn hotkey_event(pause: bool, signal: bool) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::SetEvent;
+    static PAUSE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    static CLOSE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let (slot, name) = if pause {
+        (&PAUSE, "Local\\RewindPausePad")
+    } else {
+        (&CLOSE, "Local\\RewindCloseUi")
+    };
+    let handle = *slot.get_or_init(|| auto_event(name).unwrap_or_default());
+    if handle == 0 {
+        return false;
+    }
+    if signal {
+        unsafe { SetEvent(HANDLE(handle as *mut _)).is_ok() }
+    } else {
+        wait_clip_updated_event(handle, 0)
+    }
+}
+
+fn auto_event(name: &str) -> Option<isize> {
     use windows::Win32::System::Threading::CreateEventW;
-    let name = to_wide_null("Local\\RewindClipUpdated");
+    let name = to_wide_null(name);
     unsafe {
         CreateEventW(None, false, false, PCWSTR(name.as_ptr()))
             .ok()

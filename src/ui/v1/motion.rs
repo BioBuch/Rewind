@@ -177,6 +177,10 @@ pub fn fold(ui: &mut Ui, id: Id, header: Rect, add: impl FnOnce(&mut Ui)) {
             let clip = Rect::from_x_y_ranges(ui.clip_rect().x_range(), start.y..=edge);
             inner.set_clip_rect(clip.intersect(ui.clip_rect()));
             inner.multiply_opacity(if reduced() { at } else { (at * 1.6).min(1.0) });
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<Vec<Rect>>(Id::new("pad_animating_folds"))
+                    .push(Rect::from_min_size(start, Vec2::new(ui.available_width(), fold.height.max(1.0))));
+            });
         }
         add(&mut inner);
         fold.height = inner.min_rect().height();

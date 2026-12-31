@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -10,7 +10,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -153,6 +154,56 @@ fn is_shell_exe(exe: &str) -> bool {
     )
 }
 
+fn is_non_game_exe(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "vivaldi.exe"
+            | "zen.exe"
+            | "arc.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "vesktop.exe"
+            | "spotify.exe"
+            | "vlc.exe"
+            | "mpv.exe"
+            | "mpc-hc64.exe"
+            | "mpc-be64.exe"
+            | "wmplayer.exe"
+            | "microsoft.photos.exe"
+            | "video.ui.exe"
+            | "notepad.exe"
+            | "notepad++.exe"
+            | "code.exe"
+            | "devenv.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "files.exe"
+            | "everything.exe"
+            | "7zfm.exe"
+            | "winrar.exe"
+            | "steam.exe"
+            | "epicgameslauncher.exe"
+            | "riotclientux.exe"
+            | "riotclientservices.exe"
+            | "battle.net.exe"
+            | "eadesktop.exe"
+            | "upc.exe"
+            | "obs64.exe"
+            | "medal.exe"
+    )
+}
+
 fn detect_window(
     hwnd: isize,
     exe: Option<&str>,
@@ -185,6 +236,9 @@ fn detect_window(
                     clean_display_name(exe)
                 },
             });
+        }
+        if is_non_game_exe(exe) {
+            return None;
         }
     }
     if let Some(mut dg) = classify_game_window(
@@ -440,17 +494,6 @@ pub fn classify_game_window(
         return None;
     }
 
-    if let Some(entry) = custom_games
-        .iter()
-        .find(|e| entry_matches_window(e, class_name, title))
-    {
-        return Some(DetectedGame {
-            hwnd,
-            exe_name: normalize_game_entry(entry),
-            display_name: clean_display_name(entry),
-        });
-    }
-
     if lower_title == "rewind"
         || lower_title == "rewind setup"
         || lower_title == "rewind capture daemon"
@@ -459,8 +502,11 @@ pub fn classify_game_window(
         return None;
     }
 
-    const NON_GAME_CLASSES: [&str; 6] = [
+    const NON_GAME_CLASSES: [&str; 9] = [
         "CabinetWClass",
+        "ExploreWClass",
+        "#32770",
+        "Notepad",
         "ConsoleWindowClass",
         "CASCADIA_HOSTING_WINDOW_CLASS",
         "Chrome_WidgetWin_1",
@@ -473,6 +519,17 @@ pub fn classify_game_window(
     );
     if NON_GAME_CLASSES.contains(&class_name) && lower_title != "roblox" {
         return None;
+    }
+
+    if let Some(entry) = custom_games
+        .iter()
+        .find(|e| entry_matches_window(e, class_name, title))
+    {
+        return Some(DetectedGame {
+            hwnd,
+            exe_name: normalize_game_entry(entry),
+            display_name: clean_display_name(entry),
+        });
     }
 
     const NON_GAME_TITLES: [&str; 10] = [
@@ -739,7 +796,42 @@ pub fn enumerate_running_window_apps() -> Vec<RunningWindowApp> {
     apps
 }
 
-pub fn build_process_tree_roots(pids: &[u32]) -> Vec<(u32, String, u32)> {
+fn process_created(pid: u32) -> Option<u64> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        let read = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        read.ok()?;
+        Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+    }
+}
+
+fn verified_ancestors(
+    table: &HashMap<u32, (u32, String)>,
+    pid: u32,
+    created: impl Fn(u32) -> Option<u64>,
+) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut child = pid;
+    let mut child_created = created(pid);
+    while found.len() < 16 {
+        let parent = table.get(&child).map_or(0, |(parent, _)| *parent);
+        if parent == 0 || parent == pid || found.contains(&parent) || !table.contains_key(&parent) {
+            break;
+        }
+        let parent_created = created(parent);
+        let older = parent_created.zip(child_created).is_some_and(|(parent, child)| parent <= child);
+        if !older {
+            break;
+        }
+        found.push(parent);
+        (child, child_created) = (parent, parent_created);
+    }
+    found
+}
+
+pub fn build_process_tree_roots(pids: &[u32]) -> Vec<(u32, String, u32, Vec<u32>)> {
     if pids.is_empty() {
         return Vec::new();
     }
@@ -793,7 +885,7 @@ pub fn build_process_tree_roots(pids: &[u32]) -> Vec<(u32, String, u32)> {
             root = ppid;
             cur = ppid;
         }
-        out.push((pid, exe, root));
+        out.push((pid, exe, root, verified_ancestors(&table, root, process_created)));
     }
     out
 }
@@ -801,6 +893,30 @@ pub fn build_process_tree_roots(pids: &[u32]) -> Vec<(u32, String, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_process_id_is_never_taken_for_a_parent() {
+        let table: HashMap<u32, (u32, String)> = [(4, 0), (10, 4), (20, 10), (30, 20), (40, 99), (50, 51), (51, 50)]
+            .into_iter()
+            .map(|(pid, parent)| (pid, (parent, String::new())))
+            .collect();
+        let started = |times: &'static [(u32, u64)]| {
+            move |pid| times.iter().find(|t| t.0 == pid).map(|t| t.1)
+        };
+        let real = started(&[(4, 1), (10, 100), (20, 200), (30, 200)]);
+        assert_eq!(verified_ancestors(&table, 30, real), [20, 10, 4]);
+        let reused = started(&[(4, 1), (10, 900), (20, 200), (30, 300)]);
+        assert_eq!(verified_ancestors(&table, 30, reused), [20]);
+        let hidden = started(&[(4, 1), (10, 100), (30, 300)]);
+        assert_eq!(verified_ancestors(&table, 30, hidden), [0_u32; 0]);
+        assert_eq!(verified_ancestors(&table, 40, |_| Some(1)), [0_u32; 0]);
+        assert_eq!(verified_ancestors(&table, 50, |_| Some(1)), [51]);
+    }
+
+    #[test]
+    fn the_start_time_of_a_running_process_is_readable() {
+        assert!(process_created(std::process::id()).is_some_and(|created| created > 0));
+    }
 
     #[test]
     fn fivem_detected_even_without_fullscreen_rect_match() {
@@ -929,5 +1045,36 @@ mod tests {
             &[],
         );
         assert_eq!(chrome, None);
+    }
+
+    #[test]
+    fn folders_browsers_and_media_players_never_trigger_false_game_pickups() {
+        let custom = vec!["Valorant".to_owned(), "CS2".to_owned()];
+        for (exe, class_name, title, fullscreen) in [
+            (Some("explorer.exe"), "CabinetWClass", "CS2", false),
+            (None, "CabinetWClass", "Valorant", false),
+            (None, "ExploreWClass", "Counter-Strike 2", false),
+            (Some("Files.exe"), "WinUIDesktopWin32WindowClass", "Valorant", false),
+            (Some("vlc.exe"), "Qt5QWindowIcon", "Counter-Strike 2.mp4 - VLC", true),
+            (Some("Discord.exe"), "Chrome_WidgetWin_1", "CS2 - Discord", false),
+            (Some("firefox.exe"), "MozillaWindowClass", "Valorant", true),
+            (Some("notepad.exe"), "Notepad", "Valorant.txt", false),
+        ] {
+            assert_eq!(
+                detect_window(99, exe, class_name, title, fullscreen, &custom, &[]),
+                None,
+                "false pickup for exe={exe:?} class={class_name} title={title}"
+            );
+        }
+        assert!(detect_window(
+            100,
+            Some("cs2.exe"),
+            "SDL_app",
+            "Counter-Strike 2",
+            true,
+            &custom,
+            &[],
+        )
+        .is_some());
     }
 }

@@ -25,6 +25,7 @@ struct RewindApp {
     last_client_size: Option<(i32, i32)>,
     last_outer_pos: Option<(i32, i32)>,
     last_viewport_rects: Option<(Option<egui::Rect>, Option<egui::Rect>)>,
+    startup_focus_done: bool,
 }
 
 fn take_dropped_textures(
@@ -87,6 +88,7 @@ impl RewindApp {
             last_client_size: None,
             last_outer_pos: None,
             last_viewport_rects: None,
+            startup_focus_done: false,
         }
     }
 }
@@ -112,6 +114,12 @@ impl eframe::App for RewindApp {
         if !self.corners_applied {
             self.corners_applied = rewind::win_ffi::apply_win11_rounded_corners_to_active_window();
         }
+        if !self.startup_focus_done && self.corners_applied {
+            self.startup_focus_done = true;
+            if !ctx.input(|i| i.focused) {
+                rewind::win_ffi::activate_own_window_async();
+            }
+        }
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         if !self.state.viewport_fullscreen_applied && !is_maximized {
             let (inner_rect, outer_rect) =
@@ -136,6 +144,9 @@ impl eframe::App for RewindApp {
         }
         let clip_open_before = self.state.selected_clip_id.is_some();
         ui::render_app(ctx, &mut self.state);
+        if rewind::win_ffi::hotkey_event(false,false) {
+            ui::close_from_hotkey(ctx,&mut self.state,ctx.input(|i|i.time));
+        }
         if let Some(rs) = &self.wgpu_render_state {
             let (unsent, dropped) = take_dropped_textures(ctx);
             let mut renderer = rs.renderer.write();
@@ -174,6 +185,9 @@ impl eframe::App for RewindApp {
         let dir = rewind::config::AppConfig::app_data_dir();
         let import_pending = rewind::config::import_pending(&dir);
         let mut cfg = if let Some(pending) = self.state.pending_config_update.take() {
+            if !import_pending && self.state.restarting_from_pid.is_none() {
+                let _ = rewind::ipc::send_request_with_timeout(&rewind::ipc::IpcRequest::UpdateConfig(pending.clone()), 1000);
+            }
             pending
         } else if self.state.snapshot_loaded {
             self.state.snapshot.config.clone()

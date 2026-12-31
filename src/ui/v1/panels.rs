@@ -543,8 +543,14 @@ fn recorder_panel(ui: &mut Ui, state: &mut RewindUiState, id: Id, now_secs: f64)
     let length_open = flyout_is_open(&ctx, id, length_id);
     let (rect, hit) = panel_row_active(ui, id, Icon::Scissors, "Save a clip", length_open);
     let keys = key_labels(&state.snapshot.config.hotkey_save_clip);
-    let keys_left = rect.right() - keycaps_w(ui, &keys, false);
-    keycaps(ui, keys_left, rect.center().y, &keys, false);
+    let keys_left=if let Some(k)=crate::ui::pad::hint(ui,"Save Clip") {
+        k.paint(ui,Pos2::new(rect.right()-k.width()*0.5,rect.center().y));
+        rect.right()-k.width()
+    } else {
+        let x=rect.right()-keycaps_w(ui,&keys,false);
+        keycaps(ui,x,rect.center().y,&keys,false);
+        x
+    };
     let length = state.snapshot.config.clip_length;
     let short = length.short_label().trim_start_matches("Clip ");
     let w = text_w(ui, short, label_font()) + 36.0;
@@ -597,8 +603,14 @@ fn recorder_panel(ui: &mut Ui, state: &mut RewindUiState, id: Id, now_secs: f64)
     let name = if recording { "Stop Recording" } else { "Long Recording" };
     let (rect, hit) = panel_row(ui, id, if recording { Icon::Pause } else { Icon::Play }, name);
     let keys = key_labels(&state.snapshot.config.hotkey_toggle_recording);
-    let left = rect.right() - keycaps_w(ui, &keys, false);
-    keycaps(ui, left, rect.center().y, &keys, false);
+    let left=if let Some(k)=crate::ui::pad::hint(ui,"Toggle Recording") {
+        k.paint(ui,Pos2::new(rect.right()-k.width()*0.5,rect.center().y));
+        rect.right()-k.width()
+    } else {
+        let x=rect.right()-keycaps_w(ui,&keys,false);
+        keycaps(ui,x,rect.center().y,&keys,false);
+        x
+    };
     if recording {
         let t = state.snapshot.recording_elapsed_secs;
         let time = format!("{}:{:02}", t / 60, t % 60);

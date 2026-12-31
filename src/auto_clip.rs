@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::config::{auto_clip_game_spec, AutoClipConfig, AutoClipSensitivity};
 
 const CS2_GSI_DEFAULT_PORT: u16 = 43821;
-const MAX_BURST_WINDOW_SECS: f64 = 45.0;
+const MAX_BURST_WINDOW_SECS: f64 = 90.0;
 const MIN_POST_BUFFER_SECS: u32 = 3;
 const AUDIO_CORROBORATION_BOOST: f32 = 0.35;
 const STANDALONE_CONFIDENCE_THRESHOLD: f32 = 0.7;
@@ -45,6 +45,8 @@ pub struct BurstSession {
     pub first_event_at: f64,
     pub last_event_at: f64,
     pub kill_count: u32,
+    #[serde(default)]
+    pub has_non_kill: bool,
     pub best_label: String,
     pub max_confidence: f32,
     pub tail_deadline: f64,
@@ -128,6 +130,7 @@ impl AutoClipBurstEngine {
                     }
                 }
                 AutoClipEventKind::ClutchOrAce | AutoClipEventKind::Victory => {
+                    session.has_non_kill = true;
                     session.max_confidence = session.max_confidence.max(confidence);
                     if session.kill_count < 5 && !ev.label.is_empty() {
                         session.best_label = ev.label;
@@ -169,11 +172,19 @@ impl AutoClipBurstEngine {
             default_label(&ev.kind).to_string()
         };
 
+        let has_non_kill = matches!(
+            ev.kind,
+            AutoClipEventKind::ClutchOrAce
+                | AutoClipEventKind::Victory
+                | AutoClipEventKind::AudioExcitement
+        );
+
         let session = BurstSession {
             game: ev.game,
             first_event_at: now_secs,
             last_event_at: now_secs,
             kill_count,
+            has_non_kill,
             best_label: best_label.clone(),
             max_confidence: confidence,
             tail_deadline: (now_secs + tail_extend).min(now_secs + MAX_BURST_WINDOW_SECS),
@@ -182,21 +193,35 @@ impl AutoClipBurstEngine {
         Some(best_label)
     }
 
-    pub fn poll_ready(&mut self, _now_secs: f64) -> Option<BurstResult> {
-        let ready = self
-            .active_session
-            .as_ref()
-            .is_some_and(|s| _now_secs >= s.tail_deadline);
-        if !ready {
-            return None;
-        }
+    pub fn poll_ready(&mut self, now_secs: f64) -> Option<BurstResult> {
+        self.poll_ready_with_min_kills(now_secs, 1, 0)
+    }
 
-        let session = self.active_session.take()?;
-        Some(BurstResult {
-            game: session.game,
-            label: session.best_label,
-            kill_count: session.kill_count,
-        })
+    pub fn poll_ready_with_min_kills(
+        &mut self,
+        now_secs: f64,
+        min_kills: u8,
+        merge_window_secs: u32,
+    ) -> Option<BurstResult> {
+        let min_k = u32::from(min_kills.clamp(1, 5));
+        let session = self.active_session.as_ref()?;
+        let qualified = session.has_non_kill || session.kill_count >= min_k;
+        if qualified {
+            if now_secs < session.tail_deadline {
+                return None;
+            }
+            let session = self.active_session.take()?;
+            return Some(BurstResult {
+                game: session.game,
+                label: session.best_label,
+                kill_count: session.kill_count,
+            });
+        }
+        let expire_after = (merge_window_secs as f64).max(session.tail_deadline - session.last_event_at);
+        if now_secs - session.last_event_at >= expire_after {
+            self.active_session = None;
+        }
+        None
     }
 
     pub fn mark_saved(&mut self, now_secs: f64) {
@@ -426,6 +451,8 @@ fn parse_cs2_gsi_value(
     let mut events = Vec::new();
 
     let round_phase = val.pointer("/round/phase").and_then(|v| v.as_str());
+    let map_phase = val.pointer("/map/phase").and_then(|v| v.as_str());
+    let is_warmup = map_phase.is_some_and(|p| p.eq_ignore_ascii_case("warmup"));
     let spectating = matches!(
         (
             val.pointer("/provider/steamid").and_then(|v| v.as_str()),
@@ -445,22 +472,6 @@ fn parse_cs2_gsi_value(
             }
             if state.last_round_phase.as_deref() != Some(phase) {
                 state.last_round_phase = Some(phase.to_string());
-            }
-        }
-        if state.initialized && round_phase == Some("over") && !state.round_win_emitted {
-            let win_team = val.pointer("/round/win_team").and_then(|v| v.as_str());
-            let own_team = state.last_player_team.as_deref();
-            if let (Some(wt), Some(pt)) = (win_team, own_team) {
-                if wt.eq_ignore_ascii_case(pt) {
-                    state.round_win_emitted = true;
-                    events.push(AutoClipEvent {
-                        game: "Counter-Strike 2".to_string(),
-                        kind: AutoClipEventKind::Victory,
-                        label: "Round Win".to_string(),
-                        confidence: 0.85,
-                        timestamp_secs: now_secs,
-                    });
-                }
             }
         }
         return events;
@@ -539,32 +550,34 @@ fn parse_cs2_gsi_value(
             state.round_win_emitted = false;
         }
         if rk > state.last_round_kills {
-            let delta_kills = rk - state.last_round_kills;
-            let delta_hs = round_killhs.saturating_sub(state.last_round_killhs);
-            for i in 0..delta_kills {
-                let is_hs = i < delta_hs;
-                events.push(AutoClipEvent {
-                    game: "Counter-Strike 2".to_string(),
-                    kind: if is_hs {
-                        AutoClipEventKind::HeadshotKill
-                    } else {
-                        AutoClipEventKind::Kill
-                    },
-                    label: if is_hs {
-                        "Headshot Kill".to_string()
-                    } else {
-                        "Kill".to_string()
-                    },
-                    confidence: if is_hs { 0.95 } else { 0.90 },
-                    timestamp_secs: now_secs,
-                });
+            if !is_warmup {
+                let delta_kills = rk - state.last_round_kills;
+                let delta_hs = round_killhs.saturating_sub(state.last_round_killhs);
+                for i in 0..delta_kills {
+                    let is_hs = i < delta_hs;
+                    events.push(AutoClipEvent {
+                        game: "Counter-Strike 2".to_string(),
+                        kind: if is_hs {
+                            AutoClipEventKind::HeadshotKill
+                        } else {
+                            AutoClipEventKind::Kill
+                        },
+                        label: if is_hs {
+                            "Headshot Kill".to_string()
+                        } else {
+                            "Kill".to_string()
+                        },
+                        confidence: if is_hs { 0.95 } else { 0.90 },
+                        timestamp_secs: now_secs,
+                    });
+                }
             }
             state.last_round_kills = rk;
             state.last_round_killhs = round_killhs;
         }
     } else if let Some(mk) = match_kills {
         if let Some(prev) = state.last_match_kills {
-            if mk > prev {
+            if mk > prev && !is_warmup {
                 for _ in 0..(mk - prev) {
                     events.push(AutoClipEvent {
                         game: "Counter-Strike 2".to_string(),
@@ -582,7 +595,16 @@ fn parse_cs2_gsi_value(
         state.last_match_kills = Some(mk);
     }
 
-    if round_phase == Some("over") && !state.round_win_emitted {
+    let alive = val
+        .pointer("/player/state/health")
+        .and_then(|v| v.as_u64())
+        .is_none_or(|hp| hp > 0);
+    if !is_warmup
+        && round_phase == Some("over")
+        && !state.round_win_emitted
+        && alive
+        && state.last_round_kills > 0
+    {
         let win_team = val.pointer("/round/win_team").and_then(|v| v.as_str());
         let player_team = val.pointer("/player/team").and_then(|v| v.as_str());
         if let (Some(wt), Some(pt)) = (win_team, player_team) {
@@ -3046,8 +3068,48 @@ mod tests {
             "round": { "phase": "over", "win_team": "CT" }
         }"#;
         let round_end_events = parse_cs2_gsi_json(spectating_round_over, &mut state, 3.0);
-        assert_eq!(round_end_events.len(), 1);
-        assert_eq!(round_end_events[0].kind, AutoClipEventKind::Victory);
+        assert!(round_end_events.is_empty());
+
+        let mut burst = AutoClipBurstEngine::new();
+        burst.push_event(kill_event("Counter-Strike 2", 10.0), 10.0, 25, 15, 5);
+        assert!(burst.poll_ready_with_min_kills(16.0, 3, 25).is_none());
+        burst.push_event(kill_event("Counter-Strike 2", 24.0), 24.0, 25, 15, 5);
+        assert!(burst.poll_ready_with_min_kills(30.0, 3, 25).is_none());
+        burst.push_event(kill_event("Counter-Strike 2", 38.0), 38.0, 25, 15, 5);
+        let res = burst.poll_ready_with_min_kills(44.0, 3, 25).expect("3k must save once");
+        assert_eq!(res.kill_count, 3);
+        assert!(res.label.contains("Triple"));
+
+        let mut dropped = AutoClipBurstEngine::new();
+        dropped.push_event(kill_event("Counter-Strike 2", 10.0), 10.0, 20, 15, 5);
+        assert!(dropped.poll_ready_with_min_kills(35.0, 3, 20).is_none());
+        assert!(dropped.active_session.is_none());
+
+        let warmup_kill = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "map": { "phase": "warmup" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "health": 100, "round_kills": 1, "round_killhs": 1 },
+                "match_stats": { "kills": 4 }
+            },
+            "round": { "phase": "live" }
+        }"#;
+        assert!(parse_cs2_gsi_json(warmup_kill, &mut state, 3.5).is_empty());
+
+        let zero_kill_round_win = r#"{
+            "provider": { "steamid": "76561198000000001" },
+            "map": { "phase": "live" },
+            "player": {
+                "steamid": "76561198000000001",
+                "team": "CT",
+                "state": { "health": 100, "round_kills": 0, "round_killhs": 0 },
+                "match_stats": { "kills": 4 }
+            },
+            "round": { "phase": "over", "win_team": "CT" }
+        }"#;
+        assert!(parse_cs2_gsi_json(zero_kill_round_win, &mut state, 3.8).is_empty());
 
         let own_kill_next_round = r#"{
             "provider": { "steamid": "76561198000000001" },

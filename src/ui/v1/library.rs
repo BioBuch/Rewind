@@ -26,6 +26,36 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
         }
         ui.add_space(pick(24.0, 14.0));
         filters(ui, state);
+        if state.snapshot.all_clips_missing_count == 0 {
+            state.missing_clips_prompt_dismissed = false;
+        }
+        if state.snapshot.all_clips_missing_count > 0 && !state.missing_clips_prompt_dismissed {
+            ui.add_space(12.0);
+            egui::Frame::none()
+                .fill(surface_1())
+                .stroke(Stroke::new(1.0_f32, surface_3()))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let msg = format!(
+                            "{} ({}) — {}",
+                            tr_ui("All clips are missing from your clips folder"),
+                            state.snapshot.all_clips_missing_count,
+                            tr_ui("Includes favorites; cloud-only clips are kept."),
+                        );
+                        ui.label(RichText::new(msg).font(label_font()).color(ink()));
+                        if button(ui, Look::OnCardDanger, left_icon(Icon::Trash), tr_ui("Remove missing clips")).clicked() {
+                            state.dispatch_ipc(IpcRequest::PruneMissingClips, now_secs);
+                            state.missing_clips_prompt_dismissed = true;
+                        }
+                        if button(ui, Look::Plain, NO_ICON, tr_ui("Dismiss")).clicked() {
+                            state.missing_clips_prompt_dismissed = true;
+                        }
+                    });
+                });
+        }
         ui.add_space(pick(24.0, 14.0));
         clips(ui, state, now_secs, "library");
     });
@@ -539,6 +569,7 @@ pub fn clip_grid(
     let width = ui.available_width();
     let list = refresh() && state.view_mode == ViewMode::List;
     let cols = if list { 1 } else { columns(width) };
+    state.controller_nav.grid_cols = cols;
     let card_w = (width - gap() * (cols - 1) as f32) / cols as f32;
     let card_h = match (list, refresh()) {
         (true, _) => 56.0,
@@ -551,6 +582,18 @@ pub fn clip_grid(
         Vec2::new(width, rows as f32 * row_h),
         Sense::hover(),
     );
+    if state.controller_nav.active
+        && state.controller_nav.scroll_to_focused
+        && state.controller_nav.focused_clip_idx < clips.len()
+    {
+        let frow = state.controller_nav.focused_clip_idx / cols;
+        let frect = Rect::from_min_size(
+            Pos2::new(area.left(), area.top() + frow as f32 * row_h),
+            Vec2::new(width, card_h),
+        );
+        ui.scroll_to_rect(frect, Some(egui::Align::Center));
+        state.controller_nav.scroll_to_focused = false;
+    }
     let view = ui.clip_rect();
     let moves = motion::grid(
         ui.ctx(),
@@ -695,6 +738,7 @@ fn clip_card(
     }
     let title = friendly_clip_title(&clip.title, &clip.game);
     let card = click(ui, rect, id, &title, true);
+    crate::ui::pad::register_card(state, id, clip.id, idx);
     let menu_here = state.clip_context_menu.is_some_and(|(c, _)| c == clip.id);
     let over = ui.rect_contains_pointer(rect) || menu_here || card.resp.has_focus();
     let show = ui
@@ -730,16 +774,21 @@ fn clip_card(
         let dim = 1.0 - show * 0.55;
         ui.painter()
             .rect_filled(picture, round, black(0.46 * dim));
+        let show_watched_ring = !crate::ui::pad::is_active(ui.ctx());
         let edge = Stroke::new(2.0_f32, accent().main);
         if list {
-            ui.painter()
-                .rect_stroke(rect.shrink(1.0), Rounding::same(card_round - 1.0), edge);
+            if show_watched_ring {
+                ui.painter()
+                    .rect_stroke(rect.shrink(1.0), Rounding::same(card_round - 1.0), edge);
+            }
         } else {
-            ui.painter().rect_stroke(
-                picture.shrink(1.0),
-                Rounding::same((picture_round - 1.0).max(0.0)),
-                edge,
-            );
+            if show_watched_ring {
+                ui.painter().rect_stroke(
+                    picture.shrink(1.0),
+                    Rounding::same((picture_round - 1.0).max(0.0)),
+                    edge,
+                );
+            }
             let lbl = tr_ui("Just watched");
             let f = font(14.5, Weight::SemiBold);
             let c = picture.center();
@@ -897,6 +946,21 @@ fn clip_card(
         text_fit(ui, text_x, picture.bottom() + 42.0, &meta, caption_font(), ink_muted(), text_max);
     }
 
+    if clip.cloud_local_deleted || (state.snapshot.config.cloud.enabled && clip.cloud_url.is_some()) {
+        let badge_txt = if clip.cloud_local_deleted {
+            tr_ui("Cloud Only")
+        } else {
+            tr_ui("Cloud")
+        };
+        let bw = text_w(ui, badge_txt, caption_font()) + 14.0;
+        let br = Rect::from_min_size(
+            Pos2::new(picture.left() + 8.0, picture.top() + 8.0),
+            Vec2::new(bw, 20.0),
+        );
+        ui.painter()
+            .rect_filled(br, Rounding::same(6.0), black(0.72));
+        text_left(ui, br.left() + 7.0, br.center().y, badge_txt, caption_font(), ink());
+    }
     if card.resp.secondary_clicked() {
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
             state.clip_context_menu = Some((clip.id, pos));
@@ -908,6 +972,10 @@ fn clip_card(
         let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
         if ctrl || shift || selecting {
             apply_clip_click(state, clips, idx, ctrl, shift);
+        } else if clip.cloud_local_deleted {
+            if let Some(url) = clip.cloud_url.as_deref() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
         } else {
             state.open_clip_modal_with_ctx(ui.ctx(), clip, now_secs);
         }
@@ -969,6 +1037,14 @@ fn clip_menu_id() -> Id {
     Id::new("v1_clip_menu")
 }
 
+pub fn open_clip_menu(ctx: &egui::Context) {
+    set_popup(ctx, clip_menu_id(), true);
+}
+
+pub fn close_clip_menu(ctx: &egui::Context) {
+    set_popup(ctx, clip_menu_id(), false);
+}
+
 pub fn icon_row(ui: &mut Ui, id: Id, icon: Icon, label: &str, color: Color32, arrow: bool) -> (Rect, Hit) {
     let (rect, hit) = menu_row(ui, id, label, true, menu_h(), false);
     let cy = rect.center().y;
@@ -1006,7 +1082,8 @@ pub fn render_clip_menu(ctx: &egui::Context, state: &mut RewindUiState, now_secs
                 done |= clicked;
                 clicked
             };
-            if state.snapshot.config.clip_editor_enabled
+            if !clip.cloud_local_deleted
+                && state.snapshot.config.clip_editor_enabled
                 && row(ui, pick(Icon::Edit, Icon::Scissors), "Open in Editor", ink())
             {
                 state.open_clip_modal_with_ctx(ctx, &clip, now_secs);
@@ -1016,10 +1093,10 @@ pub fn render_clip_menu(ctx: &egui::Context, state: &mut RewindUiState, now_secs
                 state.rename_modal_clip = Some((clip_id, clip.title.clone()));
                 state.rename_modal_just_opened = true;
             }
-            if row(ui, Icon::Folder, "Show in folder", ink()) {
+            if !clip.cloud_local_deleted && row(ui, Icon::Folder, "Show in folder", ink()) {
                 reveal_clip_with_toast(state, &clip.file_path, now_secs);
             }
-            if row(ui, Icon::Copy, "Copy", ink()) {
+            if !clip.cloud_local_deleted && row(ui, Icon::Copy, "Copy", ink()) {
                 let message = if copy_file_to_clipboard(&clip.file_path) {
                     "Clip copied. Press Ctrl+V to share"
                 } else {
@@ -1027,7 +1104,28 @@ pub fn render_clip_menu(ctx: &egui::Context, state: &mut RewindUiState, now_secs
                 };
                 state.status_banner = Some((tr_ui(message).to_owned(), now_secs));
             }
-            if row(ui, Icon::Export, "Send to Discord", ink()) {
+            if state.snapshot.config.cloud.enabled {
+                if let Some(url) = clip.cloud_url.clone() {
+                    let lbl = if clip.cloud_local_deleted {
+                        "Open Cloud Link"
+                    } else {
+                        "Copy Cloud Link"
+                    };
+                    if row(ui, Icon::Export, lbl, ink()) {
+                        if clip.cloud_local_deleted {
+                            ctx.open_url(egui::OpenUrl::new_tab(&url));
+                        } else {
+                            ctx.copy_text(url);
+                            state.status_banner = Some(("Cloud link copied".to_owned(), now_secs));
+                        }
+                    }
+                } else if !clip.cloud_local_deleted
+                    && row(ui, Icon::Export, "Upload & Copy Link", ink())
+                {
+                    state.cloud_start_upload(clip.id, now_secs);
+                }
+            }
+            if !clip.cloud_local_deleted && row(ui, Icon::Export, "Send to Discord", ink()) {
                 let preset = rewind::transcoder::preset_for_kind(
                     rewind::transcoder::ExportPresetKind::Discord,
                     state.snapshot.config.custom_export_cap_mb,
@@ -1173,10 +1271,14 @@ pub fn render_selection_bar(
         .iter()
         .filter(|c| state.selected_clips.contains(&c.id))
         .all(|c| c.favorite);
+    let bottom_pad = crate::ui::pad::reserved_bottom(state);
     let shown = egui::Area::new(id)
         .order(Order::Foreground)
         .constrain(false)
-        .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(pick(0.0, shell::RAIL_W * 0.5), y - 24.0))
+        .anchor(
+            egui::Align2::CENTER_BOTTOM,
+            Vec2::new(pick(0.0, shell::RAIL_W * 0.5), y - 24.0 - bottom_pad),
+        )
         .show(ctx, |ui| {
             if !active {
                 ui.disable();
@@ -1241,6 +1343,12 @@ pub fn render_selection_bar(
                         }
                         let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
                         ui.painter().rect_filled(r, Rounding::ZERO, surface_3());
+                        let visible_count = state.filtered_clips_arc().len();
+                        if count < visible_count
+                            && button(ui, Look::Plain, NO_ICON, tr_ui("Select All")).clicked()
+                        {
+                            state.select_all_visible_clips();
+                        }
                         if button(ui, Look::Plain, NO_ICON, tr_ui("Clear")).clicked() {
                             state.clear_clip_selection();
                         }

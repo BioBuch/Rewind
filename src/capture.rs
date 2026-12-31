@@ -93,7 +93,7 @@ use crate::config::{
     VideoCodec,
 };
 use crate::nv12::{Area, VideoFramePainter};
-use crate::overlay::keystrokes::KeystrokePainter;
+use crate::overlay::keystrokes::{Held, KeystrokePainter};
 use crate::ring_buffer::{EncodedPacket, PacketTrack};
 use crate::screen_detect::tap::ScreenTap;
 use crate::win_ffi::{from_wide_slice, qpc_now_100ns, HighResTimer};
@@ -1309,6 +1309,9 @@ pub struct GpuCapturePipeline {
     refused_size: Option<RefusedSize>,
     pub overload: Option<Overload>,
     native_mode: bool,
+    stretch: bool,
+    preset_size: (u32, u32),
+    size_locked: bool,
     pub reinit_pending: bool,
     other_gpu: bool,
     pub asked_fps: u32,
@@ -1319,7 +1322,7 @@ pub struct GpuCapturePipeline {
     sharpener: Option<GpuSharpener>,
     pub colors: ColorAdjust,
     color_adjuster: Option<GpuColorAdjuster>,
-    pub keys: Option<(KeystrokeConfig, Option<u32>)>,
+    pub keys: Option<(KeystrokeConfig, Option<Held>)>,
     keystroke_painter: Option<KeystrokePainter>,
     video_painter: Option<Option<VideoFramePainter>>,
     hdr_tonemapper: Option<GpuHdrToneMapper>,
@@ -1342,6 +1345,15 @@ fn is_portrait((w, h): (u32, u32)) -> bool {
 
 fn turned_like(preset: (u32, u32), source: (u32, u32)) -> (u32, u32) {
     if is_portrait(preset) == is_portrait(source) { preset } else { (preset.1, preset.0) }
+}
+
+fn stretched_to_16_9((w, h): (u32, u32)) -> (u32, u32) {
+    let wide = (((h * 16 / 9) + 1) & !1, h);
+    if is_portrait((w, h)) || w >= wide.0 || same_video_size((w, h), wide) {
+        (w, h)
+    } else {
+        wide
+    }
 }
 
 fn shrunk_size(
@@ -1405,7 +1417,7 @@ fn probe_codec_speed(hw: &HardwareInfo, codec: VideoCodec, cancelled: &dyn Fn() 
             ..AppConfig::default()
         };
         cfg.set_effective_fps(crate::config::MAX_FPS);
-        let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true, None)
+        let Some(mut pipe) = GpuCapturePipeline::open_inner(&cfg, hw, None, true, None, None)
             .filter(|p| p.has_encoder && p.active_codec == codec)
         else {
             continue;
@@ -1463,7 +1475,7 @@ pub fn captured_monitor_hz(cfg: &AppConfig, target_hwnd: Option<isize>) -> u32 {
 
 impl GpuCapturePipeline {
     pub fn open(cfg: &AppConfig, hw: &HardwareInfo) -> Option<Self> {
-        Self::open_inner(cfg, hw, None, false, None)
+        Self::open_inner(cfg, hw, None, false, None, None)
     }
 
     pub fn open_with_target(
@@ -1471,7 +1483,7 @@ impl GpuCapturePipeline {
         hw: &HardwareInfo,
         target_hwnd: Option<isize>,
     ) -> Option<Self> {
-        Self::open_inner(cfg, hw, target_hwnd, false, None)
+        Self::open_inner(cfg, hw, target_hwnd, false, None, None)
     }
 
     pub fn open_with_target_hint(
@@ -1479,8 +1491,9 @@ impl GpuCapturePipeline {
         hw: &HardwareInfo,
         target_hwnd: Option<isize>,
         hint_in_dims: Option<(u32, u32)>,
+        locked_size: Option<(u32, u32)>,
     ) -> Option<Self> {
-        Self::open_inner(cfg, hw, target_hwnd, false, hint_in_dims)
+        Self::open_inner(cfg, hw, target_hwnd, false, hint_in_dims, locked_size)
     }
 
     fn open_inner(
@@ -1489,9 +1502,10 @@ impl GpuCapturePipeline {
         target_hwnd: Option<isize>,
         allow_upscale: bool,
         hint_in_dims: Option<(u32, u32)>,
+        locked_size: Option<(u32, u32)>,
     ) -> Option<Self> {
         let open = |adapter: Option<&IDXGIAdapter1>, other_gpu| {
-            Self::open_on(cfg, hw, target_hwnd, allow_upscale, hint_in_dims, adapter, other_gpu)
+            Self::open_on(cfg, hw, target_hwnd, allow_upscale, hint_in_dims, locked_size, adapter, other_gpu)
         };
         let (gpus, monitor) = unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -1529,6 +1543,7 @@ impl GpuCapturePipeline {
         target_hwnd: Option<isize>,
         allow_upscale: bool,
         hint_in_dims: Option<(u32, u32)>,
+        locked_size: Option<(u32, u32)>,
         adapter: Option<&IDXGIAdapter1>,
         other_gpu: bool,
     ) -> Option<Self> {
@@ -1617,9 +1632,12 @@ impl GpuCapturePipeline {
                 fallback_dims
             };
             let (in_w, in_h) = (in_w.max(2) & !1, in_h.max(2) & !1);
-            let (mut out_w, mut out_h) = if native_mode {
+            let source = if cfg.stretch_to_16_9 { stretched_to_16_9((in_w, in_h)) } else { (in_w, in_h) };
+            let (mut out_w, mut out_h) = if let Some(locked) = locked_size {
+                locked
+            } else if native_mode {
                 Resolution::native_size_for(
-                    (in_w, in_h),
+                    source,
                     cfg.effective_fps(),
                     hw.encode_budget_for(choose_supported_codec(cfg.codec, hw)),
                 )
@@ -1896,6 +1914,9 @@ impl GpuCapturePipeline {
                 refused_size,
                 overload: None,
                 native_mode,
+                stretch: cfg.stretch_to_16_9,
+                preset_size: preset_dims,
+                size_locked: locked_size.is_some(),
                 reinit_pending: false,
                 reinit_dims: None,
                 other_gpu,
@@ -1921,8 +1942,32 @@ impl GpuCapturePipeline {
     }
 
     pub fn shrunk_from(&self) -> Option<(u32, u32)> {
+        let native = self.native_mode && !self.size_locked;
+        shrunk_size(native, self.picture_source(), (self.width, self.height), self.refused_size)
+    }
+
+    fn picture_source(&self) -> (u32, u32) {
         let source = (self.in_width, self.in_height);
-        shrunk_size(self.native_mode, source, (self.width, self.height), self.refused_size)
+        if self.stretch { stretched_to_16_9(source) } else { source }
+    }
+
+    pub fn lock_size(&mut self, locked: bool) {
+        let unlocked = self.size_locked && !locked;
+        self.size_locked = locked;
+        if unlocked && !self.reinit_pending {
+            self.follow_source_size();
+        }
+    }
+
+    fn follow_source_size(&mut self) {
+        let wanted = if self.native_mode {
+            Resolution::native_size_for(self.picture_source(), self.asked_fps, self.encode_budget)
+        } else {
+            turned_like(self.preset_size, (self.in_width, self.in_height))
+        };
+        let wanted = size_after_refusal(wanted, self.refused_size);
+        self.reinit_pending = !same_video_size(wanted, (self.width, self.height));
+        self.reinit_dims = self.reinit_pending.then_some((self.in_width, self.in_height));
     }
 
     pub fn has_hardware_encoder(&self) -> bool {
@@ -2497,8 +2542,7 @@ impl GpuCapturePipeline {
                 .filter(|&(_, secs)| self.native_mode && (self.fps <= 60 || secs >= 30))
             {
                 let rate = self.width as f64 * self.height as f64 * fps as f64 * kept;
-                let source = (self.in_width, self.in_height);
-                let smaller = Resolution::native_size_for(source, self.fps, rate as u64);
+                let smaller = Resolution::native_size_for(self.picture_source(), self.fps, rate as u64);
                 if smaller != (self.width, self.height) {
                     self.overload = Some(Overload { reached_pixels_per_sec: rate as u64, lasted_secs });
                 }
@@ -2588,19 +2632,8 @@ impl GpuCapturePipeline {
         self.in_height = in_h;
         self.vp_in_views.clear();
         self.has_valid_nv12 = false;
-        if self.native_mode {
-            let target = Resolution::native_size_for((in_w, in_h), self.asked_fps, self.encode_budget);
-            let target = size_after_refusal(target, self.refused_size);
-            if !same_video_size(target, (self.width, self.height)) {
-                self.reinit_pending = true;
-                self.reinit_dims = Some((in_w, in_h));
-            } else {
-                self.reinit_pending = false;
-                self.reinit_dims = None;
-            }
-        } else if is_portrait((in_w, in_h)) != is_portrait((self.width, self.height)) {
-            self.reinit_pending = true;
-            self.reinit_dims = Some((in_w, in_h));
+        if !self.size_locked {
+            self.follow_source_size();
         }
         if !self.has_encoder {
             return;
@@ -3404,7 +3437,7 @@ fn draw_keystrokes(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     src: &ID3D11Texture2D,
-    keys: Option<(KeystrokeConfig, Option<u32>)>,
+    keys: Option<(KeystrokeConfig, Option<Held>)>,
 ) -> Option<ID3D11Texture2D> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { src.GetDesc(&mut desc) };
@@ -3418,9 +3451,9 @@ fn draw_keystrokes(
 fn ready_keys(
     painter: &mut Option<KeystrokePainter>,
     device: &ID3D11Device,
-    keys: Option<(KeystrokeConfig, Option<u32>)>,
+    keys: Option<(KeystrokeConfig, Option<Held>)>,
     frame: (u32, u32),
-) -> Option<u32> {
+) -> Option<Held> {
     let Some((config, held)) = keys else {
         *painter = None;
         return None;
@@ -5199,7 +5232,7 @@ pub(crate) mod tests {
                 ..AppConfig::default()
             };
             let mut hw = hw.clone();
-            let mut pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(size))
+            let mut pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(size), None)
                 .expect("capture did not open");
             let step = std::time::Duration::from_secs_f64(1.0 / pipe.fps as f64);
             let mut pts = Vec::new();
@@ -5210,7 +5243,7 @@ pub(crate) mod tests {
                     println!("  {}x{} was too much, reached {} Mpix/s", pipe.width, pipe.height, rate / 1_000_000);
                     hw.limit_encode_budget(rate);
                     drop(pipe);
-                    pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(size))
+                    pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(size), None)
                         .expect("capture did not open");
                     pts.clear();
                     start = std::time::Instant::now();
@@ -5245,6 +5278,44 @@ pub(crate) mod tests {
             }
         }
         assert!(failed.is_empty(), "too slow: {failed:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_recording_keeps_one_size_when_the_picture_changes() {
+        let hw = detect_hardware();
+        for (resolution, codec) in [
+            (Resolution::Native, VideoCodec::H264),
+            (Resolution::Native, VideoCodec::Hevc),
+            (Resolution::P720, VideoCodec::Hevc),
+        ] {
+            let cfg = AppConfig { resolution, codec, stretch_to_16_9: true, ..AppConfig::default() };
+            let locked = Some((1920, 1080));
+            let mut packets = Vec::new();
+            let record = |pipe: &mut GpuCapturePipeline, packets: &mut Vec<EncodedPacket>| {
+                for _ in 0..40 {
+                    packets.extend(pipe.capture_and_encode_frame());
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+            };
+            for source in [(1920, 1080), (1280, 960)] {
+                let mut pipe = GpuCapturePipeline::open_with_target_hint(&cfg, &hw, None, Some(source), locked)
+                    .expect("capture did not open");
+                assert_eq!((pipe.width, pipe.height), (1920, 1080));
+                assert_eq!(pipe.shrunk_from(), None);
+                record(&mut pipe, &mut packets);
+                unsafe { pipe.rebuild_video_processor_for_input(1280, 960) };
+                assert!(!pipe.wants_new_size());
+                record(&mut pipe, &mut packets);
+                unsafe { pipe.rebuild_video_processor_for_input(1280, 960) };
+                pipe.lock_size(false);
+                assert!(pipe.wants_new_size(), "{resolution:?} stays at the recording size");
+            }
+            let keys = packets.iter().filter(|p| p.is_idr_keyframe && p.track == PacketTrack::Video).count();
+            assert!(keys >= 2, "{keys} keyframes");
+            assert_eq!(crate::remuxer::split_on_format_change(&packets, codec).len(), 0, "{resolution:?} {codec:?}");
+            assert_eq!(crate::remuxer::stream_dimensions(&packets, codec), locked);
+        }
     }
 
     #[test]
@@ -5320,7 +5391,7 @@ pub(crate) mod tests {
             capture_sharpen: crate::config::SharpenLevel::Off,
             ..AppConfig::default()
         };
-        let mut pipe = GpuCapturePipeline::open_inner(&cfg, &hw, None, true, None)
+        let mut pipe = GpuCapturePipeline::open_inner(&cfg, &hw, None, true, None, None)
             .expect("GpuCapturePipeline open failed");
         let _timer_guard = crate::win_ffi::TimerPeriodGuard::acquire_1ms();
         crate::win_ffi::boost_current_thread_priority();
@@ -6103,6 +6174,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_4_3_picture_is_stretched_to_16_9_and_a_wide_one_is_left_alone() {
+        for (source, video) in [
+            ((1440, 1080), (1920, 1080)),
+            ((1280, 960), (1706, 960)),
+            ((1024, 768), (1366, 768)),
+            ((1280, 1024), (1820, 1024)),
+            ((1920, 1200), (2134, 1200)),
+        ] {
+            assert_eq!(stretched_to_16_9(source), video, "{source:?}");
+        }
+        for same in [(1920, 1080), (1918, 1078), (1366, 768), (3440, 1440), (2560, 1080), (1080, 1920)] {
+            assert_eq!(stretched_to_16_9(same), same);
+        }
+    }
+
+    #[test]
+    fn a_4_3_picture_fills_the_whole_16_9_frame() {
+        let Some(b) = Bench::new(256) else {
+            return;
+        };
+        let row = |x: u32| if x < 96 { [20, 20, 20, 255] } else { [230, 230, 230, 255] };
+        let source = b.texture_of((192, 144), DXGI_FORMAT_B8G8R8A8_UNORM, &(0..192).flat_map(row).collect::<Vec<u8>>().repeat(144));
+        unsafe {
+            let (venum, vp, pool) = create_nv12_video_processor(
+                &b.device, &b.vdev, &b.vctx, 192, 144, 256, 144, 60, true, false,
+            )
+            .unwrap();
+            let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut view = None;
+            b.vdev.CreateVideoProcessorInputView(&source, &venum, &desc, Some(&mut view)).unwrap();
+            blt_bgra_to_nv12(&b.vctx, &vp, &view.unwrap(), &pool[0].1).unwrap();
+            let luma = b.mapped(&pool[0].0, |at| [2, 120, 136, 253].map(|x| at(x, 72)));
+            assert!(luma[0] < 60 && luma[1] < 60 && luma[2] > 180 && luma[3] > 180, "{luma:?}");
+        }
+    }
+
+    #[test]
     fn a_portrait_monitor_records_a_portrait_video() {
         let out = turned_like;
         assert_eq!(out((1920, 1080), (1920, 1080)), (1920, 1080));
@@ -6151,6 +6263,9 @@ pub(crate) mod tests {
 
     #[test]
     fn keys_on_the_video_frame_look_the_same_and_follow_a_still_picture() {
+        use crate::config::ControllerLabelStyle;
+        use crate::overlay::controller::ControllerState;
+        use crate::overlay::keystrokes::PadView;
         let Some(b) = Bench::new(1080) else {
             return;
         };
@@ -6164,7 +6279,7 @@ pub(crate) mod tests {
         };
         let mut old = None;
         let mut before = |held: u32| {
-            let out = draw_keystrokes(&mut old, &b.device, &b.context, &src, Some((config, Some(held))));
+            let out = draw_keystrokes(&mut old, &b.device, &b.context, &src, Some((config, Some(Held::Keys(held)))));
             b.convert_at(&out.unwrap(), &spots)
         };
         let (idle, w_down) = (before(0), before(1 << 8));
@@ -6172,14 +6287,34 @@ pub(crate) mod tests {
 
         let mut painter = VideoFramePainter::new(&b.device, &b.context, false).unwrap();
         let mut keys = KeystrokePainter::new(&b.device, config, (1080, 1080)).unwrap();
-        assert!(keys.draw_on_video(&mut painter, &b.device, &b.context, video, 1 << 8));
+        assert!(keys.draw_on_video(&mut painter, &b.device, &b.context, video, Held::Keys(1 << 8)));
         let pressed = b.read(&spots);
         assert!(worst(&pressed, &w_down) <= Some(2), "{:?}", worst(&pressed, &w_down));
-        keys.redraw_on_video(&mut painter, &b.context, video, Some(0));
+        keys.redraw_on_video(&mut painter, &b.context, video, Some(Held::Keys(0)));
         let released = b.read(&spots);
         assert!(worst(&released, &idle) <= Some(2), "{:?}", worst(&released, &idle));
         keys.redraw_on_video(&mut painter, &b.context, video, None);
         assert_eq!(b.read(&spots), clean);
+
+        let style = ControllerLabelStyle::Ps5;
+        let state = ControllerState { buttons: ControllerState::SOUTH, lx: 1.0, ..Default::default() };
+        let pad = Held::Pad(PadView::new(&state, style));
+        let resting = Held::Pad(PadView::new(&ControllerState::default(), style));
+        let mut other = None;
+        let mut straight = |held: Held| {
+            let out = draw_keystrokes(&mut other, &b.device, &b.context, &src, Some((config, Some(held))));
+            b.convert_at(&out.unwrap(), &spots)
+        };
+        let (pad_used, pad_idle) = (straight(pad), straight(resting));
+        assert_ne!(pad_used, pad_idle);
+        assert_eq!(b.convert_at(&src, &spots), clean);
+        assert!(keys.draw_on_video(&mut painter, &b.device, &b.context, video, Held::Keys(0)));
+        for (held, wanted) in [(pad, &pad_used), (resting, &pad_idle), (Held::Keys(0), &idle)] {
+            assert!(keys.changed(Some(held)));
+            keys.redraw_on_video(&mut painter, &b.context, video, Some(held));
+            assert!(!keys.changed(Some(held)));
+            assert!(worst(&b.read(&spots), wanted) <= Some(2), "{held:?}");
+        }
     }
 
     #[test]
@@ -6190,7 +6325,7 @@ pub(crate) mod tests {
         let src = b.solid([60, 180, 40, 255]);
         let mut painter = None;
         let config = KeystrokeConfig { enabled: true, opacity: 100, ..KeystrokeConfig::default() };
-        let mut run = |keys: Option<(KeystrokeConfig, Option<u32>)>, spots: &[(usize, usize)]| {
+        let mut run = |keys: Option<(KeystrokeConfig, Option<Held>)>, spots: &[(usize, usize)]| {
             let out = draw_keystrokes(&mut painter, &b.device, &b.context, &src, keys);
             assert_eq!(out.is_some(), keys.is_some_and(|k| k.1.is_some()));
             assert_eq!(painter.is_some(), keys.is_some());
@@ -6201,18 +6336,18 @@ pub(crate) mod tests {
         let big = KeystrokeConfig { scale: 200, ..config };
         let clean = run(None, &elsewhere);
         let (w_key, s_key, left_mouse) = ((123, 915), (123, 959), (358, 902));
-        let idle = run(Some((config, Some(0))), &[w_key, s_key, left_mouse]);
-        let w_down = run(Some((config, Some(1 << 8))), &[w_key, s_key]);
+        let idle = run(Some((config, Some(Held::Keys(0)))), &[w_key, s_key, left_mouse]);
+        let w_down = run(Some((config, Some(Held::Keys(1 << 8)))), &[w_key, s_key]);
         assert!(idle[0][0] < 90 && idle[1][0] < 90, "{idle:?}");
         assert!(w_down[0][0] > 200, "{w_down:?}");
         assert_eq!(w_down[1], idle[1]);
-        let clicked = run(Some((config, Some(1 << 26))), &[w_key, s_key, left_mouse]);
+        let clicked = run(Some((config, Some(Held::Keys(1 << 26)))), &[w_key, s_key, left_mouse]);
         assert!(idle[2][0] < 90 && clicked[2][0] > 200, "{idle:?} {clicked:?}");
         assert_eq!(clicked[..2], idle[..2]);
-        assert_eq!(run(Some((config, Some(1 << 8))), &elsewhere), clean);
+        assert_eq!(run(Some((config, Some(Held::Keys(1 << 8)))), &elsewhere), clean);
         assert_eq!(run(Some((config, None)), &[w_key]), vec![clean[0]]);
-        assert_eq!(run(Some((no_mouse, Some(0))), &[left_mouse]), vec![clean[0]]);
-        assert_ne!(run(Some((big, Some(0))), &[(470, 1000)]), vec![clean[0]]);
+        assert_eq!(run(Some((no_mouse, Some(Held::Keys(0)))), &[left_mouse]), vec![clean[0]]);
+        assert_ne!(run(Some((big, Some(Held::Keys(0)))), &[(470, 1000)]), vec![clean[0]]);
         assert_eq!(run(None, &[w_key]), vec![clean[0]]);
     }
 

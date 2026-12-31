@@ -6,7 +6,10 @@ pub mod audio;
 pub mod auto_clip;
 #[cfg(feature = "media")]
 pub mod capture;
+#[cfg(all(feature = "media", feature = "db"))]
+pub mod cloud;
 pub mod config;
+pub mod controller_hotkeys;
 #[cfg(feature = "media")]
 pub mod discord_rpc;
 #[cfg(feature = "media")]
@@ -39,6 +42,7 @@ pub mod remuxer;
 pub mod ring_buffer;
 #[cfg(feature = "media")]
 pub mod screen_detect;
+pub mod share_code;
 pub mod snip;
 #[cfg(feature = "media")]
 pub mod stretch;

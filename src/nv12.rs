@@ -102,15 +102,20 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= Blocks)) return;
     int2 block = int2(id.xy) * 2;
     float cover[4];
+    float4 color = 0.0f;
     for (uint i = 0; i < 4; i++)
     {
         int2 at = block + SPOTS[i];
         float4 key = Picture.Load(int3(at, 0));
         cover[i] = key.a;
-        Luma[To + at] = lerp(LumaUnder.Load(int3(at, 0)), Black + LumaSpan * key.r, key.a);
+        if (i < 2) color += float4(key.rgb * key.a, key.a);
+        Luma[To + at] = lerp(LumaUnder.Load(int3(at, 0)), Black + LumaSpan * dot(key.rgb, WEIGHTS), key.a);
     }
     float left = (cover[0] + cover[1]) / 2.0f;
-    Chroma[To / 2 + int2(id.xy)] = lerp(ChromaUnder.Load(int3(id.xy, 0)), MIDDLE, left);
+    float3 rgb = color.rgb / max(color.a, 1e-5f);
+    float y = dot(rgb, WEIGHTS);
+    float2 tint = MIDDLE + ChromaSpan * float2((rgb.b - y) / 1.8556f, (rgb.r - y) / 1.5748f);
+    Chroma[To / 2 + int2(id.xy)] = lerp(ChromaUnder.Load(int3(id.xy, 0)), tint, left);
 }
 "#;
 

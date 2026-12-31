@@ -7,7 +7,11 @@ const SEARCH_W: f32 = 176.0;
 
 pub fn panel_rect(ctx: &egui::Context) -> Rect {
     let screen = ctx.screen_rect();
-    Rect::from_min_max(screen.min + Vec2::new(RAIL_W, TOP_H), screen.max)
+    let bottom = ctx.data(|d| d.get_temp::<f32>(Id::new("pad_reserved_bottom")).unwrap_or(0.0));
+    Rect::from_min_max(
+        screen.min + Vec2::new(RAIL_W, TOP_H),
+        Pos2::new(screen.max.x, (screen.max.y - bottom).max(TOP_H + 100.0)),
+    )
 }
 
 pub fn paint_background(ctx: &egui::Context, with_image: bool) {
@@ -266,7 +270,9 @@ pub fn render_top_bar(ctx: &egui::Context, state: &mut RewindUiState, now_secs: 
                 text_w(ui, &short(fit), label_font()) + word_w + marks + 50.0
             };
             let keys_w = |fit: &Fit| {
-                if fit.keys && !keys.is_empty() {
+                if let Some(k)=crate::ui::pad::hint(ui,"Save Clip").filter(|_|fit.keys) {
+                    k.width()+12.0
+                } else if fit.keys && !keys.is_empty() {
                     text_w(ui, &keys, micro_font()) + 20.0
                 } else {
                     5.0
@@ -428,9 +434,12 @@ fn clip_chip(
         .rect_filled(main, round, hit.fill(Color32::TRANSPARENT));
     if keys_w > 5.0 {
         let cap = Rect::from_min_size(Pos2::new(rect.left() + 5.0, cy - 10.0), Vec2::new(keys_w - 8.0, 20.0));
-        ui.painter().rect_filled(cap, Rounding::same(6.0), track());
-        ui.painter()
-            .text(cap.center(), egui::Align2::CENTER_CENTER, keys, micro_font(), ink());
+        if let Some(k)=crate::ui::pad::hint(ui,"Save Clip"){
+            k.paint(ui,cap.center());
+        } else {
+            ui.painter().rect_filled(cap, Rounding::same(6.0), track());
+            ui.painter().text(cap.center(), egui::Align2::CENTER_CENTER, keys, micro_font(), ink());
+        }
     }
     text_left(ui, rect.left() + keys_w + 5.0, cy, label, label_font(), ink());
     if hit.clicked() {
@@ -702,7 +711,7 @@ pub fn render_rail(ctx: &egui::Context, state: &mut RewindUiState, blocked: bool
             .enumerate()
             .map(|(i, (tab, icon, name))| (tab, icon, name, item(bar.top() + 32.0 + 46.0 * i as f32)))
             .collect();
-            places.push((NavTab::Settings, Icon::Settings, "Settings", item(bar.bottom() - 32.0)));
+            places.push((NavTab::Settings, Icon::Settings, "Settings", item(bar.bottom() - crate::ui::pad::reserved_bottom(state) - 32.0)));
             for (tab, icon, name, rect) in places {
                 let id = Id::new(("v2_rail", name));
                 let hit = click(ui, rect, id, tr_ui(name), true);

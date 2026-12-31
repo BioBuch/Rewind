@@ -144,6 +144,7 @@ pub struct ActiveAudioSession {
     pub root_pid: u32,
     pub exe_name: String,
     pub active: bool,
+    pub ancestors: Vec<u32>,
 }
 
 pub fn enumerate_active_audio_sessions() -> Vec<ActiveAudioSession> {
@@ -201,11 +202,12 @@ pub fn enumerate_active_audio_sessions() -> Vec<ActiveAudioSession> {
         let resolved = build_process_tree_roots(&pids);
         let mut out = Vec::with_capacity(raw.len());
         for (pid, active) in raw {
-            if let Some((_, exe_name, root_pid)) = resolved.iter().find(|(p, _, _)| *p == pid) {
+            if let Some((_, exe_name, root_pid, ancestors)) = resolved.iter().find(|r| r.0 == pid) {
                 out.push(ActiveAudioSession {
                     root_pid: *root_pid,
                     exe_name: exe_name.clone(),
                     active,
+                    ancestors: ancestors.clone(),
                 });
             }
         }
@@ -1553,13 +1555,21 @@ pub fn plan_loopback_routing(
     } else if excluded_roots.len() == 1 {
         GameAudioRoute::ExcludeSingleTree(excluded_roots[0])
     } else {
-        let mut include_roots: Vec<u32> = Vec::new();
-        for s in sessions {
-            if !excluded_roots.contains(&s.root_pid) && !include_roots.contains(&s.root_pid) {
-                include_roots.push(s.root_pid);
-            }
-        }
+        let open: Vec<&ActiveAudioSession> = sessions
+            .iter()
+            .filter(|s| {
+                !excluded_roots.contains(&s.root_pid)
+                    && !s.ancestors.iter().any(|a| claimed.contains(a))
+                    && !s.exe_name.eq_ignore_ascii_case("explorer.exe")
+            })
+            .collect();
+        let mut include_roots: Vec<u32> = open
+            .iter()
+            .filter(|s| !open.iter().any(|other| s.ancestors.contains(&other.root_pid)))
+            .map(|s| s.root_pid)
+            .collect();
         include_roots.sort_unstable();
+        include_roots.dedup();
         GameAudioRoute::IncludeTrees(include_roots)
     };
 
@@ -2607,7 +2617,11 @@ mod tests {
     }
 
     fn session(root_pid: u32, exe_name: &str) -> ActiveAudioSession {
-        ActiveAudioSession { root_pid, exe_name: exe_name.to_owned(), active: true }
+        child_session(root_pid, exe_name, &[])
+    }
+
+    fn child_session(root_pid: u32, exe_name: &str, ancestors: &[u32]) -> ActiveAudioSession {
+        ActiveAudioSession { root_pid, exe_name: exe_name.to_owned(), active: true, ancestors: ancestors.to_vec() }
     }
 
     fn custom(app: &str) -> CustomAudioTrack {
@@ -2653,6 +2667,44 @@ mod tests {
         let p = plan(true, false, false, &five);
         assert_eq!(p.custom_trees.len(), MAX_CUSTOM_AUDIO_TRACKS);
         assert_eq!(p.game_route, GameAudioRoute::SystemLoopback);
+    }
+
+    #[test]
+    fn a_helper_of_a_tracked_app_is_not_captured_again_as_game_audio() {
+        let route = |sessions: &[ActiveAudioSession], excluded: &[&str], tracks: &[CustomAudioTrack]| {
+            let excluded: Vec<String> = excluded.iter().map(|e| (*e).to_owned()).collect();
+            plan_loopback_routing(sessions, &excluded, "Discord.exe", true, true, "spotifast.exe", true, tracks).game_route
+        };
+        let (game, voice) = (session(10, "game.exe"), session(20, "Discord.exe"));
+        let helper = child_session(31, "soloist.exe", &[30, 5]);
+
+        let before = [game.clone(), voice.clone(), session(60, "other.exe"), helper.clone()];
+        assert_eq!(route(&before, &["other.exe"], &[]), GameAudioRoute::IncludeTrees(vec![10, 31]));
+        let after = [&before[..], &[session(30, "spotifast.exe")]].concat();
+        assert_eq!(route(&after, &["other.exe"], &[]), GameAudioRoute::IncludeTrees(vec![10]));
+
+        let in_call = child_session(21, "activity.exe", &[20]);
+        let in_custom = child_session(41, "tab.exe", &[40]);
+        let sessions = [game.clone(), voice.clone(), session(40, "browser.exe"), in_call, in_custom];
+        assert_eq!(route(&sessions, &[], &[custom("browser.exe")]), GameAudioRoute::IncludeTrees(vec![10]));
+
+        let from_excluded = child_session(11, "game2.exe", &[70]);
+        let sessions = [session(70, "steam.exe"), voice, from_excluded];
+        assert_eq!(route(&sessions, &["steam.exe"], &[]), GameAudioRoute::IncludeTrees(vec![11]));
+    }
+
+    #[test]
+    fn a_game_started_by_a_captured_launcher_is_heard_once() {
+        let sessions = [
+            session(5, "Explorer.EXE"),
+            child_session(20, "Discord.exe", &[5]),
+            child_session(30, "Spotify.exe", &[5]),
+            child_session(70, "steam.exe", &[5]),
+            child_session(10, "game.exe", &[70, 5]),
+            child_session(80, "alone.exe", &[5]),
+        ];
+        let plan = plan_loopback_routing(&sessions, &[], "Discord.exe", true, true, "Spotify.exe", true, &[]);
+        assert_eq!(plan.game_route, GameAudioRoute::IncludeTrees(vec![70, 80]));
     }
 
     #[test]

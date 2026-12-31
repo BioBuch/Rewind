@@ -18,6 +18,8 @@ jobs:
   release-windows-x64:
     name: Windows 11 x64 Release
     runs-on: windows-latest
+    env:
+      HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,6 +34,10 @@ jobs:
 
       - name: Build release binaries and self-contained installer
         shell: pwsh
+        env:
+          REWIND_GDRIVE_CLIENT_ID: ${{ secrets.REWIND_GDRIVE_CLIENT_ID }}
+          REWIND_GDRIVE_CLIENT_SECRET: ${{ secrets.REWIND_GDRIVE_CLIENT_SECRET }}
+          REWIND_DROPBOX_APP_KEY: ${{ secrets.REWIND_DROPBOX_APP_KEY }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           cargo build --release --locked --bin rewind --bin rewind-daemon --bin rewind-snip
@@ -95,3 +101,11 @@ jobs:
             })
           } | ConvertTo-Json -Depth 5
           Invoke-RestMethod -Uri $env:WEBHOOK_URL -Method Post -ContentType "application/json" -Body ([System.Text.Encoding]::UTF8.GetBytes($payload))
+
+      - name: Publish to WinGet (optional)
+        if: ${{ env.HAS_WINGET_TOKEN == 'true' }}
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: BioBuch.Rewind
+          installers-regex: 'Rewind-Setup-x64\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

@@ -191,6 +191,10 @@ pub fn no_clips(ui: &Ui, state: &RewindUiState, rect: Rect) {
         ),
     };
     library::empty(ui, rect, Icon::Scissors, &title, &text.replace("{}", length));
+    if let Some(k)=crate::ui::pad::hint(ui,"Save Clip") {
+        k.paint(ui,rect.center()+Vec2::new(0.0,54.0));
+        return;
+    }
     let w = keycaps_w(ui, &keys, true);
     keycaps(ui, rect.center().x - w * 0.5, rect.center().y + 54.0, &keys, true);
 }

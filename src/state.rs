@@ -184,17 +184,7 @@ impl ActivePopup {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RebindTarget {
-    None,
-    SaveClip,
-    SaveClipSecondary,
-    ToggleMic,
-    PushToTalk,
-    ToggleRecording,
-    ToggleReplay,
-    Snip,
-}
+pub use rewind::controller_hotkeys::Action as RebindTarget;
 
 #[derive(Debug, Clone)]
 pub struct GameDeckSummary {
@@ -238,13 +228,14 @@ pub enum SettingsCategory {
     Storage,
     Personalization,
     Discord,
+    Share,
     System,
     Updates,
     Info,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Capture,
         Self::Clipping,
         Self::Snipping,
@@ -256,6 +247,7 @@ impl SettingsCategory {
         Self::Storage,
         Self::Personalization,
         Self::Discord,
+        Self::Share,
         Self::System,
         Self::Updates,
         Self::Info,
@@ -274,11 +266,161 @@ impl SettingsCategory {
             Self::Storage => "Storage",
             Self::Personalization => "Personalization",
             Self::Discord => "Discord Rich Presence",
+            Self::Share => "Share Settings",
             Self::System => "System & Startup",
             Self::Updates => "Updates",
             Self::Info => "Info",
         }
     }
+}
+
+pub enum ShareWorkerResult {
+    Import(Result<Box<rewind::share_code::SharePayload>, String>),
+}
+
+#[derive(Default)]
+pub struct ShareUiState {
+    pub flags: rewind::share_code::ShareFlags,
+    pub code_input: String,
+    pub pending_code: Option<rewind::share_code::SharePayload>,
+    pub pending_bundle_path: Option<PathBuf>,
+    pub preview: Option<rewind::share_code::SharePreview>,
+    pub undo_config: Option<AppConfig>,
+    pub status: Option<(String, bool)>,
+    pub busy: bool,
+    pub worker_rx: Option<Receiver<ShareWorkerResult>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerCardSlot {
+    pub id: egui::Id,
+    pub clip_id: i64,
+    pub idx: usize,
+}
+
+#[derive(Default)]
+pub struct PadBindingInput {
+    pub held: u16,
+    pub suppressed: u16,
+    pub waiting: bool,
+    pub chord: Vec<u16>,
+    pub error: String,
+    pub next_pause: f64,
+}
+
+pub struct ControllerNavState {
+    pub binding: PadBindingInput,
+    pub active: bool,
+    pub kind: rewind::overlay::controller::ControllerKind,
+    pub is_ps4: bool,
+    pub connected: bool,
+    pub seen_initial_poll: bool,
+    pub wake_registered: bool,
+    pub prev_buttons: u16,
+    pub prev_lt: bool,
+    pub prev_rt: bool,
+    pub prev_dir: (i8, i8),
+    pub last_dir_secs: f64,
+    pub dir_repeating: bool,
+    pub focused_clip_idx: usize,
+    pub scroll_to_focused: bool,
+    pub grid_cols: usize,
+    pub cards: Vec<ControllerCardSlot>,
+    pub was_focused: bool,
+    pub last_filter_sig: u64,
+    pub focused_id: Option<egui::Id>,
+    pub focus_since_secs: f64,
+    pub focus_rect: Option<egui::Rect>,
+    pub focus_ring_rect: Option<egui::Rect>,
+    pub focus_ring_from: Option<egui::Rect>,
+    pub focus_ring_at: f64,
+    pub focus_label: String,
+    pub return_stack: Vec<egui::Id>,
+    pub holding_enter: bool,
+    pub editing_text: bool,
+    pub player_controls_focus: bool,
+    pub strip_height: f32,
+    pub last_input_secs: f64,
+    pub last_frame_secs: f64,
+    pub pending_scroll_rect: Option<egui::Rect>,
+    pub pending_scroll_delta: f32,
+    pub synthetic_keys: bool,
+    pub modal_was_open: bool,
+    pub needs_initial_focus: bool,
+    pub needs_initial_focus_frames: u8,
+    pub preferred_x: Option<f32>,
+    pub focus_ring_fade_at: f64,
+    pub last_pointer_pos: Option<egui::Pos2>,
+    pub focus_in_settings_list: bool,
+    pub focus_can_enter_sections: bool,
+    pub pending_scroll_edge: Option<i8>,
+}
+
+impl Default for ControllerNavState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            kind: rewind::overlay::controller::ControllerKind::Xbox,
+            is_ps4: false,
+            connected: false,
+            seen_initial_poll: false,
+            wake_registered: false,
+            binding: Default::default(),
+            prev_buttons: 0,
+            prev_lt: false,
+            prev_rt: false,
+            prev_dir: (0, 0),
+            last_dir_secs: 0.0,
+            dir_repeating: false,
+            focused_clip_idx: 0,
+            scroll_to_focused: false,
+            grid_cols: 3,
+            cards: Vec::new(),
+            was_focused: false,
+            last_filter_sig: 0,
+            focused_id: None,
+            focus_since_secs: 0.0,
+            focus_rect: None,
+            focus_ring_rect: None,
+            focus_ring_from: None,
+            focus_ring_at: 0.0,
+            focus_label: String::new(),
+            return_stack: Vec::new(),
+            holding_enter: false,
+            editing_text: false,
+            player_controls_focus: false,
+            strip_height: 0.0,
+            last_input_secs: 0.0,
+            last_frame_secs: 0.0,
+            pending_scroll_rect: None,
+            pending_scroll_delta: 0.0,
+            synthetic_keys: false,
+            modal_was_open: false,
+            needs_initial_focus: false,
+            needs_initial_focus_frames: 0,
+            preferred_x: None,
+            focus_ring_fade_at: 0.0,
+            last_pointer_pos: None,
+            focus_in_settings_list: false,
+            focus_can_enter_sections: false,
+            pending_scroll_edge: None,
+        }
+    }
+}
+
+pub enum CloudWorkerResult {
+    Connect(Result<String, String>),
+    Upload(i64, Result<String, String>),
+}
+
+#[derive(Default)]
+pub struct CloudUiState {
+    pub s3_secret_draft: String,
+    pub gdrive_secret_draft: String,
+    pub busy: bool,
+    pub uploading_clip_id: Option<i64>,
+    pub status: Option<(String, bool)>,
+    pub worker_rx: Option<Receiver<CloudWorkerResult>>,
 }
 
 #[derive(Clone)]
@@ -518,6 +660,7 @@ pub struct RewindUiState {
     pub selected_clips: Vec<i64>,
     pub clip_select_anchor: Option<usize>,
     pub bulk_delete_confirm: bool,
+    pub missing_clips_prompt_dismissed: bool,
     pub bulk_export_rx: Option<Receiver<(usize, usize)>>,
     pub bulk_label_buf: String,
     pub show_close_recording_notice: bool,
@@ -653,10 +796,14 @@ pub struct RewindUiState {
     pub external_preview_idx: Option<usize>,
     pub ui_renderer: &'static str,
     pub dismissed_fps_episode: Option<u64>,
+    pub share: ShareUiState,
+    pub controller_nav: ControllerNavState,
+    pub cloud: CloudUiState,
 
     ipc_tx: Sender<IpcRequest>,
     ipc_rx: Receiver<Result<IpcResponse, String>>,
     pub snapshot_inflight: Arc<AtomicBool>,
+    pub import_active: Arc<AtomicBool>,
     pub ipc_mutations_inflight: Arc<AtomicU32>,
 }
 
@@ -721,6 +868,8 @@ impl RewindUiState {
         let (avatar_tx, avatar_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         let (reveal_tx, reveal_rx) = mpsc::channel::<bool>();
         let snapshot_inflight = Arc::new(AtomicBool::new(false));
+        let import_active = Arc::new(AtomicBool::new(false));
+        let import_worker = import_active.clone();
         let ipc_mutations_inflight = Arc::new(AtomicU32::new(0));
         if spawn_ipc_worker {
             let inflight_bg = Arc::clone(&snapshot_inflight);
@@ -753,7 +902,9 @@ impl RewindUiState {
                     };
                     let res = match &req {
                         IpcRequest::ImportExternalClips { .. } => {
-                            send_request_with_timeout(&req, 60_000)
+                            let res=send_request_with_timeout(&req, 60_000);
+                            import_worker.store(false,Ordering::Release);
+                            res
                         }
                         IpcRequest::TrimClip { .. } => send_request_with_timeout(&req, 180_000),
                         IpcRequest::ReprobeEncoder | IpcRequest::UpdateConfig(_) => {
@@ -785,6 +936,7 @@ impl RewindUiState {
             snapshot_loaded: false,
             last_poll_secs: 0.0,
             snapshot_inflight,
+            import_active,
             ipc_mutations_inflight,
 
             active_tab: init_tab,
@@ -827,6 +979,7 @@ impl RewindUiState {
             selected_clips: Vec::new(),
             clip_select_anchor: None,
             bulk_delete_confirm: false,
+            missing_clips_prompt_dismissed: false,
             bulk_export_rx: None,
             bulk_label_buf: String::new(),
             show_close_recording_notice: false,
@@ -961,6 +1114,9 @@ impl RewindUiState {
             external_preview_idx: None,
             ui_renderer: "OpenGL",
             dismissed_fps_episode: None,
+            share: ShareUiState::default(),
+            controller_nav: ControllerNavState::default(),
+            cloud: CloudUiState::default(),
             ipc_tx: req_tx,
             ipc_rx: res_rx,
         }
@@ -999,11 +1155,18 @@ impl RewindUiState {
     }
 
     pub fn send_async(&self, req: IpcRequest) {
+        let importing = matches!(req, IpcRequest::ImportExternalClips { .. });
+        if importing {
+            self.import_active.store(true, Ordering::Release);
+        }
         let is_mutation = !matches!(req, IpcRequest::GetSnapshot);
         if is_mutation {
             self.ipc_mutations_inflight.fetch_add(1, Ordering::AcqRel);
         }
         if self.ipc_tx.send(req).is_err() && is_mutation {
+            if importing {
+                self.import_active.store(false, Ordering::Release);
+            }
             self.ipc_mutations_inflight.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -1099,6 +1262,13 @@ impl RewindUiState {
         self.selected_clips.clear();
         self.clip_select_anchor = None;
         self.bulk_delete_confirm = false;
+    }
+
+    pub fn select_all_visible_clips(&mut self) {
+        let clips = self.filtered_clips_arc();
+        self.bulk_delete_confirm = false;
+        self.selected_clips = clips.iter().map(|c| c.id).collect();
+        self.clip_select_anchor = if clips.is_empty() { None } else { Some(0) };
     }
 
     pub fn clip_selected(&self, id: i64) -> bool {
@@ -1752,6 +1922,7 @@ impl RewindUiState {
     }
 
     pub fn push_config_update(&mut self, now_secs: f64) {
+        self.share.undo_config = None;
         let cfg = self.snapshot.config.clone();
         if self.restarting_from_pid.is_some() {
             self.pending_config_update = Some(cfg);
@@ -1799,6 +1970,8 @@ impl RewindUiState {
     pub fn navigate(&mut self, tab: NavTab) {
         self.active_popup = ActivePopup::None;
         if self.active_tab != tab {
+            self.controller_nav.focused_clip_idx = 0;
+            self.controller_nav.scroll_to_focused = true;
             self.color_preview = None;
             self.keystroke_preview = None;
             if !self.recorder_monitor_thumbs.is_empty() {
@@ -1944,11 +2117,22 @@ impl RewindUiState {
 
     pub fn filtered_clips_arc(&mut self) -> Arc<Vec<ClipRecord>> {
         use std::hash::{Hash, Hasher};
+        let mut fh = std::collections::hash_map::DefaultHasher::new();
+        self.active_tab.hash(&mut fh);
+        self.filter_pill.hash(&mut fh);
+        self.sort_order.hash(&mut fh);
+        self.search_query.trim().hash(&mut fh);
+        let filter_sig = fh.finish();
+        if self.controller_nav.last_filter_sig != 0
+            && self.controller_nav.last_filter_sig != filter_sig
+        {
+            self.controller_nav.focused_clip_idx = 0;
+            self.controller_nav.scroll_to_focused = true;
+        }
+        self.controller_nav.last_filter_sig = filter_sig;
+
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.active_tab.hash(&mut h);
-        self.filter_pill.hash(&mut h);
-        self.sort_order.hash(&mut h);
-        self.search_query.trim().hash(&mut h);
+        filter_sig.hash(&mut h);
         self.snapshot.clips.len().hash(&mut h);
         for c in &self.snapshot.clips {
             c.id.hash(&mut h);
@@ -1967,6 +2151,8 @@ impl RewindUiState {
             c.event_label.hash(&mut h);
             c.codec.hash(&mut h);
             c.collection.hash(&mut h);
+            c.cloud_url.hash(&mut h);
+            c.cloud_local_deleted.hash(&mut h);
             c.markers.len().hash(&mut h);
             for m in &c.markers {
                 m.time_secs.to_bits().hash(&mut h);
@@ -2069,6 +2255,12 @@ impl RewindUiState {
         now_secs: f64,
         ctx_opt: Option<egui::Context>,
     ) {
+        if clip.cloud_local_deleted {
+            if let (Some(ctx), Some(url)) = (ctx_opt.as_ref(), clip.cloud_url.as_deref()) {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            return;
+        }
         let first_open = self.selected_clip_id.is_none();
         if first_open {
             self.modal_blur_tex = None;
@@ -2702,6 +2894,7 @@ impl RewindUiState {
 
     pub fn apply_rebind(&mut self, combo: String, now_secs: f64) {
         match self.rebind_target {
+            RebindTarget::ToggleApp => self.snapshot.config.hotkey_toggle_app = combo,
             RebindTarget::SaveClip => self.snapshot.config.hotkey_save_clip = combo,
             RebindTarget::SaveClipSecondary => {
                 self.snapshot.config.hotkey_save_clip_secondary =
@@ -2720,6 +2913,269 @@ impl RewindUiState {
         }
         self.rebind_target = RebindTarget::None;
         self.push_config_update(now_secs);
+    }
+
+    pub fn poll_share_worker(&mut self, ctx: &egui::Context, now_secs: f64) {
+        let Some(rx) = self.share.worker_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(ShareWorkerResult::Import(res)) => {
+                self.share.busy = false;
+                self.share.worker_rx = None;
+                match res {
+                    Ok(mut payload) => {
+                        payload.background_url = None;
+                        self.apply_share_payload(*payload, now_secs);
+                    }
+                    Err(e) => {
+                        self.share.status = Some((e, true));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.share.busy = false;
+                self.share.worker_rx = None;
+            }
+        }
+    }
+
+    fn apply_share_payload(&mut self, payload: rewind::share_code::SharePayload, now_secs: f64) {
+        let prev = self.snapshot.config.clone();
+        rewind::share_code::apply_payload(&mut self.snapshot.config, &payload);
+        self.bg_cache_key = None;
+        self.bg_texture = None;
+        self.bg_ambient_tint = None;
+        self.share.pending_code = None;
+        self.share.pending_bundle_path = None;
+        self.share.preview = None;
+        self.share.status = Some(("Settings applied".to_owned(), false));
+        self.push_config_update(now_secs);
+        self.share.undo_config = Some(prev);
+    }
+
+    pub fn share_copy_code(&mut self, ctx: &egui::Context) {
+        match rewind::share_code::encode_share_code(&self.snapshot.config, self.share.flags) {
+            Ok(code) => {
+                ctx.copy_text(code);
+                self.share.status = Some(("Share code copied to clipboard".to_owned(), false));
+            }
+            Err(e) => {
+                self.share.status = Some((e, true));
+            }
+        }
+    }
+
+    pub fn share_preview_pasted_code(&mut self) {
+        match rewind::share_code::decode_share_code(&self.share.code_input) {
+            Ok(payload) => {
+                let preview = rewind::share_code::preview_payload(&payload);
+                self.share.pending_bundle_path = None;
+                self.share.pending_code = Some(payload);
+                self.share.preview = Some(preview);
+                self.share.status = None;
+            }
+            Err(e) => {
+                self.share.pending_code = None;
+                self.share.preview = None;
+                self.share.status = Some((e, true));
+            }
+        }
+    }
+
+    pub fn share_apply_pending(&mut self, now_secs: f64) {
+        if self.share.busy {
+            return;
+        }
+        if let Some(mut payload) = self.share.pending_code.take() {
+            payload.background_url = None;
+            self.apply_share_payload(payload, now_secs);
+            return;
+        }
+        if let Some(path) = self.share.pending_bundle_path.clone() {
+            let dest = AppConfig::app_data_dir().join("themes");
+            let (tx, rx) = mpsc::channel();
+            self.share.busy = true;
+            self.share.worker_rx = Some(rx);
+            self.share.status = Some(("Importing theme file...".to_owned(), false));
+            thread::spawn(move || {
+                let res = rewind::share_code::import_theme_bundle(&path, &dest).map(Box::new);
+                let _ = tx.send(ShareWorkerResult::Import(res));
+            });
+        }
+    }
+
+    pub fn share_undo(&mut self, now_secs: f64) {
+        if let Some(prev) = self.share.undo_config.take() {
+            self.snapshot.config = prev;
+            self.bg_cache_key = None;
+            self.bg_texture = None;
+            self.bg_ambient_tint = None;
+            self.share.status = Some(("Reverted to previous settings".to_owned(), false));
+            self.push_config_update(now_secs);
+        }
+    }
+
+    pub fn has_unsaved_clip_edits(&self) -> bool {
+        let Some(cid) = self.selected_clip_id else {
+            return false;
+        };
+        let dur = self
+            .snapshot
+            .clips
+            .iter()
+            .find(|c| c.id == cid)
+            .map(|c| c.duration_secs.max(0.5))
+            .unwrap_or(self.trim_end_secs);
+        self.trim_start_secs > 0.05
+            || (dur - self.trim_end_secs) > 0.05
+            || !self.edit_muted_tracks.is_empty()
+            || !self.edit_track_volumes.is_empty()
+            || self.edit_solo_track.is_some()
+            || !self.edit_cut_ranges.is_empty()
+            || !self.edit_audio_mute_ranges.is_empty()
+            || self.saved_speed(cid) != 1.0
+            || !self.edit_split_points.is_empty()
+            || !self.edit_audio_split_points.is_empty()
+    }
+
+    pub fn poll_cloud_worker(&mut self, ctx: &egui::Context, now_secs: f64) {
+        let Some(rx) = self.cloud.worker_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(CloudWorkerResult::Connect(res)) => {
+                self.cloud.busy = false;
+                self.cloud.worker_rx = None;
+                self.cloud.status = match res {
+                    Ok(msg) => Some((if msg.is_empty() { "Connected".to_owned() } else { msg }, false)),
+                    Err(e) => Some((e, true)),
+                };
+                self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
+                ctx.request_repaint();
+            }
+            Ok(CloudWorkerResult::Upload(_clip_id, res)) => {
+                self.cloud.busy = false;
+                self.cloud.uploading_clip_id = None;
+                self.cloud.worker_rx = None;
+                match res {
+                    Ok(url) => {
+                        if !url.is_empty() {
+                            ctx.copy_text(url);
+                        }
+                        self.cloud.status = Some(("Uploaded & link copied".to_owned(), false));
+                        self.status_banner = Some(("Uploaded & link copied".to_owned(), now_secs));
+                    }
+                    Err(e) => {
+                        self.cloud.status = Some((e.clone(), true));
+                        self.status_banner = Some((e, now_secs));
+                    }
+                }
+                self.dispatch_ipc(IpcRequest::GetSnapshot, now_secs);
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.cloud.busy = false;
+                self.cloud.uploading_clip_id = None;
+                self.cloud.worker_rx = None;
+            }
+        }
+    }
+
+    pub fn run_cloud_connect_sequence(
+        mut send: impl FnMut(IpcRequest, u32) -> Result<IpcResponse, String>,
+        cfg: AppConfig,
+    ) -> Result<String, String> {
+        let saved = send(IpcRequest::UpdateConfig(cfg), 10_000)?;
+        if !saved.ok {
+            return Err(saved
+                .message
+                .unwrap_or_else(|| "Failed to save cloud settings".to_owned()));
+        }
+        let connected = send(IpcRequest::CloudConnect, 330_000)?;
+        if connected.ok {
+            Ok(connected.message.unwrap_or_default())
+        } else {
+            Err(connected
+                .message
+                .unwrap_or_else(|| "Cloud connect failed".to_owned()))
+        }
+    }
+
+    pub fn cloud_start_connect(&mut self, now_secs: f64) {
+        if self.cloud.busy {
+            self.status_banner = Some(("Another cloud action is already running".to_owned(), now_secs));
+            return;
+        }
+        self.pending_config_update = None;
+        let cfg = self.snapshot.config.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cloud.busy = true;
+        self.cloud.worker_rx = Some(rx);
+        self.cloud.status = Some(("Connecting...".to_owned(), false));
+        thread::spawn(move || {
+            let res = Self::run_cloud_connect_sequence(
+                |req, timeout_ms| rewind::ipc::send_request_with_timeout(&req, timeout_ms),
+                cfg,
+            );
+            let _ = tx.send(CloudWorkerResult::Connect(res));
+        });
+    }
+
+    pub fn cloud_start_upload(&mut self, clip_id: i64, now_secs: f64) {
+        if self.cloud.busy {
+            self.status_banner = Some(("Another cloud action is already running".to_owned(), now_secs));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cloud.busy = true;
+        self.cloud.uploading_clip_id = Some(clip_id);
+        self.cloud.worker_rx = Some(rx);
+        self.cloud.status = Some(("Uploading clip...".to_owned(), false));
+        thread::spawn(move || {
+            let res = rewind::ipc::send_request_with_timeout(
+                &IpcRequest::UploadClip { id: clip_id },
+                3_600_000,
+            )
+            .and_then(|r| {
+                if r.ok {
+                    Ok(r.message.unwrap_or_default())
+                } else {
+                    Err(r.message.unwrap_or_else(|| "Upload failed".to_owned()))
+                }
+            });
+            let _ = tx.send(CloudWorkerResult::Upload(clip_id, res));
+        });
+    }
+
+    pub fn cloud_disconnect(&mut self, now_secs: f64) {
+        self.cloud.status = None;
+        self.dispatch_ipc(IpcRequest::CloudDisconnect, now_secs);
+    }
+
+    pub fn cloud_send_s3_secret(&mut self, now_secs: f64) {
+        if self.cloud.s3_secret_draft.trim().is_empty() {
+            return;
+        }
+        let secret = std::mem::take(&mut self.cloud.s3_secret_draft);
+        self.cloud.status = None;
+        self.dispatch_ipc(IpcRequest::CloudSetS3Secret { secret }, now_secs);
+    }
+
+    pub fn cloud_send_gdrive_secret(&mut self, now_secs: f64) {
+        if self.cloud.gdrive_secret_draft.trim().is_empty() {
+            return;
+        }
+        let secret = std::mem::take(&mut self.cloud.gdrive_secret_draft);
+        self.cloud.status = None;
+        self.dispatch_ipc(IpcRequest::CloudSetGoogleSecret { secret }, now_secs);
     }
 
     pub fn manual_bookmark_near(&self, clip_id: i64, at_secs: f32) -> Option<usize> {
@@ -2932,6 +3388,11 @@ fn empty_snapshot() -> DaemonSnapshot {
         encoder_fps: None,
         mic_ptt_active: false,
         capture_monitor_hz: 0,
+        cloud_connected: false,
+        cloud_uploading_clip: None,
+        cloud_upload_percent: 0,
+        cloud_last_error: None,
+        all_clips_missing_count: 0,
     }
 }
 
@@ -3004,6 +3465,7 @@ mod medal_state_tests {
             auto_clip: false,
             event_label: None,
             markers: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -3172,5 +3634,48 @@ mod tests {
         assert!(!found("ace"));
         assert!(found("ΣΑΣ"));
         assert!(found("ΑΓΏΝΑΣ"));
+    }
+
+    #[test]
+    fn cloud_connect_sends_update_config_before_connect_and_aborts_on_error() {
+        let mut order: Vec<&'static str> = Vec::new();
+        let cfg = AppConfig::default();
+        let ok = RewindUiState::run_cloud_connect_sequence(
+            |req, _timeout| match req {
+                IpcRequest::UpdateConfig(_) => {
+                    order.push("update");
+                    Ok(IpcResponse::ok_snapshot(empty_snapshot(), None))
+                }
+                IpcRequest::CloudConnect => {
+                    order.push("connect");
+                    Ok(IpcResponse::ok_snapshot(
+                        empty_snapshot(),
+                        Some("Connected".to_owned()),
+                    ))
+                }
+                _ => unreachable!(),
+            },
+            cfg.clone(),
+        );
+        assert_eq!(ok, Ok("Connected".to_owned()));
+        assert_eq!(order, vec!["update", "connect"]);
+
+        let mut aborted: Vec<&'static str> = Vec::new();
+        let err = RewindUiState::run_cloud_connect_sequence(
+            |req, _timeout| match req {
+                IpcRequest::UpdateConfig(_) => {
+                    aborted.push("update");
+                    Ok(IpcResponse::err("config rejected"))
+                }
+                IpcRequest::CloudConnect => {
+                    aborted.push("connect");
+                    Ok(IpcResponse::ok_snapshot(empty_snapshot(), None))
+                }
+                _ => unreachable!(),
+            },
+            cfg,
+        );
+        assert_eq!(err, Err("config rejected".to_owned()));
+        assert_eq!(aborted, vec!["update"]);
     }
 }

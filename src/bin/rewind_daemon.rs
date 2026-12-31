@@ -366,6 +366,7 @@ unsafe fn build_tray_nid(
     }
     nid
 }
+const HK_ID_APP: i32 = 9;
 const HK_ID_SAVE: i32 = 1;
 const HK_ID_MIC: i32 = 2;
 const HK_ID_TOGGLE_RECORDING: i32 = 4;
@@ -513,11 +514,15 @@ struct DaemonCore {
     cached_clips: Vec<rewind::library::ClipRecord>,
     clips_dirty: bool,
     last_sync_library: Option<Instant>,
+    all_clips_missing: usize,
     last_purge_check: Option<Instant>,
     auto_clip_last_trigger: Option<(Instant, String)>,
     auto_clip_last_failure: Option<(Instant, String)>,
     auto_clip_diagnostics: AutoClipDiagnostics,
     cs2_gsi_note: Option<String>,
+    cloud_uploading: Option<i64>,
+    cloud_percent: Arc<AtomicU64>,
+    cloud_last_error: Option<String>,
 }
 
 impl DaemonCore {
@@ -656,11 +661,15 @@ impl DaemonCore {
             cached_clips: Vec::new(),
             clips_dirty: true,
             last_sync_library: None,
+            all_clips_missing: 0,
             last_purge_check: None,
             auto_clip_last_trigger: None,
             auto_clip_last_failure: None,
             auto_clip_diagnostics: AutoClipDiagnostics::default(),
             cs2_gsi_note: None,
+            cloud_uploading: None,
+            cloud_percent: Arc::new(AtomicU64::new(0)),
+            cloud_last_error: None,
         }
     }
 
@@ -694,9 +703,13 @@ impl DaemonCore {
         }
         if self.clips_dirty {
             self.cached_clips = self.library.list_active_clips().unwrap_or_default();
-            let sum: u64 = self.cached_clips.iter().map(|c| c.size_bytes).sum();
+            let sum: u64 = self.cached_clips.iter().filter(|c| !c.cloud_local_deleted).map(|c| c.size_bytes).sum();
             self.disk_usage_bytes.store(sum, Ordering::Relaxed);
             self.clips_dirty = false;
+            if self.all_clips_missing > 0 {
+                let clips_root = Path::new(&self.config.clips_folder);
+                self.all_clips_missing = self.library.all_clips_missing_count(clips_root);
+            }
         }
         let clips = self.cached_clips.clone();
         let need_scan = self
@@ -851,6 +864,11 @@ impl DaemonCore {
                 }),
             mic_ptt_active: PUSH_TO_TALK.mic_active(&self.config, qpc_now_100ns()),
             capture_monitor_hz: self.capture_monitor_hz,
+            cloud_connected: rewind::cloud::is_connected(&self.config.cloud),
+            cloud_uploading_clip: self.cloud_uploading,
+            cloud_upload_percent: self.cloud_percent.load(Ordering::Relaxed) as u8,
+            cloud_last_error: self.cloud_last_error.clone(),
+            all_clips_missing_count: self.all_clips_missing,
         }
     }
 }
@@ -1411,10 +1429,13 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         }
 
         let now_secs = auto_clip_now_secs();
-        let ready = engine
-            .lock()
-            .ok()
-            .and_then(|mut eng| eng.poll_ready(now_secs));
+        let ready = engine.lock().ok().and_then(|mut eng| {
+            eng.poll_ready_with_min_kills(
+                now_secs,
+                ac_cfg.min_kills_to_clip,
+                ac_cfg.merge_window_secs,
+            )
+        });
         if let Some(BurstResult { game, label, .. }) = ready {
             if let Ok(mut g) = core.lock() {
                 g.auto_clip_diagnostics.triggers += 1;
@@ -1481,13 +1502,226 @@ fn run_auto_clip_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     }
 }
 
-fn spawn_ui_host() {
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+fn begin_toggle(busy: &AtomicBool) -> bool {
+    !busy.swap(true, Ordering::AcqRel)
+}
+
+#[test]
+fn hotkey_pause_expires_and_launch_is_exclusive() {
+    let busy = AtomicBool::new(false);
+    assert!(begin_toggle(&busy));
+    assert!(!begin_toggle(&busy));
+    let end = AtomicU64::new(0);
+    assert!(controller_enabled(&end, 0, false, false));
+    assert!(!controller_enabled(&end, 1, true, false));
+    assert!(!controller_enabled(&end, 401, true, false));
+    assert!(!controller_enabled(&end, 2400, false, false));
+    assert!(controller_enabled(&end, 2401, false, false));
+    assert!(!controller_enabled(&end, 2402, false, true));
+}
+
+fn controller_enabled(deadline: &AtomicU64, now: u64, pause: bool, locked: bool) -> bool {
+    if pause {
+        deadline.store(now + 2000, Ordering::Release);
+    }
+    !locked && now >= deadline.load(Ordering::Acquire)
+}
+
+fn bind_controller(cfg: &AppConfig) {
+    use rewind::controller_hotkeys::{buttons, style, Action, Engine};
+    use rewind::overlay::controller::{listen_for_hotkeys, ControllerKind, ControllerState};
+    let bindings = cfg.controller_hotkeys;
+    let labels = cfg.keystrokes.controller_labels;
+    let snip = cfg.snip_enabled;
+    let talk = cfg.mic_input_mode == MicInputMode::PushToTalk;
+    if bindings.empty() {
+        listen_for_hotkeys(None);
+        return;
+    }
+    let mut engine = Engine::default();
+    let mut previous = 0;
+    static PAUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+    let start = HOTKEY_EPOCH.get_or_init(Instant::now);
+    listen_for_hotkeys(Some(Box::new(move |sample: Option<ControllerState>| {
+        let now = start.elapsed().as_millis() as u64;
+        let active = controller_enabled(
+            &PAUSED_UNTIL,
+            now,
+            rewind::win_ffi::hotkey_event(true, false),
+            SESSION_LOCKED.load(Ordering::Acquire),
+        );
+        let down = sample
+            .filter(|_| active)
+            .map(|s| buttons(s.buttons, s.lt, s.rt, previous));
+        previous = down.unwrap_or_default();
+        let actions = engine.step(&bindings, down, now);
+        PUSH_TO_TALK.controller(talk && engine.talking);
+        for action in actions {
+            let id = match action {
+                Action::ToggleApp => HK_ID_APP,
+                Action::SaveClip => HK_ID_SAVE,
+                Action::SaveClipSecondary => HK_ID_SAVE_SECONDARY,
+                Action::ToggleRecording => HK_ID_TOGGLE_RECORDING,
+                Action::ToggleReplay => HK_ID_TOGGLE_REPLAY,
+                Action::ToggleMic => HK_ID_MIC,
+                Action::Snip if snip => HK_ID_SNIP,
+                _ => continue,
+            };
+            let Some(pad) = sample else { continue };
+            let (ps, ps4) = style(labels, pad.kind == ControllerKind::PlayStation, pad.is_ps4);
+            let label = bindings.get(action).label(ps, ps4);
+            if !cfg!(test) {
+                thread::spawn(move || dispatch_bound_action(id, Some(label)));
+            }
+        }
+    })));
+}
+
+fn ui_window() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let hwnd = unsafe { FindWindowW(None, windows::core::w!("Rewind")).ok()? };
+    rewind::win_ffi::is_hwnd_process_exe(hwnd, "rewind.exe").then_some(hwnd)
+}
+
+fn toggle_ui() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindow, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW,
+    };
+    static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
+    static TOGGLING_UI: AtomicBool = AtomicBool::new(false);
+    if !begin_toggle(&TOGGLING_UI) {
+        return;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    let existing = ui_window();
+    let closing = existing == Some(foreground) && !unsafe { IsIconic(foreground) }.as_bool();
+    if !closing {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Some(hwnd) = existing {
+                let _ = ShowWindow(
+                    hwnd,
+                    if IsIconic(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    let fg_raw = foreground.0 as isize;
+    let ex_raw = existing.map(|h| h.0 as isize).unwrap_or(0);
+    thread::spawn(move || {
+        let foreground = HWND(fg_raw as *mut _);
+        let mut window = if ex_raw != 0 {
+            Some(HWND(ex_raw as *mut _))
+        } else {
+            ui_window()
+        };
+        if closing {
+            rewind::win_ffi::hotkey_event(false, true);
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if !unsafe { IsWindow(foreground) }.as_bool() {
+                    let old = HWND(PREVIOUS.swap(0, Ordering::AcqRel) as *mut _);
+                    if !old.0.is_null() && unsafe { IsWindow(old) }.as_bool() {
+                        unsafe {
+                            let mut old_pid = 0u32;
+                            let _ = GetWindowThreadProcessId(old, Some(&mut old_pid));
+                            if old_pid != 0 {
+                                let _ = AllowSetForegroundWindow(old_pid);
+                            }
+                            let _ = SetForegroundWindow(old);
+                        }
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            PREVIOUS.store(foreground.0 as isize, Ordering::Release);
+            if window.is_none() {
+                if !rewind::win_ffi::is_ui_instance_alive() {
+                    let _ = spawn_ui_host();
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    window = ui_window();
+                    if window.is_some() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if let Some(hwnd) = window {
+                if rewind::win_ffi::activate_window(hwnd) == rewind::win_ffi::ActivateResult::TimedOut
+                {
+                    show_overlay_toast("Rewind is open", None, DOT_SAVED);
+                }
+            }
+        }
+        TOGGLING_UI.store(false, Ordering::Release);
+    });
+}
+
+fn open_ui_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
+        SW_SHOW,
+    };
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if let Some(hwnd) = ui_window() {
+        unsafe {
+            let _ = ShowWindow(
+                hwnd,
+                if IsIconic(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if !rewind::win_ffi::window_has_focus(hwnd) {
+            let raw = hwnd.0 as isize;
+            thread::spawn(move || {
+                let _ = rewind::win_ffi::activate_window(HWND(raw as *mut _));
+            });
+        }
+        return;
+    }
+    let _ = spawn_ui_host();
+    thread::spawn(|| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(hwnd) = ui_window() {
+                let _ = rewind::win_ffi::activate_window(hwnd);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+fn spawn_ui_host() -> Option<u32> {
     if let Ok(cur) = std::env::current_exe() {
         let ui_exe = cur.with_file_name("rewind.exe");
         if ui_exe.exists() {
-            let _ = rewind::win_ffi::spawn_rewind_program(&ui_exe);
+            if let Ok(pid) = rewind::win_ffi::spawn_rewind_program(&ui_exe) {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+                }
+                return Some(pid);
+            }
         }
     }
+    None
 }
 
 fn run_screen_detect_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
@@ -1740,6 +1974,8 @@ const NON_MANUAL_COOLDOWN_MS: u64 = 1_750;
 pub enum ClipTriggerSource {
     Hotkey,
     SecondaryHotkey,
+    Controller,
+    ControllerSecondary,
     VoiceTrigger,
     AutoClip,
     ManualUi,
@@ -1750,6 +1986,8 @@ impl ClipTriggerSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Hotkey => "Hotkey",
+            Self::Controller => "Controller",
+            Self::ControllerSecondary => "ControllerSecondary",
             Self::SecondaryHotkey => "SecondaryHotkey",
             Self::VoiceTrigger => "VoiceTrigger",
             Self::AutoClip => "AutoClip",
@@ -1797,6 +2035,11 @@ fn check_trigger_source_allowed(
             if cfg.auto_clip.mark_only {
                 return Err("Auto-Clip only marks kills".to_owned());
             }
+        }
+        ClipTriggerSource::Controller | ClipTriggerSource::ControllerSecondary => {
+            use rewind::controller_hotkeys::Action;
+            let act = if source == ClipTriggerSource::Controller { Action::SaveClip } else { Action::SaveClipSecondary };
+            if cfg.controller_hotkeys.get(act).mask() == 0 {return Err("Controller hotkey is unbound".into())}
         }
         ClipTriggerSource::ManualUi | ClipTriggerSource::Ipc => {}
     }
@@ -2041,7 +2284,7 @@ fn save_clip_immediate_with_meta(
         )
     };
 
-    let secondary = source == ClipTriggerSource::SecondaryHotkey;
+    let secondary = matches!(source, ClipTriggerSource::SecondaryHotkey | ClipTriggerSource::ControllerSecondary);
     let window_secs = cfg.replay_window_secs(secondary);
     let (packets, instant_idr_ok, mark) = {
         let mut sink = packet_sink
@@ -3055,6 +3298,10 @@ fn handle_ipc_request(
                 return IpcResponse::err("Daemon lock failed");
             };
             new_cfg.replay_on = g.config.replay_on;
+            new_cfg.cloud.follow(&g.config.cloud, unix_now_secs());
+            if new_cfg.cloud != g.config.cloud {
+                g.cloud_last_error = None;
+            }
             if is_inside_exports(Path::new(&new_cfg.clips_folder), reserved_exports_dir().as_deref()) {
                 new_cfg.clips_folder = g.config.clips_folder.clone();
                 g.push_event(EXPORTS_FOLDER_REFUSED.to_owned());
@@ -3083,7 +3330,10 @@ fn handle_ipc_request(
             } else {
                 None
             };
-            let hotkeys_changed = g.config.hotkey_save_clip != new_cfg.hotkey_save_clip
+            let hotkeys_changed = g.config.controller_hotkeys != new_cfg.controller_hotkeys
+                || g.config.hotkey_toggle_app != new_cfg.hotkey_toggle_app
+                || g.config.keystrokes.controller_labels != new_cfg.keystrokes.controller_labels
+                || g.config.hotkey_save_clip != new_cfg.hotkey_save_clip
                 || g.config.hotkey_save_clip_secondary != new_cfg.hotkey_save_clip_secondary
                 || g.config.hotkey_toggle_mic != new_cfg.hotkey_toggle_mic
                 || g.config.hotkey_toggle_recording != new_cfg.hotkey_toggle_recording
@@ -3516,6 +3766,9 @@ fn handle_ipc_request(
                         ) {
                             return IpcResponse::err(format!("Update clip metadata: {e}"));
                         }
+                        if let Err(e) = g.library.forget_cloud_copy(id, false) {
+                            rewind::log::warn("trim", &format!("cloud link not cleared: {e}"));
+                        }
                         move_markers(&g, id);
                         g.clips_dirty = true;
                         g.push_event(format!("Saved edits to {}", src_rec.title));
@@ -3597,8 +3850,10 @@ fn handle_ipc_request(
                 PathBuf::from(&g.config.clips_folder)
             };
             let db_path = AppConfig::app_data_dir().join("clips.db");
+            let mut all_missing = 0;
             if let Ok(lib) = ClipLibrary::open(&db_path) {
                 let _ = lib.sync_folder(&folder);
+                all_missing = lib.all_clips_missing_count(&folder);
             }
             let audio_outputs = enumerate_output_devices();
             let audio_inputs = enumerate_input_devices();
@@ -3607,10 +3862,31 @@ fn handle_ipc_request(
                 return IpcResponse::err("Daemon lock failed");
             };
             g.clips_dirty = true;
+            g.all_clips_missing = all_missing;
             g.audio_outputs = audio_outputs;
             g.audio_inputs = audio_inputs;
             g.active_audio_apps = active_audio_apps;
             IpcResponse::ok_snapshot(g.snapshot(), None)
+        }
+        IpcRequest::PruneMissingClips => {
+            let Ok(folder) = core.lock().map(|g| PathBuf::from(&g.config.clips_folder)) else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            let db_path = AppConfig::app_data_dir().join("clips.db");
+            let pruned = ClipLibrary::open(&db_path).and_then(|lib| lib.prune_all_missing_clips(&folder));
+            let Ok(mut g) = core.lock() else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            g.clips_dirty = true;
+            match pruned {
+                Ok(n) => {
+                    if n > 0 {
+                        g.push_event(format!("Library updated: {n} missing clip(s) removed"));
+                    }
+                    IpcResponse::ok_snapshot(g.snapshot(), None)
+                }
+                Err(e) => IpcResponse::err(e),
+            }
         }
         IpcRequest::ScanExternalClips => {
             let clips_root = core
@@ -3671,6 +3947,47 @@ fn handle_ipc_request(
                 });
             IpcResponse { ok: done, ..IpcResponse::ok_snapshot(g.snapshot(), None) }
         }
+        IpcRequest::UploadClip { id } => match upload_to_cloud(core, stop, id, true) {
+            Ok(url) => {
+                let Ok(mut g) = core.lock() else {
+                    return IpcResponse::err("Daemon lock failed");
+                };
+                IpcResponse::ok_snapshot(g.snapshot(), Some(url))
+            }
+            Err(e) => IpcResponse::err(e),
+        },
+        request @ (IpcRequest::CloudConnect
+        | IpcRequest::CloudDisconnect
+        | IpcRequest::CloudSetS3Secret { .. }
+        | IpcRequest::CloudSetGoogleSecret { .. }) => {
+            let Ok(cloud) = core.lock().map(|g| g.config.cloud.clone()) else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            let (result, done) = match request {
+                IpcRequest::CloudConnect => {
+                    let keep_going = || {
+                        !stop.load(Ordering::Acquire)
+                            && core.lock().is_ok_and(|g| {
+                                g.config.cloud.enabled && g.config.cloud.provider == cloud.provider
+                            })
+                    };
+                    (rewind::cloud::connect(&cloud, &keep_going), "Connected")
+                }
+                IpcRequest::CloudSetS3Secret { secret } => (rewind::cloud::set_s3_secret(&secret), "Key saved"),
+                IpcRequest::CloudSetGoogleSecret { secret } => {
+                    (rewind::cloud::set_google_secret(&secret), "Key saved")
+                }
+                _ => (rewind::cloud::disconnect(&cloud), "Disconnected"),
+            };
+            let Ok(mut g) = core.lock() else {
+                return IpcResponse::err("Daemon lock failed");
+            };
+            g.cloud_last_error = result.as_ref().err().cloned();
+            match result {
+                Ok(()) => IpcResponse::ok_snapshot(g.snapshot(), Some(done.to_owned())),
+                Err(e) => IpcResponse::err(e),
+            }
+        }
         IpcRequest::GetProblemReport => {
             let Ok(mut g) = core.lock() else {
                 return IpcResponse::err("Daemon lock failed");
@@ -3705,6 +4022,175 @@ fn handle_ipc_request(
     }
 }
 
+static CLOUD_UPLOAD: Mutex<()> = Mutex::new(());
+static MANUAL_UPLOAD: AtomicBool = AtomicBool::new(false);
+static CLOUD_CLEAN_SOON: AtomicBool = AtomicBool::new(false);
+
+struct ManualUpload;
+
+impl ManualUpload {
+    fn begin() -> Option<Self> {
+        (!MANUAL_UPLOAD.swap(true, Ordering::AcqRel)).then_some(Self)
+    }
+}
+
+impl Drop for ManualUpload {
+    fn drop(&mut self) {
+        MANUAL_UPLOAD.store(false, Ordering::Release);
+    }
+}
+
+fn cloud_may_work(g: &DaemonCore, manual: bool) -> bool {
+    g.config.cloud.enabled
+        && (manual || (g.active_game.is_none() && !g.recording_active.load(Ordering::Relaxed)))
+}
+
+fn upload_to_cloud(
+    core: &Arc<Mutex<DaemonCore>>,
+    stop: &AtomicBool,
+    id: i64,
+    manual: bool,
+) -> Result<String, String> {
+    let _asked = if manual {
+        Some(ManualUpload::begin().ok_or("Another upload is still running")?)
+    } else {
+        None
+    };
+    let _alone = CLOUD_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    let (cloud, percent, size) = {
+        let mut g = core.lock().map_err(|_| "Daemon lock failed")?;
+        let size = g.library.get_by_id(id)?.map_or(0, |c| c.size_bytes).max(1);
+        g.cloud_percent.store(0, Ordering::Relaxed);
+        g.cloud_uploading = Some(id);
+        (g.config.cloud.clone(), g.cloud_percent.clone(), size)
+    };
+    let last_look = std::cell::Cell::new((Instant::now() - Duration::from_secs(1), true));
+    let progress = |sent: u64| {
+        percent.store((sent.saturating_mul(100) / size).min(99), Ordering::Relaxed);
+        if stop.load(Ordering::Acquire) || (!manual && MANUAL_UPLOAD.load(Ordering::Acquire)) {
+            return false;
+        }
+        if last_look.get().0.elapsed() >= Duration::from_millis(250) {
+            let allowed = core.lock().is_ok_and(|g| {
+                cloud_may_work(&g, manual)
+                    && g.config.cloud.provider == cloud.provider
+                    && (manual || g.config.cloud.auto_upload)
+            });
+            last_look.set((Instant::now(), allowed));
+        }
+        last_look.get().1
+    };
+    let result = rewind::cloud::provider(&cloud).and_then(|provider| {
+        let library = ClipLibrary::open(&AppConfig::app_data_dir().join("clips.db"))?;
+        rewind::cloud::upload_clip(&library, provider.as_ref(), id, &progress)
+    });
+    if let Ok(mut g) = core.lock() {
+        g.cloud_uploading = None;
+        g.clips_dirty = true;
+        match &result {
+            Ok(_) => {
+                g.cloud_last_error = None;
+                CLOUD_CLEAN_SOON.store(true, Ordering::Release);
+            }
+            Err(e) if e == rewind::cloud::PAUSED => {}
+            Err(e) => {
+                rewind::log::warn("cloud", &format!("upload of clip {id} failed: {e}"));
+                g.cloud_last_error = Some(e.clone());
+            }
+        }
+    }
+    result
+}
+
+fn clean_up_cloud(core: &Arc<Mutex<DaemonCore>>, stop: &AtomicBool) -> Result<usize, String> {
+    let _alone = CLOUD_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+    let cloud = core.lock().map_err(|_| "Daemon lock failed")?.config.cloud.clone();
+    let provider = rewind::cloud::provider(&cloud)?;
+    let library = ClipLibrary::open(&AppConfig::app_data_dir().join("clips.db"))?;
+    let keep_going = || {
+        !stop.load(Ordering::Acquire)
+            && !MANUAL_UPLOAD.load(Ordering::Acquire)
+            && core.lock().is_ok_and(|g| cloud_may_work(&g, false) && g.config.cloud == cloud)
+    };
+    let changed = rewind::cloud::clean_up(
+        &library,
+        provider.as_ref(),
+        &cloud,
+        reserved_exports_dir().as_deref(),
+        unix_now_secs(),
+        &keep_going,
+        &rewind::win_ffi::move_to_recycle_bin,
+    );
+    if let Ok(mut g) = core.lock() {
+        g.clips_dirty = true;
+        g.last_disk_usage_scan = None;
+    }
+    changed
+}
+
+fn run_cloud_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
+    const IDLE_FIRST: Duration = Duration::from_secs(10);
+    const CLEAN_EVERY: Duration = Duration::from_secs(1800);
+    const MOST_FAILURES: u32 = 3;
+    let mut idle_since: Option<Instant> = None;
+    let mut next_clean = Instant::now();
+    let mut next_upload = Instant::now();
+    let mut failures = std::collections::HashMap::<i64, u32>::new();
+    let mut seen = rewind::config::CloudConfig::default();
+    while !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(500));
+        let next = {
+            let Ok(g) = core.lock() else {
+                continue;
+            };
+            if !cloud_may_work(&g, false) {
+                idle_since = None;
+                continue;
+            }
+            if idle_since.get_or_insert_with(Instant::now).elapsed() < IDLE_FIRST {
+                continue;
+            }
+            if seen != g.config.cloud {
+                seen = g.config.cloud.clone();
+                failures.clear();
+                next_upload = Instant::now();
+                next_clean = Instant::now();
+            }
+            if !rewind::cloud::is_connected(&seen) {
+                continue;
+            }
+            if !seen.auto_upload || Instant::now() < next_upload {
+                None
+            } else {
+                let given_up = |id| failures.get(&id).is_some_and(|n| *n >= MOST_FAILURES);
+                let clips = g.library.list_active_clips().unwrap_or_default();
+                rewind::cloud::next_auto_upload(&clips, &seen, unix_now_secs(), given_up)
+            }
+        };
+        if let Some(id) = next {
+            match upload_to_cloud(&core, &stop, id, false) {
+                Ok(_) => {}
+                Err(e) if e == rewind::cloud::PAUSED => {}
+                Err(_) => {
+                    let count = failures.entry(id).or_default();
+                    *count += 1;
+                    next_upload = Instant::now() + Duration::from_secs(300) * *count;
+                }
+            }
+        } else {
+            if next_upload <= Instant::now() {
+                next_upload = Instant::now() + Duration::from_secs(5);
+            }
+            if CLOUD_CLEAN_SOON.swap(false, Ordering::AcqRel) || Instant::now() >= next_clean {
+                next_clean = Instant::now() + CLEAN_EVERY;
+                if let Err(e) = clean_up_cloud(&core, &stop) {
+                    rewind::log::warn("cloud", &format!("clean-up stopped: {e}"));
+                }
+            }
+        }
+    }
+}
+
 fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
     let mut tracked_game_hwnd: Option<isize> = None;
     let mut ui_closed_for_game = false;
@@ -3731,7 +4217,7 @@ fn run_foreground_poll_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>)
                     }
                     if ui_closed_for_game {
                         ui_closed_for_game = false;
-                        spawn_ui_host();
+                        open_ui_window();
                     }
                 }
             }
@@ -4067,6 +4553,14 @@ impl<S: PartialEq> EncoderLimit<S> {
     }
 }
 
+fn recording_size(
+    recording: bool,
+    locked: Option<(u32, u32)>,
+    current: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if recording { locked.or(current) } else { None }
+}
+
 #[derive(Default)]
 struct EncoderRetry {
     misses: u32,
@@ -4130,7 +4624,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         u32,
         rewind::config::EncoderPreference,
         rewind::config::SharpenLevel,
-        (Option<isize>, i32, usize),
+        (Option<isize>, i32, usize, bool),
     )> = None;
     let mut last_video_retry = Instant::now()
         .checked_sub(Duration::from_secs(35))
@@ -4140,6 +4634,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
         .unwrap_or_else(Instant::now);
     let mut pending_reinit_hint: Option<(u32, u32)> = None;
     let mut attempted_reinit_dims: Option<(u32, u32)> = None;
+    let mut locked_size: Option<(u32, u32)> = None;
     let mut encoder_limit = None;
     let mut encoder_retry = EncoderRetry::default();
     let mut fps_reset = FpsReset::default();
@@ -4274,8 +4769,14 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 cached_hwnd,
                 rewind::game_detector::capture_mode_token(cached_hwnd),
                 if cached_hwnd.is_none() { cfg.desktop_monitor_index } else { 0 },
+                cfg.stretch_to_16_9,
             ),
         );
+        let settled = pipeline.as_ref().filter(|p| !p.wants_new_size());
+        locked_size = recording_size(cached_recording_active, locked_size, settled.map(|p| (p.width, p.height)));
+        if let Some(p) = &mut pipeline {
+            p.lock_size(locked_size.is_some());
+        }
         let format_changed = active_video_cfg.as_ref().is_some_and(|prev| {
             (prev.0, prev.1, prev.2, prev.3) != (cw, ch, cfg.effective_fps(), cfg.codec)
         });
@@ -4320,6 +4821,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 &hw,
                 cached_hwnd,
                 pending_reinit_hint.take(),
+                locked_size,
             );
             pipeline = encoder_retry.keep_working(opened, |p| p.has_hardware_encoder());
             if pipeline.is_none() {
@@ -4413,6 +4915,7 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
                 &format!("the encoder only reaches {} Mpix/s, recording a smaller picture", rate / 1_000_000),
             );
             encoder_limit = Some(EncoderLimit::after(encoder_limit.take(), vid_cfg, rate, Instant::now()));
+            locked_size = None;
             reopen = true;
         }
         if reopen {
@@ -4501,7 +5004,8 @@ fn run_capture_loop(core: Arc<Mutex<DaemonCore>>, stop: Arc<AtomicBool>) {
 static RAW_HOTKEY_BINDINGS: OnceLock<Mutex<Vec<(i32, u32, u32)>>> = OnceLock::new();
 static RAW_KEY_STATE: OnceLock<Mutex<RawKeyState>> = OnceLock::new();
 static HOTKEY_EPOCH: OnceLock<Instant> = OnceLock::new();
-static LAST_HOTKEY_MS: [AtomicU64; 6] = [
+static LAST_HOTKEY_MS: [AtomicU64; 7] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -4640,6 +5144,7 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
         HK_ID_SNIP,
         HK_ID_SNIP_WIN,
         HK_ID_SAVE_SECONDARY,
+        HK_ID_APP,
     ] {
         let _ = UnregisterHotKey(hwnd, id);
     }
@@ -4647,6 +5152,7 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     let mut taken_list = Vec::new();
     let mod_mask = MOD_ALT.0 | MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_WIN.0;
     let mut pairs: Vec<(i32, &str)> = vec![
+        (HK_ID_APP, cfg.hotkey_toggle_app.as_str()),
         (HK_ID_SAVE, cfg.hotkey_save_clip.as_str()),
         (HK_ID_MIC, cfg.hotkey_toggle_mic.as_str()),
         (HK_ID_TOGGLE_RECORDING, cfg.hotkey_toggle_recording.as_str()),
@@ -4683,6 +5189,7 @@ unsafe fn register_all_hotkeys(hwnd: HWND, cfg: &AppConfig) {
     }
     let talk = push_to_talk_bind(cfg);
     PUSH_TO_TALK.bind(talk);
+    bind_controller(cfg);
     let mouse = raw_list.iter().any(|&(_, _, vk)| is_mouse_vk(vk)) || talk.is_some_and(|(_, vk)| is_mouse_vk(vk));
     MOUSE_BOUND.store(mouse, Ordering::Release);
     if let Ok(mut tap) = SOLO_TAP.lock() {
@@ -4856,6 +5363,10 @@ unsafe fn poll_and_retry_taken_hotkeys(hwnd: HWND) {
 }
 
 fn dispatch_hotkey_action(id: i32) {
+    dispatch_bound_action(id, None);
+}
+
+fn dispatch_bound_action(id: i32, controller: Option<String>) {
     let slot_idx = match id {
         HK_ID_SAVE => 0,
         HK_ID_MIC => 1,
@@ -4863,6 +5374,7 @@ fn dispatch_hotkey_action(id: i32) {
         HK_ID_TOGGLE_REPLAY => 3,
         HK_ID_SNIP | HK_ID_SNIP_WIN => 4,
         HK_ID_SAVE_SECONDARY => 5,
+        HK_ID_APP => 6,
         _ => return,
     };
     let epoch = HOTKEY_EPOCH.get_or_init(Instant::now);
@@ -4879,24 +5391,26 @@ fn dispatch_hotkey_action(id: i32) {
     }
 
     match id {
+        HK_ID_APP => toggle_ui(),
         HK_ID_SAVE | HK_ID_SAVE_SECONDARY => {
             let trigger_at = Instant::now();
-            let source = if id == HK_ID_SAVE {
-                ClipTriggerSource::Hotkey
-            } else {
-                ClipTriggerSource::SecondaryHotkey
+            let source = match (id == HK_ID_SAVE, controller.is_some()) {
+                (true,true) => ClipTriggerSource::Controller,
+                (false,true) => ClipTriggerSource::ControllerSecondary,
+                (true,false) => ClipTriggerSource::Hotkey,
+                (false,false) => ClipTriggerSource::SecondaryHotkey,
             };
             if let Some(core) = TRAY_CORE.get() {
                 let core_c = core.clone();
                 thread::spawn(move || {
-                    let hk_label = core_c
+                    let hk_label = controller.unwrap_or_else(|| core_c
                         .lock()
                         .ok()
                         .map(|g| match source {
                             ClipTriggerSource::SecondaryHotkey => g.config.hotkey_save_clip_secondary.clone(),
                             _ => g.config.hotkey_save_clip.clone(),
                         })
-                        .unwrap_or_else(|| "F8".to_owned());
+                        .unwrap_or_else(|| "F8".to_owned()));
                     if let Err(err) = trigger_save_clip_with_source(
                         &core_c,
                         source,
@@ -5181,10 +5695,17 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE {
+        match wparam.0 {
+            7 | 2 | 4 => { SESSION_LOCKED.store(true, Ordering::Release); PUSH_TO_TALK.close(); }
+            8 | 1 | 3 => SESSION_LOCKED.store(false, Ordering::Release),
+            _ => {}
+        }
+    }
     if msg == WM_TRAY_ICON {
         let mouse_msg = lparam.0 as u32;
         if mouse_msg == WM_LBUTTONDBLCLK {
-            spawn_ui_host();
+            open_ui_window();
             return LRESULT(0);
         } else if mouse_msg == WM_RBUTTONUP {
             let mut pt = POINT::default();
@@ -5232,7 +5753,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 let _ = DestroyMenu(menu);
 
                 match cmd.0 as usize {
-                    MENU_OPEN_UI => spawn_ui_host(),
+                    MENU_OPEN_UI => open_ui_window(),
                     MENU_SAVE_CLIP => {
                         if let Some(core) = TRAY_CORE.get() {
                             let trigger_at = Instant::now();
@@ -5550,8 +6071,10 @@ fn main() {
                 let n = lib
                     .prune_missing_clips_confirmed(&clips_root, &mut prev_missing)
                     .unwrap_or(0);
-                if n > 0 {
-                    if let Ok(mut g) = prune_core.lock() {
+                let all_missing = lib.all_clips_missing_count(&clips_root);
+                if let Ok(mut g) = prune_core.lock() {
+                    g.all_clips_missing = all_missing;
+                    if n > 0 {
                         g.clips_dirty = true;
                         g.push_event(format!("Library updated: {n} missing clip(s) removed"));
                     }
@@ -5586,6 +6109,12 @@ fn main() {
         run_screen_detect_loop(sd_core.clone(), sd_stop.clone());
     });
 
+    let cloud_core = core.clone();
+    let cloud_stop = stop.clone();
+    spawn_supervised("cloud", stop.clone(), move || {
+        run_cloud_loop(cloud_core.clone(), cloud_stop.clone());
+    });
+
     rewind::win_ffi::trim_working_set();
 
     unsafe {
@@ -5615,6 +6144,7 @@ fn main() {
         )
         .unwrap_or_default();
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
+        let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION);
         if stop.load(Ordering::Acquire) {
             PostQuitMessage(0);
         }
@@ -5659,6 +6189,7 @@ fn main() {
             HK_ID_SNIP,
             HK_ID_SNIP_WIN,
             HK_ID_SAVE_SECONDARY,
+        HK_ID_APP,
         ] {
             let _ = UnregisterHotKey(hwnd, id);
         }
@@ -5859,6 +6390,18 @@ mod tests {
         let much_later = Limit::after(Some(again), 1, 90, at(20_000));
         assert_eq!(much_later.wait, Limit::FIRST_WAIT);
         assert_eq!(Limit::after(Some(much_later), 2, 90, at(20_001)).wait, Limit::FIRST_WAIT);
+    }
+
+    #[test]
+    fn a_recording_keeps_the_size_it_started_with() {
+        let (desktop, game) = (Some((1920, 1080)), Some((1280, 960)));
+        assert_eq!(recording_size(false, None, desktop), None);
+        let locked = recording_size(true, None, desktop);
+        assert_eq!(locked, desktop);
+        assert_eq!(recording_size(true, locked, None), desktop);
+        assert_eq!(recording_size(true, locked, game), desktop);
+        assert_eq!(recording_size(false, locked, game), None);
+        assert_eq!(recording_size(true, None, None), None);
     }
 
     #[test]
@@ -6371,6 +6914,31 @@ mod tests {
         assert_eq!(shown(&mut core), Some((120, 60)));
         core.config.set_effective_fps(120);
         assert_eq!(shown(&mut core), None);
+    }
+
+    #[test]
+    fn automatic_cloud_work_waits_for_games_and_recordings() {
+        let mut core = DaemonCore::new();
+        core.active_game = None;
+        assert!(!cloud_may_work(&core, false) && !cloud_may_work(&core, true), "the cloud is off at first");
+        core.config.cloud.enabled = true;
+        assert!(cloud_may_work(&core, false));
+        core.active_game = Some("Valorant".to_owned());
+        assert!(!cloud_may_work(&core, false) && cloud_may_work(&core, true));
+        core.active_game = None;
+        core.recording_active.store(true, Ordering::Relaxed);
+        assert!(!cloud_may_work(&core, false) && cloud_may_work(&core, true));
+        core.recording_active.store(false, Ordering::Relaxed);
+
+        core.config.cloud = Default::default();
+        let core = Arc::new(Mutex::new(core));
+        for request in [IpcRequest::UploadClip { id: 1 }, IpcRequest::CloudConnect] {
+            let answer = handle_ipc_request(request, &core, &Arc::default());
+            assert_eq!((answer.ok, answer.message.as_deref()), (false, Some("Cloud storage is turned off")));
+        }
+        assert!(!MANUAL_UPLOAD.load(Ordering::Acquire));
+        let g = core.lock().unwrap();
+        assert!(g.cloud_uploading.is_none() && g.cloud_last_error.is_some());
     }
 
     #[test]

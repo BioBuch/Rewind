@@ -24,11 +24,15 @@ fn board() -> Color32 {
 }
 
 fn page_rect(ctx: &egui::Context) -> Rect {
+    let bottom = ctx.data(|d| d.get_temp::<f32>(Id::new("pad_reserved_bottom")).unwrap_or(0.0));
     if refresh() {
         shell::panel_rect(ctx)
     } else {
         let screen = ctx.screen_rect();
-        Rect::from_min_max(screen.left_top() + Vec2::new(0.0, TOP_BAR_H), screen.max)
+        Rect::from_min_max(
+            screen.left_top() + Vec2::new(0.0, TOP_BAR_H),
+            Pos2::new(screen.max.x, (screen.max.y - bottom).max(TOP_BAR_H + 100.0)),
+        )
     }
 }
 
@@ -584,7 +588,48 @@ fn refresh_footer(ui: &mut Ui, state: &mut RewindUiState, page: &Page, row: Rect
     let trash = left_icon(Icon::Trash);
     let copy_w = button_w(ui, copy, tr_ui("Copy Video"));
     let trash_w = button_w(ui, trash, tr_ui("Delete"));
-    let export_w = (right - row.left() - copy_w - trash_w - 33.0).clamp(96.0, 166.0);
+    if clip.cloud_local_deleted {
+        let mut x = row.left();
+        if let Some(url) = clip.cloud_url.as_deref() {
+            let open_lbl = tr_ui("Open Cloud Link");
+            let open_w = button_w(ui, left_icon(Icon::Export), open_lbl).max(120.0);
+            if button_at(
+                ui,
+                at(x, open_w),
+                Id::new("v1_clip_open_cloud"),
+                Look::Primary,
+                left_icon(Icon::Export),
+                open_lbl,
+                true,
+            )
+            .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+            x += open_w + 12.0;
+        }
+        let id = Id::new(("v1_clip_delete", clip.id));
+        if hold_button_at(ui, at(x, trash_w), id, trash, tr_ui("Delete"), on_card(surface_2())) {
+            delete_clip_from_modal(ui.ctx(), state, clip.id, page.next, page.prev, now_secs);
+        }
+        return;
+    }
+    let cloud_on = state.snapshot.config.cloud.enabled;
+    let cloud_uploading = state.snapshot.cloud_uploading_clip == Some(clip.id)
+        || state.cloud.uploading_clip_id == Some(clip.id);
+    let cloud_lbl = if cloud_uploading {
+        format!("{}%", state.snapshot.cloud_upload_percent)
+    } else if clip.cloud_url.is_some() {
+        tr_ui("Copy Link").to_owned()
+    } else {
+        tr_ui("Upload").to_owned()
+    };
+    let cloud_w = if cloud_on {
+        button_w(ui, left_icon(Icon::Export), &cloud_lbl) + 8.0
+    } else {
+        0.0
+    };
+    let export_w = (right - row.left() - copy_w - trash_w - cloud_w - 33.0).clamp(96.0, 166.0);
     let look = Look::OnCard;
     if button_at(ui, at(row.left(), copy_w), Id::new("v1_clip_copy"), look, copy, tr_ui("Copy Video"), true).clicked() {
         copy_video(state, page, now_secs);
@@ -593,7 +638,30 @@ fn refresh_footer(ui: &mut Ui, state: &mut RewindUiState, page: &Page, row: Rect
     let trim = (!whole).then_some((state.trim_start_secs, state.trim_end_secs));
     let export = at(row.left() + copy_w + 8.0, export_w);
     panels::export_button(ui, state, clip, trim, export, on_card(surface_2()), now_secs);
-    let x = export.right() + 12.5;
+    let mut x = export.right() + 8.0;
+    if cloud_on {
+        let cw = cloud_w - 8.0;
+        if button_at(
+            ui,
+            at(x, cw),
+            Id::new(("v1_clip_cloud", clip.id)),
+            Look::OnCard,
+            left_icon(Icon::Export),
+            &cloud_lbl,
+            !cloud_uploading,
+        )
+        .clicked()
+        {
+            if let Some(url) = clip.cloud_url.clone() {
+                ui.ctx().copy_text(url);
+                state.status_banner = Some(("Cloud link copied".to_owned(), now_secs));
+            } else {
+                state.cloud_start_upload(clip.id, now_secs);
+            }
+        }
+        x += cw + 8.0;
+    }
+    x += 4.5;
     let mark = Stroke::new(1.0_f32, hairline());
     ui.painter()
         .vline(x, row.center().y - 9.0..=row.center().y + 9.0, mark);
@@ -983,7 +1051,12 @@ fn controls_alpha(ui: &Ui, state: &RewindUiState, video: Rect, now_secs: f64) ->
     ]
         .iter()
         .any(|name| ctx.memory(|m| m.has_focus(Id::new(name))));
-    let busy = !state.player_playing || on_bar || focused || ctx.is_using_pointer() || (on_video && moved);
+    let busy = !state.player_playing
+        || on_bar
+        || focused
+        || state.controller_nav.player_controls_focus
+        || ctx.is_using_pointer()
+        || (on_video && moved);
     let used = ctx.data_mut(|d| {
         let used = d.get_temp_mut_or_insert_with(id, || now_secs);
         if busy {
@@ -1490,10 +1563,55 @@ fn side_panel(ui: &mut Ui, state: &mut RewindUiState, page: &Page, rect: Rect, n
             let trim = (!whole).then_some((state.trim_start_secs, state.trim_end_secs));
             panels::export_button(ui, state, clip, trim, slot(y + 48.0), fill, now_secs);
             if !compact {
-                let label = tr_ui("Show folder location");
-                let icon = left_icon(Icon::Folder);
-                if button_at(ui, slot(y + 96.0), Id::new("v1_clip_folder"), look, icon, label, true).clicked() {
-                    reveal_clip_with_toast(state, &clip.file_path, now_secs);
+                let row = slot(y + 96.0);
+                let cloud = state.snapshot.config.cloud.enabled;
+                if cloud {
+                    let upload = if clip.cloud_local_deleted { row } else { row.with_max_x(row.right() - 48.0) };
+                    let cloud_uploading = state.snapshot.cloud_uploading_clip == Some(clip.id)
+                        || state.cloud.uploading_clip_id == Some(clip.id);
+                    let cloud_lbl = if cloud_uploading {
+                        format!("{}%", state.snapshot.cloud_upload_percent)
+                    } else if clip.cloud_url.is_some() {
+                        tr_ui("Copy Cloud Link").to_owned()
+                    } else {
+                        tr_ui("Upload & Copy Link").to_owned()
+                    };
+                    let icon = left_icon(Icon::Export);
+                    let room = upload.width() - button_w(ui, icon, "");
+                    let caption = fit_text_width(ui.painter(), &cloud_lbl, label_font(), room);
+                    if button_at_with_caption(
+                        ui,
+                        upload,
+                        Id::new(("v1_side_cloud", clip.id)),
+                        look,
+                        icon,
+                        &cloud_lbl,
+                        Some(&caption),
+                        !cloud_uploading,
+                    )
+                    .clicked()
+                    {
+                        if let Some(url) = clip.cloud_url.clone() {
+                            ui.ctx().copy_text(url);
+                            state.status_banner = Some(("Cloud link copied".to_owned(), now_secs));
+                        } else {
+                            state.cloud_start_upload(clip.id, now_secs);
+                        }
+                    }
+                }
+                if !cloud || !clip.cloud_local_deleted {
+                    let label = tr_ui("Show folder location");
+                    let folder = if cloud { row.with_min_x(row.right() - 40.0) } else { row };
+                    let hit = button_at_with_caption(
+                        ui, folder, Id::new("v1_clip_folder"), look, left_icon(Icon::Folder),
+                        label, (!cloud).then_some(label), true,
+                    );
+                    if hit.clicked() {
+                        reveal_clip_with_toast(state, &clip.file_path, now_secs);
+                    }
+                    if cloud {
+                        tip(hit.resp, label, "");
+                    }
                 }
             }
             speed_slider(ui, state, Rect::from_min_size(slot(y + buttons_h + 14.0).min, Vec2::new(r.width() - 48.0, 58.0)));
@@ -2476,6 +2594,7 @@ mod tests {
             auto_clip: false,
             event_label: None,
             markers: Vec::new(),
+            ..Default::default()
         })
         .collect()
     }

@@ -17,7 +17,7 @@ pub struct Page {
     pub advanced: &'static [&'static str],
 }
 
-pub static PAGES: [Page; 8] = [
+pub static PAGES: [Page; 9] = [
     Page {
         group: "RECORDING",
         categories: &[SettingsCategory::Capture],
@@ -27,6 +27,7 @@ pub static PAGES: [Page; 8] = [
         rows: &[
             "Quality",
             "Resolution & Frame Rate",
+            "Stretch Recording to 16:9",
             "CQP Quality Target",
             "CBR Bitrate Target",
             "Encoder",
@@ -148,6 +149,7 @@ pub static PAGES: [Page; 8] = [
         text: "Your shortcuts, and what you see while you play.",
         rows: &[
             "Hotkeys",
+            "Open / Close Rewind",
             "Save Clip",
             "Second Save Clip",
             "Toggle Recording",
@@ -167,6 +169,8 @@ pub static PAGES: [Page; 8] = [
             "Hide from Recordings",
             "Keystrokes",
             "What Your Clips Show",
+            "Keystroke Input",
+            "Controller Symbols",
             "Keystroke Preview",
             "Keystroke Corner",
             "Keystroke Size",
@@ -204,10 +208,28 @@ pub static PAGES: [Page; 8] = [
             "Integrations",
             "Show Activity on Discord",
             "SteamGridDB Game Icons (Optional)",
+            "Cloud Storage (Optional)",
         ],
         advanced: &[
             "SteamGridDB Game Icons (Optional)",
         ],
+    },
+    Page {
+        group: "APP",
+        categories: &[SettingsCategory::Share],
+        icon: Icon::Export,
+        title: "Share Settings",
+        text: "Copy a short code to share your setup.",
+        rows: &[
+            "Export",
+            "Theme & Colors",
+            "Overlay & Keystrokes",
+            "Video & Clipping",
+            "Hotkeys",
+            "Import",
+            "Paste Share Code",
+        ],
+        advanced: &[],
     },
     Page {
         group: "APP",
@@ -283,6 +305,7 @@ fn page_note(state: &RewindUiState, category: SettingsCategory) -> String {
 fn row_icon(title: &str) -> Option<Icon> {
     Some(match title {
         "Resolution & Frame Rate"
+        | "Stretch Recording to 16:9"
         | "Auto-Start Screen Capture on Launch"
         | "Background Image / Video"
         | "Clip Aspect Ratio"
@@ -305,7 +328,8 @@ fn row_icon(title: &str) -> Option<Icon> {
         | "Game Audio (System Loopback)"
         | "Recognized Game Executables"
         | "Ignored Executables & Apps"
-        | "SteamGridDB Game Icons (Optional)" => Icon::Games,
+        | "SteamGridDB Game Icons (Optional)"
+        | "Cloud Storage (Optional)" => Icon::Games,
         "Enable Auto Clip" | "Mark Kills Only (Don't Auto-Save)" => Icon::Scissors,
         "Loud Moment Detection (Any Game)"
         | "Loud Moment Sensitivity"
@@ -318,12 +342,17 @@ fn row_icon(title: &str) -> Option<Icon> {
         "HEVC Playback Extension Missing" => Icon::Info,
         "Auto-Copy Lossless Image" | "Problem Report" => Icon::Copy,
         "Auto-Save Lossless PNG" | "Audio Diagnostics Log" | "Clips Folder" => Icon::Folder,
-        "Import from Another Clipper" => Icon::Export,
+        "Import from Another Clipper"
+        | "Paste Share Code" => Icon::Export,
         "Maximum Storage Limit" => Icon::Storage,
         "Auto-Delete Oldest Clips" => Icon::Trash,
         "Overlay Mode" | "Screen Corner" | "Opacity" | "Keystroke Preview"
         | "Keystroke Corner" | "Keystroke Distance" | "Keystroke Opacity" => Icon::Overlay,
-        "What Your Clips Show" | "Keystroke Size" | "Show Mouse Buttons" => Icon::Hotkeys,
+        "What Your Clips Show"
+        | "Keystroke Input"
+        | "Controller Symbols"
+        | "Keystroke Size"
+        | "Show Mouse Buttons" => Icon::Hotkeys,
         "Also on Desktop" | KEYSTROKE_WAIT => Icon::Capture,
         "Preview Notification" | "Smooth Animation" | "Welcome & Quick Tour" => Icon::Play,
         "Hide from Recordings" => Icon::Bell,
@@ -560,6 +589,8 @@ pub const KEYSTROKE_FOLD: Fold = Fold {
     title: "Keystrokes",
     names: &[
         "What Your Clips Show",
+        "Keystroke Input",
+        "Controller Symbols",
         "Keystroke Preview",
         "Keystroke Corner",
         "Keystroke Size",
@@ -630,6 +661,9 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
     let (t, side) = motion::swap(ui.ctx(), Id::new("v1_settings_page"), place as i32, motion::PAGE);
     let content = Rect::from_min_max(Pos2::new(nav.right() + pick(8.0, -9.0), area.top()), area.max)
         .translate(Vec2::new(0.0, side * (1.0 - t) * 12.0));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(Id::new("pad_settings_content_rect"), content);
+    });
     ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
         ui.multiply_opacity(t);
         compact(|| page(ui, info.title, |ui| {
@@ -657,6 +691,10 @@ pub fn render(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
                 SettingsCategory::AutoClipping => auto_clip(ui, state, now_secs),
                 SettingsCategory::Hotkeys => hotkeys_and_overlay(ui, state, now_secs),
                 SettingsCategory::Personalization => appearance(ui, state, now_secs),
+                SettingsCategory::Share => {
+                    share_settings(ui, state, now_secs);
+                    false
+                }
                 SettingsCategory::System => system(ui, state),
                 SettingsCategory::Info => {
                     about(ui, state, now_secs);
@@ -704,6 +742,9 @@ fn menu(ui: &mut Ui, state: &mut RewindUiState, current: usize) {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(200.0, 40.0), Sense::hover());
         let id = Id::new(("v1_settings", page.title));
         let hit = click(ui, rect, id, tr_ui(page.title), true);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(id.with("pad_settings_cat"), page.categories[0]);
+        });
         let selected = i == current;
         if selected {
             highlight(ui, mark, Id::new("v1_settings_mark"), page.title, rect, 10.0);
@@ -760,6 +801,9 @@ fn refresh_menu(ui: &mut Ui, state: &mut RewindUiState, current: usize) {
         ui.add_space(1.0);
         let id = Id::new(("v1_settings", page.title));
         let hit = click(ui, rect, id, tr_ui(page.title), true);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(id.with("pad_settings_cat"), page.categories[0]);
+        });
         let selected = i == current;
         if selected {
             let at = motion::glide(ui, Id::new("v1_settings_mark"), page.title, rect);
@@ -1459,6 +1503,17 @@ fn video(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             });
             ui.add_space(4.0);
         }
+        let stretch_hint = if cfg.resolution == Resolution::Native {
+            "Stretch 4:3 or 16:10 Native captures to 16:9 inside saved clips (plays stretched everywhere)"
+        } else {
+            "Fixed resolution presets already output 16:9; only applies to Native resolution"
+        };
+        changed |= switch_row(
+            ui,
+            "Stretch Recording to 16:9",
+            stretch_hint,
+            &mut cfg.stretch_to_16_9,
+        );
         let megabytes = cfg.estimated_clip_mb();
         let size_note = |ui: &mut Ui, note: String| {
             ui.add_space(6.0);
@@ -1908,6 +1963,7 @@ pub(crate) fn push_to_talk_shared_with(cfg: &AppConfig) -> Option<&'static str> 
     let ptt = rewind::win_ffi::parse_hotkey_combo(&cfg.hotkey_push_to_talk)?;
     let snip_active = cfg.snip_enabled && !cfg.snip_replace_win_shift_s;
     let others = [
+        ("Open / Close Rewind", cfg.hotkey_toggle_app.as_str(), true),
         ("Save Clip", cfg.hotkey_save_clip.as_str(), true),
         (
             "Second Save Clip",
@@ -2705,13 +2761,32 @@ fn auto_clip(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             "Uses Riot's official local game events",
             &mut cfg.lol_live_enabled,
         );
+        let kill_choices = [
+            tr_ui("Every Kill (1+)"),
+            tr_ui("Double Kill (2+)"),
+            tr_ui("Triple Kill (3+)"),
+            tr_ui("4K (4+)"),
+            tr_ui("Ace (5+)"),
+        ];
+        let cur_min_k = (cfg.min_kills_to_clip.clamp(1, 5) - 1) as usize;
+        row(
+            ui,
+            "Minimum Kills to Clip",
+            "Only save kill clips when you reach at least this many kills in one burst",
+            |ui| {
+                if let Some(i) = options(ui, "auto_clip_min_kills", &kill_choices, cur_min_k) {
+                    cfg.min_kills_to_clip = (i as u8) + 1;
+                    changed = true;
+                }
+            },
+        );
         let timing_summary = format!("{}s · {}s", cfg.merge_window_secs, cfg.cooldown_secs);
         inset_fold(ui, Icon::Clock, &TIMING_FOLD, Some(timing_summary), |ui| {
             let seconds = |v: f32| format!("{v:.0}s");
             let title = "Combine Nearby Moments";
             row(ui, title, "Moments this close together become one clip", |ui| {
                 let mut v = cfg.merge_window_secs as f32;
-                if slider_row(ui, title, &mut v, 3.0..=30.0, 1.0, seconds) {
+                if slider_row(ui, title, &mut v, 3.0..=60.0, 1.0, seconds) {
                     cfg.merge_window_secs = v as u32;
                     changed = true;
                 }
@@ -2898,16 +2973,18 @@ fn hotkey_button(ui: &mut Ui, title: &str, combo: &str) -> bool {
 }
 
 fn hotkey_button_id(ui: &mut Ui, id_key: &str, title: &str, combo: &str) -> bool {
+    let shortcut=crate::ui::pad::shortcut(ui.ctx(),title,false);
     let keys = key_labels(combo);
-    let text = if keys.is_empty() {
+    let text = if let Some(s)=shortcut {s.label()} else if keys.is_empty() {
         tr_ui("None").to_owned()
     } else {
         keys.join(" + ")
     };
-    let w = text_w(ui, &text, label_font()) + 28.0;
-    let size = Vec2::new(pick(w, w.max(100.0)), 32.0);
+    let size = Vec2::new(138.0, 32.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let name = format!("{}: {text}", tr_ui(title));
+    #[cfg(test)]
+    ui.data_mut(|d|d.insert_temp(Id::new(("shortcut_test",title)),(rect,text.clone())));
     let hit = click(ui, rect, Id::new(("v1_hotkey", id_key)), &name, true);
     ui.painter().rect(
         rect,
@@ -2916,10 +2993,16 @@ fn hotkey_button_id(ui: &mut Ui, id_key: &str, title: &str, combo: &str) -> bool
         pick(Stroke::new(1.0_f32, hairline()), Stroke::NONE),
     );
     let color = if keys.is_empty() { ink_muted() } else { ink() };
-    let x = rect.left() + (rect.width() - w) * 0.5 + 14.0;
-    text_left(ui, x, rect.center().y, &text, label_font(), color);
+    if let Some(s)=shortcut.filter(|s|s.combo.mask()!=0) {
+        s.paint(ui,rect.center());
+    } else {
+        let shown=fit_text_width(ui.painter(),&text,label_font(),rect.width()-12.0);
+        text_left(ui, rect.center().x-text_w(ui,&shown,label_font())*0.5, rect.center().y, &shown, label_font(), color);
+    }
     let clicked = hit.clicked();
-    tip(hit.resp, tr_ui("Click to change"), "");
+    if shortcut.is_none() {
+        tip(hit.resp, tr_ui("Click to change"), "");
+    }
     clicked
 }
 
@@ -2952,6 +3035,7 @@ pub(crate) fn secondary_save_clip_hint(cfg: &AppConfig) -> (String, bool) {
     let snip_active = cfg.snip_enabled && !cfg.snip_replace_win_shift_s;
     let ptt_active = cfg.mic_input_mode == MicInputMode::PushToTalk;
     let others = [
+        ("Open / Close Rewind", cfg.hotkey_toggle_app.as_str(), true),
         ("Save Clip", cfg.hotkey_save_clip.as_str(), true),
         ("Toggle Recording", cfg.hotkey_toggle_recording.as_str(), true),
         ("Toggle Instant Replay", cfg.hotkey_toggle_replay.as_str(), true),
@@ -2987,6 +3071,9 @@ fn hotkeys(ui: &mut Ui, state: &mut RewindUiState) -> bool {
     let (sec_hint, _) = secondary_save_clip_hint(&state.snapshot.config);
     let mut target = None;
     section_card(ui, Icon::Hotkeys, "Hotkeys", None, |ui| {
+        if row(ui, "Open / Close Rewind", "Hold the controller buttons briefly", |ui| {
+            hotkey_button(ui, "Open / Close Rewind", &state.snapshot.config.hotkey_toggle_app)
+        }) {target=Some(RebindTarget::ToggleApp);}
         if row(
             ui,
             "Save Clip",
@@ -3075,6 +3162,8 @@ fn snipping(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
     let mut enabled = cfg.snip_enabled;
     let snip_status = if !enabled {
         tr_ui("Off").to_owned()
+    } else if let Some(k)=crate::ui::pad::hint(ui,"Snipping Tool") {
+        k.label()
     } else if cfg.snip_replace_win_shift_s {
         "Win + Shift + S".to_owned()
     } else {
@@ -3269,6 +3358,44 @@ fn keystrokes(ui: &mut Ui, state: &mut RewindUiState) -> bool {
             row(ui, KEYSTROKE_WAIT, why, |_| {});
         }
         let on = cfg.enabled;
+        let input_labels: Vec<&str> = rewind::config::KeystrokeInputMode::ALL
+            .iter()
+            .map(|m| tr_ui(m.label()))
+            .collect();
+        let cur_in = rewind::config::KeystrokeInputMode::ALL
+            .iter()
+            .position(|&m| m == cfg.input_mode)
+            .unwrap_or(2);
+        row_if(
+            ui,
+            on,
+            "Keystroke Input",
+            "Choose whether clips show keyboard, controller, or switch automatically",
+            |ui| {
+                if let Some(i) = options(ui, "keystroke_input_mode", &input_labels, cur_in) {
+                    cfg.input_mode = rewind::config::KeystrokeInputMode::ALL[i];
+                }
+            },
+        );
+        let sym_labels: Vec<&str> = rewind::config::ControllerLabelStyle::ALL
+            .iter()
+            .map(|s| tr_ui(s.label()))
+            .collect();
+        let cur_sym = rewind::config::ControllerLabelStyle::ALL
+            .iter()
+            .position(|&s| s == cfg.controller_labels)
+            .unwrap_or(0);
+        row_if(
+            ui,
+            on && cfg.input_mode != rewind::config::KeystrokeInputMode::KeyboardMouse,
+            "Controller Symbols",
+            "Button icons shown on the controller overlay",
+            |ui| {
+                if let Some(i) = options(ui, "controller_symbols", &sym_labels, cur_sym) {
+                    cfg.controller_labels = rewind::config::ControllerLabelStyle::ALL[i];
+                }
+            },
+        );
         row_if(ui, on, KEYSTROKE_PREVIEW.0, KEYSTROKE_PREVIEW.1, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let round = Rounding::same(10.0);
@@ -3513,6 +3640,318 @@ fn appearance(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
             }
         });
     });
+    changed |= cloud_storage_section(ui, state, now_secs);
+    changed
+}
+
+const LOCAL_DEL_OPTS: [(Option<u32>, &str); 5] = [
+    (None, "Off"),
+    (Some(0), "Immediately"),
+    (Some(1), "1 day"),
+    (Some(7), "7 days"),
+    (Some(30), "30 days"),
+];
+
+const CLOUD_DEL_OPTS: [(Option<u32>, &str); 4] = [
+    (None, "Never"),
+    (Some(7), "7 days"),
+    (Some(30), "30 days"),
+    (Some(90), "90 days"),
+];
+
+fn cloud_storage_section(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) -> bool {
+    let mut changed = false;
+    let connected = state.snapshot.cloud_connected;
+    let busy = state.cloud.busy;
+    section_card(ui, Icon::Export, "Cloud Storage (Optional)", None, |ui| {
+        changed |= switch_row(
+            ui,
+            "Cloud Storage (Optional)",
+            "Off by default. Connect your own Google Drive, Dropbox, or S3/R2 for 1-click playable links.",
+            &mut state.snapshot.config.cloud.enabled,
+        );
+        if !state.snapshot.config.cloud.enabled {
+            return;
+        }
+        ui.label(
+            RichText::new(tr_ui(
+                "Every upload (including automatic uploads) creates a link anyone with the link can open. Deleting a clip in Rewind leaves its cloud copy.",
+            ))
+            .font(caption_font())
+            .color(ink_muted()),
+        );
+        ui.add_space(4.0);
+        let prov_labels: Vec<&str> = rewind::config::CloudProviderKind::ALL
+            .iter()
+            .map(|p| p.label())
+            .collect();
+        let cur_prov = rewind::config::CloudProviderKind::ALL
+            .iter()
+            .position(|&p| p == state.snapshot.config.cloud.provider)
+            .unwrap_or(0);
+        row(ui, "Cloud Provider", "Choose your own storage service", |ui| {
+            if let Some(i) = options(ui, "cloud_provider", &prov_labels, cur_prov) {
+                state.snapshot.config.cloud.provider = rewind::config::CloudProviderKind::ALL[i];
+                changed = true;
+            }
+        });
+        let provider = state.snapshot.config.cloud.provider;
+        match provider {
+            rewind::config::CloudProviderKind::GoogleDrive => {
+                let show_custom = !state.snapshot.config.cloud.gdrive_client_id.trim().is_empty();
+                let mut draw_gdrive_fields = |ui: &mut Ui| {
+                    row(ui, "Google Client ID", "OAuth desktop client ID (drive.file scope)", |ui| {
+                        if text_field(
+                            ui,
+                            Id::new("v1_cloud_gdrive_id"),
+                            210.0,
+                            &mut state.snapshot.config.cloud.gdrive_client_id,
+                            tr_ui("Paste client ID..."),
+                            false,
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    let mut save_secret = false;
+                    let has_gdrive_secret = !state.cloud.gdrive_secret_draft.trim().is_empty();
+                    row(ui, "Google Client Secret", "Optional; stored encrypted via Windows DPAPI", |ui| {
+                        ui.add_enabled_ui(has_gdrive_secret, |ui| {
+                            if button(ui, Look::OnCard, NO_ICON, tr_ui("Save Secret")).clicked() {
+                                save_secret = true;
+                            }
+                        });
+                        text_field(
+                            ui,
+                            Id::new("v1_cloud_gdrive_secret"),
+                            170.0,
+                            &mut state.cloud.gdrive_secret_draft,
+                            tr_ui("Optional secret..."),
+                            true,
+                        );
+                    });
+                    if save_secret {
+                        state.cloud_send_gdrive_secret(now_secs);
+                    }
+                };
+                if show_custom {
+                    draw_gdrive_fields(ui);
+                } else {
+                    egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
+                        .id_salt("v1_cloud_gdrive_adv")
+                        .show(ui, draw_gdrive_fields);
+                }
+            }
+            rewind::config::CloudProviderKind::Dropbox => {
+                let show_custom = !state.snapshot.config.cloud.dropbox_app_key.trim().is_empty();
+                let mut draw_dropbox_fields = |ui: &mut Ui| {
+                    row(ui, "Dropbox App Key", "Redirect URI: http://localhost:47813/", |ui| {
+                        if text_field(
+                            ui,
+                            Id::new("v1_cloud_dropbox_key"),
+                            210.0,
+                            &mut state.snapshot.config.cloud.dropbox_app_key,
+                            tr_ui("Paste app key..."),
+                            false,
+                        )
+                        .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                };
+                if show_custom {
+                    draw_dropbox_fields(ui);
+                } else {
+                    egui::CollapsingHeader::new(tr_ui("Custom app key (Advanced)"))
+                        .id_salt("v1_cloud_dropbox_adv")
+                        .show(ui, draw_dropbox_fields);
+                }
+            }
+            rewind::config::CloudProviderKind::S3 => {
+                row(ui, "S3 Endpoint", "HTTPS endpoint URL (e.g. R2 or S3)", |ui| {
+                    if text_field(
+                        ui,
+                        Id::new("v1_cloud_s3_endpoint"),
+                        210.0,
+                        &mut state.snapshot.config.cloud.s3_endpoint,
+                        "https://...",
+                        false,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                row(ui, "Bucket & Region", "Bucket name and region (leave empty for auto)", |ui| {
+                    if text_field(
+                        ui,
+                        Id::new("v1_cloud_s3_region"),
+                        90.0,
+                        &mut state.snapshot.config.cloud.s3_region,
+                        "auto",
+                        false,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                    if text_field(
+                        ui,
+                        Id::new("v1_cloud_s3_bucket"),
+                        130.0,
+                        &mut state.snapshot.config.cloud.s3_bucket,
+                        tr_ui("Bucket name"),
+                        false,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                row(ui, "Public Base URL", "Public HTTPS URL for playable clip links", |ui| {
+                    if text_field(
+                        ui,
+                        Id::new("v1_cloud_s3_public"),
+                        210.0,
+                        &mut state.snapshot.config.cloud.s3_public_url,
+                        "https://...",
+                        false,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                row(ui, "Access Key ID", "S3 / R2 access key ID", |ui| {
+                    if text_field(
+                        ui,
+                        Id::new("v1_cloud_s3_key"),
+                        210.0,
+                        &mut state.snapshot.config.cloud.s3_access_key_id,
+                        tr_ui("Access key ID"),
+                        false,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                let mut save_secret = false;
+                let has_s3_secret = !state.cloud.s3_secret_draft.trim().is_empty();
+                row(ui, "Secret Access Key", "Stored encrypted locally via Windows DPAPI", |ui| {
+                    ui.add_enabled_ui(has_s3_secret, |ui| {
+                        if button(ui, Look::OnCard, NO_ICON, tr_ui("Save Secret")).clicked() {
+                            save_secret = true;
+                        }
+                    });
+                    text_field(
+                        ui,
+                        Id::new("v1_cloud_s3_secret"),
+                        170.0,
+                        &mut state.cloud.s3_secret_draft,
+                        tr_ui("Secret key..."),
+                        true,
+                    );
+                });
+                if save_secret {
+                    state.cloud_send_s3_secret(now_secs);
+                }
+            }
+        }
+        let mut do_connect = false;
+        let mut do_disconnect = false;
+        let status_txt = if connected {
+            tr_ui("Connected")
+        } else {
+            tr_ui("Not connected")
+        };
+        row(ui, "Account Status", status_txt, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if connected && button(ui, Look::OnCard, NO_ICON, tr_ui("Disconnect")).clicked() {
+                    do_disconnect = true;
+                }
+                let lbl = if provider == rewind::config::CloudProviderKind::S3 {
+                    tr_ui("Test & Connect")
+                } else {
+                    tr_ui("Connect")
+                };
+                if button(ui, Look::Primary, NO_ICON, lbl).clicked() {
+                    do_connect = true;
+                }
+            });
+        });
+        if do_connect {
+            state.cloud_start_connect(now_secs);
+        }
+        if do_disconnect {
+            state.cloud_disconnect(now_secs);
+        }
+        changed |= switch_row(
+            ui,
+            "Auto-Upload New Clips",
+            "Uploads new clips automatically while idle (pauses while gaming or recording)",
+            &mut state.snapshot.config.cloud.auto_upload,
+        );
+        let cur_ld = state.snapshot.config.cloud.local_delete_after_days;
+        let cur_ld_lbl = LOCAL_DEL_OPTS
+            .iter()
+            .find(|&&(v, _)| v == cur_ld)
+            .map(|&(_, l)| tr_ui(l))
+            .unwrap_or(tr_ui("Off"));
+        row(
+            ui,
+            "Auto-Delete Local Copy",
+            "Moves local file to Recycle Bin only after verified upload (skips Favorites)",
+            |ui| {
+                let list = || LOCAL_DEL_OPTS.iter().map(|&(_, l)| Opt::from(tr_ui(l))).collect();
+                if let Some(i) = select(ui, "cloud_local_del", cur_ld_lbl, None, list, |i| {
+                    LOCAL_DEL_OPTS[i].0 == cur_ld
+                }) {
+                    state.snapshot.config.cloud.local_delete_after_days = LOCAL_DEL_OPTS[i].0;
+                    changed = true;
+                }
+            },
+        );
+        let cur_cd = state.snapshot.config.cloud.cloud_delete_after_days;
+        let cur_cd_lbl = CLOUD_DEL_OPTS
+            .iter()
+            .find(|&&(v, _)| v == cur_cd)
+            .map(|&(_, l)| tr_ui(l))
+            .unwrap_or(tr_ui("Never"));
+        row(
+            ui,
+            "Auto-Delete Cloud Copy",
+            "Removes old cloud copies when local copy still exists (skips Favorites)",
+            |ui| {
+                let list = || CLOUD_DEL_OPTS.iter().map(|&(_, l)| Opt::from(tr_ui(l))).collect();
+                if let Some(i) = select(ui, "cloud_remote_del", cur_cd_lbl, None, list, |i| {
+                    CLOUD_DEL_OPTS[i].0 == cur_cd
+                }) {
+                    state.snapshot.config.cloud.cloud_delete_after_days = CLOUD_DEL_OPTS[i].0;
+                    changed = true;
+                }
+            },
+        );
+        let err_owned = state.snapshot.cloud_last_error.clone();
+        let status_pair = state
+            .cloud
+            .status
+            .as_ref()
+            .map(|(m, e)| (m.as_str(), *e))
+            .or_else(|| err_owned.as_deref().map(|e| (e, true)));
+        if let Some((text, is_err)) = status_pair {
+            if !text.is_empty() {
+                let col = if is_err {
+                    Color32::from_rgb(248, 113, 113)
+                } else {
+                    ink_muted()
+                };
+                ui.label(RichText::new(tr_ui(text)).font(caption_font()).color(col));
+            }
+        }
+    });
     changed
 }
 
@@ -3620,6 +4059,137 @@ fn update_card(ui: &mut Ui, state: &mut RewindUiState) {
     });
 }
 
+fn share_settings(ui: &mut Ui, state: &mut RewindUiState, now_secs: f64) {
+    state.poll_share_worker(ui.ctx(), now_secs);
+    let busy = state.share.busy;
+    state.share.flags.background = false;
+    section_card(ui, Icon::Export, "Export", None, |ui| {
+        switch_row(
+            ui,
+            "Theme & Colors",
+            "Theme, accent color, blur, brightness, and auto-palette",
+            &mut state.share.flags.theme_colors,
+        );
+        switch_row(
+            ui,
+            "Overlay & Keystrokes",
+            "Popup style, position, and keystroke overlay settings",
+            &mut state.share.flags.overlay_keystrokes,
+        );
+        switch_row(
+            ui,
+            "Video & Clipping",
+            "Resolution, FPS, codec, quality, clip length, and stretch",
+            &mut state.share.flags.video_clipping,
+        );
+        switch_row(
+            ui,
+            "Hotkeys",
+            "Clip, recording, replay, mic, and snipping shortcuts",
+            &mut state.share.flags.hotkeys,
+        );
+        let mut do_copy = false;
+        row(
+            ui,
+            "Share Code",
+            "Secrets, folders, and audio devices are never included",
+            |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if button(ui, Look::Primary, NO_ICON, tr_ui("Copy Code")).clicked() {
+                        do_copy = true;
+                    }
+                });
+            },
+        );
+        if do_copy {
+            state.share_copy_code(ui.ctx());
+        }
+    });
+
+    section_card(ui, Icon::Export, "Import", None, |ui| {
+        let mut do_preview = false;
+        row(
+            ui,
+            "Paste Share Code",
+            "Paste an RWD1:... code to preview and apply",
+            |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if button(ui, Look::Primary, NO_ICON, tr_ui("Preview")).clicked() {
+                        do_preview = true;
+                    }
+                    let id = Id::new("v1_share_code_input");
+                    text_field(
+                        ui,
+                        id,
+                        220.0,
+                        &mut state.share.code_input,
+                        tr_ui("Paste RWD1:... code"),
+                        false,
+                    );
+                });
+            },
+        );
+        if do_preview {
+            state.share_preview_pasted_code();
+        }
+
+        if let Some(preview) = state.share.preview.clone() {
+            ui.add_space(8.0);
+            for line in &preview.lines {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}:", tr_ui(line.label)))
+                            .font(label_font())
+                            .color(ink_muted()),
+                    );
+                    ui.label(
+                        RichText::new(tr_ui(&line.value))
+                            .font(label_font())
+                            .color(ink()),
+                    );
+                });
+            }
+            ui.add_space(6.0);
+            let mut do_apply = false;
+            let mut do_cancel = false;
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if button(ui, Look::Primary, NO_ICON, tr_ui("Apply")).clicked() {
+                        do_apply = true;
+                    }
+                    if button(ui, Look::OnCard, NO_ICON, tr_ui("Cancel")).clicked() {
+                        do_cancel = true;
+                    }
+                });
+            });
+            if do_apply {
+                state.share_apply_pending(now_secs);
+            }
+            if do_cancel {
+                state.share.pending_code = None;
+                state.share.pending_bundle_path = None;
+                state.share.preview = None;
+            }
+        }
+
+        if state.share.undo_config.is_some() {
+            ui.add_space(6.0);
+            if button(ui, Look::OnCard, NO_ICON, tr_ui("Undo Last Import")).clicked() {
+                state.share_undo(now_secs);
+            }
+        }
+        if let Some((msg, is_err)) = &state.share.status {
+            ui.add_space(6.0);
+            let col = if *is_err {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                ink_muted()
+            };
+            ui.label(RichText::new(tr_ui(msg)).font(caption_font()).color(col));
+        }
+    });
+}
+
 fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
     let mut changed = false;
     section_card(ui, Icon::System, "Startup & language", None, |ui| {
@@ -3668,6 +4238,7 @@ fn system(ui: &mut Ui, state: &mut RewindUiState) -> bool {
 
 fn target_hotkey(cfg: &AppConfig, target: RebindTarget) -> (&'static str, &str) {
     match target {
+        RebindTarget::ToggleApp => ("Open / Close Rewind", &cfg.hotkey_toggle_app),
         RebindTarget::SaveClip => ("Save Clip", &cfg.hotkey_save_clip),
         RebindTarget::SaveClipSecondary => ("Second Save Clip", &cfg.hotkey_save_clip_secondary),
         RebindTarget::ToggleMic => ("Toggle Microphone", &cfg.hotkey_toggle_mic),
@@ -3701,7 +4272,26 @@ pub fn render_hotkey_screen(ctx: &egui::Context, state: &mut RewindUiState, now_
         .filter_map(|(down, name)| down.then_some(name))
         .collect();
     let (name, combo) = target_hotkey(&state.snapshot.config, target);
-    let (title, text) = if !waiting {
+    let shortcut = crate::ui::pad::shortcut(ctx, name, waiting);
+    let (title, text) = if let Some(s) = shortcut {
+        if !waiting {
+            (s.label(), "Saved")
+        } else {
+            let prompt = if target == RebindTarget::PushToTalk {
+                "Press one or more buttons"
+            } else {
+                "Press 2 or 3 buttons together"
+            };
+            (
+                if state.controller_nav.binding.error.is_empty() {
+                    tr_ui(prompt).to_owned()
+                } else {
+                    state.controller_nav.binding.error.clone()
+                },
+                "B cancels, Y for no hotkey",
+            )
+        }
+    } else if !waiting {
         let keys = key_labels(combo);
         let shown = if keys.is_empty() {
             tr_ui("No hotkey").to_owned()
@@ -3710,7 +4300,10 @@ pub fn render_hotkey_screen(ctx: &egui::Context, state: &mut RewindUiState, now_
         };
         (shown, "Saved")
     } else if held.is_empty() {
-        (tr_ui("Press a key").to_owned(), "Keyboard or Mouse 3/4/5 · Esc for no hotkey")
+        (
+            tr_ui("Press a key").to_owned(),
+            "Keyboard or Mouse 3/4/5 · Esc for no hotkey",
+        )
     } else {
         (
             format!("{} +", held.join(" + ")),
@@ -3727,7 +4320,27 @@ pub fn render_hotkey_screen(ctx: &egui::Context, state: &mut RewindUiState, now_
             ui.set_opacity(fade);
             ui.painter().rect_filled(rect, Rounding::ZERO, black(0.92));
             let c = rect.center();
-            let title = title_galley(ui, &title, 62.0, -0.04, Weight::Bold, rect.width() - 80.0);
+            if let Some(s) = shortcut.filter(|s| s.combo.mask() != 0) {
+                let center = c + Vec2::new(0.0, 100.0);
+                let start = ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
+                s.paint(ui, center);
+                ctx.graphics_mut(|g| {
+                    let list = g.entry(ui.layer_id());
+                    list.transform_range(
+                        start,
+                        list.next_idx(),
+                        egui::emath::TSTransform::new(-center.to_vec2(), 2.0),
+                    );
+                });
+            }
+            let title = title_galley(
+                ui,
+                &title,
+                if shortcut.is_some() { 34.0 } else { 62.0 },
+                -0.04,
+                Weight::Bold,
+                rect.width() - 80.0,
+            );
             paint_galley(ui, c.x - title.size().x * 0.5, c.y + 2.0, title);
             let lines = [
                 (name, -54.5, font(18.0, Weight::Regular)),
@@ -3783,7 +4396,7 @@ mod tests {
         }
     }
 
-    const EVERY_SETTING: [&str; 88] = [
+    const EVERY_SETTING: [&str; 90] = [
         "Color Preview",
         "Brightness",
         "Contrast",
@@ -3847,6 +4460,8 @@ mod tests {
         "Smooth Animation",
         "Hide from Recordings",
         "What Your Clips Show",
+        "Keystroke Input",
+        "Controller Symbols",
         "Keystroke Preview",
         "Keystroke Corner",
         "Keystroke Size",

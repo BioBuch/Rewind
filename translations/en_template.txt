@@ -1220,6 +1220,9 @@ The shared link stops working and the clip stays on your PC. This can't be undon
 Delete clip? => 
 Delete {} clips? => 
 Also delete from Google Drive => 
+Only from this PC => 
+Only from Google Drive => 
+From this PC and Google Drive => 
 Deleting the Google Drive copy also breaks its shared link. That can't be undone. => 
 This clip is only on Google Drive. Deleting it there removes your last copy for good. => 
 Some of these clips are only on Google Drive. Deleting them there removes your last copy for good. => 

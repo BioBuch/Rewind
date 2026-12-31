@@ -417,6 +417,7 @@ pub enum CloudWorkerResult {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloudDelete {
     pub ids: Vec<i64>,
+    pub choose: bool,
     pub clips_too: bool,
     pub from_drive: bool,
     pub next_clip: Option<i64>,
@@ -3188,8 +3189,9 @@ impl RewindUiState {
 
     pub fn request_delete(&mut self, ids: Vec<i64>, next_clip: Option<i64>, now_secs: f64) -> bool {
         if ids.iter().any(|id| self.has_drive_copy(*id)) {
+            let choose = ids.iter().any(|id| self.has_drive_copy(*id) && !self.is_cloud_only(*id));
             self.cloud_delete =
-                Some(CloudDelete { ids, clips_too: true, from_drive: false, next_clip });
+                Some(CloudDelete { ids, choose, clips_too: true, from_drive: false, next_clip });
             return false;
         }
         for id in ids {
@@ -3199,8 +3201,13 @@ impl RewindUiState {
     }
 
     pub fn request_drive_removal(&mut self, id: i64) {
-        self.cloud_delete =
-            Some(CloudDelete { ids: vec![id], clips_too: false, from_drive: true, next_clip: None });
+        self.cloud_delete = Some(CloudDelete {
+            ids: vec![id],
+            choose: false,
+            clips_too: false,
+            from_drive: true,
+            next_clip: None,
+        });
     }
 
     pub fn confirm_cloud_delete(&mut self, now_secs: f64) -> bool {
@@ -3214,8 +3221,11 @@ impl RewindUiState {
         self.cloud_delete = None;
         let (on_drive, only_here): (Vec<i64>, Vec<i64>) =
             ask.ids.iter().partition(|id| ask.from_drive && self.has_drive_copy(**id));
-        let jobs: Vec<(i64, bool)> =
-            on_drive.into_iter().map(|id| (id, ask.clips_too && !self.is_cloud_only(id))).collect();
+        let jobs: Vec<(i64, bool)> = on_drive
+            .into_iter()
+            .filter(|id| ask.clips_too || !self.is_cloud_only(*id))
+            .map(|id| (id, ask.clips_too && !self.is_cloud_only(id)))
+            .collect();
         if ask.clips_too {
             for id in only_here {
                 self.dispatch_ipc(IpcRequest::DeleteClip { id }, now_secs);

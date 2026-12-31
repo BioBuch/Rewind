@@ -744,27 +744,68 @@ pub fn window_is_shown(hwnd: HWND) -> bool {
 }
 
 pub fn activate_window(hwnd: HWND) -> ActivateResult {
+    let start = std::time::Instant::now();
+    let result = bring_to_front(hwnd);
+    crate::log::info(
+        "focus",
+        &format!("Window activation: {result:?} after {} ms", start.elapsed().as_millis()),
+    );
+    result
+}
+
+struct SwitchWatch {
+    from: isize,
+    other: Option<(isize, std::time::Instant)>,
+}
+
+impl SwitchWatch {
+    fn switched(
+        &mut self,
+        current: isize,
+        target: isize,
+        from_alive: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if current == 0 || current == target || current == self.from {
+            self.other = None;
+            return false;
+        }
+        if self.from == 0 || !from_alive {
+            self.from = current;
+            self.other = None;
+            return false;
+        }
+        match self.other {
+            Some((other, since)) if other == current => {
+                now.duration_since(since) >= std::time::Duration::from_millis(400)
+            }
+            _ => {
+                self.other = Some((current, now));
+                false
+            }
+        }
+    }
+}
+
+fn bring_to_front(hwnd: HWND) -> ActivateResult {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::*;
     if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
         return ActivateResult::TimedOut;
     }
-    let start = Instant::now();
-    let deadline = Duration::from_secs(2);
     let mut pid = 0u32;
     let _tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     let initial_fg = unsafe { GetForegroundWindow() };
-    let track_fg = if initial_fg == hwnd {
-        HWND::default()
-    } else {
-        initial_fg
+    let mut watch = SwitchWatch {
+        from: if initial_fg == hwnd { 0 } else { initial_fg.0 as isize },
+        other: None,
     };
-    let user_switched = |track: HWND, target: HWND| -> bool {
-        if track.0.is_null() {
-            return false;
-        }
-        let cur = unsafe { GetForegroundWindow() };
-        !cur.0.is_null() && cur != track && cur != target
+    let mut user_switched = || {
+        let current = unsafe { GetForegroundWindow() };
+        let from = HWND(watch.from as *mut _);
+        let from_alive =
+            unsafe { IsWindowVisible(from).as_bool() && !IsIconic(from).as_bool() };
+        watch.switched(current.0 as isize, hwnd.0 as isize, from_alive, Instant::now())
     };
 
     unsafe {
@@ -774,29 +815,31 @@ pub fn activate_window(hwnd: HWND) -> ActivateResult {
         }
     }
 
-    while start.elapsed() < deadline {
+    let show_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < show_deadline {
         if !unsafe { IsWindow(hwnd) }.as_bool() {
             return ActivateResult::TimedOut;
         }
         if window_is_shown(hwnd) && !unsafe { IsIconic(hwnd) }.as_bool() {
             break;
         }
-        if user_switched(track_fg, hwnd) {
+        if user_switched() {
             return ActivateResult::UserSwitched;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 
     let mut attempt: u32 = 0;
-    let mut last_try = Instant::now() - Duration::from_secs(1);
-    while start.elapsed() < deadline {
+    let mut last_try = Instant::now();
+    let focus_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < focus_deadline {
         if !unsafe { IsWindow(hwnd) }.as_bool() {
             return ActivateResult::TimedOut;
         }
         if window_has_focus(hwnd) {
             return ActivateResult::Focused;
         }
-        if user_switched(track_fg, hwnd) {
+        if user_switched() {
             return ActivateResult::UserSwitched;
         }
         if attempt == 0 || last_try.elapsed() >= Duration::from_millis(120) {
@@ -815,14 +858,7 @@ pub fn activate_window(hwnd: HWND) -> ActivateResult {
                         );
                         let _ = SetForegroundWindow(hwnd);
                     }
-                    1 => {
-                        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ =
-                            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags | SWP_NOACTIVATE);
-                    }
-                    2 => {
+                    n if n % 4 == 1 => {
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
                         std::thread::sleep(Duration::from_millis(15));
                         let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -2471,6 +2507,26 @@ pub fn raise_ui_thread_priority() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lasting_switch_to_another_window_stops_the_activation() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut watch = SwitchWatch { from: 1, other: None };
+        assert!(!watch.switched(3, 2, true, at(0)));
+        assert!(!watch.switched(3, 2, true, at(300)));
+        assert!(!watch.switched(1, 2, true, at(350)));
+        assert!(!watch.switched(3, 2, true, at(500)));
+        assert!(!watch.switched(4, 2, true, at(850)));
+        assert!(!watch.switched(4, 2, true, at(1200)));
+        assert!(watch.switched(4, 2, true, at(1250)));
+
+        let mut closed = SwitchWatch { from: 1, other: None };
+        assert!(!closed.switched(3, 2, false, at(0)));
+        assert!(!closed.switched(3, 2, true, at(900)));
+        assert!(!closed.switched(0, 2, true, at(950)));
+        assert!(!closed.switched(2, 2, true, at(960)));
+    }
 
     #[test]
     fn startup_command_line_quotes_daemon_path() {

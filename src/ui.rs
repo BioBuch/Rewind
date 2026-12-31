@@ -21798,6 +21798,26 @@ fn context_menu_item_ex(
     }
 }
 
+fn dialog_choice(ui: &mut Ui, label: &str, chosen: bool, ac: Color32) -> bool {
+    let label = tr_ui(label);
+    let font = FontId::proportional(13.0);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, chosen, label)
+    });
+    let center = Pos2::new(rect.left() + 9.0, rect.center().y);
+    let edge = if chosen { ac } else { border_col() };
+    ui.painter().circle(center, 8.0, pill_bg(), Stroke::new(1.0_f32, edge));
+    if chosen {
+        ui.painter().circle_filled(center, 4.0, ac);
+    }
+    let color = if chosen || resp.hovered() { text_primary() } else { text_muted() };
+    let at = Pos2::new(rect.left() + 25.0, rect.center().y);
+    ui.painter().text(at, egui::Align2::LEFT_CENTER, label, font, color);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 fn dialog_checkbox(ui: &mut Ui, label: &str, on: &mut bool, ac: Color32) -> bool {
     let label = tr_ui(label);
     let font = FontId::proportional(12.0);
@@ -21838,7 +21858,7 @@ fn render_cloud_delete_modal(ctx: &egui::Context, state: &mut RewindUiState, now
     }
 
     let cloud_only = ask.ids.iter().any(|id| state.is_cloud_only(*id));
-    let title = match (ask.clips_too, ask.ids.len()) {
+    let title = match (ask.clips_too || ask.choose, ask.ids.len()) {
         (false, _) => tr_ui("Remove from Google Drive?").to_owned(),
         (true, 1) => tr_ui("Delete clip?").to_owned(),
         (true, count) => tr_ui("Delete {} clips?").replace("{}", &count.to_string()),
@@ -21867,7 +21887,12 @@ fn render_cloud_delete_modal(ctx: &egui::Context, state: &mut RewindUiState, now
 
             let font = FontId::proportional(13.0);
             let text_h = ui.painter().layout(body.to_owned(), font, text_muted(), modal_w - 44.0).size().y;
-            let modal_h = text_h + if ask.clips_too { 164.0 } else { 120.0 };
+            let modal_h = text_h
+                + match (ask.choose, ask.clips_too) {
+                    (true, _) => 214.0,
+                    (false, true) => 164.0,
+                    (false, false) => 120.0,
+                };
             let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
             let fill = Color32::from_rgba_unmultiplied(20, 20, 22, 250);
             paint_dialog(ui, modal_rect, 14.0, fill, Stroke::new(1.2_f32, border_col()));
@@ -21880,7 +21905,22 @@ fn render_cloud_delete_modal(ctx: &egui::Context, state: &mut RewindUiState, now
                         ui.label(RichText::new(title).size(16.0).strong().color(text_primary()));
                         ui.add_space(8.0);
                         ui.label(RichText::new(body).size(13.0).color(text_muted()));
-                        if ask.clips_too {
+                        if ask.choose {
+                            ui.add_space(10.0);
+                            for (label, clips_too, from_drive) in [
+                                ("Only from this PC", true, false),
+                                ("Only from Google Drive", false, true),
+                                ("From this PC and Google Drive", true, true),
+                            ] {
+                                let chosen = (ask.clips_too, ask.from_drive) == (clips_too, from_drive);
+                                if dialog_choice(ui, label, chosen, ac) {
+                                    if let Some(ask) = &mut state.cloud_delete {
+                                        ask.clips_too = clips_too;
+                                        ask.from_drive = from_drive;
+                                    }
+                                }
+                            }
+                        } else if ask.clips_too {
                             ui.add_space(10.0);
                             let mut from_drive = ask.from_drive;
                             if dialog_checkbox(ui, "Also delete from Google Drive", &mut from_drive, ac) {
@@ -21893,7 +21933,7 @@ fn render_cloud_delete_modal(ctx: &egui::Context, state: &mut RewindUiState, now
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             let red = Color32::from_rgb(200, 30, 45);
-                            let label = if ask.clips_too { "Delete" } else { "Remove" };
+                            let label = if ask.clips_too || ask.choose { "Delete" } else { "Remove" };
                             let white = Color32::WHITE;
                             if modal_action_pill(ui, UiIcon::Trash, label, white, red, red, white)
                                 && state.confirm_cloud_delete(now_secs)
@@ -28820,18 +28860,40 @@ mod medal_ui_tests {
                 assert!(state.cloud_delete.is_none() && deleted(&sent).is_empty(), "{theme:?} {lang:?}");
 
                 state.request_delete(vec![1], None, t);
-                click(&mut state, &mut t, "Also delete from Google Drive");
-                assert!(state.cloud_delete.as_ref().unwrap().from_drive, "{theme:?} {lang:?}: the box does nothing");
+                let chosen = |state: &RewindUiState| {
+                    state.cloud_delete.as_ref().map(|ask| (ask.clips_too, ask.from_drive)).unwrap()
+                };
+                assert_eq!(chosen(&state), (true, false));
+                click(&mut state, &mut t, "Only from Google Drive");
+                assert_eq!(chosen(&state), (false, true), "{theme:?} {lang:?}");
+                let texts = shown_texts(&app_test_run(&ctx, &mut state, &mut t, size, 2, vec![]));
+                let rect = |label: &str| texts.iter().rfind(|(s, _)| *s == tr(label)).unwrap().1;
+                let body = rect("The shared link stops working and the clip stays on your PC. This can't be undone.");
+                assert!(body.bottom() < rect("Only from this PC").top(), "{theme:?} {lang:?}");
+                let last = rect("From this PC and Google Drive");
+                assert!(last.bottom() < rect("Delete").top(), "{theme:?} {lang:?}: a choice covers the buttons");
+                assert!(rect("Delete").bottom() < size.y * 0.5 + 150.0);
+                click(&mut state, &mut t, "From this PC and Google Drive");
+                assert_eq!(chosen(&state), (true, true), "{theme:?} {lang:?}");
                 state.cloud.busy = true;
                 click(&mut state, &mut t, "Delete");
                 assert!(state.cloud_delete.is_some() && deleted(&sent).is_empty(), "{theme:?} {lang:?}");
                 state.cloud.busy = false;
-                click(&mut state, &mut t, "Also delete from Google Drive");
+                click(&mut state, &mut t, "Only from this PC");
                 click(&mut state, &mut t, "Delete");
                 assert!(state.cloud_delete.is_none() && !state.cloud.busy);
                 assert_eq!(deleted(&sent), [1], "{theme:?} {lang:?}");
 
+                state.request_delete(vec![2, 4], None, t);
+                state.cloud_delete.as_mut().unwrap().choose = true;
+                click(&mut state, &mut t, "Only from Google Drive");
+                click(&mut state, &mut t, "Delete");
+                assert!(state.cloud_delete.is_none() && !state.cloud.busy, "a last copy must be kept");
+                assert!(deleted(&sent).is_empty(), "{theme:?} {lang:?}: a clip on the PC was deleted");
+
                 state.request_delete(vec![2], None, t);
+                click(&mut state, &mut t, "Also delete from Google Drive");
+                assert_eq!(chosen(&state), (true, true), "{theme:?} {lang:?}");
                 click(&mut state, &mut t, "This clip is only on Google Drive. Deleting it there removes your last copy for good.");
                 let escape = egui::Event::Key {
                     key: Key::Escape,
